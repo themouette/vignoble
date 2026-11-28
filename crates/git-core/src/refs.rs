@@ -300,35 +300,37 @@ pub fn guess_upstream(git: &GitRunner, branch: &str, remote: &str) -> Option<Str
     None
 }
 
-/// Run `git branch --sort=committerdate --format=%(refname:short) [--merged|--no-merged] <target_ref>`.
+/// List branches merged or unmerged into `target_ref`, sorted by committer date.
 pub fn list_branches_by_merge(
     git: &GitRunner,
     target_ref: &str,
     merged: bool,
     pattern: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut args = vec![
-        "--no-pager",
-        "branch",
-        "--sort=committerdate",
-        "--format=%(refname:short)",
-    ];
-
-    if let Some(pat) = pattern {
-        args.push("--remotes");
-        args.push("--list");
-        args.push(pat);
-    }
-
-    if merged {
-        args.push("--merged");
-    } else {
-        args.push("--no-merged");
-    }
-
-    args.push(target_ref);
-
-    let out = git.git(&args)?;
+    let merge_flag = if merged { "--merged" } else { "--no-merged" };
+    let out = match pattern {
+        Some(pat) => git.git(&[
+            "--no-pager",
+            "branch",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+            "--remotes",
+            "--list",
+            pat,
+            merge_flag,
+            target_ref,
+        ])?,
+        // `git branch` emits `(HEAD detached at <sha>)` when the worktree has a detached `HEAD`.
+        None => git.git(&[
+            "--no-pager",
+            "for-each-ref",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+            merge_flag,
+            target_ref,
+            "refs/heads",
+        ])?,
+    };
     let branches = out
         .lines()
         .map(str::trim)
@@ -528,5 +530,14 @@ mod tests {
             guess_upstream(&git, "upstream/main", "origin").as_deref(),
             Some("upstream/main")
         );
+
+        // Detached HEAD in the current worktree does not appear as a branch entry.
+        run_git(work_dir, &["checkout", "--detach", "HEAD"]);
+        let merged = list_branches_by_merge(&git, "origin/main", true, None).unwrap();
+        let unmerged = list_branches_by_merge(&git, "origin/main", false, None).unwrap();
+        assert!(merged.contains(&"main".to_string()));
+        assert!(unmerged.contains(&"ahead-branch".to_string()));
+        assert!(merged.iter().all(|b| !b.starts_with("(HEAD detached")));
+        assert!(unmerged.iter().all(|b| !b.starts_with("(HEAD detached")));
     }
 }
