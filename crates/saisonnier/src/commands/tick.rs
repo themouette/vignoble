@@ -21,6 +21,10 @@ use std::env;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TickArgs {
+    /// Override model for tasks claimed during this tick
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -33,6 +37,10 @@ pub struct TickArgs {
 pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["tick".to_string()];
+        if let Some(ref model) = args.model {
+            forwarded.push("--model".to_string());
+            forwarded.push(model.clone());
+        }
         if args.inline {
             forwarded.push("--inline".to_string());
         }
@@ -64,7 +72,7 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
 
             let mut started = Vec::with_capacity(limit);
             for (task, cep) in tasks.into_iter().zip(free_ceps).take(limit) {
-                let receipt = claim_and_prepare(ctx, &task, &cep, inline)?;
+                let receipt = claim_and_prepare(ctx, &task, &cep, inline, args.model.as_deref())?;
                 if !inline {
                     let exe_path = env::current_exe()?;
                     if let Err(err) = tmux::spawn_detached_exec(
@@ -127,6 +135,7 @@ fn claim_and_prepare(
     task: &QueuedTask,
     cep: &WorktreeInfo,
     inline: bool,
+    cli_model: Option<&str>,
 ) -> Result<RunReceipt> {
     let profile_name = task
         .profile
@@ -148,6 +157,9 @@ fn claim_and_prepare(
         );
     }
 
+    let model = ctx
+        .config
+        .resolve_model(&profile_name, task.model.as_deref(), cli_model);
     let run_id = generate_sortable_id();
     let session_id = generate_uuid_v4();
     let base = ctx.config.resolve_base_ref(&ctx.git, task.base.as_deref());
@@ -204,6 +216,7 @@ fn claim_and_prepare(
         start_sha,
         end_sha: None,
         profile: profile_name,
+        model,
         prompt_file,
         log_path,
         session_path,

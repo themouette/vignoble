@@ -90,6 +90,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         };
         println!("  Commits:     {}", commit_range);
         println!("  Profile:     {}", receipt.profile);
+        if let Some(ref model) = receipt.model {
+            println!("  Model:       {}", model);
+        }
         println!("  Started:     {}", receipt.started_at);
         if let Some(ref finished) = receipt.finished_at {
             println!("  Finished:    {}", finished);
@@ -147,12 +150,17 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         if let Some(ref base) = task.base {
             println!("  Base:        {}", base);
         }
-        println!(
-            "  Profile:     {}",
-            task.profile
-                .as_deref()
-                .unwrap_or(ctx.config.default_profile.as_str())
-        );
+        let profile_name = task
+            .profile
+            .as_deref()
+            .unwrap_or(ctx.config.default_profile.as_str());
+        println!("  Profile:     {}", profile_name);
+        if let Some(model) = ctx
+            .config
+            .resolve_model(profile_name, task.model.as_deref(), None)
+        {
+            println!("  Model:       {}", model);
+        }
         println!("\n{}", color_str("Prompt:", "bold"));
         println!("{}", render_markdown(task.prompt.trim_end()));
         return Ok(());

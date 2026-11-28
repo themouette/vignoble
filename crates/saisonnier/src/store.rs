@@ -19,6 +19,8 @@ pub struct QueuedTask {
     pub branch: Option<String>,
     pub base: Option<String>,
     pub profile: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +78,8 @@ pub struct RunReceipt {
     pub start_sha: String,
     pub end_sha: Option<String>,
     pub profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
     pub prompt_file: PathBuf,
     pub log_path: PathBuf,
     pub session_path: PathBuf,

@@ -251,16 +251,18 @@ Configure `saisonnier` under `[saisonnier]` (and optional remote hosts under `[p
 ```toml
 [saisonnier]
 default_profile = "pi"
+default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
 
 [saisonnier.profiles.pi]
-run = 'pi -p --session "{session_path}" "$SAISONNIER_PROMPT"'
-resume = 'pi --session "{session_path}"'
+model = "opus"
+run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}" "$SAISONNIER_PROMPT"'
+resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}"'
 
 [saisonnier.profiles.claude]
-run = 'claude -p --session-id "{session_id}" "$SAISONNIER_PROMPT"'
-resume = 'claude --resume "{session_id}"'
+run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "{session_id}" "$SAISONNIER_PROMPT"'
+resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "{session_id}"'
 
 [parcelle.devbox]
 host = "user@devbox"
@@ -272,9 +274,11 @@ path = "projects/my-repo"
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `default_profile` | `string` | `"pi"` | Default agent profile name used when `--profile` is omitted. |
+| `default_model` *(alias `model`)* | `string` (optional) | — | Default model name or pattern when neither `--model` nor `profiles.<name>.model` is set. When omitted, the agent CLI uses its own default model. |
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
-| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{run_id}` placeholders, plus `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE` environment variables. |
+| `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
+| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, and `$SAISONNIER_MODEL` environment variables. |
 | `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume <run-id>` (executed directly in the current terminal by default, or in `tmux` when `--tmux` is passed). |
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)

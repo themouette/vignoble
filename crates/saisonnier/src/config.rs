@@ -27,12 +27,15 @@ pub enum CommandSpec {
 pub struct PartialProfileConfig {
     pub run: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
+    #[serde(alias = "default_model")]
+    pub model: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileConfig {
     pub run: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
+    pub model: Option<String>,
 }
 
 impl ProfileConfig {
@@ -42,6 +45,14 @@ impl ProfileConfig {
         }
         if let Some(resume) = partial.resume {
             self.resume = Some(resume);
+        }
+        if let Some(model) = partial.model {
+            let trimmed = model.trim();
+            self.model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
     }
 }
@@ -69,6 +80,8 @@ pub struct PartialCepBaseSection {
 #[serde(default)]
 pub struct PartialSaisonnierSection {
     pub default_profile: Option<String>,
+    #[serde(alias = "model")]
+    pub default_model: Option<String>,
     pub branch_template: Option<String>,
     #[serde(alias = "base_ref")]
     pub base: Option<String>,
@@ -96,6 +109,7 @@ pub struct PartialConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
     pub default_profile: String,
+    pub default_model: Option<String>,
     pub branch_template: String,
     pub base: Option<String>,
     pub cep_base_ref: Option<String>,
@@ -110,27 +124,30 @@ impl Default for EffectiveConfig {
             "pi".to_string(),
             ProfileConfig {
                 run: Some(CommandSpec::Shell(
-                    r#"pi -p --session "{session_path}" "$SAISONNIER_PROMPT""#.to_string(),
+                    r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}" "$SAISONNIER_PROMPT""#.to_string(),
                 )),
                 resume: Some(CommandSpec::Shell(
-                    r#"pi --session "{session_path}""#.to_string(),
+                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}""#.to_string(),
                 )),
+                model: None,
             },
         );
         profiles.insert(
             "claude".to_string(),
             ProfileConfig {
                 run: Some(CommandSpec::Shell(
-                    r#"claude -p --session-id "{session_id}" "$SAISONNIER_PROMPT""#.to_string(),
+                    r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "{session_id}" "$SAISONNIER_PROMPT""#.to_string(),
                 )),
                 resume: Some(CommandSpec::Shell(
-                    r#"claude --resume "{session_id}""#.to_string(),
+                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "{session_id}""#.to_string(),
                 )),
+                model: None,
             },
         );
 
         Self {
             default_profile: DEFAULT_PROFILE.to_string(),
+            default_model: None,
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_string(),
             base: None,
             cep_base_ref: None,
@@ -145,6 +162,14 @@ impl EffectiveConfig {
         if let Some(default_profile) = section.default_profile {
             self.default_profile = default_profile;
         }
+        if let Some(default_model) = section.default_model {
+            let trimmed = default_model.trim();
+            self.default_model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         if let Some(branch_template) = section.branch_template {
             self.branch_template = branch_template;
         }
@@ -154,10 +179,7 @@ impl EffectiveConfig {
         for (name, partial_profile) in section.profiles {
             self.profiles
                 .entry(name)
-                .or_insert(ProfileConfig {
-                    run: None,
-                    resume: None,
-                })
+                .or_default()
                 .apply(partial_profile);
         }
     }
@@ -236,6 +258,43 @@ impl EffectiveConfig {
             return Some(cep_base.to_string());
         }
         git.infer_default_base_ref("origin")
+    }
+
+    /// Precedence: CLI override -> task/receipt model -> profile model -> `[saisonnier].default_model`.
+    pub fn resolve_model(
+        &self,
+        profile_name: &str,
+        task_or_receipt_model: Option<&str>,
+        cli_model: Option<&str>,
+    ) -> Option<String> {
+        if let Some(m) = cli_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(m.to_string());
+        }
+        if let Some(m) = task_or_receipt_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(m.to_string());
+        }
+        if let Some(profile) = self.profiles.get(profile_name) {
+            if let Some(m) = profile
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(m.to_string());
+            }
+        }
+        if let Some(m) = self
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(m.to_string());
+        }
+        None
     }
 }
 
@@ -331,5 +390,40 @@ base = "origin/prod"
             EffectiveConfig::default().apply_partial_for_repo(partial_b, Some("other-repo"));
         assert_eq!(cfg_other.default_profile, "pi");
         assert_eq!(cfg_other.base.as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn test_resolve_model_precedence_cli_task_profile_and_global_default() {
+        let toml_str = r#"
+[saisonnier]
+default_model = "sonnet"
+
+[saisonnier.profiles.pi]
+model = "opus"
+"#;
+        let partial: PartialConfig = toml::from_str(toml_str).unwrap();
+        let cfg = EffectiveConfig::default().apply_partial_for_repo(partial, None);
+
+        // Falls back to global default_model when profile has no model.
+        assert_eq!(
+            cfg.resolve_model("claude", None, None).as_deref(),
+            Some("sonnet")
+        );
+
+        // Profile model overrides global default_model.
+        assert_eq!(cfg.resolve_model("pi", None, None).as_deref(), Some("opus"));
+
+        // Queued task / receipt model overrides profile model.
+        assert_eq!(
+            cfg.resolve_model("pi", Some("gpt-5"), None).as_deref(),
+            Some("gpt-5")
+        );
+
+        // CLI flag overrides queued task / receipt model.
+        assert_eq!(
+            cfg.resolve_model("pi", Some("gpt-5"), Some("haiku"))
+                .as_deref(),
+            Some("haiku")
+        );
     }
 }

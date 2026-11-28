@@ -38,6 +38,10 @@ pub struct EnqueueArgs {
     #[arg(long = "profile")]
     pub profile: Option<String>,
 
+    /// Model name or pattern for the worker (defaults to profile or [saisonnier].default_model)
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -111,6 +115,10 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             forwarded.push("--profile".to_string());
             forwarded.push(profile.clone());
         }
+        if let Some(ref model) = args.model {
+            forwarded.push("--model".to_string());
+            forwarded.push(model.clone());
+        }
         if args.no_tick {
             forwarded.push("--no-tick".to_string());
         }
@@ -144,6 +152,12 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         branch: args.branch.clone(),
         base: args.base.clone(),
         profile: args.profile.clone(),
+        model: args
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
     };
 
     ctx.store.write_task(&task)?;
@@ -160,6 +174,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             &TickArgs {
                 parcelle: None,
                 inline: args.inline,
+                model: None,
             },
         ) {
             // If tick failed before claiming/removing this task, remove it from queue

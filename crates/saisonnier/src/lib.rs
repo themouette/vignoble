@@ -94,8 +94,8 @@ fn colored_after_help() -> String {
          \x20 {bin_name}\n\n\
          \x20 # Enqueue a new autonomous task and drain the queue\n\
          \x20 {bin_name} enqueue \"Add unit tests for auth token refresh\"\n\n\
-         \x20 # Enqueue with an explicit branch and agent profile\n\
-         \x20 {bin_name} run -b feat/token-tests --profile claude -f task.md\n\n\
+         \x20 # Enqueue with an explicit branch, agent profile, and model\n\
+         \x20 {bin_name} run -b feat/token-tests --profile claude -m opus -f task.md\n\n\
          \x20 # Edit a queued task in $EDITOR or via flags\n\
          \x20 {bin_name} edit <task-id> -b feat/new-branch\n\n\
          \x20 # Follow live logs or inspect a run's receipt, prompt, and log tail\n\

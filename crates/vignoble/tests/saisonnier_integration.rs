@@ -402,6 +402,7 @@ echo "line 4"
         start_sha: "0000000000000000000000000000000000000000".to_string(),
         end_sha: None,
         profile: "logger".to_string(),
+        model: None,
         prompt_file: env.store().prompt_path(&crashed_run_id),
         log_path: env.store().log_path(&crashed_run_id),
         session_path: env.store().session_path(&crashed_run_id),
@@ -441,6 +442,7 @@ echo "line 4"
         start_sha: "0000000000000000000000000000000000000000".to_string(),
         end_sha: None,
         profile: "logger".to_string(),
+        model: None,
         prompt_file: env.store().prompt_path(&active_run_id),
         log_path: env.store().log_path(&active_run_id),
         session_path: env.store().session_path(&active_run_id),
@@ -749,4 +751,113 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
     assert_eq!(remaining_receipts[0].branch, "feat/edited-branch");
     assert_eq!(remaining_receipts[0].status, RunStatus::Completed);
     assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+}
+
+#[test]
+fn test_model_resolution_across_config_queue_and_cli_overrides() {
+    let env = TestEnv::setup(&["syrah"]);
+    let resume_marker = env._tmp.path().join("resume-model.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+default_model = "config-default-model"
+
+[saisonnier.profiles.worker]
+run = 'echo "model=$SAISONNIER_MODEL placeholder={{model}}"'
+resume = "printf '%s|%s\n' \"$SAISONNIER_MODEL\" '{{model}}' > '{}'"
+"#,
+        resume_marker.display(),
+    ));
+
+    // 1. No CLI model -> uses `[saisonnier].default_model`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/default-model", "Use config default"])
+        .assert()
+        .success();
+
+    let run1 = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/default-model")
+        .unwrap();
+    assert_eq!(run1.model.as_deref(), Some("config-default-model"));
+    let log1 = fs::read_to_string(&run1.log_path).unwrap();
+    assert!(log1.contains("model=config-default-model placeholder=config-default-model"));
+
+    // 2. Queued task override via `enqueue -m` -> updated via `edit -m` -> overridden at launch by `tick -m`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/override-model",
+            "-m",
+            "queued-model-v1",
+            "Test model overrides",
+        ])
+        .assert()
+        .success();
+
+    let queued = env.store().list_tasks().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].model.as_deref(), Some("queued-model-v1"));
+    let task_id = queued[0].task_id.clone();
+
+    env.cmd()
+        .args(["inspect", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("queued-model-v1"));
+
+    env.cmd()
+        .args(["edit", &task_id, "-m", "queued-model-v2"])
+        .assert()
+        .success();
+    assert_eq!(
+        env.store()
+            .find_task(&task_id)
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("queued-model-v2")
+    );
+
+    // Command override at launch time via `tick -m tick-override-model`.
+    env.cmd()
+        .args(["tick", "--inline", "-m", "tick-override-model"])
+        .assert()
+        .success();
+
+    let run2 = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/override-model")
+        .unwrap();
+    assert_eq!(run2.model.as_deref(), Some("tick-override-model"));
+    let log2 = fs::read_to_string(&run2.log_path).unwrap();
+    assert!(log2.contains("model=tick-override-model placeholder=tick-override-model"));
+
+    // 3. `resume` uses the run receipt's model by default, and `resume -m` overrides it.
+    env.cmd().args(["resume", &run2.run_id]).assert().success();
+    assert_eq!(
+        fs::read_to_string(&resume_marker).unwrap().trim(),
+        "tick-override-model|tick-override-model"
+    );
+
+    env.cmd()
+        .args(["resume", &run2.run_id, "-m", "resume-override-model"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_marker).unwrap().trim(),
+        "resume-override-model|resume-override-model"
+    );
 }

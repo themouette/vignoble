@@ -11,6 +11,7 @@ pub struct TemplateVars<'a> {
     pub path: &'a Path,
     pub session_path: &'a Path,
     pub session_id: &'a str,
+    pub model: &'a str,
 }
 
 pub fn slugify_prompt(prompt: &str) -> String {
@@ -111,6 +112,7 @@ pub fn render_placeholders(input: &str, vars: &TemplateVars<'_>) -> String {
         .replace("{path}", &vars.path.to_string_lossy())
         .replace("{session_path}", &vars.session_path.to_string_lossy())
         .replace("{session_id}", vars.session_id)
+        .replace("{model}", vars.model)
 }
 
 pub fn build_command(spec: &CommandSpec, vars: &TemplateVars<'_>) -> anyhow::Result<Command> {
@@ -207,14 +209,15 @@ mod tests {
             path: Path::new("/wt/syrah"),
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
+            model: "sonnet:high",
         };
         let rendered = render_placeholders(
-            "run --id {run_id} --prompt {prompt_file} --branch {branch} --cep {cep} --path {path} --session {session_path} --sid {session_id}",
+            "run --id {run_id} --prompt {prompt_file} --branch {branch} --cep {cep} --path {path} --session {session_path} --sid {session_id} --model {model}",
             &vars,
         );
         assert_eq!(
             rendered,
-            "run --id r1 --prompt /repo/.git/vignoble/runs/r1.prompt.md --branch saisonnier/r1 --cep syrah --path /wt/syrah --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001"
+            "run --id r1 --prompt /repo/.git/vignoble/runs/r1.prompt.md --branch saisonnier/r1 --cep syrah --path /wt/syrah --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high"
         );
     }
 }

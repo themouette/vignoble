@@ -32,6 +32,10 @@ pub struct EditArgs {
     #[arg(long = "profile")]
     pub profile: Option<String>,
 
+    /// Update model name (pass "" to reset to default model)
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -62,11 +66,16 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
             forwarded.push("--profile".to_string());
             forwarded.push(profile.clone());
         }
+        if let Some(ref model) = args.model {
+            forwarded.push("--model".to_string());
+            forwarded.push(model.clone());
+        }
         let interactive = args.prompt.is_none()
             && args.file.is_none()
             && args.branch.is_none()
             && args.base.is_none()
-            && args.profile.is_none();
+            && args.profile.is_none()
+            && args.model.is_none();
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, interactive);
     }
 
@@ -84,7 +93,8 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         || args.file.is_some()
         || args.branch.is_some()
         || args.base.is_some()
-        || args.profile.is_some();
+        || args.profile.is_some()
+        || args.model.is_some();
 
     if has_flag_edits {
         if let Some(ref file) = args.file {
@@ -120,6 +130,14 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         if let Some(ref profile) = args.profile {
             let trimmed = profile.trim();
             task.profile = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(ref model) = args.model {
+            let trimmed = model.trim();
+            task.model = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())

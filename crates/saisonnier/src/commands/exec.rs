@@ -66,6 +66,10 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
 
     set_agent_marker(&ctx.git, &receipt.cep, "🤖")?;
 
+    let resolved_model = ctx
+        .config
+        .resolve_model(&receipt.profile, receipt.model.as_deref(), None);
+
     let vars = TemplateVars {
         run_id: &receipt.run_id,
         prompt_file: &receipt.prompt_file,
@@ -74,6 +78,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         path: &cep.path,
         session_path: &receipt.session_path,
         session_id: &receipt.session_id,
+        model: resolved_model.as_deref().unwrap_or(""),
     };
 
     let mut cmd = build_command(run_spec, &vars)?;
@@ -89,6 +94,11 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref model) = resolved_model {
+        cmd.env("SAISONNIER_MODEL", model);
+    } else {
+        cmd.env_remove("SAISONNIER_MODEL");
+    }
 
     if let Some(parent) = receipt.log_path.parent() {
         fs::create_dir_all(parent)?;
@@ -155,6 +165,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
             tick::execute(
                 ctx,
                 &TickArgs {
+                    model: None,
                     parcelle: None,
                     inline: false,
                 },

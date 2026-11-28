@@ -117,13 +117,17 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 .elapsed_secs
                 .map(format_duration)
                 .unwrap_or_else(|| "-".to_string());
+            let profile_label = match r.model.as_deref() {
+                Some(model) => format!("{}:{}", r.profile, model),
+                None => r.profile.clone(),
+            };
             println!(
                 "  {} {}  {}  {}  [{}]  {}",
                 marker,
                 color_str(&r.run_id, "cyan"),
                 color_str(&r.cep, "green"),
                 r.branch,
-                r.profile,
+                profile_label,
                 color_str(&elapsed, "grey"),
             );
         }
@@ -141,12 +145,19 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 .profile
                 .as_deref()
                 .unwrap_or(ctx.config.default_profile.as_str());
+            let resolved_model = ctx
+                .config
+                .resolve_model(profile, task.model.as_deref(), None);
+            let profile_label = match resolved_model.as_deref() {
+                Some(model) => format!("{}:{}", profile, model),
+                None => profile.to_string(),
+            };
             let preview = prompt_preview(&task.prompt, 60);
             println!(
                 "  • {}  {}  [{}]  {}",
                 color_str(&task.task_id, "cyan"),
                 color_str(branch, "yellow"),
-                profile,
+                profile_label,
                 color_str(&preview, "grey"),
             );
         }

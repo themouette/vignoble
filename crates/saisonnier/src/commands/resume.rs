@@ -1,7 +1,7 @@
 use crate::{
     commands::ExecutionContext,
     parcelle,
-    template::{build_command, render_shell_command_string, TemplateVars},
+    template::{build_command, render_shell_command_string, shell_quote, TemplateVars},
     tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,6 +18,10 @@ pub struct ResumeArgs {
     /// Run ID to resume interactively in the current terminal
     pub run_id: String,
 
+    /// Override model when resuming the session
+    #[arg(short = 'm', long = "model")]
+    pub model: Option<String>,
+
     /// Open or attach to a tmux session instead of running directly in the current terminal
     #[arg(long = "tmux")]
     pub tmux: bool,
@@ -30,6 +34,10 @@ pub struct ResumeArgs {
 pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["resume".to_string(), args.run_id.clone()];
+        if let Some(ref model) = args.model {
+            forwarded.push("--model".to_string());
+            forwarded.push(model.clone());
+        }
         if args.tmux {
             forwarded.push("--tmux".to_string());
         }
@@ -72,6 +80,12 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         receipt.branch
     );
 
+    let resolved_model = ctx.config.resolve_model(
+        &receipt.profile,
+        receipt.model.as_deref(),
+        args.model.as_deref(),
+    );
+
     let vars = TemplateVars {
         run_id: &receipt.run_id,
         prompt_file: &receipt.prompt_file,
@@ -80,11 +94,16 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         path: &cep.path,
         session_path: &receipt.session_path,
         session_id: &receipt.session_id,
+        model: resolved_model.as_deref().unwrap_or(""),
     };
 
     if args.tmux && tmux::is_tmux_available() {
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
-        let shell_cmd = render_shell_command_string(resume_spec, &vars)?;
+        let rendered = render_shell_command_string(resume_spec, &vars)?;
+        let shell_cmd = match resolved_model.as_deref() {
+            Some(model) => format!("SAISONNIER_MODEL={} {}", shell_quote(model), rendered),
+            None => rendered,
+        };
         return tmux::open_interactive_session(&session, &cep.path, &shell_cmd);
     }
 
@@ -98,6 +117,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if let Some(ref model) = resolved_model {
+        cmd.env("SAISONNIER_MODEL", model);
+    } else {
+        cmd.env_remove("SAISONNIER_MODEL");
+    }
 
     let status = cmd
         .status()
