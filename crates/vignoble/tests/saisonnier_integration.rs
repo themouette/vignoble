@@ -694,7 +694,7 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
         .clone();
     assert_eq!(noop_run.status, RunStatus::Completed);
 
-    // 4. `saisonnier logs` prints full log or last N lines.
+    // 4. `saisonnier logs` prints full log or last N lines, renders Markdown when colors are forced, and preserves raw output with `--raw`.
     env.cmd()
         .args(["logs", &noop_run.run_id])
         .assert()
@@ -707,6 +707,30 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
         .success()
         .stdout(predicate::str::contains("line 1").not())
         .stdout(predicate::str::contains("line 3"));
+
+    fs::write(
+        &noop_run.log_path,
+        "## Review Summary\n- **Status**: `ready`\n",
+    )
+    .unwrap();
+
+    env.cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["logs", &noop_run.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Review Summary"))
+        .stdout(predicate::str::contains("\x1b["));
+
+    env.cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["logs", "--raw", &noop_run.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "## Review Summary\n- **Status**: `ready`\n",
+        ))
+        .stdout(predicate::str::contains("\x1b[").not());
 
     // 5. `saisonnier clean <run-id>` removes the no_changes receipt while keeping the completed receipt.
     env.cmd()

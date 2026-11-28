@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use clap::Args;
-use cli_core::ui::color_str;
+use cli_core::ui::{color_str, render_markdown};
 use serde::Serialize;
 use std::fs;
 
@@ -109,7 +109,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
 
         if let Some(ref text) = prompt {
             println!("\n{}", color_str("Prompt:", "bold"));
-            println!("{}", text.trim_end());
+            println!("{}", render_markdown(text.trim_end()));
         }
 
         if let Some(ref tail) = log_tail {
@@ -120,7 +120,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             if tail.trim().is_empty() {
                 println!("  (empty)");
             } else {
-                println!("{}", tail);
+                println!("{}", render_markdown(tail));
             }
         }
 
@@ -154,7 +154,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 .unwrap_or(ctx.config.default_profile.as_str())
         );
         println!("\n{}", color_str("Prompt:", "bold"));
-        println!("{}", task.prompt.trim_end());
+        println!("{}", render_markdown(task.prompt.trim_end()));
         return Ok(());
     }
 
