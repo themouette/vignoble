@@ -4,10 +4,8 @@ use cli_core::ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL
 use git_core::{split_remote_branch, StageBranchEntry, SyncStatus};
 use std::collections::HashSet;
 
-pub fn execute(ctx: &ExecutionContext, target_stage: &str) -> Result<()> {
-    let stage = ctx.require_stage(target_stage)?;
+pub fn collect_reference_branches(ctx: &ExecutionContext) -> HashSet<String> {
     let known_remotes = ctx.git.remotes().unwrap_or_default();
-
     let mut reference_branches: HashSet<String> = HashSet::new();
     for reference in ctx.stages.iter().filter_map(|s| s.reference.as_deref()) {
         reference_branches.insert(reference.to_string());
@@ -15,6 +13,12 @@ pub fn execute(ctx: &ExecutionContext, target_stage: &str) -> Result<()> {
             reference_branches.insert(short_branch.to_string());
         }
     }
+    reference_branches
+}
+
+pub fn execute(ctx: &ExecutionContext, target_stage: &str) -> Result<()> {
+    let stage = ctx.require_stage(target_stage)?;
+    let reference_branches = collect_reference_branches(ctx);
 
     let current_branch = ctx.git.current_branch().unwrap_or(None);
 
@@ -105,13 +109,19 @@ fn delete_single_branch(ctx: &ExecutionContext, branch: &str) -> Result<()> {
         }
     }
 
-    // Check remote deletion when branch has a remote tracking branch and clean is interactive or forced
+    maybe_delete_remote_branch(ctx, branch)?;
+
+    Ok(())
+}
+
+pub fn maybe_delete_remote_branch(ctx: &ExecutionContext, branch: &str) -> Result<()> {
+    let bold_branch = color_str(branch, "bold");
+
     if let Some(info) = ctx.branches_info.get(branch) {
         if matches!(info.status, SyncStatus::NoRemote | SyncStatus::RemoteBranch) {
             return Ok(());
         }
 
-        // Only delete remote when user confirms or when cleaning non-prod or with explicit confirmation
         if !ctx.force_yes {
             if !prompt_yes_no(&format!(
                 "Do you want to delete remote branch {} {}",

@@ -590,3 +590,82 @@ label = "Merged"
         .stdout(predicate::str::contains("feat/in-prod"))
         .stdout(predicate::str::contains("main").not());
 }
+
+#[test]
+fn test_batch_rm_branches_and_protections() {
+    let env = TestGitEnv::setup();
+
+    // Create two branches merged into `main`.
+    for branch in ["feat/merged-one", "feat/merged-two"] {
+        run_git(&env.local_dir, &["checkout", "-b", branch]);
+        commit_file(
+            &env.local_dir,
+            &format!("{}.txt", branch.replace('/', "_")),
+            "ok\n",
+            branch,
+        );
+        run_git(&env.local_dir, &["checkout", "main"]);
+        run_git(
+            &env.local_dir,
+            &[
+                "merge",
+                "--no-ff",
+                branch,
+                "-m",
+                &format!("Merge {}", branch),
+            ],
+        );
+    }
+
+    // Create an unmerged branch and a branch checked out in a worktree.
+    run_git(&env.local_dir, &["checkout", "-b", "feat/unmerged-work"]);
+    commit_file(&env.local_dir, "unmerged.txt", "wip\n", "WIP");
+    run_git(&env.local_dir, &["checkout", "-b", "feat/in-wt"]);
+    commit_file(&env.local_dir, "wt.txt", "wt\n", "WT");
+    run_git(&env.local_dir, &["checkout", "main"]);
+
+    let wt_path = env.worktrees_dir.join("syrah");
+    run_git(
+        &env.local_dir,
+        &["worktree", "add", wt_path.to_str().unwrap(), "feat/in-wt"],
+    );
+
+    // Batch `sarment rm` refuses to delete any branch if one target is checked out in a worktree.
+    env.cmd()
+        .args(["rm", "feat/merged-one", "feat/in-wt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("checked out in worktree"));
+
+    // Batch `sarment rm` refuses to delete a stage reference branch.
+    env.cmd()
+        .args(["rm", "feat/merged-one", "main"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot remove stage reference branch 'main'",
+        ));
+
+    // Batch `sarment rm` deletes multiple merged local branches in one command.
+    env.cmd()
+        .args(["rm", "feat/merged-one", "feat/merged-two"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/merged-one"))
+        .stdout(predicate::str::contains("feat/merged-two"))
+        .stdout(predicate::str::contains("has been deleted"));
+
+    // Removing an unmerged branch without `--force` fails, and succeeds with `-f`.
+    env.cmd()
+        .args(["rm", "feat/unmerged-work"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not fully merged"));
+
+    env.cmd()
+        .args(["rm", "-f", "feat/unmerged-work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/unmerged-work"))
+        .stdout(predicate::str::contains("has been force-deleted"));
+}

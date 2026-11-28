@@ -480,3 +480,48 @@ fn test_claim_shell_eval_no_cd_stderr_hygiene_and_history() {
         .trim()
         .is_empty());
 }
+
+#[test]
+fn test_batch_remove_worktrees_and_upfront_validation() {
+    let env = TestGitEnv::setup();
+    env.cmd().args(["create", "syrah"]).assert().success();
+    env.cmd()
+        .args(["create", "merlot", "-b", "feat/merlot-branch"])
+        .assert()
+        .success();
+    env.cmd()
+        .args(["create", "gamay", "-m", "claimed-gamay"])
+        .assert()
+        .success();
+
+    let syrah_path = env._tmp.path().join("my-repo-worktrees").join("syrah");
+    let merlot_path = env._tmp.path().join("my-repo-worktrees").join("merlot");
+    let gamay_path = env._tmp.path().join("my-repo-worktrees").join("gamay");
+
+    // Batch removal fails before deleting any worktree when one target is claimed without `--force`.
+    env.cmd()
+        .args(["rm", "syrah", "gamay"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Worktree 'gamay' is claimed"));
+    assert!(syrah_path.is_dir());
+    assert!(gamay_path.is_dir());
+
+    // Batch removal deletes multiple worktrees resolved by short name and branch name.
+    env.cmd()
+        .args(["rm", "syrah", "feat/merlot-branch", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed worktree syrah"))
+        .stdout(predicate::str::contains("Removed worktree merlot"));
+    assert!(!syrah_path.exists());
+    assert!(!merlot_path.exists());
+
+    // Force batch removal unlocks and deletes claimed worktrees.
+    env.cmd()
+        .args(["rm", "-f", "gamay"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed worktree gamay"));
+    assert!(!gamay_path.exists());
+}
