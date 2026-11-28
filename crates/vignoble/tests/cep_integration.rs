@@ -400,12 +400,27 @@ fn test_inferred_base_ref_for_create_and_claim_new_branch() {
     assert_ne!(new_main_sha, initial_main_sha);
 
     // 3. Claim `syrah` with `-b feat/from-fresh-main`: the new branch starts at `new_main_sha`
+    //    and does not auto-track `origin/main` as its own upstream.
     env.cmd()
         .args(["claim", "syrah", "-b", "feat/from-fresh-main"])
         .assert()
         .success();
     let claimed_sha = run_git(&syrah_path, &["rev-parse", "HEAD"]);
     assert_eq!(claimed_sha, new_main_sha);
+    let upstream_check = StdCommand::new("git")
+        .args([
+            "-C",
+            syrah_path.to_str().unwrap(),
+            "rev-parse",
+            "--abbrev-ref",
+            "feat/from-fresh-main@{upstream}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !upstream_check.status.success(),
+        "expected new branch created from origin/main not to track origin/main"
+    );
 }
 
 #[test]

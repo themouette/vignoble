@@ -122,7 +122,7 @@ pub fn maybe_delete_remote_branch(ctx: &ExecutionContext, branch: &str) -> Resul
             return Ok(());
         }
 
-        if !ctx.force_yes {
+        if !ctx.force_yes && ctx.git.branch_exists(branch, Some(&ctx.remote)) {
             if !prompt_yes_no(&format!(
                 "Do you want to delete remote branch {} {}",
                 ctx.remote, bold_branch

@@ -669,3 +669,28 @@ fn test_batch_rm_branches_and_protections() {
         .stdout(predicate::str::contains("feat/unmerged-work"))
         .stdout(predicate::str::contains("has been force-deleted"));
 }
+
+#[test]
+fn test_clean_skips_remote_prompt_when_branch_only_tracked_base_ref() {
+    let env = TestGitEnv::setup();
+
+    // Branch created directly from `origin/main` sets `branch.<name>.merge = refs/heads/main`,
+    // but `origin/feat/from-origin-main` does not exist on the remote.
+    run_git(
+        &env.local_dir,
+        &["checkout", "-b", "feat/from-origin-main", "origin/main"],
+    );
+    run_git(&env.local_dir, &["checkout", "main"]);
+
+    // Interactive `sarment clean prod` receives only one "y\n" for the local deletion prompt.
+    // It must not prompt to delete `origin feat/from-origin-main`.
+    env.cmd()
+        .args(["-u", "clean", "prod"])
+        .write_stdin("y\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/from-origin-main"))
+        .stdout(predicate::str::contains("(no upstream)"))
+        .stdout(predicate::str::contains("has been deleted"))
+        .stdout(predicate::str::contains("Do you want to delete remote branch").not());
+}
