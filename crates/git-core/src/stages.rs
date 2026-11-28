@@ -280,18 +280,25 @@ fn list_all_candidates(
     known_remotes: &[String],
     pattern: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut args = vec![
-        "--no-pager",
-        "branch",
-        "--sort=committerdate",
-        "--format=%(refname:short)",
-    ];
-    if let Some(pat) = pattern {
-        args.push("--remotes");
-        args.push("--list");
-        args.push(pat);
-    }
-    let out = git.git(&args)?;
+    let out = match pattern {
+        Some(pat) => git.git(&[
+            "--no-pager",
+            "branch",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+            "--remotes",
+            "--list",
+            pat,
+        ])?,
+        // `git branch` emits `(HEAD detached at <sha>)` when the worktree has a detached `HEAD`.
+        None => git.git(&[
+            "--no-pager",
+            "for-each-ref",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ])?,
+    };
     let head_suffix = format!("{}/HEAD", remote);
     Ok(out
         .lines()

@@ -206,6 +206,22 @@ fn test_worktree_indicator_and_clean_protection() {
         .success()
         .stdout(predicate::str::contains("[wt: pool-alpha]"));
 
+    // Running sarment from inside a detached-HEAD worktree must not list `(HEAD detached at ...)`.
+    env.cmd()
+        .current_dir(&wt_detached)
+        .arg("-u")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/in-worktree"))
+        .stdout(predicate::str::contains("HEAD detached").not());
+
+    env.cmd()
+        .current_dir(&wt_detached)
+        .args(["-u", "list", "prod"])
+        .assert()
+        .success()
+        .stdout("feat/deletable\nfeat/in-worktree\n");
+
     env.cmd()
         .args(["-u", "-y", "clean", "prod"])
         .assert()
