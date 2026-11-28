@@ -229,11 +229,11 @@ pub fn render_skill_md(version: &str) -> String {
     format!(
         r#"---
 name: vignoble
-description: "Use when managing git worktrees with cep or inspecting and cleaning branch workflow stages with sarment."
+description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, or running autonomous tasks with saisonnier."
 version: {version}
 ---
 
-# Vignoble Git Workflow Suite (`cep` and `sarment`)
+# Vignoble Git Workflow Suite (`cep`, `sarment`, and `saisonnier`)
 
 ## Worktree Pool Management (`cep`)
 
@@ -254,6 +254,17 @@ version: {version}
 - **List branches in a stage:** `sarment list <stage>`
 - **Delete merged local branches in a stage (skips branches checked out in any worktree):** `sarment clean <stage>`
 - **Delete one or more local branches by name (skips branches checked out in any worktree):** `sarment rm <branch>...` (pass `-f` to force-delete unmerged branches).
+
+## Autonomous Task Queue & Workers (`saisonnier`)
+
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [--json]`).
+- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] "<prompt>"` (or `-f <file>`).
+- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m`).
+- **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
+- **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`
+- **Resume a past run interactively:** `saisonnier resume [-m <model>] [--tmux] <run-id>`
+- **Cancel a queued task or active worker:** `saisonnier cancel <task-or-run-id>`
+- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
 "#,
         working = AGENT_WORKING_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
@@ -305,7 +316,7 @@ fn render_claude_marketplace_json(version: &str) -> String {
                 "name": "vignoble",
                 "source": ".",
                 "version": version,
-                "description": "Vignoble (cep & sarment) worktree and branch workflow integration"
+                "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
             }
         ]
     }))
@@ -316,7 +327,7 @@ fn render_claude_plugin_json(version: &str) -> String {
     serde_json::to_string_pretty(&json!({
         "name": "vignoble",
         "version": version,
-        "description": "Vignoble (cep & sarment) worktree and branch workflow integration"
+        "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
     }))
     .unwrap()
 }

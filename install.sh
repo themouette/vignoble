@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-# Installation script for the vignoble suite (vignoble, sarment, cep)
+# Installation script for the vignoble suite (vignoble, sarment, cep, saisonnier)
 # Usage: curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 
 REPO="themouette/vignoble"
@@ -54,7 +54,7 @@ OPTIONS:
 
 SUITE TOOLS:
     Installs the 'vignoble' binary and runs 'vignoble postinstall' to link
-    the suite CLIs ('sarment' and 'cep') in the installation directory.
+    the suite CLIs ('sarment', 'cep', and 'saisonnier') in the installation directory.
 
 EOF
   exit 0

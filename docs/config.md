@@ -278,14 +278,14 @@ path = "projects/my-repo"
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
 | `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
-| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, and `$SAISONNIER_MODEL` environment variables. |
-| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume <run-id>` (executed directly in the current terminal by default, or in `tmux` when `--tmux` is passed). |
+| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, and `$SAISONNIER_MODEL` environment variables. |
+| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume [-m <model>] [--tmux] <run-id>` (executed directly in the current terminal by default, or in `tmux` when `--tmux` is passed). |
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 
 - `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` and editable via `saisonnier edit <task-id>` or removable via `saisonnier cancel <task-id>`.
 - `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`), inspected via `saisonnier inspect <run-id>` and removed via `saisonnier clean [<run-id>...]`.
-- `runs/<run-id>.log` — Combined stdout/stderr captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] <run-id>`.
+- `runs/<run-id>.log` — Combined stdout/stderr captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`.
 - `runs/<run-id>.prompt.md` — Task prompt snapshot passed to the worker via `{prompt_file}` and `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE`.
 - `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume <run-id>`.
 

@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `saisonnier`: Autonomous coding-agent task queue and worker runner across `cep` worktree pools (`list`, `enqueue`, `edit`, `cancel`, `clean`, `logs`, `inspect`, `resume`, `tick`), supporting detached `tmux` or `--inline` execution, configurable agent profiles (`pi`, `claude`), model defaults and `-m` / `--model` CLI overrides, remote SSH `--parcelle` execution, and automatic worktree lifecycle management.
+- `saisonnier` / `cli-core`: Render Markdown in `saisonnier logs` (with streaming code-fence buffering in `-f` follow mode and `--raw` bypass) and `saisonnier inspect`, automatically adapting to light and dark terminal backgrounds.
+- `vignoble` / `cep`: Add `saisonnier` to multicall dispatch, `postinstall` symlinks (`saisonnier`, `saisonnier-dev`, `saisonnier-debug`), and `shell-init --with-completion` tab completions, and guard `cep claim`, `cep detach`, and `cep release` inside `saisonnier`-managed sessions (`VIGNOBLE_SAISONNIER=1`).
 - `cep` / `sarment`: Accept multiple arguments in `cep rm` (`cep remove`) for batch worktree removal and add `sarment rm` (`sarment remove`) to delete one or more local branches in batch.
 
 ### Fixed

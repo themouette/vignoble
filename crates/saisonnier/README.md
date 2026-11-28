@@ -1,0 +1,74 @@
+# saisonnier
+
+Run autonomous coding-agent tasks across a pool of reusable `cep` worktrees.
+
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
+```
+
+This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
+
+## Usage
+
+```bash
+# Show queued tasks, active workers, and recent runs
+saisonnier
+
+# Enqueue a task and immediately drain onto a free cep
+saisonnier enqueue "Add unit tests for token refresh"
+
+# Enqueue with explicit branch, agent profile, model, or prompt file
+saisonnier run -b feat/token-tests --profile claude -m opus -f task.md
+
+# Edit a queued task in $EDITOR or via flags
+saisonnier edit <task-id>
+saisonnier edit <task-id> -b feat/new-branch -m sonnet
+
+# View or follow (-f) run logs (rendered as Markdown; pass --raw for plain text)
+saisonnier logs -f <run-id>
+saisonnier logs --raw -n 100 <run-id>
+
+# Inspect a queued task or run receipt, prompt, and trailing log output
+saisonnier inspect <task-or-run-id>
+
+# Claim an available cep and resume a saved agent session interactively
+saisonnier resume <run-id>
+saisonnier resume -m opus --tmux <run-id>
+
+# Cancel a queued task or stop a running worker
+saisonnier cancel <task-or-run-id>
+
+# Remove finished run receipts and release held ceps
+saisonnier clean
+saisonnier clean --all
+
+# Claim free ceps for queued tasks and reconcile crashed sessions
+saisonnier tick
+```
+
+## Configuration
+
+`saisonnier` shares the unified `vignoble` TOML configuration files (`~/.config/vignoble/config.toml`, `~/.config/vignoble/repos/<repo>.toml`, or `.vignoble.toml`):
+
+```toml
+[saisonnier]
+default_profile = "pi"
+default_model = "sonnet"
+branch_template = "saisonnier/{run_id}"
+base = "origin/main"
+
+[saisonnier.profiles.pi]
+model = "opus"
+run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}" "$SAISONNIER_PROMPT"'
+resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}"'
+
+[saisonnier.profiles.claude]
+run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "{session_id}" "$SAISONNIER_PROMPT"'
+resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "{session_id}"'
+
+[parcelle.devbox]
+host = "user@devbox"
+path = "projects/my-repo"
+```

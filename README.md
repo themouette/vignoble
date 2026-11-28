@@ -56,7 +56,7 @@ saisonnier cancel <task-or-run-id>            # Remove a queued task or stop an 
 saisonnier clean [<run-id>...]                # Remove reviewed run receipts and release held ceps
 
 # Worker & Run Execution
-saisonnier logs -f <run-id>                   # View or follow (-f) output logs for an active or past run
+saisonnier logs -f <run-id>                   # View or follow (-f) output logs (pass --raw to disable Markdown)
 saisonnier inspect <task-or-run-id>           # Inspect a queued task or run receipt, prompt, and log tail
 saisonnier resume <run-id>                    # Claim a cep and resume the saved agent session interactively
 saisonnier tick                               # Claim available ceps for queued tasks and reconcile crashed runs
@@ -97,5 +97,6 @@ git show origin/preprod:.gitlab-ci.yml | awk -F': ' '/CURRENT_STAGING/ {print $2
 
 [saisonnier]
 default_profile = "pi"
+default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 ```
