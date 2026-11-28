@@ -110,10 +110,6 @@ impl VignobleStore {
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn queue_dir(&self) -> PathBuf {
         self.root.join("queue")
     }

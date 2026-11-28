@@ -7,7 +7,13 @@ pub mod tmux;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use cli_core::{config::resolve_repo_name, ui::color_str};
+use cli_core::{
+    config::resolve_repo_name,
+    ui::{
+        color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL,
+        RUN_UNREAD_SYMBOL,
+    },
+};
 use commands::{
     cancel::{self, CancelArgs},
     clean::{self, CleanArgs},
@@ -85,11 +91,46 @@ fn grouped_commands_help() -> String {
     )
 }
 
+fn status_format_and_symbols_help_section() -> String {
+    format!(
+        "Output format (`saisonnier list`):\n\
+         \x20 Active:  <marker> {}  {}  <branch>  [<profile>[:<model>]]  {}\n\
+         \x20 Queued:  • {}  {}  [<profile>[:<model>]]  {}\n\
+         \x20 Recent:  [<unread>] <badge> {}  <status>  {}  <branch>  (<commits>)  {}\n\n\
+         Meaning of the symbols:\n\
+         \x20 * {} : worker is actively running\n\
+         \x20 * {} : worker is blocked on a question or permission prompt\n\
+         \x20 * {} : worker is waiting for user input, or finished with no commits (`no_changes`)\n\
+         \x20 * •  : task is queued waiting for a free cep\n\
+         \x20 * {} : finished run is unread (clears after `inspect`, `logs`, or `resume`)\n\
+         \x20 * {} : run completed cleanly with new commits (`completed`)\n\
+         \x20 * {} : run left uncommitted changes (`dirty`) or terminated unexpectedly (`crashed`)\n\
+         \x20 * {} : run exited with an error (`failed`) or was stopped (`cancelled`)",
+        color_str("<run-id>", "cyan"),
+        color_str("<cep>", "green"),
+        color_str("<elapsed>", "grey"),
+        color_str("<task-id>", "cyan"),
+        color_str("<branch>", "yellow"),
+        color_str("<prompt-preview>", "grey"),
+        color_str("<run-id>", "cyan"),
+        color_str("<cep>", "green"),
+        color_str("<duration>", "grey"),
+        AGENT_WORKING_SYMBOL,
+        AGENT_BLOCKED_SYMBOL,
+        AGENT_WAITING_SYMBOL,
+        RUN_UNREAD_SYMBOL,
+        color_str("✔", "green"),
+        color_str("⚠️", "orange"),
+        color_str("✖", "red"),
+    )
+}
+
 fn colored_after_help() -> String {
     let bin_name = "saisonnier";
 
     format!(
-        "More usage examples:\n\n\
+        "{}\n\n\
+         More usage examples:\n\n\
          \x20 # Show queued tasks, active saisonniers, and recent runs\n\
          \x20 {bin_name}\n\n\
          \x20 # Enqueue a new autonomous task and drain the queue\n\
@@ -107,6 +148,7 @@ fn colored_after_help() -> String {
          \x20 {bin_name} cancel <task-or-run-id>\n\
          \x20 {bin_name} clean <run-id>\n\n\
          {}",
+        status_format_and_symbols_help_section(),
         config_help_section(),
         bin_name = bin_name,
     )
@@ -249,20 +291,6 @@ fn build_local_context(debug: bool) -> Result<ExecutionContext> {
         store,
         config,
     })
-}
-
-pub fn run_from_args<I, T>(args: I) -> Result<()>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    let collected: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    if let Some((debug, exec_args)) = try_parse_internal_exec(&collected) {
-        let ctx = build_local_context(debug)?;
-        return exec::execute(&ctx, &exec_args);
-    }
-    let cli = Cli::try_parse_from(collected)?;
-    run(cli)
 }
 
 pub fn run(cli: Cli) -> Result<()> {

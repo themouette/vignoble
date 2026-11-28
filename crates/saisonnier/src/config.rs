@@ -124,10 +124,10 @@ impl Default for EffectiveConfig {
             "pi".to_string(),
             ProfileConfig {
                 run: Some(CommandSpec::Shell(
-                    r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}" "$SAISONNIER_PROMPT""#.to_string(),
+                    r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT""#.to_string(),
                 )),
                 resume: Some(CommandSpec::Shell(
-                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}""#.to_string(),
+                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#.to_string(),
                 )),
                 model: None,
             },
@@ -136,10 +136,10 @@ impl Default for EffectiveConfig {
             "claude".to_string(),
             ProfileConfig {
                 run: Some(CommandSpec::Shell(
-                    r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "{session_id}" "$SAISONNIER_PROMPT""#.to_string(),
+                    r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT""#.to_string(),
                 )),
                 resume: Some(CommandSpec::Shell(
-                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "{session_id}""#.to_string(),
+                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID""#.to_string(),
                 )),
                 model: None,
             },

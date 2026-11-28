@@ -176,11 +176,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 "  ".to_string()
             };
             let badge = color_str(r.status.badge(), r.status.color());
-            let status_label = color_str(r.status.as_str(), r.status.color());
+            let status_label = color_str(&format!("{:<10}", r.status.as_str()), r.status.color());
             let commit_state = format_commit_state(r);
             let duration = format_run_duration(r);
             println!(
-                "  {}{} {}  {:<10}  {}  {}  ({})  {}",
+                "  {}{} {}  {}  {}  {}  ({})  {}",
                 unread,
                 badge,
                 color_str(&r.run_id, "cyan"),

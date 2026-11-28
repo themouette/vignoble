@@ -72,6 +72,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         &receipt.cep,
         &receipt.branch,
     )?;
+    if receipt.cep != cep.short_name {
+        receipt.cep = cep.short_name.clone();
+        let _ = ctx.store.write_receipt(&receipt);
+    }
 
     eprintln!(
         "{}Resuming run {} in worktree {} (branch {})",
@@ -101,10 +105,24 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
     if args.tmux && tmux::is_tmux_available() {
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
         let rendered = render_shell_command_string(resume_spec, &vars)?;
-        let shell_cmd = match resolved_model.as_deref() {
-            Some(model) => format!("SAISONNIER_MODEL={} {}", shell_quote(model), rendered),
-            None => rendered,
-        };
+        let mut env_prefix = vec![
+            format!("SAISONNIER_RUN_ID={}", shell_quote(&receipt.run_id)),
+            format!(
+                "SAISONNIER_PROMPT_FILE={}",
+                shell_quote(&receipt.prompt_file.to_string_lossy())
+            ),
+            format!(
+                "SAISONNIER_SESSION_PATH={}",
+                shell_quote(&receipt.session_path.to_string_lossy())
+            ),
+            format!("SAISONNIER_SESSION_ID={}", shell_quote(&receipt.session_id)),
+            format!("SAISONNIER_CEP={}", shell_quote(&cep.short_name)),
+            format!("SAISONNIER_BRANCH={}", shell_quote(&receipt.branch)),
+        ];
+        if let Some(ref model) = resolved_model {
+            env_prefix.push(format!("SAISONNIER_MODEL={}", shell_quote(model)));
+        }
+        let shell_cmd = format!("{} {}", env_prefix.join(" "), rendered);
         return tmux::open_interactive_session(&session, &cep.path, &shell_cmd);
     }
 

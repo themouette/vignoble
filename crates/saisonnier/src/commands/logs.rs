@@ -158,3 +158,47 @@ fn tail_lines_with_newline(content: &str, max_lines: usize) -> String {
     }
     joined
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_has_unclosed_code_fence_tracks_opening_and_closing_fences() {
+        assert!(!has_unclosed_code_fence("plain text\nno fences\n"));
+        assert!(has_unclosed_code_fence("intro\n```rust\nlet x = 1;\n"));
+        assert!(!has_unclosed_code_fence(
+            "intro\n```rust\nlet x = 1;\n```\noutro\n"
+        ));
+        assert!(has_unclosed_code_fence(
+            "```\nfirst block\n```\n  ```sh\nsecond unclosed\n"
+        ));
+    }
+
+    #[test]
+    fn test_flush_ready_markdown_buffers_incomplete_lines_and_unclosed_fences() {
+        // Incomplete line without newline is kept buffered when not raw/forced.
+        let mut pending = "partial line without newline".to_string();
+        flush_ready_markdown(&mut pending, false, false).unwrap();
+        assert_eq!(pending, "partial line without newline");
+
+        // Complete lines inside an unclosed code fence stay buffered until fence closes.
+        let mut fenced = "```rust\nfn main() {}\n".to_string();
+        flush_ready_markdown(&mut fenced, false, false).unwrap();
+        assert_eq!(fenced, "```rust\nfn main() {}\n");
+
+        // Once the closing fence and newline arrive, complete lines flush and trailing partial stays.
+        fenced.push_str("```\ntrailing partial");
+        flush_ready_markdown(&mut fenced, false, false).unwrap();
+        assert_eq!(fenced, "trailing partial");
+
+        // force_all flushes remaining partial content.
+        flush_ready_markdown(&mut fenced, false, true).unwrap();
+        assert!(fenced.is_empty());
+
+        // raw mode flushes immediately even without a trailing newline.
+        let mut raw_buf = "raw partial".to_string();
+        flush_ready_markdown(&mut raw_buf, true, false).unwrap();
+        assert!(raw_buf.is_empty());
+    }
+}

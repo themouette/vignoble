@@ -144,6 +144,12 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
 
     drop(shared_log);
 
+    if let Ok(latest) = ctx.store.read_receipt(run_id) {
+        if latest.status == RunStatus::Cancelled {
+            return Ok(());
+        }
+    }
+
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
     let dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
     let summary = extract_log_summary(&receipt.log_path);

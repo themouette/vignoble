@@ -123,7 +123,23 @@ fn build_exec_shell_command(exe_path: &Path, run_id: &str) -> String {
 }
 
 pub fn open_interactive_session(session: &str, workdir: &Path, shell_cmd: &str) -> Result<()> {
-    if !is_session_alive(session) {
+    let exact = format!("={}", session);
+    if is_session_alive(session) {
+        let status = Command::new("tmux")
+            .args([
+                "new-window",
+                "-t",
+                &exact,
+                "-c",
+                &workdir.to_string_lossy(),
+                shell_cmd,
+            ])
+            .status()
+            .context("Failed to open new window in tmux session")?;
+        if !status.success() {
+            bail!("tmux new-window '{}' failed with {}", session, status);
+        }
+    } else {
         let status = Command::new("tmux")
             .args([
                 "new-session",
@@ -141,7 +157,6 @@ pub fn open_interactive_session(session: &str, workdir: &Path, shell_cmd: &str) 
         }
     }
 
-    let exact = format!("={}", session);
     let inside_tmux = std::env::var_os("TMUX").is_some();
     let args = if inside_tmux {
         ["switch-client", "-t", exact.as_str()]

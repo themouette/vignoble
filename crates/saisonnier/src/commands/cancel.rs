@@ -54,14 +54,28 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
             );
         }
 
-        if !receipt.tmux_session.is_empty() && tmux::is_session_alive(&receipt.tmux_session) {
-            let _ = tmux::kill_session(&receipt.tmux_session);
-        }
-
         receipt.status = RunStatus::Cancelled;
         receipt.finished_at = Some(now_iso8601_utc());
         receipt.summary = Some("cancelled by user".to_string());
         ctx.store.write_receipt(&receipt)?;
+
+        if !receipt.tmux_session.is_empty() {
+            if tmux::is_session_alive(&receipt.tmux_session) {
+                let _ = tmux::kill_session(&receipt.tmux_session);
+            }
+        } else if let Some(pid) = receipt.pid {
+            if pid != std::process::id() {
+                #[cfg(unix)]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
 
         let mut released = false;
         if let Ok(worktrees) = list_worktrees(&ctx.git) {

@@ -257,12 +257,12 @@ base = "origin/main"
 
 [saisonnier.profiles.pi]
 model = "opus"
-run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}" "$SAISONNIER_PROMPT"'
-resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "{session_path}"'
+run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
+resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
 [saisonnier.profiles.claude]
-run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "{session_id}" "$SAISONNIER_PROMPT"'
-resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "{session_id}"'
+run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
+resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
 
 [parcelle.devbox]
 host = "user@devbox"

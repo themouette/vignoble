@@ -1,6 +1,9 @@
 use assert_cmd::Command;
 use git_core::{
-    worktree::{add_worktree_detached, get_agent_marker, list_worktrees, lock_worktree},
+    worktree::{
+        add_worktree_detached, get_agent_marker, list_worktrees, lock_worktree, set_agent_marker,
+        worktree_head_sha,
+    },
     GitRunner, WorktreeHead,
 };
 use predicates::prelude::*;
@@ -99,6 +102,10 @@ impl TestEnv {
         cmd.env("HOME", self._tmp.path());
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env_remove("VIGNOBLE_SAISONNIER")
+            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env_remove("SAISONNIER_RUNNER")
+            .env_remove("SAISONNIER_MODEL");
         cmd
     }
 
@@ -451,7 +458,70 @@ echo "line 4"
     assert!(updated.finished_at.is_some());
     assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
 
-    // 4. Cancel a running inline receipt with `--release` on a clean worktree.
+    // 4. Crash reconciliation on a clean zero-commit run auto-releases the owned cep and clears marker.
+    let clean_crashed_id = "20261127-000001-dead02".to_string();
+    let syrah_sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    run_git(
+        &env.cep_path("syrah"),
+        &["checkout", "-b", "saisonnier/clean-crash"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!(
+            "saisonnier:{} (saisonnier/clean-crash)",
+            clean_crashed_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    let clean_crashed_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: clean_crashed_id.clone(),
+        task_id: "20261127-000001-dead02-task".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/clean-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha,
+        end_sha: None,
+        profile: "logger".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&clean_crashed_id),
+        log_path: env.store().log_path(&clean_crashed_id),
+        session_path: env.store().session_path(&clean_crashed_id),
+        session_id: "00000000-0000-4000-8000-000000000003".to_string(),
+        tmux_session: "nonexistent-vignoble-clean-crash-session/syrah".to_string(),
+        pid: None,
+        started_at: "2026-11-27T00:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&clean_crashed_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+
+    let reconciled_clean = env.store().read_receipt(&clean_crashed_id).unwrap();
+    assert_eq!(reconciled_clean.status, RunStatus::Crashed);
+    let syrah_after_clean_crash = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(
+        syrah_after_clean_crash.locked.is_none(),
+        "expected clean zero-commit crashed run to auto-release syrah"
+    );
+    assert_eq!(syrah_after_clean_crash.head, WorktreeHead::Detached);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+
+    // 5. Cancel a running inline receipt with `--release` on a clean worktree.
+    let mut dummy_worker = StdCommand::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("failed to spawn sleep worker");
     let active_run_id = "20261127-000002-live01".to_string();
     lock_worktree(&env.git(), &env.cep_path("syrah"), Some("saisonnier:live")).unwrap();
     let active_receipt = RunReceipt {
@@ -470,7 +540,7 @@ echo "line 4"
         session_path: env.store().session_path(&active_run_id),
         session_id: "00000000-0000-4000-8000-000000000002".to_string(),
         tmux_session: String::new(),
-        pid: Some(std::process::id()),
+        pid: Some(dummy_worker.id()),
         started_at: "2026-11-27T00:00:02Z".to_string(),
         finished_at: None,
         exit_code: None,
@@ -484,6 +554,9 @@ echo "line 4"
         .args(["cancel", "--release", &active_run_id])
         .assert()
         .success();
+
+    let worker_status = dummy_worker.wait().unwrap();
+    assert!(!worker_status.success());
 
     let cancelled = env.store().read_receipt(&active_run_id).unwrap();
     assert_eq!(cancelled.status, RunStatus::Cancelled);
@@ -635,13 +708,17 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
 "#,
     );
 
-    // 1. Grouped help displays both sections and hides internal exec.
+    // 1. Grouped help displays both sections, output format + symbols, and hides internal exec.
     env.cmd()
         .arg("--help")
         .assert()
         .success()
         .stdout(predicate::str::contains("Task & Queue Management:"))
         .stdout(predicate::str::contains("Worker & Run Execution:"))
+        .stdout(predicate::str::contains(
+            "Output format (`saisonnier list`):",
+        ))
+        .stdout(predicate::str::contains("Meaning of the symbols:"))
         .stdout(predicate::str::contains("exec").not());
 
     // 2. Enqueue two tasks without ticking, then edit the second task via flags and $EDITOR.
@@ -676,6 +753,15 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
     assert_eq!(edited.branch.as_deref(), Some("feat/edited-branch"));
     assert_eq!(edited.profile.as_deref(), Some("committer"));
     assert_eq!(edited.prompt, "Updated via flags");
+
+    // Editing with an unknown profile fails with a clear message.
+    env.cmd()
+        .args(["edit", &second_id, "--profile", "nonexistent-profile"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Unknown profile 'nonexistent-profile'",
+        ));
 
     // Edit via $EDITOR script.
     let editor_script = env._tmp.path().join("fake-editor.sh");
@@ -887,4 +973,136 @@ resume = "printf '%s|%s\n' \"$SAISONNIER_MODEL\" '{{model}}' > '{}'"
         fs::read_to_string(&resume_marker).unwrap().trim(),
         "resume-override-model|resume-override-model"
     );
+}
+
+#[test]
+fn test_clean_default_all_force_and_resume_across_different_cep() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "committer"
+
+[saisonnier.profiles.committer]
+run = '''
+echo "committed" > committed.txt
+git add committed.txt
+git commit -m "Commit on syrah"
+'''
+resume = "true"
+
+[saisonnier.profiles.dirty]
+run = '''
+echo "uncommitted" > dirty.txt
+exit 0
+'''
+"#,
+    );
+
+    // 1. Run a completed task (claims first pool worktree and auto-releases it afterwards).
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/completed", "Completed task"])
+        .assert()
+        .success();
+    let completed_run = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/completed")
+        .unwrap();
+    assert_eq!(completed_run.status, RunStatus::Completed);
+    let initial_cep = completed_run.cep.clone();
+    let alternate_cep = if initial_cep == "syrah" {
+        "merlot"
+    } else {
+        "syrah"
+    };
+
+    // 2. Run a dirty task that claims `initial_cep` and leaves uncommitted changes on it.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--profile",
+            "dirty",
+            "-b",
+            "feat/dirty",
+            "Dirty task",
+        ])
+        .assert()
+        .success();
+    let dirty_run = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/dirty")
+        .unwrap();
+    assert_eq!(dirty_run.status, RunStatus::Dirty);
+    assert_eq!(dirty_run.cep, initial_cep);
+
+    // 3. Resume the completed run: since `initial_cep` is locked by dirty_run, resume claims `alternate_cep`
+    //    and updates completed_run.cep to `alternate_cep`.
+    env.cmd()
+        .args(["resume", &completed_run.run_id])
+        .assert()
+        .success();
+    let resumed_receipt = env.store().read_receipt(&completed_run.run_id).unwrap();
+    assert_eq!(resumed_receipt.cep, alternate_cep);
+    let alternate_locked = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == alternate_cep)
+        .unwrap();
+    assert!(alternate_locked.locked.is_some());
+
+    // 4. Default `saisonnier clean` removes completed_run, releases `alternate_cep`, and leaves dirty_run untouched.
+    env.cmd().args(["clean"]).assert().success();
+    assert!(env
+        .store()
+        .find_receipt(&completed_run.run_id)
+        .unwrap()
+        .is_none());
+    assert!(env
+        .store()
+        .find_receipt(&dirty_run.run_id)
+        .unwrap()
+        .is_some());
+    let alternate_released = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == alternate_cep)
+        .unwrap();
+    assert!(alternate_released.locked.is_none());
+    assert_eq!(alternate_released.head, WorktreeHead::Detached);
+
+    // 5. `saisonnier clean --all` refuses to release dirty `initial_cep` without `--force`.
+    env.cmd()
+        .args(["clean", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has uncommitted changes"));
+    assert!(env
+        .store()
+        .find_receipt(&dirty_run.run_id)
+        .unwrap()
+        .is_some());
+
+    // 6. `saisonnier clean --all --force` force-releases dirty `initial_cep`, clears ⚠️, and removes dirty_run.
+    env.cmd()
+        .args(["clean", "--all", "--force"])
+        .assert()
+        .success();
+    assert!(env.store().list_receipts().unwrap().is_empty());
+    let initial_released = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == initial_cep)
+        .unwrap();
+    assert!(initial_released.locked.is_none());
+    assert_eq!(initial_released.head, WorktreeHead::Detached);
+    assert_eq!(get_agent_marker(&env.git(), &initial_cep), None);
 }

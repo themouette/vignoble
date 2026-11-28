@@ -27,12 +27,7 @@ pub fn relay_command(
         );
     };
 
-    let quoted_args: Vec<String> = saisonnier_args.iter().map(|a| shell_quote(a)).collect();
-    let remote_cmd = format!(
-        "cd {} && saisonnier {}",
-        shell_quote(&parcelle.path),
-        quoted_args.join(" ")
-    );
+    let remote_cmd = build_remote_command(&parcelle.path, saisonnier_args);
 
     let mut cmd = Command::new("ssh");
     if allocate_tty {
@@ -75,4 +70,68 @@ pub fn relay_command(
     }
 
     Ok(())
+}
+
+fn build_remote_command(path: &str, saisonnier_args: &[String]) -> String {
+    let quoted_args: Vec<String> = saisonnier_args.iter().map(|a| shell_quote(a)).collect();
+    format!(
+        "cd {} && saisonnier {}",
+        shell_quote(path),
+        quoted_args.join(" ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ParcelleConfig;
+
+    #[test]
+    fn test_unknown_parcelle_error_formatting_when_empty_and_when_configured() {
+        let empty_cfg = EffectiveConfig::default();
+        let err_empty = relay_command(&empty_cfg, "prod", &["list".to_string()], None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_empty.contains(
+            "Unknown parcelle 'prod'. Configure [parcelle.prod] with 'host' and 'path' in ~/.config/vignoble/config.toml."
+        ));
+
+        let mut cfg = EffectiveConfig::default();
+        cfg.parcelles.insert(
+            "staging".to_string(),
+            ParcelleConfig {
+                host: "dev@staging".to_string(),
+                path: "/srv/repo".to_string(),
+            },
+        );
+        cfg.parcelles.insert(
+            "devbox".to_string(),
+            ParcelleConfig {
+                host: "dev@box".to_string(),
+                path: "/home/dev/repo".to_string(),
+            },
+        );
+        let err_configured = relay_command(&cfg, "prod", &["list".to_string()], None, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_configured,
+            "Unknown parcelle 'prod'. Configured parcelles: devbox, staging"
+        );
+    }
+
+    #[test]
+    fn test_build_remote_command_escapes_path_and_arguments() {
+        let args = vec![
+            "edit".to_string(),
+            "20261127-123".to_string(),
+            "--prompt".to_string(),
+            "Fix 'auth' & spaces".to_string(),
+        ];
+        let cmd = build_remote_command("/home/user/my repo", &args);
+        assert_eq!(
+            cmd,
+            "cd '/home/user/my repo' && saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
+        );
+    }
 }

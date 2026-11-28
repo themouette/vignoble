@@ -129,11 +129,18 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         }
         if let Some(ref profile) = args.profile {
             let trimmed = profile.trim();
-            task.profile = if trimmed.is_empty() {
-                None
+            if trimmed.is_empty() {
+                task.profile = None;
             } else {
-                Some(trimmed.to_string())
-            };
+                if !ctx.config.profiles.contains_key(trimmed) {
+                    bail!(
+                        "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
+                        trimmed,
+                        trimmed
+                    );
+                }
+                task.profile = Some(trimmed.to_string());
+            }
         }
         if let Some(ref model) = args.model {
             let trimmed = model.trim();
@@ -182,7 +189,7 @@ fn edit_prompt_in_editor(task_id: &str, current_prompt: &str) -> Result<String> 
         )
     })?;
 
-    let status = Command::new("sh")
+    let status_res = Command::new("sh")
         .arg("-c")
         .arg(format!("{} \"$1\"", editor))
         .arg("sh")
@@ -191,13 +198,23 @@ fn edit_prompt_in_editor(task_id: &str, current_prompt: &str) -> Result<String> 
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .with_context(|| format!("Failed to launch editor '{}'", editor))?;
+        .with_context(|| format!("Failed to launch editor '{}'", editor));
+
+    let status = match status_res {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = fs::remove_file(&edit_path);
+            return Err(err);
+        }
+    };
 
     if !status.success() {
+        let _ = fs::remove_file(&edit_path);
         bail!("Editor '{}' exited with status {}", editor, status);
     }
 
     let updated = fs::read_to_string(&edit_path)
-        .with_context(|| format!("Failed to read edited prompt from {}", edit_path.display()))?;
-    Ok(updated)
+        .with_context(|| format!("Failed to read edited prompt from {}", edit_path.display()));
+    let _ = fs::remove_file(&edit_path);
+    updated
 }
