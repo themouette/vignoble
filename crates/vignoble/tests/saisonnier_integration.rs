@@ -76,16 +76,41 @@ impl TestEnv {
         fs::create_dir_all(&bin_dir).unwrap();
         let vignoble_src = assert_cmd::cargo::cargo_bin!("vignoble");
         let saisonnier_bin = bin_dir.join(format!("saisonnier{}", std::env::consts::EXE_SUFFIX));
+        let cep_bin = bin_dir.join(format!("cep{}", std::env::consts::EXE_SUFFIX));
         #[cfg(unix)]
-        std::os::unix::fs::symlink(vignoble_src, &saisonnier_bin).unwrap();
+        {
+            std::os::unix::fs::symlink(vignoble_src, &saisonnier_bin).unwrap();
+            std::os::unix::fs::symlink(vignoble_src, &cep_bin).unwrap();
+        }
         #[cfg(windows)]
-        fs::copy(vignoble_src, &saisonnier_bin).unwrap();
+        {
+            fs::copy(vignoble_src, &saisonnier_bin).unwrap();
+            fs::copy(vignoble_src, &cep_bin).unwrap();
+        }
 
         Self {
             _tmp: tmp,
             repo_dir,
             saisonnier_bin,
         }
+    }
+
+    fn cep_cmd(&self) -> Command {
+        let cep_bin = self
+            .saisonnier_bin
+            .parent()
+            .unwrap()
+            .join(format!("cep{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = Command::new(cep_bin);
+        cmd.current_dir(&self.repo_dir);
+        cmd.env("HOME", self._tmp.path());
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env_remove("VIGNOBLE_SAISONNIER")
+            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env_remove("SAISONNIER_RUNNER")
+            .env_remove("SAISONNIER_MODEL");
+        cmd
     }
 
     fn write_config(&self, toml_content: &str) {
@@ -1351,4 +1376,132 @@ resume = "true"
     writer.join().unwrap();
     let final_follow = env.store().read_receipt(&follow_run_id).unwrap();
     assert!(final_follow.seen);
+}
+
+#[test]
+fn test_cep_release_guards_active_worker_reconciles_branch_sha_and_triggers_saisonnier_tick() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "dirty"
+
+[saisonnier.profiles.dirty]
+run = '''
+echo "wip content" > wip.txt
+exit 0
+'''
+
+[saisonnier.profiles.committer]
+run = '''
+echo "second task done" > second.txt
+git add second.txt
+git commit -m "Commit from queued task triggered by cep release"
+'''
+"#,
+    );
+
+    // 1. Run a dirty task that claims syrah and leaves wip.txt uncommitted.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--profile",
+            "dirty",
+            "-b",
+            "feat/manual-finish",
+            "Start dirty task",
+        ])
+        .assert()
+        .success();
+
+    let dirty_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/manual-finish")
+        .unwrap();
+    assert_eq!(dirty_receipt.status, RunStatus::Dirty);
+    assert_eq!(
+        dirty_receipt.end_sha.as_deref(),
+        Some(dirty_receipt.start_sha.as_str())
+    );
+
+    // 2. Enqueue a second task while syrah is held by the dirty run.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "committer",
+            "-b",
+            "feat/after-cep-release",
+            "Run after cep release",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    // 3. Simulate an active saisonnier marker (🤖) on syrah: `cep release syrah` refuses without `--force`.
+    let syrah_path = env.cep_path("syrah");
+    run_git(&syrah_path, &["add", "wip.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Finish work manually"]);
+    let manual_commit_sha = run_git(&syrah_path, &["rev-parse", "HEAD"]);
+    assert_ne!(manual_commit_sha, dirty_receipt.start_sha);
+
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    env.cep_cmd()
+        .args(["release", "syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "has an active saisonnier running (🤖)",
+        ));
+
+    // 4. Clear the active marker (or after run settled to ⚠️): `cep release --no-tick syrah` releases without draining.
+    set_agent_marker(&env.git(), "syrah", "⚠️").unwrap();
+    env.cep_cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["release", "--no-tick", "syrah"])
+        .assert()
+        .success();
+    assert_eq!(
+        env.store().list_tasks().unwrap().len(),
+        1,
+        "expected --no-tick to leave queued task untouched"
+    );
+
+    // Re-lock syrah and run `cep release syrah` (with tick enabled):
+    // it releases syrah, triggers `saisonnier tick`, reconciles the first run's receipt (`end_sha` + `completed`),
+    // and drains the second queued task onto syrah.
+    lock_worktree(&env.git(), &syrah_path, Some("manual-hold")).unwrap();
+    env.cep_cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["release", "syrah"])
+        .assert()
+        .success();
+
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "expected cep release to trigger saisonnier tick and drain queue"
+    );
+
+    let reconciled_first = env.store().read_receipt(&dirty_receipt.run_id).unwrap();
+    assert_eq!(reconciled_first.status, RunStatus::Completed);
+    assert_eq!(
+        reconciled_first.end_sha.as_deref(),
+        Some(manual_commit_sha.as_str())
+    );
+
+    let second_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/after-cep-release")
+        .unwrap();
+    assert_eq!(second_receipt.status, RunStatus::Completed);
+    assert_eq!(second_receipt.cep, "syrah");
 }

@@ -35,8 +35,9 @@ cep claim --create --print-path
 # Detach HEAD in a worktree while preserving its claim lock
 cep detach syrah
 
-# Release a worktree back to the pool (detaches HEAD and unlocks)
+# Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
 cep release syrah
+cep release --no-tick syrah
 
 # Navigate between worktrees (by name, branch, path, or '-' for previous)
 cep cd syrah

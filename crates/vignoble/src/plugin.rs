@@ -244,7 +244,7 @@ version: {version}
 - **Create a pooled worktree:** `cep create [name]` (defaults to detached `HEAD` and a random grape variety name).
 - **Claim an available worktree for exclusive work:** `cep claim [target] -b <branch> -m "<reason>" [--create]`
 - **Detach HEAD while keeping claim lock:** `cep detach [target]`
-- **Release worktree back to the pool:** `cep release [target]` (detaches `HEAD` and unlocks the worktree).
+- **Release worktree back to the pool:** `cep release [target] [--no-tick]` (detaches `HEAD`, unlocks the worktree, and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed).
 - **Remove one or more worktrees:** `cep rm <target>...` (pass `-f` to force-remove claimed or dirty worktrees).
 - **Target resolution precedence:** `1. short name` > `2. checked-out branch` > `3. filesystem path`.
 - **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, or `cep release`. `saisonnier` manages the worktree lifecycle automatically and blocks those commands.

@@ -44,14 +44,17 @@ impl ExecutionContext {
     }
 }
 
-/// Mark any `running` receipt whose tmux session or inline PID no longer exists as `crashed`.
-/// If the crashed run made no commits and left the worktree clean, automatically release its cep.
+/// Reconcile `running` receipts whose worker process exited and update `end_sha` from
+/// `refs/heads/<branch>` when a held worktree is released.
 pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
     let mut reconciled = 0;
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
 
     for mut receipt in ctx.store.list_receipts()? {
         if receipt.status != RunStatus::Running {
+            if reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)? {
+                reconciled += 1;
+            }
             continue;
         }
 
@@ -98,6 +101,53 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
         }
     }
     Ok(reconciled)
+}
+
+fn reconcile_released_receipt_branch(
+    ctx: &ExecutionContext,
+    worktrees: &[git_core::WorktreeInfo],
+    receipt: &mut crate::store::RunReceipt,
+) -> Result<bool> {
+    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
+    let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
+    let still_locked_by_run = worktrees.iter().any(|w| {
+        w.locked
+            .as_deref()
+            .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
+            .unwrap_or(false)
+    });
+    if still_locked_by_run {
+        return Ok(false);
+    }
+
+    let branch_ref = format!("refs/heads/{}", receipt.branch);
+    let Ok(branch_sha) = ctx
+        .git
+        .git(&["rev-parse", "--verify", "--quiet", &branch_ref])
+    else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+    if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
+        receipt.end_sha = Some(branch_sha.clone());
+        changed = true;
+    }
+
+    if matches!(receipt.status, RunStatus::Dirty | RunStatus::NoChanges)
+        && branch_sha != receipt.start_sha
+    {
+        receipt.status = RunStatus::Completed;
+        changed = true;
+    } else if receipt.status == RunStatus::Dirty && branch_sha == receipt.start_sha {
+        receipt.status = RunStatus::NoChanges;
+        changed = true;
+    }
+
+    if changed {
+        ctx.store.write_receipt(receipt)?;
+    }
+    Ok(changed)
 }
 
 fn is_pid_alive(pid: u32) -> bool {
