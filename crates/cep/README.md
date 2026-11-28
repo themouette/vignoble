@@ -8,7 +8,7 @@ Manage a pool of long-living, reusable Git worktrees named after French grape va
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-This installs `vignoble`, `sarment`, and `cep` to `~/.local/bin`.
+This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 
 For directory navigation (`cep cd`) and tab completions, add shell integration to your `~/.zshrc` or `~/.bashrc`:
 
@@ -63,6 +63,7 @@ cep rm syrah merlot
 Installed automatically via `vignoble plugin install`:
 
 - `🤖` : coding agent is actively working in the worktree
+- `❓` : coding agent is blocked on a question or permission prompt
 - `💬` : coding agent is idle or waiting for user input
 
 ## Configuration

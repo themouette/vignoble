@@ -8,7 +8,7 @@ Check the sync status, worktree checkout state, and stage progression (`dev`, `s
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-This installs `vignoble`, `sarment`, and `cep` to `~/.local/bin`.
+This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 
 To update to the latest release:
 

@@ -4,6 +4,7 @@ members = [
     "crates/cep",
     "crates/cli-core",
     "crates/git-core",
+    "crates/saisonnier",
     "crates/sarment",
     "crates/vignoble",
 ]
@@ -27,6 +28,8 @@ semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 strsim = "0.11"
+termimad = "0.35"
+terminal-light = "1.9"
 thiserror = "2.0"
 toml = "0.8"
 

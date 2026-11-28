@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use cli_core::ui::{
-    color_str, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL,
+    color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL,
+    RED_CROSS_SYMBOL,
 };
 use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect};
 use serde_json::{json, Value};
@@ -229,23 +230,24 @@ pub fn render_skill_md(version: &str) -> String {
     format!(
         r#"---
 name: vignoble
-description: "Use when managing git worktrees with cep or inspecting and cleaning branch workflow stages with sarment."
+description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, or running autonomous tasks with saisonnier."
 version: {version}
 ---
 
-# Vignoble Git Workflow Suite (`cep` and `sarment`)
+# Vignoble Git Workflow Suite (`cep`, `sarment`, and `saisonnier`)
 
 ## Worktree Pool Management (`cep`)
 
 `cep` manages a pool of long-living, reusable git worktrees named after French grape varieties (`merlot`, `syrah`, `pinot`, `gamay`, `chenin`, `chardonnay`, etc.).
 
-- **List worktrees:** `cep` or `cep list` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{waiting}` agent status).
+- **List worktrees:** `cep` or `cep list` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
 - **Create a pooled worktree:** `cep create [name]` (defaults to detached `HEAD` and a random grape variety name).
 - **Claim an available worktree for exclusive work:** `cep claim [target] -b <branch> -m "<reason>" [--create]`
 - **Detach HEAD while keeping claim lock:** `cep detach [target]`
 - **Release worktree back to the pool:** `cep release [target]` (detaches `HEAD` and unlocks the worktree).
 - **Remove one or more worktrees:** `cep rm <target>...` (pass `-f` to force-remove claimed or dirty worktrees).
 - **Target resolution precedence:** `1. short name` > `2. checked-out branch` > `3. filesystem path`.
+- **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, or `cep release`. `saisonnier` manages the worktree lifecycle automatically and blocks those commands.
 
 ## Branch Stage Status and Pruning (`sarment`)
 
@@ -253,9 +255,22 @@ version: {version}
 - **List branches in a stage:** `sarment list <stage>`
 - **Delete merged local branches in a stage (skips branches checked out in any worktree):** `sarment clean <stage>`
 - **Delete one or more local branches by name (skips branches checked out in any worktree):** `sarment rm <branch>...` (pass `-f` to force-delete unmerged branches).
+
+## Autonomous Task Queue & Workers (`saisonnier`)
+
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [--json]`; marks unread runs with `{unread}` and zero-commit runs with `{waiting}` `no_changes`).
+- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] "<prompt>"` (or `-f <file>`).
+- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m`).
+- **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
+- **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`
+- **Resume a past run interactively:** `saisonnier resume [-m <model>] [--tmux] <run-id>`
+- **Cancel a queued task or active worker:** `saisonnier cancel <task-or-run-id>`
+- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
 "#,
         working = AGENT_WORKING_SYMBOL,
+        blocked = AGENT_BLOCKED_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
+        unread = cli_core::ui::RUN_UNREAD_SYMBOL,
     )
 }
 
@@ -265,6 +280,22 @@ pub fn render_pi_extension() -> String {
 
 export default function (pi: ExtensionAPI) {{
   pi.on("agent_start", async (_event, ctx) => {{
+    try {{
+      await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
+    }} catch {{
+      // Ignore errors outside git repositories
+    }}
+  }});
+
+  pi.on("ui_prompt_start", async (_event, ctx) => {{
+    try {{
+      await pi.exec("vignoble", ["agent-state", "set", "{blocked}"], {{ cwd: ctx.cwd }});
+    }} catch {{
+      // Ignore errors outside git repositories
+    }}
+  }});
+
+  pi.on("ui_prompt_end", async (_event, ctx) => {{
     try {{
       await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
     }} catch {{
@@ -290,6 +321,7 @@ export default function (pi: ExtensionAPI) {{
 }}
 "#,
         working = AGENT_WORKING_SYMBOL,
+        blocked = AGENT_BLOCKED_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
     )
 }
@@ -304,7 +336,7 @@ fn render_claude_marketplace_json(version: &str) -> String {
                 "name": "vignoble",
                 "source": ".",
                 "version": version,
-                "description": "Vignoble (cep & sarment) worktree and branch workflow integration"
+                "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
             }
         ]
     }))
@@ -315,7 +347,7 @@ fn render_claude_plugin_json(version: &str) -> String {
     serde_json::to_string_pretty(&json!({
         "name": "vignoble",
         "version": version,
-        "description": "Vignoble (cep & sarment) worktree and branch workflow integration"
+        "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
     }))
     .unwrap()
 }
@@ -324,6 +356,10 @@ fn render_claude_hooks_json() -> String {
     let set_working = format!(
         "vignoble agent-state set \"{}\" || true",
         AGENT_WORKING_SYMBOL
+    );
+    let set_blocked = format!(
+        "vignoble agent-state set \"{}\" || true",
+        AGENT_BLOCKED_SYMBOL
     );
     let set_waiting = format!(
         "vignoble agent-state set \"{}\" || true",
@@ -346,7 +382,7 @@ fn render_claude_hooks_json() -> String {
                     "hooks": [
                         {
                             "type": "command",
-                            "command": set_waiting
+                            "command": set_blocked
                         }
                     ]
                 }
@@ -356,7 +392,7 @@ fn render_claude_hooks_json() -> String {
                     "hooks": [
                         {
                             "type": "command",
-                            "command": set_waiting
+                            "command": set_blocked
                         }
                     ]
                 }
