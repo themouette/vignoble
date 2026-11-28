@@ -117,7 +117,7 @@ pub enum Commands {
     /// Release a worktree back to the pool (detaches HEAD and unlocks)
     Release(ReleaseArgs),
 
-    /// Remove a worktree by name, branch, or path
+    /// Remove one or more worktrees by name, branch, or path
     #[command(visible_alias = "rm")]
     Remove(RemoveArgs),
 }

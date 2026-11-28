@@ -5,7 +5,11 @@ pub mod printer;
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use cli_core::ui::{color_str, sync_symbols_help_section};
-use commands::{all, clean, list, ExecutionContext};
+use commands::{
+    all, clean, list,
+    remove::{self, RemoveArgs},
+    ExecutionContext,
+};
 use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
 use std::{env, ffi::OsString};
@@ -124,6 +128,10 @@ pub enum Commands {
         #[arg(default_value = "prod")]
         stage: String,
     },
+
+    /// Remove one or more local branches by name
+    #[command(visible_alias = "rm")]
+    Remove(RemoveArgs),
 }
 
 pub fn build_cli() -> clap::Command {
@@ -150,10 +158,12 @@ pub fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    let no_update = cli.no_update || matches!(cli.command, Some(Commands::Remove(_)));
+
     let ctx = ExecutionContext::build(
         git,
         &config,
-        cli.no_update,
+        no_update,
         cli.pattern,
         cli.squash,
         cli.force_yes,
@@ -164,6 +174,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::All => all::execute(&ctx),
         Commands::List { stage } => list::execute(&ctx, &stage),
         Commands::Clean { stage } => clean::execute(&ctx, &stage),
+        Commands::Remove(args) => remove::execute(&ctx, &args),
     }
 }
 

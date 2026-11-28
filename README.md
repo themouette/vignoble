@@ -29,7 +29,7 @@ cep claim -b feat/auth        # Claim a free worktree and check out 'feat/auth'
 cep cd syrah                  # Jump by worktree name, branch name, or path ('cep cd -' for previous)
 cep detach                    # Detach HEAD to free the branch while keeping your claim
 cep release                   # Detach HEAD and unlock the worktree back to the pool
-cep rm syrah                  # Remove a worktree
+cep rm syrah merlot           # Remove one or more worktrees
 ```
 
 ### `sarment` — Branch Stages & Cleanup
@@ -40,6 +40,7 @@ sarment -u                    # Skip fetch
 sarment --squash              # Include squash-merged PR detection
 sarment ls prod               # List branch names in a stage
 sarment clean prod            # Delete branches merged in prod (skips branches checked out in any cep)
+sarment rm feat/a feat/b      # Delete one or more local branches (skips branches checked out in any cep)
 ```
 
 ### `vignoble` — Suite & Agent Plugin Management

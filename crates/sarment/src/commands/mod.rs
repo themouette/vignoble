@@ -1,6 +1,7 @@
 pub mod all;
 pub mod clean;
 pub mod list;
+pub mod remove;
 
 use crate::config::EffectiveConfig;
 use anyhow::{anyhow, Result};

@@ -44,8 +44,9 @@ cep cd feat/payment
 cep cd -
 cep cd
 
-# Remove a worktree from the pool
+# Remove one or more worktrees from the pool
 cep remove syrah
+cep rm syrah merlot
 ```
 
 ### Status Symbols

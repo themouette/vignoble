@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `cep` / `sarment`: Accept multiple arguments in `cep rm` (`cep remove`) for batch worktree removal and add `sarment rm` (`sarment remove`) to delete one or more local branches in batch.
+
 ## [0.1.3] - 2026-11-27
 
 ### Fixed

@@ -244,6 +244,7 @@ version: {version}
 - **Claim an available worktree for exclusive work:** `cep claim [target] -b <branch> -m "<reason>" [--create]`
 - **Detach HEAD while keeping claim lock:** `cep detach [target]`
 - **Release worktree back to the pool:** `cep release [target]` (detaches `HEAD` and unlocks the worktree).
+- **Remove one or more worktrees:** `cep rm <target>...` (pass `-f` to force-remove claimed or dirty worktrees).
 - **Target resolution precedence:** `1. short name` > `2. checked-out branch` > `3. filesystem path`.
 
 ## Branch Stage Status and Pruning (`sarment`)
@@ -251,6 +252,7 @@ version: {version}
 - **Show branch progression across stages (`dev`, `staging`, `preprod`, `prod`):** `sarment` (or `sarment -u` to skip fetch).
 - **List branches in a stage:** `sarment list <stage>`
 - **Delete merged local branches in a stage (skips branches checked out in any worktree):** `sarment clean <stage>`
+- **Delete one or more local branches by name (skips branches checked out in any worktree):** `sarment rm <branch>...` (pass `-f` to force-delete unmerged branches).
 "#,
         working = AGENT_WORKING_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,

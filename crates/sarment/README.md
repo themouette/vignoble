@@ -35,6 +35,10 @@ sarment list dev
 # Delete local branches merged in a stage (skips current & worktree-checked-out branches)
 sarment clean prod
 sarment clean prod -y
+
+# Remove one or more local branches by name (skips current & worktree-checked-out branches)
+sarment rm feat/old-one feat/old-two
+sarment rm -f feat/unmerged
 ```
 
 ### Status Symbols
