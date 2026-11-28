@@ -1,5 +1,8 @@
 use crate::{
-    commands::ExecutionContext,
+    commands::{
+        tick::{self, TickArgs},
+        ExecutionContext,
+    },
     parcelle,
     store::{now_iso8601_utc, RunStatus},
     tmux,
@@ -77,30 +80,46 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
             }
         }
 
-        let mut released = false;
+        let mut released_cep: Option<String> = None;
         if let Ok(worktrees) = list_worktrees(&ctx.git) {
-            if let Some(wt) = worktrees.iter().find(|w| w.short_name == receipt.cep) {
+            let owned_prefix = format!("saisonnier:{}", receipt.run_id);
+            let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
+            let is_owned_by_run = |w: &git_core::WorktreeInfo| {
+                w.locked
+                    .as_deref()
+                    .map(|reason| {
+                        reason.starts_with(&owned_prefix) || reason.starts_with(&resume_prefix)
+                    })
+                    .unwrap_or(false)
+            };
+
+            if let Some(wt) = worktrees
+                .iter()
+                .find(|w| w.short_name == receipt.cep && is_owned_by_run(w))
+                .or_else(|| worktrees.iter().find(|w| is_owned_by_run(w)))
+            {
                 let dirty = is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
                 if args.release && !dirty {
                     detach_worktree_head(&ctx.git, &wt.path)?;
                     if wt.locked.is_some() {
                         unlock_worktree(&ctx.git, &wt.path)?;
                     }
-                    clear_agent_marker(&ctx.git, &receipt.cep)?;
-                    released = true;
+                    clear_agent_marker(&ctx.git, &wt.short_name)?;
+                    released_cep = Some(wt.short_name.clone());
                 } else {
-                    set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
+                    set_agent_marker(&ctx.git, &wt.short_name, "⚠️")?;
                 }
             }
         }
 
-        if released {
+        if let Some(ref cep_name) = released_cep {
             println!(
                 "{}Cancelled run {} and released worktree {}",
                 color_str(GREEN_TICK_SYMBOL, "green"),
                 color_str(&receipt.run_id, "cyan"),
-                color_str(&receipt.cep, "green")
+                color_str(cep_name, "green")
             );
+            let _ = tick::execute(ctx, &TickArgs::default());
         } else {
             println!(
                 "{}Cancelled run {} (worktree {} preserved with ⚠️)",

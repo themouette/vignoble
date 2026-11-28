@@ -1,6 +1,7 @@
 use crate::{
-    commands::ExecutionContext,
+    commands::{reconcile_running_receipts, ExecutionContext},
     parcelle,
+    store::RunStatus,
     template::{build_command, render_shell_command_string, shell_quote, TemplateVars},
     tmux,
 };
@@ -44,10 +45,32 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, true);
     }
 
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+    }
+
     let mut receipt = ctx
         .store
         .find_receipt(&args.run_id)?
         .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+    if receipt.status == RunStatus::Running {
+        if !receipt.tmux_session.is_empty() {
+            bail!(
+                "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}', attach with 'tmux attach -t {}', or stop it with 'saisonnier cancel {}'.",
+                receipt.run_id,
+                receipt.run_id,
+                receipt.tmux_session,
+                receipt.run_id
+            );
+        }
+        bail!(
+            "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}' or stop it with 'saisonnier cancel {}'.",
+            receipt.run_id,
+            receipt.run_id,
+            receipt.run_id
+        );
+    }
     ctx.store.mark_receipt_seen(&mut receipt);
 
     let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {

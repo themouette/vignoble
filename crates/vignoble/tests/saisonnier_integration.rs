@@ -523,7 +523,12 @@ echo "line 4"
         .spawn()
         .expect("failed to spawn sleep worker");
     let active_run_id = "20261127-000002-live01".to_string();
-    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("saisonnier:live")).unwrap();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (saisonnier/live)", active_run_id)),
+    )
+    .unwrap();
     let active_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: active_run_id.clone(),
@@ -1105,4 +1110,245 @@ exit 0
     assert!(initial_released.locked.is_none());
     assert_eq!(initial_released.head, WorktreeHead::Detached);
     assert_eq!(get_agent_marker(&env.git(), &initial_cep), None);
+}
+
+#[test]
+fn test_resume_rejects_running_cancel_release_checks_lock_and_drains_queue_and_logs_follow() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "queued task ran" > queued.txt
+git add queued.txt
+git commit -m "Commit from queued task"
+'''
+resume = "true"
+"#,
+    );
+
+    // 1. Create an active `Running` receipt with a sleeping background child process.
+    let mut sleeper_1 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let active_run_id = "20261128-100001-active1".to_string();
+    let syrah_sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    run_git(
+        &env.cep_path("syrah"),
+        &["checkout", "-b", "saisonnier/active-run"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!(
+            "saisonnier:{} (saisonnier/active-run)",
+            active_run_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let active_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: active_run_id.clone(),
+        task_id: "20261128-100000-task1".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/active-run".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&active_run_id),
+        log_path: env.store().log_path(&active_run_id),
+        session_path: env.store().session_path(&active_run_id),
+        session_id: "00000000-0000-4000-8000-000000000010".to_string(),
+        tmux_session: String::new(),
+        pid: Some(sleeper_1.id()),
+        started_at: "2026-11-28T10:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&active_receipt).unwrap();
+
+    // `saisonnier resume` refuses to resume an active `Running` run.
+    env.cmd()
+        .args(["resume", &active_run_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is still running"));
+
+    // 2. Lock `merlot` under a different owner; `cancel --release` on a run claiming `merlot`
+    //    must not unlock `merlot`, while `cancel --release` on `active_run_id` unlocks `syrah`
+    //    and triggers `tick` to drain a queued task onto `syrah`.
+    run_git(
+        &env.cep_path("merlot"),
+        &["checkout", "-b", "feat/manual-merlot"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("merlot"),
+        Some("manual-owner-lock"),
+    )
+    .unwrap();
+
+    let mut sleeper_2 = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let unowned_run_id = "20261128-100002-unowned".to_string();
+    let unowned_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: unowned_run_id.clone(),
+        task_id: "20261128-100002-task2".to_string(),
+        cep: "merlot".to_string(),
+        branch: "saisonnier/unowned".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha,
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&unowned_run_id),
+        log_path: env.store().log_path(&unowned_run_id),
+        session_path: env.store().session_path(&unowned_run_id),
+        session_id: "00000000-0000-4000-8000-000000000011".to_string(),
+        tmux_session: String::new(),
+        pid: Some(sleeper_2.id()),
+        started_at: "2026-11-28T10:00:02Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&unowned_receipt).unwrap();
+
+    env.cmd()
+        .args(["cancel", "--release", &unowned_run_id])
+        .assert()
+        .success();
+    let _ = sleeper_2.wait();
+
+    // `merlot` keeps its `manual-owner-lock` and branch.
+    let merlot_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "merlot")
+        .unwrap();
+    assert_eq!(merlot_wt.locked.as_deref(), Some("manual-owner-lock"));
+    assert_eq!(merlot_wt.branch_name(), Some("feat/manual-merlot"));
+
+    // Enqueue a task while both ceps are locked (`syrah` by `active_run_id`, `merlot` manually).
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/drained-after-cancel",
+            "Task drained after cancel release",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    // `cancel --release` on `active_run_id` releases `syrah` and drains the queued task.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["cancel", "--release", &active_run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("released worktree"));
+    let _ = sleeper_1.wait();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let drained_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/drained-after-cancel")
+        .unwrap();
+    assert_eq!(drained_receipt.status, RunStatus::Completed);
+    assert_eq!(drained_receipt.cep, "syrah");
+
+    // 3. Corrupt JSON file in `queue/` and `runs/` is skipped with a warning instead of breaking commands.
+    fs::write(env.store().queue_dir().join("corrupt.json"), "{not-json").unwrap();
+    fs::write(env.store().runs_dir().join("corrupt.json"), "{not-json").unwrap();
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Warning: failed to parse"));
+    fs::remove_file(env.store().queue_dir().join("corrupt.json")).unwrap();
+    fs::remove_file(env.store().runs_dir().join("corrupt.json")).unwrap();
+
+    // 4. `saisonnier logs --follow` streams appended bytes and exits 0 (`seen = true`) when status leaves `Running`.
+    let follow_run_id = "20261128-100003-follow1".to_string();
+    let follow_log_path = env.store().log_path(&follow_run_id);
+    fs::write(&follow_log_path, "initial line\n").unwrap();
+    let follow_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: follow_run_id.clone(),
+        task_id: "20261128-100003-task3".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/follow".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&follow_run_id),
+        log_path: follow_log_path.clone(),
+        session_path: env.store().session_path(&follow_run_id),
+        session_id: "00000000-0000-4000-8000-000000000012".to_string(),
+        tmux_session: String::new(),
+        pid: Some(std::process::id()),
+        started_at: "2026-11-28T10:00:03Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&follow_receipt).unwrap();
+
+    let store_for_thread = env.store();
+    let follow_id_for_thread = follow_run_id.clone();
+    let log_for_thread = follow_log_path.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_for_thread)
+            .unwrap();
+        writeln!(f, "streamed line 2").unwrap();
+        f.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut current = store_for_thread
+            .read_receipt(&follow_id_for_thread)
+            .unwrap();
+        current.status = RunStatus::Completed;
+        current.finished_at = Some("2026-11-28T10:00:04Z".to_string());
+        store_for_thread.write_receipt(&current).unwrap();
+    });
+
+    env.cmd()
+        .args(["logs", "-f", "--raw", &follow_run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("initial line"))
+        .stdout(predicate::str::contains("streamed line 2"));
+
+    writer.join().unwrap();
+    let final_follow = env.store().read_receipt(&follow_run_id).unwrap();
+    assert!(final_follow.seen);
 }

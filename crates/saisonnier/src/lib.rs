@@ -362,3 +362,41 @@ where
     }
     std::process::exit(0);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_os_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn test_try_parse_internal_exec() {
+        let (debug, parsed) =
+            try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "20261128-0001-a1b2c3"]))
+                .unwrap();
+        assert!(!debug);
+        assert!(!parsed.inline);
+        assert_eq!(parsed.run_id, "20261128-0001-a1b2c3");
+
+        let (debug, parsed) = try_parse_internal_exec(&to_os_args(&[
+            "saisonnier",
+            "-d",
+            "exec",
+            "--inline",
+            "20261128-0002-d4e5f6",
+        ]))
+        .unwrap();
+        assert!(debug);
+        assert!(parsed.inline);
+        assert_eq!(parsed.run_id, "20261128-0002-d4e5f6");
+
+        assert!(try_parse_internal_exec(&to_os_args(&["saisonnier", "list"])).is_none());
+        assert!(try_parse_internal_exec(&to_os_args(&["saisonnier", "exec"])).is_none());
+        assert!(
+            try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "--unknown", "r1"]))
+                .is_none()
+        );
+    }
+}

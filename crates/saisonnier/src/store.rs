@@ -166,6 +166,7 @@ impl VignobleStore {
     }
 
     pub fn write_task(&self, task: &QueuedTask) -> Result<PathBuf> {
+        validate_store_id(&task.task_id)?;
         self.ensure_dirs()?;
         let path = self.task_path(&task.task_id);
         write_json_atomic(&path, task)?;
@@ -173,6 +174,7 @@ impl VignobleStore {
     }
 
     pub fn remove_task(&self, task_id: &str) -> Result<bool> {
+        validate_store_id(task_id)?;
         let path = self.task_path(task_id);
         if path.is_file() {
             fs::remove_file(&path)?;
@@ -193,10 +195,20 @@ impl VignobleStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read task {}", path.display()))?;
-            let task: QueuedTask = serde_json::from_str(&raw)
-                .with_context(|| format!("Failed to parse task {}", path.display()))?;
+            let raw = match fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!("Warning: failed to read task {}: {}", path.display(), err);
+                    continue;
+                }
+            };
+            let task: QueuedTask = match serde_json::from_str(&raw) {
+                Ok(task) => task,
+                Err(err) => {
+                    eprintln!("Warning: failed to parse task {}: {}", path.display(), err);
+                    continue;
+                }
+            };
             tasks.push(task);
         }
         tasks.sort_by(|a, b| {
@@ -208,6 +220,7 @@ impl VignobleStore {
     }
 
     pub fn write_prompt(&self, run_id: &str, prompt: &str) -> Result<PathBuf> {
+        validate_store_id(run_id)?;
         self.ensure_dirs()?;
         let path = self.prompt_path(run_id);
         write_bytes_atomic(&path, prompt.as_bytes())?;
@@ -215,6 +228,7 @@ impl VignobleStore {
     }
 
     pub fn write_receipt(&self, receipt: &RunReceipt) -> Result<PathBuf> {
+        validate_store_id(&receipt.run_id)?;
         self.ensure_dirs()?;
         let path = self.receipt_path(&receipt.run_id);
         write_json_atomic(&path, receipt)?;
@@ -222,6 +236,7 @@ impl VignobleStore {
     }
 
     pub fn read_receipt(&self, run_id: &str) -> Result<RunReceipt> {
+        validate_store_id(run_id)?;
         let path = self.receipt_path(run_id);
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read run receipt {}", path.display()))?;
@@ -237,6 +252,7 @@ impl VignobleStore {
     }
 
     pub fn remove_receipt(&self, run_id: &str) -> Result<bool> {
+        validate_store_id(run_id)?;
         let receipt_path = self.receipt_path(run_id);
         let existed = receipt_path.is_file();
         if existed {
@@ -265,10 +281,28 @@ impl VignobleStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let raw = fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read run receipt {}", path.display()))?;
-            let receipt: RunReceipt = serde_json::from_str(&raw)
-                .with_context(|| format!("Failed to parse run receipt {}", path.display()))?;
+            let raw = match fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to read run receipt {}: {}",
+                        path.display(),
+                        err
+                    );
+                    continue;
+                }
+            };
+            let receipt: RunReceipt = match serde_json::from_str(&raw) {
+                Ok(receipt) => receipt,
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to parse run receipt {}: {}",
+                        path.display(),
+                        err
+                    );
+                    continue;
+                }
+            };
             receipts.push(receipt);
         }
         receipts.sort_by(|a, b| {
@@ -308,6 +342,17 @@ impl VignobleStore {
             _ => bail!("Run ID prefix '{}' is ambiguous", id),
         }
     }
+}
+
+fn validate_store_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("Invalid store ID '{}'", id);
+    }
+    Ok(())
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
