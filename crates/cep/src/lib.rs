@@ -66,8 +66,9 @@ fn colored_after_help() -> String {
          \x20 {bin_name} create\n\n\
          \x20 # Claim an available worktree and check out a branch\n\
          \x20 {bin_name} claim -b feat/login -m \"working on login\"\n\n\
-         \x20 # Release a worktree back to the pool (detaches HEAD and unlocks)\n\
-         \x20 {bin_name} release syrah\n\n\
+         \x20 # Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)\n\
+         \x20 {bin_name} release syrah\n\
+         \x20 {bin_name} release --no-tick syrah\n\n\
          \x20 # Navigate between worktrees (requires `eval \"$(vignoble shell-init)\"`)\n\
          \x20 {bin_name} cd syrah\n\
          \x20 {bin_name} cd -\n\n\
@@ -114,7 +115,7 @@ pub enum Commands {
     /// Claim an available worktree for exclusive use (fails if none free unless --create)
     Claim(ClaimArgs),
 
-    /// Release a worktree back to the pool (detaches HEAD and unlocks)
+    /// Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
     Release(ReleaseArgs),
 
     /// Remove one or more worktrees by name, branch, or path

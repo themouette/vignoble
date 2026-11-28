@@ -29,7 +29,7 @@ cep create                    # Create a detached worktree with a random grape n
 cep claim -b feat/auth        # Claim a free worktree and check out 'feat/auth'
 cep cd syrah                  # Jump by worktree name, branch name, or path ('cep cd -' for previous)
 cep detach                    # Detach HEAD to free the branch while keeping your claim
-cep release                   # Detach HEAD and unlock the worktree back to the pool
+cep release                   # Detach HEAD, unlock the worktree, and trigger `saisonnier tick` (pass --no-tick to skip)
 cep rm syrah merlot           # Remove one or more worktrees
 ```
 
