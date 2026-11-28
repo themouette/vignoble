@@ -1,4 +1,7 @@
-use crate::{error::Result, runner::GitRunner};
+use crate::{
+    error::Result,
+    runner::{split_remote_branch, GitRunner},
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,36 +184,49 @@ fn collect_local_branches_status(
         return Ok(HashMap::new());
     }
 
+    let known_remotes = git.remotes().unwrap_or_default();
     let mut seen_candidates = HashSet::new();
     let mut candidate_refs = Vec::new();
     for entry in &local_entries {
-        let candidate = if !entry.upstream_full.is_empty() {
-            entry.upstream_full.clone()
-        } else {
-            format!("refs/remotes/{}/{}", remote, entry.short_name)
-        };
-        if seen_candidates.insert(candidate.clone()) {
-            candidate_refs.push(candidate);
+        let fallback_remote_full = format!("refs/remotes/{}/{}", remote, entry.short_name);
+        if seen_candidates.insert(fallback_remote_full.clone()) {
+            candidate_refs.push(fallback_remote_full);
+        }
+        if !entry.upstream_full.is_empty() && seen_candidates.insert(entry.upstream_full.clone()) {
+            candidate_refs.push(entry.upstream_full.clone());
         }
     }
 
     let remote_sha_map = resolve_ref_shas(git, &candidate_refs)?;
     let mut result = HashMap::with_capacity(local_entries.len());
 
+    // Branch creation from a remote ref (`git checkout -b <name> origin/main`) sets
+    // `branch.<name>.merge` to that base ref unless `--no-track` is passed. Treat a
+    // configured upstream as a base ref unless it tracks the same branch name or an
+    // explicit non-default remote.
     for entry in local_entries {
         let fallback_remote_short = format!("{}/{}", remote, entry.short_name);
         let fallback_remote_full = format!("refs/remotes/{}/{}", remote, entry.short_name);
 
-        let (upstream, remote_sha) = if !entry.upstream_full.is_empty() {
+        let tracks_matching_or_secondary_remote = !entry.upstream_full.is_empty()
+            && split_remote_branch(&entry.upstream_short, &known_remotes).is_some_and(
+                |(up_remote, up_branch)| up_branch == entry.short_name || up_remote != remote,
+            );
+
+        let (upstream, remote_sha, use_upstream_track) = if tracks_matching_or_secondary_remote {
             if let Some(sha) = remote_sha_map.get(&entry.upstream_full) {
-                (Some(entry.upstream_short.clone()), Some(sha.clone()))
+                (
+                    Some(entry.upstream_short.clone()),
+                    Some(sha.clone()),
+                    !entry.upstream_track.is_empty() && entry.upstream_track != "[gone]",
+                )
             } else {
-                (None, None)
+                (None, None, false)
             }
         } else if let Some(sha) = remote_sha_map.get(&fallback_remote_full) {
-            (Some(fallback_remote_short), Some(sha.clone()))
+            (Some(fallback_remote_short), Some(sha.clone()), false)
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         let status = match (&upstream, &remote_sha) {
@@ -218,7 +234,7 @@ fn collect_local_branches_status(
             (Some(_), Some(r_sha)) => {
                 if &entry.sha == r_sha {
                     SyncStatus::UpToDate
-                } else if !entry.upstream_track.is_empty() && entry.upstream_track != "[gone]" {
+                } else if use_upstream_track {
                     let has_ahead = entry.upstream_track.contains("ahead ");
                     let has_behind = entry.upstream_track.contains("behind ");
                     match (has_ahead, has_behind) {
@@ -415,6 +431,21 @@ mod tests {
         run_git(work_dir, &["push", "-u", "origin", "gone-branch"]);
         run_git(work_dir, &["push", "origin", "--delete", "gone-branch"]);
 
+        // Local branch created from `origin/main` auto-tracks `origin/main` by default.
+        // Without `origin/branched-from-origin-main`, it has no remote branch of its own.
+        run_git(
+            work_dir,
+            &["checkout", "-b", "branched-from-origin-main", "origin/main"],
+        );
+
+        // Local branch created from `origin/main` that was later pushed without `-u`.
+        run_git(
+            work_dir,
+            &["checkout", "-b", "pushed-without-u", "origin/main"],
+        );
+        commit_file(work_dir, "pu.txt", "1\n", "pushed without -u");
+        run_git(work_dir, &["push", "origin", "pushed-without-u"]);
+
         // Branch tracking a non-default remote (upstream/main).
         run_git(work_dir, &["checkout", "-b", "tracks-upstream", "main"]);
         run_git(
@@ -451,6 +482,16 @@ mod tests {
             Some("origin/untracked-with-remote")
         );
         assert_eq!(all_local["gone-branch"].status, SyncStatus::NoRemote);
+        assert_eq!(
+            all_local["branched-from-origin-main"].status,
+            SyncStatus::NoRemote
+        );
+        assert_eq!(all_local["branched-from-origin-main"].upstream, None);
+        assert_eq!(all_local["pushed-without-u"].status, SyncStatus::UpToDate);
+        assert_eq!(
+            all_local["pushed-without-u"].upstream.as_deref(),
+            Some("origin/pushed-without-u")
+        );
         assert_eq!(all_local["tracks-upstream"].status, SyncStatus::UpToDate);
         assert_eq!(
             all_local["tracks-upstream"].upstream.as_deref(),

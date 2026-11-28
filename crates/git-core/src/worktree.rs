@@ -168,6 +168,7 @@ pub fn add_worktree_branch(
     let path_str = path.to_string_lossy();
     let mut args = vec!["worktree", "add"];
     if create_branch {
+        args.push("--no-track");
         args.push("-b");
         args.push(branch);
         args.push(path_str.as_ref());
@@ -236,7 +237,14 @@ pub fn checkout_branch_in_worktree(
 ) -> Result<()> {
     let path_str = worktree_path.to_string_lossy();
     if create {
-        let mut args = vec!["-C", path_str.as_ref(), "checkout", "-b", branch];
+        let mut args = vec![
+            "-C",
+            path_str.as_ref(),
+            "checkout",
+            "--no-track",
+            "-b",
+            branch,
+        ];
         if let Some(base) = start_point {
             args.push(base);
         }

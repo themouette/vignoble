@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `cep` / `sarment`: Accept multiple arguments in `cep rm` (`cep remove`) for batch worktree removal and add `sarment rm` (`sarment remove`) to delete one or more local branches in batch.
 
+### Fixed
+- `git-core` / `sarment` / `cep`: Stop treating a base-ref upstream (such as `origin/main` inherited from `git checkout -b <branch> origin/main`) as a remote branch for `<branch>`, pass `--no-track` when `cep` creates a branch from a base ref, and only prompt to delete `<remote>/<branch>` in `sarment clean` when that remote branch exists.
+
 ## [0.1.3] - 2026-11-27
 
 ### Fixed
