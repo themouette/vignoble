@@ -128,6 +128,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ReleaseArgs {
                 target: Some("syrah".to_string()),
                 keep_branch: false,
+                no_tick: false,
                 force: false,
             },
         )
@@ -157,6 +158,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ReleaseArgs {
                 target: Some("syrah".to_string()),
                 keep_branch: false,
+                no_tick: false,
                 force: false,
             },
         )
