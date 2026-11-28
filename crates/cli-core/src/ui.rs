@@ -14,7 +14,9 @@ pub const UNKNOWN_UPSTREAM_SYMBOL: &str = "? ";
 pub const GREEN_TICK_SYMBOL: &str = "✔ ";
 pub const RED_CROSS_SYMBOL: &str = "✘ ";
 pub const AGENT_WORKING_SYMBOL: &str = "🤖";
+pub const AGENT_BLOCKED_SYMBOL: &str = "❓";
 pub const AGENT_WAITING_SYMBOL: &str = "💬";
+pub const RUN_UNREAD_SYMBOL: &str = "✨";
 
 pub fn sync_symbols_help_section() -> String {
     format!(
@@ -38,8 +40,9 @@ pub fn agent_symbols_help_section() -> String {
     format!(
         "Agent harness icons (set via `vignoble plugin install`):\n\
          \x20 * {} : coding agent is actively working in the worktree\n\
+         \x20 * {} : coding agent is blocked on a question or permission prompt\n\
          \x20 * {} : coding agent is idle or waiting for user input",
-        AGENT_WORKING_SYMBOL, AGENT_WAITING_SYMBOL,
+        AGENT_WORKING_SYMBOL, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL,
     )
 }
 
@@ -204,6 +207,7 @@ mod tests {
         let section = agent_symbols_help_section();
         assert!(section.starts_with("Agent harness icons"));
         assert!(section.contains(AGENT_WORKING_SYMBOL));
+        assert!(section.contains(AGENT_BLOCKED_SYMBOL));
         assert!(section.contains(AGENT_WAITING_SYMBOL));
     }
 

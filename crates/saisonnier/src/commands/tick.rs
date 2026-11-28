@@ -228,6 +228,7 @@ fn claim_and_prepare(
         exit_code: None,
         status: RunStatus::Running,
         summary: None,
+        seen: false,
     };
 
     ctx.store.write_receipt(&receipt)?;

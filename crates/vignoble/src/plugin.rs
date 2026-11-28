@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use cli_core::ui::{
-    color_str, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL,
+    color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL,
+    RED_CROSS_SYMBOL,
 };
 use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect};
 use serde_json::{json, Value};
@@ -239,7 +240,7 @@ version: {version}
 
 `cep` manages a pool of long-living, reusable git worktrees named after French grape varieties (`merlot`, `syrah`, `pinot`, `gamay`, `chenin`, `chardonnay`, etc.).
 
-- **List worktrees:** `cep` or `cep list` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{waiting}` agent status).
+- **List worktrees:** `cep` or `cep list` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
 - **Create a pooled worktree:** `cep create [name]` (defaults to detached `HEAD` and a random grape variety name).
 - **Claim an available worktree for exclusive work:** `cep claim [target] -b <branch> -m "<reason>" [--create]`
 - **Detach HEAD while keeping claim lock:** `cep detach [target]`
@@ -257,7 +258,7 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [--json]`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [--json]`; marks unread runs with `{unread}` and zero-commit runs with `{waiting}` `no_changes`).
 - **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] "<prompt>"` (or `-f <file>`).
 - **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
@@ -267,7 +268,9 @@ version: {version}
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
 "#,
         working = AGENT_WORKING_SYMBOL,
+        blocked = AGENT_BLOCKED_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
+        unread = cli_core::ui::RUN_UNREAD_SYMBOL,
     )
 }
 
@@ -277,6 +280,22 @@ pub fn render_pi_extension() -> String {
 
 export default function (pi: ExtensionAPI) {{
   pi.on("agent_start", async (_event, ctx) => {{
+    try {{
+      await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
+    }} catch {{
+      // Ignore errors outside git repositories
+    }}
+  }});
+
+  pi.on("ui_prompt_start", async (_event, ctx) => {{
+    try {{
+      await pi.exec("vignoble", ["agent-state", "set", "{blocked}"], {{ cwd: ctx.cwd }});
+    }} catch {{
+      // Ignore errors outside git repositories
+    }}
+  }});
+
+  pi.on("ui_prompt_end", async (_event, ctx) => {{
     try {{
       await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
     }} catch {{
@@ -302,6 +321,7 @@ export default function (pi: ExtensionAPI) {{
 }}
 "#,
         working = AGENT_WORKING_SYMBOL,
+        blocked = AGENT_BLOCKED_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
     )
 }
@@ -337,6 +357,10 @@ fn render_claude_hooks_json() -> String {
         "vignoble agent-state set \"{}\" || true",
         AGENT_WORKING_SYMBOL
     );
+    let set_blocked = format!(
+        "vignoble agent-state set \"{}\" || true",
+        AGENT_BLOCKED_SYMBOL
+    );
     let set_waiting = format!(
         "vignoble agent-state set \"{}\" || true",
         AGENT_WAITING_SYMBOL
@@ -358,7 +382,7 @@ fn render_claude_hooks_json() -> String {
                     "hooks": [
                         {
                             "type": "command",
-                            "command": set_waiting
+                            "command": set_blocked
                         }
                     ]
                 }
@@ -368,7 +392,7 @@ fn render_claude_hooks_json() -> String {
                     "hooks": [
                         {
                             "type": "command",
-                            "command": set_waiting
+                            "command": set_blocked
                         }
                     ]
                 }

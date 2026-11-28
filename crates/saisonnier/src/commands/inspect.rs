@@ -54,7 +54,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
-    if let Some(receipt) = ctx.store.find_receipt(&args.id)? {
+    if let Some(mut receipt) = ctx.store.find_receipt(&args.id)? {
+        let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
+        ctx.store.mark_receipt_seen(&mut receipt);
         let prompt = fs::read_to_string(&receipt.prompt_file).ok();
         let log_tail = fs::read_to_string(&receipt.log_path)
             .ok()
@@ -72,11 +74,17 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
 
         let badge = color_str(receipt.status.badge(), receipt.status.color());
         let status_str = color_str(receipt.status.as_str(), receipt.status.color());
+        let unread_suffix = if was_unseen {
+            format!(" {}", cli_core::ui::RUN_UNREAD_SYMBOL)
+        } else {
+            String::new()
+        };
         println!(
-            "{} {} ({})",
+            "{} {} ({}){}",
             badge,
             color_str(&receipt.run_id, "bold"),
-            status_str
+            status_str,
+            unread_suffix
         );
         println!("  Task ID:     {}", receipt.task_id);
         println!("  Cep:         {}", color_str(&receipt.cep, "cyan"));

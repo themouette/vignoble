@@ -152,9 +152,15 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
     receipt.exit_code = Some(exit_code);
     receipt.end_sha = end_sha.clone();
     receipt.summary = summary;
+    receipt.seen = false;
 
     if exit_code == 0 && !dirty {
-        receipt.status = RunStatus::Completed;
+        let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
+        receipt.status = if head_unchanged {
+            RunStatus::NoChanges
+        } else {
+            RunStatus::Completed
+        };
         ctx.store.write_receipt(&receipt)?;
 
         detach_worktree_head(&ctx.git, &cep.path)?;

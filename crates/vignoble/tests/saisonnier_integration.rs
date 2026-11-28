@@ -229,7 +229,8 @@ resume = "echo resume {session_id}"
     let receipts = env.store().list_receipts().unwrap();
     assert_eq!(receipts.len(), 1);
     let r = &receipts[0];
-    assert_eq!(r.status, RunStatus::Completed);
+    assert_eq!(r.status, RunStatus::NoChanges);
+    assert!(!r.seen, "finished run starts unseen");
     assert_eq!(r.exit_code, Some(0));
     assert_eq!(r.end_sha.as_deref(), Some(r.start_sha.as_str()));
     assert_eq!(r.branch, format!("themouette/saisonnier-{}", r.run_id));
@@ -242,6 +243,26 @@ resume = "echo resume {session_id}"
     );
     assert_eq!(syrah.head, WorktreeHead::Detached);
     assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+
+    // `saisonnier list` shows `no_changes` with the unread badge `✨` and `💬`.
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✨"))
+        .stdout(predicate::str::contains("💬"))
+        .stdout(predicate::str::contains("no_changes"));
+
+    // Inspecting marks the receipt as seen.
+    env.cmd().args(["inspect", &r.run_id]).assert().success();
+    let seen_receipt = env.store().read_receipt(&r.run_id).unwrap();
+    assert!(seen_receipt.seen, "inspect marks finished receipt as seen");
+
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✨").not());
 }
 
 #[test]
@@ -414,6 +435,7 @@ echo "line 4"
         exit_code: None,
         status: RunStatus::Running,
         summary: None,
+        seen: false,
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -454,6 +476,7 @@ echo "line 4"
         exit_code: None,
         status: RunStatus::Running,
         summary: None,
+        seen: false,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -499,19 +522,21 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
         marker_file.display(),
     ));
 
-    // Case 1: zero-commit completed run auto-releases syrah; resume claims syrah and checks out its branch.
+    // Case 1: zero-commit no_changes run auto-releases syrah; resume claims syrah and checks out its branch.
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args(["enqueue", "-b", "feat/needs-input", "Ask question"])
         .assert()
         .success();
     let noop_run = env.store().list_receipts().unwrap()[0].clone();
-    assert_eq!(noop_run.status, RunStatus::Completed);
+    assert_eq!(noop_run.status, RunStatus::NoChanges);
+    assert!(!noop_run.seen);
 
     env.cmd()
         .args(["resume", &noop_run.run_id])
         .assert()
         .success();
+    assert!(env.store().read_receipt(&noop_run.run_id).unwrap().seen);
     let resume_output = fs::read_to_string(&marker_file).unwrap();
     assert_eq!(
         resume_output.trim(),
@@ -694,14 +719,16 @@ run = 'echo "$SAISONNIER_PROMPT" > out.txt && git add out.txt && git commit -m "
         .find(|r| r.branch == "feat/noop")
         .unwrap()
         .clone();
-    assert_eq!(noop_run.status, RunStatus::Completed);
+    assert_eq!(noop_run.status, RunStatus::NoChanges);
+    assert!(!noop_run.seen);
 
-    // 4. `saisonnier logs` prints full log or last N lines, renders Markdown when colors are forced, and preserves raw output with `--raw`.
+    // 4. `saisonnier logs` prints full log or last N lines, marks receipt as seen, renders Markdown when colors are forced, and preserves raw output with `--raw`.
     env.cmd()
         .args(["logs", &noop_run.run_id])
         .assert()
         .success()
         .stdout(predicate::str::contains("line 1\nline 2\nline 3"));
+    assert!(env.store().read_receipt(&noop_run.run_id).unwrap().seen);
 
     env.cmd()
         .args(["logs", "-n", "1", &noop_run.run_id])

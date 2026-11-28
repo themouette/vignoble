@@ -44,10 +44,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, true);
     }
 
-    let receipt = ctx
+    let mut receipt = ctx
         .store
         .find_receipt(&args.run_id)?
         .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+    ctx.store.mark_receipt_seen(&mut receipt);
 
     let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {
         anyhow!(

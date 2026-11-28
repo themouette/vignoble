@@ -51,7 +51,8 @@ impl RunStatus {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Running => "🤖",
-            Self::Completed | Self::NoChanges => "✔",
+            Self::Completed => "✔",
+            Self::NoChanges => "💬",
             Self::Dirty | Self::Crashed => "⚠️",
             Self::Failed | Self::Cancelled => "✖",
         }
@@ -60,7 +61,8 @@ impl RunStatus {
     pub fn color(self) -> &'static str {
         match self {
             Self::Running => "cyan",
-            Self::Completed | Self::NoChanges => "green",
+            Self::Completed => "green",
+            Self::NoChanges => "yellow",
             Self::Dirty | Self::Crashed => "orange",
             Self::Failed | Self::Cancelled => "red",
         }
@@ -92,6 +94,8 @@ pub struct RunReceipt {
     pub exit_code: Option<i32>,
     pub status: RunStatus,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub seen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +231,13 @@ impl VignobleStore {
             .with_context(|| format!("Failed to read run receipt {}", path.display()))?;
         serde_json::from_str(&raw)
             .with_context(|| format!("Failed to parse run receipt {}", path.display()))
+    }
+
+    pub fn mark_receipt_seen(&self, receipt: &mut RunReceipt) {
+        if receipt.status != RunStatus::Running && !receipt.seen {
+            receipt.seen = true;
+            let _ = self.write_receipt(receipt);
+        }
     }
 
     pub fn remove_receipt(&self, run_id: &str) -> Result<bool> {

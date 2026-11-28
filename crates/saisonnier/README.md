@@ -13,7 +13,7 @@ This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 ## Usage
 
 ```bash
-# Show queued tasks, active workers, and recent runs
+# Show queued tasks, active workers, and recent runs (marks unread runs with ✨ and zero-commit runs with 💬)
 saisonnier
 
 # Enqueue a task and immediately drain onto a free cep

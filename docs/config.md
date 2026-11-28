@@ -284,7 +284,7 @@ path = "projects/my-repo"
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 
 - `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` and editable via `saisonnier edit <task-id>` or removable via `saisonnier cancel <task-id>`.
-- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`), inspected via `saisonnier inspect <run-id>` and removed via `saisonnier clean [<run-id>...]`.
+- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <run-id>` and removed via `saisonnier clean [<run-id>...]`.
 - `runs/<run-id>.log` — Combined stdout/stderr captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`.
 - `runs/<run-id>.prompt.md` — Task prompt snapshot passed to the worker via `{prompt_file}` and `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE`.
 - `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume <run-id>`.

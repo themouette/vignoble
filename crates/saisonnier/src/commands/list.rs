@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::Result;
 use clap::Args;
-use cli_core::ui::color_str;
+use cli_core::ui::{color_str, RUN_UNREAD_SYMBOL};
 use git_core::worktree::list_agent_markers;
 use serde::Serialize;
 
@@ -170,12 +170,18 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         }
         println!("{}", color_str("Recent runs:", "bold"));
         for r in &recent {
+            let unread = if !r.seen {
+                format!("{} ", RUN_UNREAD_SYMBOL)
+            } else {
+                "  ".to_string()
+            };
             let badge = color_str(r.status.badge(), r.status.color());
             let status_label = color_str(r.status.as_str(), r.status.color());
             let commit_state = format_commit_state(r);
             let duration = format_run_duration(r);
             println!(
-                "  {} {}  {:<10}  {}  {}  ({})  {}",
+                "  {}{} {}  {:<10}  {}  {}  ({})  {}",
+                unread,
                 badge,
                 color_str(&r.run_id, "cyan"),
                 status_label,

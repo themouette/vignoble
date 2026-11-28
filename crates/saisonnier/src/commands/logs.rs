@@ -45,10 +45,11 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, args.follow);
     }
 
-    let receipt = ctx
+    let mut receipt = ctx
         .store
         .find_receipt(&args.run_id)?
         .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+    ctx.store.mark_receipt_seen(&mut receipt);
 
     let initial_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
@@ -77,10 +78,11 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         read_new_bytes(&receipt.log_path, &mut offset, &mut pending);
         flush_ready_markdown(&mut pending, args.raw, false)?;
 
-        let current = ctx.store.read_receipt(&receipt.run_id)?;
+        let mut current = ctx.store.read_receipt(&receipt.run_id)?;
         if current.status != RunStatus::Running {
             read_new_bytes(&receipt.log_path, &mut offset, &mut pending);
             flush_ready_markdown(&mut pending, args.raw, true)?;
+            ctx.store.mark_receipt_seen(&mut current);
             break;
         }
 

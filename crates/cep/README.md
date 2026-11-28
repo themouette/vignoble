@@ -63,6 +63,7 @@ cep rm syrah merlot
 Installed automatically via `vignoble plugin install`:
 
 - `🤖` : coding agent is actively working in the worktree
+- `❓` : coding agent is blocked on a question or permission prompt
 - `💬` : coding agent is idle or waiting for user input
 
 ## Configuration
