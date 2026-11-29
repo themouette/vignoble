@@ -19,11 +19,14 @@ import {
   runTaskNow,
   setRunSeen,
   triggerTick,
+  updateRunLabels,
+  updateTaskLabels,
 } from "./api";
 import type {
   AppStateResponse,
   QueuedTask,
   RunDetailResponse,
+  RunReceipt,
   RunStatus,
   RunView,
   SelectionTarget,
@@ -68,6 +71,175 @@ function firstLine(text: string, maxLen = 85): string {
   return line.slice(0, maxLen) + "…";
 }
 
+function sortedLabelEntries(
+  labels: Record<string, string> | undefined | null
+): [string, string][] {
+  if (!labels) return [];
+  return Object.entries(labels).sort(([a], [b]) => a.localeCompare(b));
+}
+
+function labelsEqual(
+  a: Record<string, string> | undefined | null,
+  b: Record<string, string> | undefined | null
+): boolean {
+  const entriesA = sortedLabelEntries(a);
+  const entriesB = sortedLabelEntries(b);
+  if (entriesA.length !== entriesB.length) return false;
+  for (let i = 0; i < entriesA.length; i++) {
+    if (
+      entriesA[i][0] !== entriesB[i][0] ||
+      entriesA[i][1] !== entriesB[i][1]
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyLabelSpecsClient(
+  current: Record<string, string>,
+  rawInput: string
+): { next: Record<string, string>; specs: string[]; error?: string } {
+  const tokens = rawInput
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (tokens.length === 0) {
+    return { next: { ...current }, specs: [] };
+  }
+
+  const next = { ...current };
+  const specs: string[] = [];
+
+  for (const raw of tokens) {
+    let isRemove = false;
+    let rest = raw;
+    if (rest.startsWith("-")) {
+      isRemove = true;
+      rest = rest.slice(1);
+    } else if (rest.startsWith("+")) {
+      rest = rest.slice(1);
+    }
+
+    const colonIdx = rest.indexOf(":");
+    const eqIdx = rest.indexOf("=");
+    let sepIdx = -1;
+    if (colonIdx >= 0 && eqIdx >= 0) {
+      sepIdx = Math.min(colonIdx, eqIdx);
+    } else {
+      sepIdx = Math.max(colonIdx, eqIdx);
+    }
+
+    if (sepIdx >= 0) {
+      const key = rest.slice(0, sepIdx).trim();
+      const value = rest.slice(sepIdx + 1).trim();
+      if (
+        !key ||
+        key.startsWith("+") ||
+        key.startsWith("-") ||
+        /[\s:=]/.test(key)
+      ) {
+        return {
+          next: current,
+          specs: [],
+          error: `Invalid label key '${key}' in '${raw}'`,
+        };
+      }
+      if (!value || /\s/.test(value)) {
+        return {
+          next: current,
+          specs: [],
+          error: `Invalid label value '${value}' in '${raw}'`,
+        };
+      }
+      if (isRemove) {
+        if (next[key] === value) {
+          delete next[key];
+        }
+        specs.push(`-${key}:${value}`);
+      } else {
+        next[key] = value;
+        specs.push(`${key}:${value}`);
+      }
+    } else if (isRemove) {
+      const key = rest.trim();
+      if (
+        !key ||
+        key.startsWith("+") ||
+        key.startsWith("-") ||
+        /[\s:=]/.test(key)
+      ) {
+        return {
+          next: current,
+          specs: [],
+          error: `Invalid label key '${key}' in '${raw}'`,
+        };
+      }
+      delete next[key];
+      specs.push(`-${key}`);
+    } else {
+      return {
+        next: current,
+        specs: [],
+        error: `Invalid label '${raw}': expected 'key:value' or 'key=value'`,
+      };
+    }
+  }
+
+  return { next, specs };
+}
+
+function matchesSearchAndLabels(
+  textFields: (string | null | undefined)[],
+  labels: Record<string, string> | undefined | null,
+  rawQuery: string
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+
+  const entries = sortedLabelEntries(labels);
+  const tokens = q.split(/\s+/).filter((t) => t.length > 0);
+
+  return tokens.every((tok) => {
+    if (tok.startsWith("-") && tok.length > 1) {
+      const rest = tok.slice(1);
+      const colonIdx = rest.indexOf(":");
+      const eqIdx = rest.indexOf("=");
+      const sepIdx =
+        colonIdx >= 0 && eqIdx >= 0
+          ? Math.min(colonIdx, eqIdx)
+          : Math.max(colonIdx, eqIdx);
+      if (sepIdx > 0) {
+        const k = rest.slice(0, sepIdx);
+        const v = rest.slice(sepIdx + 1);
+        return !entries.some(
+          ([lk, lv]) => lk.toLowerCase() === k && lv.toLowerCase() === v
+        );
+      }
+      return !entries.some(([lk]) => lk.toLowerCase() === rest);
+    }
+
+    const cleanTok =
+      tok.startsWith("+") && tok.length > 1 ? tok.slice(1) : tok;
+
+    const textMatch = textFields.some((f) =>
+      (f ?? "").toLowerCase().includes(cleanTok)
+    );
+    if (textMatch) return true;
+
+    return entries.some(([k, v]) => {
+      const kl = k.toLowerCase();
+      const vl = v.toLowerCase();
+      return (
+        kl.includes(cleanTok) ||
+        vl.includes(cleanTok) ||
+        `${kl}:${vl}`.includes(cleanTok) ||
+        `${kl}=${vl}`.includes(cleanTok)
+      );
+    });
+  });
+}
+
 export function App(): React.ReactElement {
   const [state, setState] = useState<AppStateResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -85,7 +257,14 @@ export function App(): React.ReactElement {
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [userGroupBy, setUserGroupBy] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<
+    Record<string, boolean>
+  >({});
   const [showEnqueueModal, setShowEnqueueModal] = useState<boolean>(false);
+  const [enqueueInitialLabels, setEnqueueInitialLabels] = useState<
+    Record<string, string>
+  >({});
   const [showWorktreeDrawer, setShowWorktreeDrawer] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -206,37 +385,89 @@ export function App(): React.ReactElement {
     return state.queued.find((t) => t.task_id === selection.id) ?? null;
   }, [state, selection]);
 
+  const discoveredLabelKeys = useMemo(() => {
+    if (!state) return [];
+    const keys = new Set<string>();
+    for (const t of state.queued) {
+      Object.keys(t.labels ?? {}).forEach((k) => keys.add(k));
+    }
+    for (const r of state.active) {
+      Object.keys(r.labels ?? {}).forEach((k) => keys.add(k));
+    }
+    for (const r of state.recent) {
+      Object.keys(r.labels ?? {}).forEach((k) => keys.add(k));
+    }
+    return Array.from(keys).sort((a, b) => {
+      if (a === "feature") return -1;
+      if (b === "feature") return 1;
+      return a.localeCompare(b);
+    });
+  }, [state]);
+
+  const effectiveGroupBy = useMemo(() => {
+    if (userGroupBy !== null) {
+      return userGroupBy;
+    }
+    return discoveredLabelKeys.includes("feature") ? "feature" : "none";
+  }, [userGroupBy, discoveredLabelKeys]);
+
+  const groupByOptions = useMemo(() => {
+    const keys = new Set<string>(discoveredLabelKeys);
+    keys.add("feature");
+    if (effectiveGroupBy !== "none") {
+      keys.add(effectiveGroupBy);
+    }
+    return Array.from(keys).sort((a, b) => {
+      if (a === "feature") return -1;
+      if (b === "feature") return 1;
+      return a.localeCompare(b);
+    });
+  }, [discoveredLabelKeys, effectiveGroupBy]);
+
+  const handleFilterByLabel = useCallback((spec: string) => {
+    setSearchQuery((prev) => (prev.trim() === spec ? "" : spec));
+  }, []);
+
+  const openEnqueueWithLabels = useCallback(
+    (initialLabels: Record<string, string> = {}) => {
+      setEnqueueInitialLabels(initialLabels);
+      setShowEnqueueModal(true);
+    },
+    []
+  );
+
+  const queueIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    state?.queued.forEach((t, idx) => {
+      map.set(t.task_id, idx + 1);
+    });
+    return map;
+  }, [state]);
+
   const filteredQueued = useMemo(() => {
     if (!state) return [];
-    const q = searchQuery.trim().toLowerCase();
-    return state.queued.filter((t) => {
-      if (!q) return true;
-      return (
-        t.task_id.toLowerCase().includes(q) ||
-        t.prompt.toLowerCase().includes(q) ||
-        (t.branch ?? "").toLowerCase().includes(q) ||
-        t.effective_profile.toLowerCase().includes(q)
-      );
-    });
+    return state.queued.filter((t) =>
+      matchesSearchAndLabels(
+        [t.task_id, t.prompt, t.branch, t.effective_profile, t.effective_model],
+        t.labels,
+        searchQuery
+      )
+    );
   }, [state, searchQuery]);
 
   const filteredActive = useMemo(() => {
     if (!state) return [];
-    const q = searchQuery.trim().toLowerCase();
-    return state.active.filter((r) => {
-      if (!q) return true;
-      return (
-        r.run_id.toLowerCase().includes(q) ||
-        r.cep.toLowerCase().includes(q) ||
-        r.branch.toLowerCase().includes(q) ||
-        (r.prompt_preview ?? "").toLowerCase().includes(q)
-      );
-    });
+    return state.active.filter((r) =>
+      matchesSearchAndLabels(
+        [r.run_id, r.cep, r.branch, r.prompt_preview, r.profile, r.model],
+        r.labels,
+        searchQuery
+      )
+    );
   }, [state, searchQuery]);
 
   const filteredRecent = useMemo(() => {
     if (!state) return [];
-    const q = searchQuery.trim().toLowerCase();
     return state.recent.filter((r) => {
       if (statusFilter === "unread" && r.seen) return false;
       if (
@@ -246,17 +477,68 @@ export function App(): React.ReactElement {
       ) {
         return false;
       }
-      if (!q) return true;
-      return (
-        r.run_id.toLowerCase().includes(q) ||
-        r.cep.toLowerCase().includes(q) ||
-        r.branch.toLowerCase().includes(q) ||
-        r.status.toLowerCase().includes(q) ||
-        (r.prompt_preview ?? "").toLowerCase().includes(q) ||
-        (r.summary ?? "").toLowerCase().includes(q)
+      return matchesSearchAndLabels(
+        [
+          r.run_id,
+          r.cep,
+          r.branch,
+          r.status,
+          r.prompt_preview,
+          r.summary,
+          r.profile,
+          r.model,
+        ],
+        r.labels,
+        searchQuery
       );
     });
   }, [state, searchQuery, statusFilter]);
+
+  const labelGroups = useMemo(() => {
+    if (effectiveGroupBy === "none") return [];
+    const key = effectiveGroupBy;
+    const byValue = new Map<
+      string,
+      {
+        value: string | null;
+        active: RunView[];
+        queued: QueuedTask[];
+        recent: RunView[];
+      }
+    >();
+
+    const ensureBucket = (val: string | null) => {
+      const mapKey = val !== null ? `val:${val}` : "__unlabeled__";
+      let bucket = byValue.get(mapKey);
+      if (!bucket) {
+        bucket = { value: val, active: [], queued: [], recent: [] };
+        byValue.set(mapKey, bucket);
+      }
+      return bucket;
+    };
+
+    for (const r of filteredActive) {
+      const val = r.labels?.[key] ?? null;
+      ensureBucket(val).active.push(r);
+    }
+    for (const t of filteredQueued) {
+      const val = t.labels?.[key] ?? null;
+      ensureBucket(val).queued.push(t);
+    }
+    for (const r of filteredRecent) {
+      const val = r.labels?.[key] ?? null;
+      ensureBucket(val).recent.push(r);
+    }
+
+    const buckets = Array.from(byValue.values());
+    buckets.sort((a, b) => {
+      if (a.value === null && b.value === null) return 0;
+      if (a.value === null) return 1;
+      if (b.value === null) return -1;
+      return a.value.localeCompare(b.value);
+    });
+    return buckets;
+  }, [effectiveGroupBy, filteredActive, filteredQueued, filteredRecent]);
 
   const poolWorktrees = useMemo(() => {
     if (!state) return [];
@@ -335,6 +617,151 @@ export function App(): React.ReactElement {
     }
   };
 
+  const toggleGroupCollapse = (groupId: string) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
+  };
+
+  const renderActiveRunCard = (run: RunView) => {
+    const isSelected =
+      selection?.kind === "run" && selection.id === run.run_id;
+    return (
+      <button
+        key={run.run_id}
+        type="button"
+        className={`list-card ${isSelected ? "selected" : ""}`}
+        onClick={() => setSelection({ kind: "run", id: run.run_id })}
+      >
+        <div className="card-row-top">
+          <span className="status-badge badge-cyan">
+            {run.marker ?? "🤖"} running
+          </span>
+          <span className="cep-tag">🌿 {run.cep}</span>
+          <span className="duration-tag">{run.duration_label}</span>
+        </div>
+        <div className="card-title">{run.prompt_preview || run.branch}</div>
+        <LabelChips
+          labels={run.labels}
+          activeFilter={searchQuery.trim()}
+          onFilterLabel={handleFilterByLabel}
+          insideButton
+        />
+        <div className="card-meta">
+          <code>{run.branch}</code>
+          <span>
+            {run.profile}
+            {run.model ? `:${run.model}` : ""}
+          </span>
+        </div>
+      </button>
+    );
+  };
+
+  const renderQueuedTaskCard = (task: QueuedTask, fallbackIdx: number) => {
+    const isSelected =
+      selection?.kind === "task" && selection.id === task.task_id;
+    const queuePos = queueIndexById.get(task.task_id) ?? fallbackIdx + 1;
+    return (
+      <button
+        key={task.task_id}
+        type="button"
+        className={`list-card ${isSelected ? "selected" : ""}`}
+        onClick={() => setSelection({ kind: "task", id: task.task_id })}
+      >
+        <div className="card-row-top">
+          <span className="status-badge badge-yellow">#{queuePos} queued</span>
+          <span className="profile-tag">
+            {task.effective_profile}
+            {task.effective_model ? `:${task.effective_model}` : ""}
+          </span>
+        </div>
+        <div className="card-title">{firstLine(task.prompt)}</div>
+        <LabelChips
+          labels={task.labels}
+          activeFilter={searchQuery.trim()}
+          onFilterLabel={handleFilterByLabel}
+          insideButton
+        />
+        <div className="card-meta">
+          <code>{task.branch ?? "(auto branch)"}</code>
+          <span className="mono-id">{task.task_id}</span>
+        </div>
+      </button>
+    );
+  };
+
+  const renderFinishedRunCard = (run: RunView) => {
+    const isSelected =
+      selection?.kind === "run" && selection.id === run.run_id;
+    const meta = statusMeta(run.status);
+    return (
+      <button
+        key={run.run_id}
+        type="button"
+        className={`list-card ${isSelected ? "selected" : ""} ${
+          !run.seen ? "unread-card" : ""
+        }`}
+        onClick={() => setSelection({ kind: "run", id: run.run_id })}
+      >
+        <div className="card-row-top">
+          <span className={`status-badge badge-${meta.tone}`}>
+            {!run.seen ? "✨ " : ""}
+            {meta.badge} {meta.label}
+          </span>
+          <span className="cep-tag">
+            🌿 {run.cep}
+            {run.cep_held ? " 🔒" : ""}
+          </span>
+          <span className="duration-tag">{run.duration_label}</span>
+        </div>
+        <div className="card-title">
+          {run.prompt_preview || run.summary || run.branch}
+        </div>
+        <LabelChips
+          labels={run.labels}
+          activeFilter={searchQuery.trim()}
+          onFilterLabel={handleFilterByLabel}
+          insideButton
+        />
+        <div className="card-meta">
+          <code>{run.branch}</code>
+          <span>
+            {run.end_sha && run.end_sha !== run.start_sha
+              ? `${shortSha(run.start_sha)}..${shortSha(run.end_sha)}`
+              : "no commits"}
+          </span>
+        </div>
+      </button>
+    );
+  };
+
+  const renderStatusFilterChips = () => (
+    <div className="filter-chips">
+      {[
+        { id: "all", label: "All" },
+        { id: "unread", label: "✨ Unread" },
+        { id: "completed", label: "✔ Completed" },
+        { id: "no_changes", label: "💬 No Changes" },
+        { id: "dirty", label: "⚠️ Dirty" },
+        { id: "crashed", label: "⚠️ Crashed" },
+        { id: "failed", label: "✖ Failed" },
+        { id: "cancelled", label: "✖ Cancelled" },
+      ].map((chip) => (
+        <button
+          key={chip.id}
+          type="button"
+          aria-pressed={statusFilter === chip.id}
+          className={`chip ${statusFilter === chip.id ? "chip-active" : ""}`}
+          onClick={() => setStatusFilter(chip.id)}
+        >
+          {chip.label}
+        </button>
+      ))}
+    </div>
+  );
+
   if (loading && !state) {
     return (
       <div className="app-loading">
@@ -412,7 +839,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => setShowEnqueueModal(true)}
+            onClick={() => openEnqueueWithLabels({})}
           >
             + Enqueue Task
           </button>
@@ -540,204 +967,244 @@ export function App(): React.ReactElement {
             <input
               type="search"
               className="input search-input"
-              aria-label="Filter tasks, runs, branches, and ceps"
-              placeholder="Filter tasks, runs, branches, ceps…"
+              aria-label="Filter tasks, runs, branches, ceps, and labels"
+              placeholder="Filter tasks, runs, branches, labels (key:value)…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
+            <div className="sidebar-controls-row">
+              <label className="group-by-control">
+                <span className="group-by-label">Group by</span>
+                <select
+                  className="input group-by-select"
+                  aria-label="Group sidebar items by label key"
+                  value={effectiveGroupBy}
+                  onChange={(e) => setUserGroupBy(e.target.value)}
+                >
+                  <option value="none">None (by status)</option>
+                  {groupByOptions.map((k) => (
+                    <option key={k} value={k}>
+                      label: {k}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {searchQuery.trim() && (
+                <button
+                  type="button"
+                  className="btn-link"
+                  onClick={() => setSearchQuery("")}
+                  title="Clear search filter"
+                >
+                  Clear filter
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="sidebar-scroll">
-            {/* Section 1: Active Workers */}
-            <div className="list-section">
-              <div className="section-header">
-                <h3>Active Workers</h3>
-                <span className="count-pill">{filteredActive.length}</span>
-              </div>
-              {filteredActive.length === 0 ? (
-                <div className="empty-section">No active workers running</div>
-              ) : (
-                <div className="item-list">
-                  {filteredActive.map((run) => {
-                    const isSelected =
-                      selection?.kind === "run" && selection.id === run.run_id;
-                    return (
+            {effectiveGroupBy === "none" ? (
+              <>
+                {/* Section 1: Active Workers */}
+                <div className="list-section">
+                  <div className="section-header">
+                    <h3>Active Workers</h3>
+                    <span className="count-pill">{filteredActive.length}</span>
+                  </div>
+                  {filteredActive.length === 0 ? (
+                    <div className="empty-section">
+                      No active workers running
+                    </div>
+                  ) : (
+                    <div className="item-list">
+                      {filteredActive.map((run) => renderActiveRunCard(run))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Section 2: Queued Tasks */}
+                <div className="list-section">
+                  <div className="section-header">
+                    <h3>Queued Tasks</h3>
+                    <div className="section-header-right">
+                      <span className="count-pill">
+                        {filteredQueued.length}
+                      </span>
                       <button
-                        key={run.run_id}
                         type="button"
-                        className={`list-card ${isSelected ? "selected" : ""}`}
-                        onClick={() =>
-                          setSelection({ kind: "run", id: run.run_id })
-                        }
+                        className="btn-link"
+                        onClick={() => openEnqueueWithLabels({})}
                       >
-                        <div className="card-row-top">
-                          <span className="status-badge badge-cyan">
-                            {run.marker ?? "🤖"} running
-                          </span>
-                          <span className="cep-tag">🌿 {run.cep}</span>
-                          <span className="duration-tag">
-                            {run.duration_label}
-                          </span>
-                        </div>
-                        <div className="card-title">
-                          {run.prompt_preview || run.branch}
-                        </div>
-                        <div className="card-meta">
-                          <code>{run.branch}</code>
-                          <span>
-                            {run.profile}
-                            {run.model ? `:${run.model}` : ""}
-                          </span>
-                        </div>
+                        + Add
                       </button>
-                    );
-                  })}
+                    </div>
+                  </div>
+                  {filteredQueued.length === 0 ? (
+                    <div className="empty-section">
+                      Queue is empty. Enqueue a task to run on an available cep.
+                    </div>
+                  ) : (
+                    <div className="item-list">
+                      {filteredQueued.map((task, idx) =>
+                        renderQueuedTaskCard(task, idx)
+                      )}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
 
-            {/* Section 2: Queued Tasks */}
-            <div className="list-section">
-              <div className="section-header">
-                <h3>Queued Tasks</h3>
-                <div className="section-header-right">
-                  <span className="count-pill">{filteredQueued.length}</span>
-                  <button
-                    type="button"
-                    className="btn-link"
-                    onClick={() => setShowEnqueueModal(true)}
-                  >
-                    + Add
-                  </button>
+                {/* Section 3: Recent Runs */}
+                <div className="list-section">
+                  <div className="section-header">
+                    <h3>Finished Runs</h3>
+                    <span className="count-pill">{filteredRecent.length}</span>
+                  </div>
+
+                  {renderStatusFilterChips()}
+
+                  {filteredRecent.length === 0 ? (
+                    <div className="empty-section">
+                      No matching finished runs
+                    </div>
+                  ) : (
+                    <div className="item-list">
+                      {filteredRecent.map((run) => renderFinishedRunCard(run))}
+                    </div>
+                  )}
                 </div>
-              </div>
-              {filteredQueued.length === 0 ? (
-                <div className="empty-section">
-                  Queue is empty. Enqueue a task to run on an available cep.
-                </div>
-              ) : (
-                <div className="item-list">
-                  {filteredQueued.map((task, idx) => {
-                    const isSelected =
-                      selection?.kind === "task" &&
-                      selection.id === task.task_id;
-                    return (
+              </>
+            ) : (
+              <>
+                <div className="list-section">
+                  <div className="section-header">
+                    <h3>Grouped by {effectiveGroupBy}</h3>
+                    <div className="section-header-right">
+                      <span className="count-pill">{labelGroups.length}</span>
                       <button
-                        key={task.task_id}
                         type="button"
-                        className={`list-card ${isSelected ? "selected" : ""}`}
-                        onClick={() =>
-                          setSelection({ kind: "task", id: task.task_id })
-                        }
+                        className="btn-link"
+                        onClick={() => openEnqueueWithLabels({})}
                       >
-                        <div className="card-row-top">
-                          <span className="status-badge badge-yellow">
-                            #{idx + 1} queued
-                          </span>
-                          <span className="profile-tag">
-                            {task.effective_profile}
-                            {task.effective_model
-                              ? `:${task.effective_model}`
-                              : ""}
-                          </span>
-                        </div>
-                        <div className="card-title">
-                          {firstLine(task.prompt)}
-                        </div>
-                        <div className="card-meta">
-                          <code>{task.branch ?? "(auto branch)"}</code>
-                          <span className="mono-id">{task.task_id}</span>
-                        </div>
+                        + Add Task
                       </button>
-                    );
-                  })}
+                    </div>
+                  </div>
+                  {renderStatusFilterChips()}
                 </div>
-              )}
-            </div>
 
-            {/* Section 3: Recent Runs */}
-            <div className="list-section">
-              <div className="section-header">
-                <h3>Finished Runs</h3>
-                <span className="count-pill">{filteredRecent.length}</span>
-              </div>
+                {labelGroups.length === 0 ? (
+                  <div className="empty-section">
+                    No tasks or runs match the current filter.
+                  </div>
+                ) : (
+                  <div className="label-groups-list">
+                    {labelGroups.map((group) => {
+                      const groupId =
+                        group.value !== null
+                          ? `${effectiveGroupBy}:${group.value}`
+                          : `${effectiveGroupBy}:__unlabeled__`;
+                      const isCollapsed = !!collapsedGroups[groupId];
+                      const totalCount =
+                        group.active.length +
+                        group.queued.length +
+                        group.recent.length;
 
-              <div className="filter-chips">
-                {[
-                  { id: "all", label: "All" },
-                  { id: "unread", label: "✨ Unread" },
-                  { id: "completed", label: "✔ Completed" },
-                  { id: "no_changes", label: "💬 No Changes" },
-                  { id: "dirty", label: "⚠️ Dirty" },
-                  { id: "crashed", label: "⚠️ Crashed" },
-                  { id: "failed", label: "✖ Failed" },
-                  { id: "cancelled", label: "✖ Cancelled" },
-                ].map((chip) => (
-                  <button
-                    key={chip.id}
-                    type="button"
-                    aria-pressed={statusFilter === chip.id}
-                    className={`chip ${
-                      statusFilter === chip.id ? "chip-active" : ""
-                    }`}
-                    onClick={() => setStatusFilter(chip.id)}
-                  >
-                    {chip.label}
-                  </button>
-                ))}
-              </div>
+                      return (
+                        <div key={groupId} className="label-group">
+                          <div className="label-group-header">
+                            <button
+                              type="button"
+                              className="label-group-toggle"
+                              aria-expanded={!isCollapsed}
+                              onClick={() => toggleGroupCollapse(groupId)}
+                            >
+                              <span className="group-chevron">
+                                {isCollapsed ? "▸" : "▾"}
+                              </span>
+                              {group.value !== null ? (
+                                <span className="group-title">
+                                  <span className="group-key">
+                                    {effectiveGroupBy}:
+                                  </span>{" "}
+                                  <strong className="group-val">
+                                    {group.value}
+                                  </strong>
+                                </span>
+                              ) : (
+                                <span className="group-title group-unlabeled">
+                                  (unlabeled)
+                                </span>
+                              )}
+                            </button>
 
-              {filteredRecent.length === 0 ? (
-                <div className="empty-section">No matching finished runs</div>
-              ) : (
-                <div className="item-list">
-                  {filteredRecent.map((run) => {
-                    const isSelected =
-                      selection?.kind === "run" && selection.id === run.run_id;
-                    const meta = statusMeta(run.status);
-                    return (
-                      <button
-                        key={run.run_id}
-                        type="button"
-                        className={`list-card ${isSelected ? "selected" : ""} ${
-                          !run.seen ? "unread-card" : ""
-                        }`}
-                        onClick={() =>
-                          setSelection({ kind: "run", id: run.run_id })
-                        }
-                      >
-                        <div className="card-row-top">
-                          <span className={`status-badge badge-${meta.tone}`}>
-                            {!run.seen ? "✨ " : ""}
-                            {meta.badge} {meta.label}
-                          </span>
-                          <span className="cep-tag">
-                            🌿 {run.cep}
-                            {run.cep_held ? " 🔒" : ""}
-                          </span>
-                          <span className="duration-tag">
-                            {run.duration_label}
-                          </span>
+                            <div className="label-group-meta">
+                              {group.active.length > 0 && (
+                                <span
+                                  className="badge badge-cyan"
+                                  title="Active workers"
+                                >
+                                  🤖 {group.active.length}
+                                </span>
+                              )}
+                              {group.queued.length > 0 && (
+                                <span
+                                  className="badge badge-yellow"
+                                  title="Queued tasks"
+                                >
+                                  • {group.queued.length}
+                                </span>
+                              )}
+                              {group.recent.length > 0 && (
+                                <span
+                                  className="count-pill"
+                                  title="Finished runs"
+                                >
+                                  {group.recent.length} done
+                                </span>
+                              )}
+                              {group.active.length === 0 &&
+                                group.queued.length === 0 &&
+                                group.recent.length === 0 && (
+                                  <span className="count-pill">
+                                    {totalCount}
+                                  </span>
+                                )}
+                              {group.value !== null && (
+                                <button
+                                  type="button"
+                                  className="btn-link group-add-btn"
+                                  title={`Enqueue task with ${effectiveGroupBy}:${group.value}`}
+                                  onClick={() =>
+                                    openEnqueueWithLabels({
+                                      [effectiveGroupBy]: group.value!,
+                                    })
+                                  }
+                                >
+                                  +
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {!isCollapsed && (
+                            <div className="item-list label-group-items">
+                              {group.active.map((run) =>
+                                renderActiveRunCard(run)
+                              )}
+                              {group.queued.map((task, idx) =>
+                                renderQueuedTaskCard(task, idx)
+                              )}
+                              {group.recent.map((run) =>
+                                renderFinishedRunCard(run)
+                              )}
+                            </div>
+                          )}
                         </div>
-                        <div className="card-title">
-                          {run.prompt_preview || run.summary || run.branch}
-                        </div>
-                        <div className="card-meta">
-                          <code>{run.branch}</code>
-                          <span>
-                            {run.end_sha && run.end_sha !== run.start_sha
-                              ? `${shortSha(run.start_sha)}..${shortSha(
-                                  run.end_sha
-                                )}`
-                              : "no commits"}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
           </div>
         </aside>
 
@@ -748,6 +1215,8 @@ export function App(): React.ReactElement {
               key={selectedTask.task_id}
               task={selectedTask}
               state={state}
+              activeFilter={searchQuery.trim()}
+              onFilterLabel={handleFilterByLabel}
               onStateUpdate={(next) => setState(next)}
               onRunStarted={(next, taskId) => {
                 setState(next);
@@ -772,7 +1241,16 @@ export function App(): React.ReactElement {
               }
               loading={detailLoading}
               state={state}
+              activeFilter={searchQuery.trim()}
+              onFilterLabel={handleFilterByLabel}
               onStateUpdate={(next) => setState(next)}
+              onReceiptUpdated={(nextReceipt) =>
+                setRunDetail((prev) =>
+                  prev && prev.receipt.run_id === nextReceipt.run_id
+                    ? { ...prev, receipt: nextReceipt }
+                    : prev
+                )
+              }
               onRefreshDetail={() => void refreshRunDetail(selection.id, false)}
               onRemoved={() => setSelection(null)}
               notify={notify}
@@ -783,14 +1261,15 @@ export function App(): React.ReactElement {
               <h2>Select a queued task or run to inspect</h2>
               <p className="muted-text">
                 Choose a queued task on the left to edit its prompt, branch,
-                base ref, profile, or model, or select an active/finished run to
-                review commits, diffs, logs, and resume sessions.
+                base ref, profile, model, or labels, or select an
+                active/finished run to review commits, diffs, logs, labels, and
+                resume sessions.
               </p>
               <div className="empty-actions">
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => setShowEnqueueModal(true)}
+                  onClick={() => openEnqueueWithLabels({})}
                 >
                   + Enqueue New Task
                 </button>
@@ -813,6 +1292,7 @@ export function App(): React.ReactElement {
       {showEnqueueModal && state && (
         <EnqueueModal
           state={state}
+          initialLabels={enqueueInitialLabels}
           onClose={() => setShowEnqueueModal(false)}
           onCreated={(nextState) => {
             const prevActiveIds = new Set(state.active.map((r) => r.run_id));
@@ -858,12 +1338,193 @@ export function App(): React.ReactElement {
 }
 
 /* ============================================================================
+ * Label Chips & Label Editor Components
+ * ========================================================================== */
+
+function LabelChips({
+  labels,
+  activeFilter,
+  onFilterLabel,
+  insideButton = false,
+}: {
+  labels: Record<string, string> | undefined | null;
+  activeFilter?: string;
+  onFilterLabel?: (spec: string) => void;
+  insideButton?: boolean;
+}): React.ReactElement | null {
+  const entries = useMemo(() => sortedLabelEntries(labels), [labels]);
+  if (entries.length === 0) return null;
+
+  return (
+    <div className="label-chips-row">
+      {entries.map(([k, v]) => {
+        const spec = `${k}:${v}`;
+        const isActive =
+          activeFilter === spec || activeFilter === `${k}=${v}`;
+        const cls = `label-chip ${
+          k === "feature" ? "label-chip-feature" : ""
+        } ${isActive ? "label-chip-active" : ""}`;
+
+        if (insideButton) {
+          return (
+            <span
+              key={k}
+              role={onFilterLabel ? "button" : undefined}
+              tabIndex={onFilterLabel ? 0 : undefined}
+              className={cls}
+              title={`Filter by ${spec}`}
+              onClick={(e) => {
+                if (onFilterLabel) {
+                  e.stopPropagation();
+                  onFilterLabel(spec);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (
+                  onFilterLabel &&
+                  (e.key === "Enter" || e.key === " ")
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onFilterLabel(spec);
+                }
+              }}
+            >
+              <span className="label-chip-key">{k}</span>
+              <span className="label-chip-sep">:</span>
+              <span className="label-chip-val">{v}</span>
+            </span>
+          );
+        }
+
+        return (
+          <button
+            key={k}
+            type="button"
+            className={cls}
+            title={`Filter by ${spec}`}
+            onClick={() => onFilterLabel?.(spec)}
+          >
+            <span className="label-chip-key">{k}</span>
+            <span className="label-chip-sep">:</span>
+            <span className="label-chip-val">{v}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+interface LabelEditorProps {
+  labels: Record<string, string>;
+  onChange: (next: Record<string, string>) => void;
+  pendingInput: string;
+  onPendingInputChange: (val: string) => void;
+  disabled?: boolean;
+  notify: (msg: string, tone?: "success" | "error" | "info") => void;
+}
+
+function LabelEditor({
+  labels,
+  onChange,
+  pendingInput,
+  onPendingInputChange,
+  disabled = false,
+  notify,
+}: LabelEditorProps): React.ReactElement {
+  const entries = useMemo(() => sortedLabelEntries(labels), [labels]);
+
+  const commitInput = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const { next, error } = applyLabelSpecsClient(labels, trimmed);
+    if (error) {
+      notify(error, "error");
+      return;
+    }
+    onChange(next);
+    onPendingInputChange("");
+  };
+
+  const handleRemove = (key: string) => {
+    const next = { ...labels };
+    delete next[key];
+    onChange(next);
+  };
+
+  return (
+    <div className="label-editor">
+      {entries.length > 0 && (
+        <div className="label-chips-row">
+          {entries.map(([k, v]) => (
+            <span
+              key={k}
+              className={`label-chip label-chip-editable ${
+                k === "feature" ? "label-chip-feature" : ""
+              }`}
+            >
+              <span className="label-chip-key">{k}</span>
+              <span className="label-chip-sep">:</span>
+              <span className="label-chip-val">{v}</span>
+              <button
+                type="button"
+                className="label-chip-remove"
+                disabled={disabled}
+                aria-label={`Remove label ${k}:${v}`}
+                onClick={() => handleRemove(k)}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="label-editor-input-row">
+        <input
+          type="text"
+          className="input"
+          disabled={disabled}
+          placeholder="Add label (e.g. feature:auth, env=staging) and press Enter…"
+          value={pendingInput}
+          onChange={(e) => onPendingInputChange(e.target.value)}
+          onBlur={() => {
+            const trimmed = pendingInput.trim();
+            if (!trimmed) return;
+            const { next, error } = applyLabelSpecsClient(labels, trimmed);
+            if (!error) {
+              onChange(next);
+              onPendingInputChange("");
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === ",") {
+              e.preventDefault();
+              commitInput(pendingInput);
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          disabled={disabled || !pendingInput.trim()}
+          onClick={() => commitInput(pendingInput)}
+        >
+          + Add Label
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
  * Queued Task Inspector & Editor
  * ========================================================================== */
 
 interface QueuedTaskInspectorProps {
   task: QueuedTask;
   state: AppStateResponse;
+  activeFilter: string;
+  onFilterLabel: (spec: string) => void;
   onStateUpdate: (state: AppStateResponse) => void;
   onRunStarted: (state: AppStateResponse, taskId: string) => void;
   onDeleted: () => void;
@@ -873,6 +1534,8 @@ interface QueuedTaskInspectorProps {
 function QueuedTaskInspector({
   task,
   state,
+  activeFilter,
+  onFilterLabel,
   onStateUpdate,
   onRunStarted,
   onDeleted,
@@ -883,6 +1546,13 @@ function QueuedTaskInspector({
   const [base, setBase] = useState<string>(task.base ?? "");
   const [profile, setProfile] = useState<string>(task.profile ?? "");
   const [model, setModel] = useState<string>(task.model ?? "");
+  const [labels, setLabels] = useState<Record<string, string>>(
+    task.labels ?? {}
+  );
+  const [labelsDirty, setLabelsDirty] = useState<boolean>(false);
+  const [pendingLabelInput, setPendingLabelInput] = useState<string>("");
+  const [showAddLabel, setShowAddLabel] = useState<boolean>(false);
+  const [newLabelInput, setNewLabelInput] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
 
   const isDirty =
@@ -890,7 +1560,76 @@ function QueuedTaskInspector({
     branch !== (task.branch ?? "") ||
     base !== (task.base ?? "") ||
     profile !== (task.profile ?? "") ||
-    model !== (task.model ?? "");
+    model !== (task.model ?? "") ||
+    (labelsDirty && !labelsEqual(labels, task.labels)) ||
+    pendingLabelInput.trim().length > 0;
+
+  useEffect(() => {
+    if (
+      !isDirty &&
+      JSON.stringify(labels) !== JSON.stringify(task.labels ?? {})
+    ) {
+      setLabels(task.labels ?? {});
+    }
+  }, [isDirty, labels, task.labels]);
+
+  const headerLabelEntries = useMemo(
+    () => sortedLabelEntries(labels),
+    [labels]
+  );
+
+  const handleAddTaskLabel = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const { specs, error } = applyLabelSpecsClient(labels, trimmed);
+    if (error) {
+      notify(error, "error");
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await updateTaskLabels(task.task_id, specs);
+      setLabels(res.task.labels ?? {});
+      setLabelsDirty(false);
+      onStateUpdate(res.state);
+      setNewLabelInput("");
+      setShowAddLabel(false);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemoveTaskLabel = async (key: string) => {
+    setSaving(true);
+    try {
+      const res = await updateTaskLabels(task.task_id, [`-${key}`]);
+      setLabels(res.task.labels ?? {});
+      setLabelsDirty(false);
+      onStateUpdate(res.state);
+      notify(`Removed label '${key}' from task ${task.task_id}`, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const resolveEffectiveLabels = (): Record<string, string> | null => {
+    if (!pendingLabelInput.trim()) {
+      return labels;
+    }
+    const { next, error } = applyLabelSpecsClient(labels, pendingLabelInput);
+    if (error) {
+      notify(error, "error");
+      return null;
+    }
+    setLabels(next);
+    setPendingLabelInput("");
+    return next;
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -898,6 +1637,9 @@ function QueuedTaskInspector({
       notify("Task prompt cannot be empty", "error");
       return;
     }
+    const effectiveLabels = resolveEffectiveLabels();
+    if (!effectiveLabels) return;
+
     setSaving(true);
     try {
       const res = await editTask(task.task_id, {
@@ -906,7 +1648,9 @@ function QueuedTaskInspector({
         base,
         profile,
         model,
+        labels: effectiveLabels,
       });
+      setLabelsDirty(false);
       onStateUpdate(res.state);
       notify(`Saved changes to task ${task.task_id}`, "success");
     } catch (err) {
@@ -917,6 +1661,9 @@ function QueuedTaskInspector({
   };
 
   const handleRunNow = async () => {
+    const effectiveLabels = resolveEffectiveLabels();
+    if (!effectiveLabels) return;
+
     setSaving(true);
     try {
       if (isDirty) {
@@ -926,7 +1673,9 @@ function QueuedTaskInspector({
           base,
           profile,
           model,
+          labels: effectiveLabels,
         });
+        setLabelsDirty(false);
       }
       const res = await runTaskNow(task.task_id);
       onRunStarted(res.state, task.task_id);
@@ -961,6 +1710,99 @@ function QueuedTaskInspector({
             <span className="mono-id">{task.task_id}</span>
             {isDirty && (
               <span className="badge badge-orange">Unsaved edits</span>
+            )}
+            {headerLabelEntries.length > 0 && (
+              <div className="label-chips-row">
+                {headerLabelEntries.map(([k, v]) => {
+                  const spec = `${k}:${v}`;
+                  const isActive =
+                    activeFilter === spec || activeFilter === `${k}=${v}`;
+                  return (
+                    <span
+                      key={k}
+                      className={`label-chip label-chip-editable ${
+                        k === "feature" ? "label-chip-feature" : ""
+                      } ${isActive ? "label-chip-active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="label-chip-filter-btn"
+                        title={`Filter sidebar by ${spec}`}
+                        onClick={() => onFilterLabel(spec)}
+                      >
+                        <span className="label-chip-key">{k}</span>
+                        <span className="label-chip-sep">:</span>
+                        <span className="label-chip-val">{v}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="label-chip-remove"
+                        disabled={saving}
+                        aria-label={`Remove label ${spec}`}
+                        title={`Remove label ${spec}`}
+                        onClick={() => void handleRemoveTaskLabel(k)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            {showAddLabel ? (
+              <form
+                className="run-label-inline-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleAddTaskLabel(newLabelInput);
+                }}
+              >
+                <input
+                  type="text"
+                  className="input input-xs run-label-input"
+                  autoFocus
+                  disabled={saving}
+                  aria-label="Add label to task"
+                  placeholder="key:value…"
+                  value={newLabelInput}
+                  onChange={(e) => setNewLabelInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setShowAddLabel(false);
+                      setNewLabelInput("");
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-xs"
+                  disabled={saving || !newLabelInput.trim()}
+                >
+                  Add
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  disabled={saving}
+                  onClick={() => {
+                    setShowAddLabel(false);
+                    setNewLabelInput("");
+                  }}
+                >
+                  ×
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={saving}
+                onClick={() => setShowAddLabel(true)}
+                title="Add a label to this task immediately"
+              >
+                + tag
+              </button>
             )}
           </div>
           <h2 className="detail-title">{firstLine(task.prompt, 90)}</h2>
@@ -1046,6 +1888,21 @@ function QueuedTaskInspector({
           </label>
         </div>
 
+        <div className="form-field">
+          <span>Labels (key:value)</span>
+          <LabelEditor
+            labels={labels}
+            onChange={(next) => {
+              setLabels(next);
+              setLabelsDirty(true);
+            }}
+            pendingInput={pendingLabelInput}
+            onPendingInputChange={setPendingLabelInput}
+            disabled={saving}
+            notify={notify}
+          />
+        </div>
+
         <label className="form-field prompt-field">
           <div className="field-label-row">
             <span>Task Prompt (Markdown)</span>
@@ -1071,6 +1928,9 @@ function QueuedTaskInspector({
               setBase(task.base ?? "");
               setProfile(task.profile ?? "");
               setModel(task.model ?? "");
+              setLabels(task.labels ?? {});
+              setLabelsDirty(false);
+              setPendingLabelInput("");
             }}
           >
             Reset Changes
@@ -1097,7 +1957,10 @@ interface RunInspectorProps {
   detail: RunDetailResponse | null;
   loading: boolean;
   state: AppStateResponse | null;
+  activeFilter: string;
+  onFilterLabel: (spec: string) => void;
   onStateUpdate: (state: AppStateResponse) => void;
+  onReceiptUpdated: (receipt: RunReceipt) => void;
   onRefreshDetail: () => void;
   onRemoved: () => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
@@ -1149,8 +2012,11 @@ function ResumeResultBox({
           </div>
           <ul className="resume-tips">
             <li>
-              <strong>Detach (keep session running in background):</strong> press{" "}
-              <code>Ctrl-b</code> then <code>d</code> inside <code>tmux</code>
+              <strong>
+                Detach (keep session running in background):
+              </strong>{" "}
+              press <code>Ctrl-b</code> then <code>d</code> inside{" "}
+              <code>tmux</code>
             </li>
             <li>
               <strong>Exit agent &amp; close tmux session:</strong> press{" "}
@@ -1201,7 +2067,10 @@ function RunInspector({
   detail,
   loading,
   state,
+  activeFilter,
+  onFilterLabel,
   onStateUpdate,
+  onReceiptUpdated,
   onRefreshDetail,
   onRemoved,
   notify,
@@ -1217,12 +2086,14 @@ function RunInspector({
   const [busy, setBusy] = useState<boolean>(false);
   const [followUpPrompt, setFollowUpPrompt] = useState<string>("");
   const [resumeModel, setResumeModel] = useState<string>("");
+  const [labelInput, setLabelInput] = useState<string>("");
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
 
   useEffect(() => {
     setLastResumeResult(null);
     setFollowUpPrompt("");
+    setLabelInput("");
     setResumeModel(detail?.receipt.model ?? "");
     if (detail?.receipt.status === "running") {
       setActiveTab((prev) => (prev === "resume" ? "review" : prev));
@@ -1253,6 +2124,48 @@ function RunInspector({
   const { receipt } = detail;
   const meta = statusMeta(receipt.status);
   const isRunning = receipt.status === "running";
+  const labelEntries = sortedLabelEntries(receipt.labels);
+
+  const handleAddRunLabel = async (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const { specs, error } = applyLabelSpecsClient(
+      receipt.labels ?? {},
+      trimmed
+    );
+    if (error) {
+      notify(error, "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await updateRunLabels(receipt.run_id, { specs });
+      onStateUpdate(res.state);
+      onReceiptUpdated(res.receipt);
+      setLabelInput("");
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveRunLabel = async (key: string) => {
+    setBusy(true);
+    try {
+      const res = await updateRunLabels(receipt.run_id, {
+        specs: [`-${key}`],
+      });
+      onStateUpdate(res.state);
+      onReceiptUpdated(res.receipt);
+      notify(`Removed label '${key}' from run ${receipt.run_id}`, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleStopRun = async (release: boolean) => {
     setBusy(true);
@@ -1354,7 +2267,7 @@ function RunInspector({
     <div className="detail-pane">
       {/* Header */}
       <div className="detail-header">
-        <div>
+        <div className="detail-header-main">
           <div className="detail-badges">
             <span className={`status-badge badge-${meta.tone}`}>
               {detail.marker ?? meta.badge} {meta.label}
@@ -1389,6 +2302,75 @@ function RunInspector({
                 <span>Exit code: {receipt.exit_code}</span>
               </>
             )}
+          </div>
+
+          {/* Inline Run Labels Bar (view, filter, add, remove) */}
+          <div className="run-labels-bar">
+            <span className="run-labels-title">🏷 Labels:</span>
+            {labelEntries.length === 0 ? (
+              <span className="muted-text">(none)</span>
+            ) : (
+              <div className="label-chips-row">
+                {labelEntries.map(([k, v]) => {
+                  const spec = `${k}:${v}`;
+                  const isActive =
+                    activeFilter === spec || activeFilter === `${k}=${v}`;
+                  return (
+                    <span
+                      key={k}
+                      className={`label-chip label-chip-editable ${
+                        k === "feature" ? "label-chip-feature" : ""
+                      } ${isActive ? "label-chip-active" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="label-chip-filter-btn"
+                        title={`Filter sidebar by ${spec}`}
+                        onClick={() => onFilterLabel(spec)}
+                      >
+                        <span className="label-chip-key">{k}</span>
+                        <span className="label-chip-sep">:</span>
+                        <span className="label-chip-val">{v}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="label-chip-remove"
+                        disabled={busy}
+                        aria-label={`Remove label ${spec}`}
+                        title={`Remove label ${spec}`}
+                        onClick={() => void handleRemoveRunLabel(k)}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            <form
+              className="run-label-inline-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleAddRunLabel(labelInput);
+              }}
+            >
+              <input
+                type="text"
+                className="input input-xs run-label-input"
+                disabled={busy}
+                aria-label="Add label to run"
+                placeholder="Add key:value…"
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn btn-secondary btn-xs"
+                disabled={busy || !labelInput.trim()}
+              >
+                + Label
+              </button>
+            </form>
           </div>
         </div>
 
@@ -1696,6 +2678,14 @@ function RunInspector({
                   <span className="kv-key">Tmux Session</span>
                   <code>{receipt.tmux_session || "(inline)"}</code>
                 </div>
+                <div className="kv-full">
+                  <span className="kv-key">Labels</span>
+                  <code>
+                    {labelEntries.length > 0
+                      ? labelEntries.map(([k, v]) => `${k}:${v}`).join(", ")
+                      : "(none)"}
+                  </code>
+                </div>
               </div>
             </div>
           </div>
@@ -1796,7 +2786,17 @@ function RunInspector({
               <p className="muted-text">
                 Enqueue a follow-up autonomous worker run on the same branch (
                 <code>{receipt.branch}</code>) using profile{" "}
-                <code>{receipt.profile}</code>.
+                <code>{receipt.profile}</code>
+                {labelEntries.length > 0 && (
+                  <>
+                    {" "}
+                    and inheriting labels{" "}
+                    <code>
+                      {labelEntries.map(([k, v]) => `${k}:${v}`).join(", ")}
+                    </code>
+                  </>
+                )}
+                .
               </p>
               <label className="form-field">
                 <span>Follow-up Instructions</span>
@@ -1863,6 +2863,7 @@ function DiffViewer({ diff }: { diff: string }): React.ReactElement {
 
 interface EnqueueModalProps {
   state: AppStateResponse;
+  initialLabels?: Record<string, string>;
   onClose: () => void;
   onCreated: (nextState: AppStateResponse) => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
@@ -1870,6 +2871,7 @@ interface EnqueueModalProps {
 
 function EnqueueModal({
   state,
+  initialLabels,
   onClose,
   onCreated,
   notify,
@@ -1879,6 +2881,10 @@ function EnqueueModal({
   const [base, setBase] = useState<string>("");
   const [profile, setProfile] = useState<string>("");
   const [model, setModel] = useState<string>("");
+  const [labels, setLabels] = useState<Record<string, string>>(
+    initialLabels ?? {}
+  );
+  const [pendingLabelInput, setPendingLabelInput] = useState<string>("");
   const [noTick, setNoTick] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
@@ -1898,6 +2904,19 @@ function EnqueueModal({
       notify("Please enter a task prompt", "error");
       return;
     }
+
+    let effectiveLabels = labels;
+    if (pendingLabelInput.trim()) {
+      const { next, error } = applyLabelSpecsClient(labels, pendingLabelInput);
+      if (error) {
+        notify(error, "error");
+        return;
+      }
+      effectiveLabels = next;
+      setLabels(next);
+      setPendingLabelInput("");
+    }
+
     setSubmitting(true);
     try {
       const res = await enqueueTask({
@@ -1906,6 +2925,10 @@ function EnqueueModal({
         base: base.trim() || undefined,
         profile: profile.trim() || undefined,
         model: model.trim() || undefined,
+        labels:
+          Object.keys(effectiveLabels).length > 0
+            ? effectiveLabels
+            : undefined,
         no_tick: noTick,
       });
       notify(res.message, "success");
@@ -2007,6 +3030,18 @@ function EnqueueModal({
                 onChange={(e) => setModel(e.target.value)}
               />
             </label>
+          </div>
+
+          <div className="form-field">
+            <span>Labels (optional, e.g. feature:auth)</span>
+            <LabelEditor
+              labels={labels}
+              onChange={setLabels}
+              pendingInput={pendingLabelInput}
+              onPendingInputChange={setPendingLabelInput}
+              disabled={submitting}
+              notify={notify}
+            />
           </div>
 
           <label className="checkbox-row">

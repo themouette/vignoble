@@ -10,7 +10,6 @@ use saisonnier::{
     commands::{
         cancel::{self, CancelArgs},
         clean::{self, CleanArgs},
-        edit::{self, EditArgs},
         enqueue::{self, EnqueueArgs},
         logs, reconcile_running_receipts,
         resume::{self, ResumeArgs},
@@ -19,8 +18,9 @@ use saisonnier::{
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
-        format_duration, format_labels_env, format_unix_millis_iso8601_utc, generate_uuid_v4,
-        now_unix_secs, parse_iso8601_utc_secs, QueuedTask, RunReceipt, RunStatus, VignobleStore,
+        apply_label_specs, format_duration, format_labels_env, format_unix_millis_iso8601_utc,
+        generate_uuid_v4, now_unix_secs, parse_iso8601_utc_secs, parse_label_spec,
+        validate_label_key, QueuedTask, RunReceipt, RunStatus, VignobleStore,
     },
     template::{render_tmux_shell_command, TemplateVars},
     tmux,
@@ -28,7 +28,7 @@ use saisonnier::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     env,
     ffi::OsStr,
     fs,
@@ -214,6 +214,12 @@ struct EnqueueRequest {
     profile: Option<String>,
     model: Option<String>,
     #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    label: Vec<String>,
+    #[serde(default)]
+    specs: Vec<String>,
+    #[serde(default)]
     no_tick: bool,
     #[serde(default)]
     inline: bool,
@@ -226,6 +232,22 @@ struct EditTaskRequest {
     base: Option<String>,
     profile: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    label: Vec<String>,
+    #[serde(default)]
+    specs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateLabelsRequest {
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    specs: Vec<String>,
+    #[serde(default)]
+    label: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -664,6 +686,14 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             let ctx = state.build_saisonnier_context()?;
             handle_edit_task(&ctx, task_id, body, tmux_bin)
         }
+        ("POST", ["tasks", task_id, "labels"])
+        | ("PATCH", ["tasks", task_id, "labels"])
+        | ("PUT", ["tasks", task_id, "labels"]) => {
+            let body: UpdateLabelsRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for task labels")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_update_task_labels(&ctx, task_id, body, tmux_bin)
+        }
         ("DELETE", ["tasks", task_id]) => {
             let ctx = state.build_saisonnier_context()?;
             cancel::execute(
@@ -712,6 +742,14 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 "receipt": receipt,
                 "state": collect_app_state(&ctx, tmux_bin)?,
             }))
+        }
+        ("POST", ["runs", run_id, "labels"])
+        | ("PATCH", ["runs", run_id, "labels"])
+        | ("PUT", ["runs", run_id, "labels"]) => {
+            let body: UpdateLabelsRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run labels")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_update_run_labels(&ctx, run_id, body, tmux_bin)
         }
         ("POST", ["runs", run_id, "cancel"]) => {
             let body: CancelRequest = if req.body.is_empty() {
@@ -1167,6 +1205,18 @@ fn handle_enqueue(
     let profile = validate_safe_token_opt("profile", body.profile)?;
     let model = validate_safe_token_opt("model", body.model)?;
 
+    let mut label_specs = Vec::new();
+    if let Some(ref map) = body.labels {
+        let validated = validate_label_map(map)?;
+        for (k, v) in validated {
+            label_specs.push(format!("{}:{}", k, v));
+        }
+    }
+    for spec in body.label.iter().chain(body.specs.iter()) {
+        parse_label_spec(spec)?;
+        label_specs.push(spec.clone());
+    }
+
     enqueue::execute(
         ctx,
         &EnqueueArgs {
@@ -1177,7 +1227,7 @@ fn handle_enqueue(
             base,
             profile,
             model,
-            label: Vec::new(),
+            label: label_specs,
             parcelle: None,
             no_tick: body.no_tick,
             inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
@@ -1202,26 +1252,184 @@ fn handle_edit_task(
     let profile = validate_edit_token_opt("profile", body.profile)?;
     let model = validate_edit_token_opt("model", body.model)?;
 
-    edit::execute(
-        ctx,
-        &EditArgs {
-            id: task_id.to_string(),
-            prompt: body.prompt,
-            file: None,
-            branch,
-            base,
-            profile,
-            model,
-            label: Vec::new(),
-            parcelle: None,
-        },
-    )?;
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut extra_specs = Vec::new();
+    for spec in body.label.iter().chain(body.specs.iter()) {
+        parse_label_spec(spec)?;
+        extra_specs.push(spec.clone());
+    }
+
+    let has_field_edits = body.prompt.is_some()
+        || branch.is_some()
+        || base.is_some()
+        || profile.is_some()
+        || model.is_some();
+    let has_label_edits = validated_labels.is_some() || !extra_specs.is_empty();
+
+    if !has_field_edits && !has_label_edits {
+        bail!(
+            "Provide at least one field or label to update task '{}'",
+            task_id
+        );
+    }
+
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let Some(mut task) = ctx.store.find_task(task_id)? else {
+            if ctx.store.find_receipt(task_id)?.is_some() {
+                bail!(
+                    "Task '{}' has already started or finished; only queued tasks can be edited.",
+                    task_id
+                );
+            }
+            bail!("No queued task found matching '{}'", task_id);
+        };
+
+        if let Some(ref prompt) = body.prompt {
+            if prompt.trim().is_empty() {
+                bail!("Task prompt cannot be empty");
+            }
+            task.prompt = prompt.clone();
+        }
+        if let Some(branch) = branch {
+            task.branch = if branch.is_empty() {
+                None
+            } else {
+                Some(branch)
+            };
+        }
+        if let Some(base) = base {
+            task.base = if base.is_empty() {
+                None
+            } else {
+                Some(base)
+            };
+        }
+        if let Some(profile) = profile {
+            if profile.is_empty() {
+                task.profile = None;
+            } else {
+                if !ctx.config.profiles.contains_key(&profile) {
+                    bail!(
+                        "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
+                        profile,
+                        profile
+                    );
+                }
+                task.profile = Some(profile);
+            }
+        }
+        if let Some(model) = model {
+            task.model = if model.is_empty() {
+                None
+            } else {
+                Some(model)
+            };
+        }
+        if let Some(map) = validated_labels {
+            task.labels = map;
+        }
+        if !extra_specs.is_empty() {
+            apply_label_specs(&mut task.labels, &extra_specs)?;
+        }
+
+        ctx.store.write_task(&task)?;
+    }
 
     Ok(json!({
         "ok": true,
         "message": format!("Updated task {}", task_id),
         "state": collect_app_state(ctx, tmux_bin)?,
     }))
+}
+
+fn handle_update_task_labels(
+    ctx: &SaisonnierContext,
+    task_id: &str,
+    body: UpdateLabelsRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut specs = Vec::new();
+    for spec in body.specs.iter().chain(body.label.iter()) {
+        parse_label_spec(spec)?;
+        specs.push(spec.clone());
+    }
+    if validated_labels.is_none() && specs.is_empty() {
+        bail!("Provide 'labels' or 'specs' to update task labels");
+    }
+
+    let task = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let mut task = ctx
+            .store
+            .find_task(task_id)?
+            .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", task_id))?;
+        if let Some(map) = validated_labels {
+            task.labels = map;
+        }
+        apply_label_specs(&mut task.labels, &specs)?;
+        ctx.store.write_task(&task)?;
+        task
+    };
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated labels on task {}", task.task_id),
+        "task": task,
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_update_run_labels(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    body: UpdateLabelsRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut specs = Vec::new();
+    for spec in body.specs.iter().chain(body.label.iter()) {
+        parse_label_spec(spec)?;
+        specs.push(spec.clone());
+    }
+    if validated_labels.is_none() && specs.is_empty() {
+        bail!("Provide 'labels' or 'specs' to update run labels");
+    }
+
+    let receipt = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let mut receipt = ctx
+            .store
+            .find_receipt(run_id)?
+            .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+        if let Some(map) = validated_labels {
+            receipt.labels = map;
+        }
+        apply_label_specs(&mut receipt.labels, &specs)?;
+        ctx.store.write_receipt(&receipt)?;
+        receipt
+    };
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated labels on run {}", receipt.run_id),
+        "receipt": receipt,
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn validate_label_map(raw_map: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut validated = BTreeMap::new();
+    for (raw_k, raw_v) in raw_map {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        let spec = format!("{}:{}", k, v);
+        validate_label_key(k, &spec)?;
+        parse_label_spec(&spec)?;
+        validated.insert(k.to_string(), v.to_string());
+    }
+    Ok(validated)
 }
 
 fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr) -> Result<Value> {
@@ -1980,5 +2188,200 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(clean_code, 200);
         let clean_json: Value = serde_json::from_str(&clean_body).unwrap();
         assert_eq!(clean_json["state"]["recent"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_ui_server_labels_lifecycle() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("labeled-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "labels=$SAISONNIER_LABELS" >> README.md
+git add README.md
+git commit -m "Labeled worker commit"
+'''
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_state = Arc::new(ServerState::new(
+            repo_dir.clone(),
+            false,
+            "label-test-token".to_string(),
+            port,
+        ));
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (wt_code, _) = http_call(
+            port,
+            "POST",
+            "/api/worktrees",
+            Some("label-test-token"),
+            Some(&json!({ "name": "merlot" })),
+        );
+        assert_eq!(wt_code, 200);
+
+        // 1. Enqueue a task with initial labels map and spec list.
+        let (enq_code, enq_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("label-test-token"),
+            Some(&json!({
+                "prompt": "Build auth feature",
+                "branch": "feat/auth",
+                "labels": {
+                    "feature": "auth",
+                    "env": "staging"
+                },
+                "label": ["+priority=high"],
+                "no_tick": true
+            })),
+        );
+        assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+        let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+        let queued = &enq_json["state"]["queued"][0];
+        let task_id = queued["task_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            queued["labels"],
+            json!({
+                "env": "staging",
+                "feature": "auth",
+                "priority": "high"
+            })
+        );
+
+        // Reject invalid label keys when enqueuing.
+        let (bad_enq_code, _) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("label-test-token"),
+            Some(&json!({
+                "prompt": "Bad label",
+                "labels": { "bad key": "val" },
+                "no_tick": true
+            })),
+        );
+        assert_eq!(bad_enq_code, 400);
+
+        // 2. Edit queued task labels via PATCH /api/tasks/:id (label-only update without prompt).
+        let (patch_code, patch_body) = http_call(
+            port,
+            "PATCH",
+            &format!("/api/tasks/{}", task_id),
+            Some("label-test-token"),
+            Some(&json!({
+                "labels": {
+                    "feature": "auth",
+                    "team": "identity"
+                }
+            })),
+        );
+        assert_eq!(patch_code, 200, "patch task failed: {}", patch_body);
+        let patch_json: Value = serde_json::from_str(&patch_body).unwrap();
+        assert_eq!(
+            patch_json["state"]["queued"][0]["labels"],
+            json!({
+                "feature": "auth",
+                "team": "identity"
+            })
+        );
+
+        // 3. Execute tick inline so the task becomes a finished run with inherited labels.
+        let (tick_code, tick_body) = http_call(
+            port,
+            "POST",
+            "/api/tick",
+            Some("label-test-token"),
+            Some(&json!({ "inline": true })),
+        );
+        assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
+        let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
+        let run_summary = &tick_json["state"]["recent"][0];
+        let run_id = run_summary["run_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            run_summary["labels"],
+            json!({
+                "feature": "auth",
+                "team": "identity"
+            })
+        );
+
+        // 4. Update RunReceipt labels via PATCH /api/runs/:id/labels using specs (+key:val, -key).
+        let (run_lbl_code, run_lbl_body) = http_call(
+            port,
+            "PATCH",
+            &format!("/api/runs/{}/labels", run_id),
+            Some("label-test-token"),
+            Some(&json!({
+                "specs": ["+stage:review", "-team:identity", "feature=oauth"]
+            })),
+        );
+        assert_eq!(
+            run_lbl_code, 200,
+            "run label update failed: {}",
+            run_lbl_body
+        );
+        let run_lbl_json: Value = serde_json::from_str(&run_lbl_body).unwrap();
+        assert_eq!(
+            run_lbl_json["receipt"]["labels"],
+            json!({
+                "feature": "oauth",
+                "stage": "review"
+            })
+        );
+        assert_eq!(
+            run_lbl_json["state"]["recent"][0]["labels"],
+            json!({
+                "feature": "oauth",
+                "stage": "review"
+            })
+        );
+
+        // 5. Enqueue follow-up run with no_tick=true and verify it inherits the receipt's updated labels.
+        let (fu_code, fu_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("label-test-token"),
+            Some(&json!({
+                "mode": "followup",
+                "follow_up_prompt": "Add OAuth PKCE test coverage",
+                "no_tick": true
+            })),
+        );
+        assert_eq!(fu_code, 200, "followup failed: {}", fu_body);
+        let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
+        let followup_task = &fu_json["state"]["queued"][0];
+        assert_eq!(followup_task["branch"], "feat/auth");
+        assert_eq!(
+            followup_task["labels"],
+            json!({
+                "feature": "oauth",
+                "stage": "review"
+            })
+        );
     }
 }
