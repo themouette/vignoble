@@ -1,5 +1,7 @@
 use crate::{
-    commands::{logs, ExecutionContext},
+    commands::{
+        logs, reconcile_running_receipts, resolve_target, ExecutionContext, ResolvedTarget,
+    },
     parcelle,
     store::{format_labels_display, QueuedTask, RunReceipt},
 };
@@ -11,7 +13,7 @@ use std::fs;
 
 #[derive(Args, Debug, Clone)]
 pub struct InspectArgs {
-    /// Run ID or queued task ID to inspect
+    /// Target cep, branch, run ID, or queued task ID to inspect
     pub id: String,
 
     /// Number of trailing log lines to display
@@ -54,143 +56,151 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
-    if let Some(mut receipt) = ctx.store.find_receipt(&args.id)? {
-        let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
-        ctx.store.mark_receipt_seen(&mut receipt);
-        let prompt = fs::read_to_string(&receipt.prompt_file).ok();
-        let log_tail = logs::read_inspect_log_tail(&receipt, args.lines);
+    let resolved = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+        resolve_target(ctx, &args.id)?
+    };
 
-        if args.json {
-            let output = InspectOutput::Run {
-                receipt: Box::new(receipt),
-                prompt,
-                log_tail,
-            };
-            println!("{}", serde_json::to_string_pretty(&output)?);
-            return Ok(());
-        }
+    match resolved {
+        Some(ResolvedTarget::Run(mut receipt)) => {
+            let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
+            ctx.store.mark_receipt_seen(&mut receipt);
+            let prompt = fs::read_to_string(&receipt.prompt_file).ok();
+            let log_tail = logs::read_inspect_log_tail(&receipt, args.lines);
 
-        let badge = color_str(receipt.status.badge(), receipt.status.color());
-        let status_str = color_str(receipt.status.as_str(), receipt.status.color());
-        let unread_suffix = if was_unseen {
-            format!(" {}", cli_core::ui::RUN_UNREAD_SYMBOL)
-        } else {
-            String::new()
-        };
-        println!(
-            "{} {} ({}){}",
-            badge,
-            color_str(&receipt.run_id, "bold"),
-            status_str,
-            unread_suffix
-        );
-        println!("  Task ID:     {}", receipt.task_id);
-        println!("  Cep:         {}", color_str(&receipt.cep, "cyan"));
-        println!("  Branch:      {}", receipt.branch);
-        if let Some(ref base) = receipt.base {
-            println!("  Base:        {}", base);
-        }
-        let commit_range = match receipt.end_sha.as_deref() {
-            Some(end) => format!("{}..{}", short_sha(&receipt.start_sha), short_sha(end)),
-            None => format!("{}..(in progress)", short_sha(&receipt.start_sha)),
-        };
-        println!("  Commits:     {}", commit_range);
-        println!("  Profile:     {}", receipt.profile);
-        if let Some(ref model) = receipt.model {
-            println!("  Model:       {}", model);
-        }
-        if !receipt.labels.is_empty() {
-            println!("  Labels:      {}", format_labels_display(&receipt.labels));
-        }
-        println!("  Started:     {}", receipt.started_at);
-        if let Some(ref finished) = receipt.finished_at {
-            println!("  Finished:    {}", finished);
-        }
-        if let Some(code) = receipt.exit_code {
-            println!("  Exit code:   {}", code);
-        }
-        if let Some(ref summary) = receipt.summary {
-            println!("  Summary:     {}", summary);
-        }
-        println!("  Log:         {}", receipt.log_path.display());
-        let display_session_path = logs::resolve_session_jsonl_path(&receipt)
-            .unwrap_or_else(|| receipt.session_path.clone());
-        println!(
-            "  Session:     {} ({})",
-            display_session_path.display(),
-            receipt.session_id
-        );
-
-        if let Some(ref text) = prompt {
-            println!("\n{}", color_str("Prompt:", "bold"));
-            println!("{}", render_markdown(text.trim_end()));
-        }
-
-        if let Some(ref tail) = log_tail {
-            println!(
-                "\n{}",
-                color_str(&format!("Log tail (last {} lines):", args.lines), "bold")
-            );
-            if tail.trim().is_empty() {
-                println!("  (empty)");
-            } else {
-                println!("{}", render_markdown(tail));
+            if args.json {
+                let output = InspectOutput::Run {
+                    receipt,
+                    prompt,
+                    log_tail,
+                };
+                println!("{}", serde_json::to_string_pretty(&output)?);
+                return Ok(());
             }
-        }
 
-        return Ok(());
-    }
+            let badge = color_str(receipt.status.badge(), receipt.status.color());
+            let status_str = color_str(receipt.status.as_str(), receipt.status.color());
+            let unread_suffix = if was_unseen {
+                format!(" {}", cli_core::ui::RUN_UNREAD_SYMBOL)
+            } else {
+                String::new()
+            };
+            println!(
+                "{} {} ({}){}",
+                badge,
+                color_str(&receipt.run_id, "bold"),
+                status_str,
+                unread_suffix
+            );
+            println!("  Task ID:     {}", receipt.task_id);
+            println!("  Cep:         {}", color_str(&receipt.cep, "cyan"));
+            println!("  Branch:      {}", receipt.branch);
+            if let Some(ref base) = receipt.base {
+                println!("  Base:        {}", base);
+            }
+            let commit_range = match receipt.end_sha.as_deref() {
+                Some(end) => format!("{}..{}", short_sha(&receipt.start_sha), short_sha(end)),
+                None => format!("{}..(in progress)", short_sha(&receipt.start_sha)),
+            };
+            println!("  Commits:     {}", commit_range);
+            println!("  Profile:     {}", receipt.profile);
+            if let Some(ref model) = receipt.model {
+                println!("  Model:       {}", model);
+            }
+            if !receipt.labels.is_empty() {
+                println!("  Labels:      {}", format_labels_display(&receipt.labels));
+            }
+            println!("  Started:     {}", receipt.started_at);
+            if let Some(ref finished) = receipt.finished_at {
+                println!("  Finished:    {}", finished);
+            }
+            if let Some(code) = receipt.exit_code {
+                println!("  Exit code:   {}", code);
+            }
+            if let Some(ref summary) = receipt.summary {
+                println!("  Summary:     {}", summary);
+            }
+            println!("  Log:         {}", receipt.log_path.display());
+            let display_session_path = logs::resolve_session_jsonl_path(&receipt)
+                .unwrap_or_else(|| receipt.session_path.clone());
+            println!(
+                "  Session:     {} ({})",
+                display_session_path.display(),
+                receipt.session_id
+            );
 
-    if let Some(task) = ctx.store.find_task(&args.id)? {
-        if args.json {
-            let output = InspectOutput::Queued { task };
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            if let Some(ref text) = prompt {
+                println!("\n{}", color_str("Prompt:", "bold"));
+                println!("{}", render_markdown(text.trim_end()));
+            }
+
+            if let Some(ref tail) = log_tail {
+                println!(
+                    "\n{}",
+                    color_str(&format!("Log tail (last {} lines):", args.lines), "bold")
+                );
+                if tail.trim().is_empty() {
+                    println!("  (empty)");
+                } else {
+                    println!("{}", render_markdown(tail));
+                }
+            }
+
             return Ok(());
         }
+        Some(ResolvedTarget::Queued(task)) => {
+            if args.json {
+                let output = InspectOutput::Queued { task };
+                println!("{}", serde_json::to_string_pretty(&output)?);
+                return Ok(());
+            }
 
-        let badge = if task.hold {
-            color_str("⏸", "yellow")
-        } else {
-            "•".to_string()
-        };
-        let status_label = if task.hold {
-            "queued (on hold)"
-        } else {
-            "queued"
-        };
-        println!(
-            "{} {} ({})",
-            badge,
-            color_str(&task.task_id, "bold"),
-            color_str(status_label, "yellow")
-        );
-        println!("  Status:      {}", status_label);
-        println!("  Hold:        {}", task.hold);
-        println!("  Created:     {}", task.created_at);
-        println!(
-            "  Branch:      {}",
-            task.branch.as_deref().unwrap_or("(auto)")
-        );
-        if let Some(ref base) = task.base {
-            println!("  Base:        {}", base);
+            let badge = if task.hold {
+                color_str("⏸", "yellow")
+            } else {
+                "•".to_string()
+            };
+            let status_label = if task.hold {
+                "queued (on hold)"
+            } else {
+                "queued"
+            };
+            println!(
+                "{} {} ({})",
+                badge,
+                color_str(&task.task_id, "bold"),
+                color_str(status_label, "yellow")
+            );
+            println!("  Status:      {}", status_label);
+            println!("  Hold:        {}", task.hold);
+            println!("  Created:     {}", task.created_at);
+            println!(
+                "  Branch:      {}",
+                task.branch.as_deref().unwrap_or("(auto)")
+            );
+            if let Some(ref base) = task.base {
+                println!("  Base:        {}", base);
+            }
+            let profile_name = task
+                .profile
+                .as_deref()
+                .unwrap_or(ctx.config.default_profile.as_str());
+            println!("  Profile:     {}", profile_name);
+            if let Some(model) = ctx
+                .config
+                .resolve_model(profile_name, task.model.as_deref(), None)
+            {
+                println!("  Model:       {}", model);
+            }
+            if !task.labels.is_empty() {
+                println!("  Labels:      {}", format_labels_display(&task.labels));
+            }
+            println!("\n{}", color_str("Prompt:", "bold"));
+            println!("{}", render_markdown(task.prompt.trim_end()));
+            return Ok(());
         }
-        let profile_name = task
-            .profile
-            .as_deref()
-            .unwrap_or(ctx.config.default_profile.as_str());
-        println!("  Profile:     {}", profile_name);
-        if let Some(model) = ctx
-            .config
-            .resolve_model(profile_name, task.model.as_deref(), None)
-        {
-            println!("  Model:       {}", model);
-        }
-        if !task.labels.is_empty() {
-            println!("  Labels:      {}", format_labels_display(&task.labels));
-        }
-        println!("\n{}", color_str("Prompt:", "bold"));
-        println!("{}", render_markdown(task.prompt.trim_end()));
-        return Ok(());
+        None => {}
     }
 
     bail!("No run or queued task found matching '{}'", args.id)

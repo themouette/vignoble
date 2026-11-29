@@ -1700,7 +1700,7 @@ git commit -m "Commit from queued task triggered by cep release"
         .success();
     assert_eq!(env.store().list_tasks().unwrap().len(), 1);
 
-    // 3. Simulate an active saisonnier marker (🤖) on syrah: `cep release syrah` refuses without `--force`.
+    // 3. Simulate an active saisonnier marker (🤖 or ❓) on syrah: `cep release syrah` refuses without `--force`.
     let syrah_path = env.cep_path("syrah");
     run_git(&syrah_path, &["add", "wip.txt"]);
     run_git(&syrah_path, &["commit", "-m", "Finish work manually"]);
@@ -1714,6 +1714,15 @@ git commit -m "Commit from queued task triggered by cep release"
         .failure()
         .stderr(predicate::str::contains(
             "has an active saisonnier running (🤖)",
+        ));
+
+    set_agent_marker(&env.git(), "syrah", "❓").unwrap();
+    env.cep_cmd()
+        .args(["release", "syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "has an active saisonnier running (❓)",
         ));
 
     // 4. Clear the active marker (or after run settled to ⚠️): `cep release --no-tick syrah` releases without draining.
@@ -2683,4 +2692,383 @@ git commit -m "Commit from queued task after resume auto-release"
     assert!(syrah_after_crash.locked.is_none());
     assert_eq!(syrah_after_crash.head, WorktreeHead::Detached);
     assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_target_resolution_across_commands_smart_default_resume_attach_and_cep_release_tmux_kill() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let resume_out = env._tmp.path().join("resume-target-out.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "log for $SAISONNIER_BRANCH ($SAISONNIER_RUN_ID)"
+if [ "${{LEAVE_DIRTY:-0}}" = "1" ]; then
+  echo "dirty" > dirty.txt
+else
+  echo "clean $SAISONNIER_RUN_ID" > file-$SAISONNIER_RUN_ID.txt
+  git add file-$SAISONNIER_RUN_ID.txt
+  git commit -m "Commit $SAISONNIER_RUN_ID"
+fi
+'''
+resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAISONNIER_BRANCH\" > '{}'"
+"#,
+        resume_out.display(),
+    ));
+
+    // 1. Unclaimed cep in the pool returns the explicit unclaimed worktree error across commands.
+    for subcmd in ["inspect", "logs", "cancel", "resume", "attach"] {
+        env.cmd()
+            .args([subcmd, "syrah"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Worktree 'syrah' is not currently claimed by any saisonnier run.",
+            ));
+    }
+
+    // 2. Run two completed tasks on the same branch `feat/shared-branch` (auto-releases syrah both times).
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/shared-branch", "First run on branch"])
+        .assert()
+        .success();
+    let first_branch_run = env.store().list_receipts().unwrap()[0].clone();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/shared-branch",
+            "Second run on branch",
+        ])
+        .assert()
+        .success();
+    let second_branch_run = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.run_id != first_branch_run.run_id)
+        .unwrap();
+    assert!(second_branch_run.run_id > first_branch_run.run_id);
+
+    // Even after syrah is released, `<branch>` resolves to the latest run for that branch across inspect, logs, and resume.
+    env.cmd()
+        .args(["inspect", "feat/shared-branch"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&second_branch_run.run_id));
+
+    env.cmd()
+        .args(["logs", "--raw", "feat/shared-branch"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "log for feat/shared-branch ({})",
+            second_branch_run.run_id
+        )));
+
+    env.cmd()
+        .args(["resume", "--inline", "feat/shared-branch"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_out).unwrap().trim(),
+        format!(
+            "{}|{}|feat/shared-branch",
+            second_branch_run.run_id, second_branch_run.cep
+        )
+    );
+
+    // 3. Run a dirty task that claims a cep on branch `feat/dirty-held`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .env("LEAVE_DIRTY", "1")
+        .args(["enqueue", "-b", "feat/dirty-held", "Leave cep claimed"])
+        .assert()
+        .success();
+    let dirty_run = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/dirty-held")
+        .unwrap();
+    assert_eq!(dirty_run.status, RunStatus::Dirty);
+    let held_cep = dirty_run.cep.clone();
+    let other_cep = if held_cep == "syrah" {
+        "merlot"
+    } else {
+        "syrah"
+    };
+
+    // `inspect <cep>` and `logs <cep>` resolve the claimed `<cep>` directly.
+    env.cmd()
+        .args(["inspect", &held_cep])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&dirty_run.run_id));
+
+    env.cmd()
+        .args(["logs", "--raw", &held_cep])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "log for feat/dirty-held ({})",
+            dirty_run.run_id
+        )));
+
+    // Smart default `saisonnier resume` (no args) selects the single claimed run on `held_cep`.
+    fs::write(&resume_out, "").unwrap();
+    env.cmd().args(["resume", "--inline"]).assert().success();
+    assert_eq!(
+        fs::read_to_string(&resume_out).unwrap().trim(),
+        format!("{}|{}|feat/dirty-held", dirty_run.run_id, held_cep)
+    );
+
+    // 4. Smart default target prioritizes `❓` and `💬` over `🤖`/`⚠️`, and attaches directly to a live Running tmux session.
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_log = env._tmp.path().join("tmux-calls.log");
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 0 ;;\n  attach-session|switch-client|kill-session) exit 0 ;;\nesac\nexit 0\n",
+            tmux_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    let other_run_id = "20261130-010000-other1".to_string();
+    let other_sha = worktree_head_sha(&env.git(), &env.cep_path(other_cep)).unwrap();
+    run_git(
+        &env.cep_path(other_cep),
+        &["checkout", "-b", "feat/other-question"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path(other_cep),
+        Some(&format!(
+            "saisonnier:{} (feat/other-question)",
+            other_run_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), other_cep, "❓").unwrap();
+
+    let other_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: other_run_id.clone(),
+        task_id: "20261130-010000-task".to_string(),
+        cep: other_cep.to_string(),
+        branch: "feat/other-question".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: other_sha,
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&other_run_id),
+        log_path: env.store().log_path(&other_run_id),
+        session_path: env.store().session_path(&other_run_id),
+        session_id: "00000000-0000-4000-8000-000000000077".to_string(),
+        tmux_session: "saisonnier-20261130-010000-other1".to_string(),
+        pid: None,
+        started_at: "2026-11-30T01:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&other_receipt).unwrap();
+
+    // `held_cep` has `⚠️` (dirty_run) while `other_cep` has `❓` (other_receipt).
+    // `saisonnier attach` with no args picks `other_cep`, attaches to its live tmux session, and marks `seen = true`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env_remove("TMUX")
+        .args(["attach"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Attaching to running session"));
+
+    assert!(env.store().read_receipt(&other_run_id).unwrap().seen);
+    let logged = fs::read_to_string(&tmux_log).unwrap();
+    assert!(logged.contains("attach-session -t =saisonnier-20261130-010000-other1"));
+
+    // 5. `cep release <other_cep>` without `--force` refuses when marker is `💬` or session is alive,
+    //    and `cep release --force <other_cep>` kills the live tmux session recorded in `.git/vignoble/runs/<run_id>.json`.
+    set_agent_marker(&env.git(), other_cep, "💬").unwrap();
+    env.cep_cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["release", other_cep])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "has an active saisonnier running (💬)",
+        ));
+
+    git_core::worktree::clear_agent_marker(&env.git(), other_cep).unwrap();
+    env.cep_cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["release", other_cep])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has an active saisonnier running"));
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cep_cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["release", "--force", "--no-tick", other_cep])
+        .assert()
+        .success();
+
+    let release_tmux_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(release_tmux_calls.contains("has-session -t =saisonnier-20261130-010000-other1"));
+    assert!(release_tmux_calls.contains("kill-session -t =saisonnier-20261130-010000-other1"));
+
+    // 6. `saisonnier inspect` and `saisonnier cancel` reconcile crashed `Running` receipts first.
+    let inspect_crash_id = "20261130-015000-inspcrash".to_string();
+    let inspect_crash_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: inspect_crash_id.clone(),
+        task_id: "20261130-015000-task".to_string(),
+        cep: other_cep.to_string(),
+        branch: "feat/inspect-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&inspect_crash_id),
+        log_path: env.store().log_path(&inspect_crash_id),
+        session_path: env.store().session_path(&inspect_crash_id),
+        session_id: "00000000-0000-4000-8000-000000000085".to_string(),
+        tmux_session: "nonexistent-vignoble-inspect-crash".to_string(),
+        pid: None,
+        started_at: "2026-11-30T01:50:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&inspect_crash_receipt).unwrap();
+
+    env.cmd()
+        .args(["inspect", &inspect_crash_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("crashed"));
+    let reconciled_inspect = env.store().read_receipt(&inspect_crash_id).unwrap();
+    assert_eq!(reconciled_inspect.status, RunStatus::Crashed);
+    assert!(reconciled_inspect.seen);
+
+    let cancel_crash_id = "20261130-015500-cancrash".to_string();
+    let cancel_crash_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: cancel_crash_id.clone(),
+        task_id: "20261130-015500-task".to_string(),
+        cep: other_cep.to_string(),
+        branch: "feat/cancel-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&cancel_crash_id),
+        log_path: env.store().log_path(&cancel_crash_id),
+        session_path: env.store().session_path(&cancel_crash_id),
+        session_id: "00000000-0000-4000-8000-000000000086".to_string(),
+        tmux_session: "nonexistent-vignoble-cancel-crash".to_string(),
+        pid: None,
+        started_at: "2026-11-30T01:55:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&cancel_crash_receipt).unwrap();
+
+    env.cmd()
+        .args(["cancel", &cancel_crash_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not running (status: crashed)"));
+    assert_eq!(
+        env.store().read_receipt(&cancel_crash_id).unwrap().status,
+        RunStatus::Crashed
+    );
+
+    // 7. `saisonnier cancel <cep>` cancels an active run by its claimed worktree name.
+    let mut sleeper = StdCommand::new("sleep").arg("30").spawn().unwrap();
+    let cancel_cep_run_id = "20261130-020000-cancelcep".to_string();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path(other_cep),
+        Some(&format!(
+            "saisonnier:{} (feat/cancel-by-cep)",
+            cancel_cep_run_id
+        )),
+    )
+    .unwrap();
+    let cancel_cep_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: cancel_cep_run_id.clone(),
+        task_id: "20261130-020000-task".to_string(),
+        cep: other_cep.to_string(),
+        branch: "feat/cancel-by-cep".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&cancel_cep_run_id),
+        log_path: env.store().log_path(&cancel_cep_run_id),
+        session_path: env.store().session_path(&cancel_cep_run_id),
+        session_id: "00000000-0000-4000-8000-000000000088".to_string(),
+        tmux_session: String::new(),
+        pid: Some(sleeper.id()),
+        started_at: "2026-11-30T02:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&cancel_cep_receipt).unwrap();
+
+    env.cmd()
+        .args(["cancel", "--release", other_cep])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&cancel_cep_run_id));
+    let _ = sleeper.wait();
+    assert_eq!(
+        env.store().read_receipt(&cancel_cep_run_id).unwrap().status,
+        RunStatus::Cancelled
+    );
 }

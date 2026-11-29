@@ -3,12 +3,12 @@ use crate::{
     agent::{default_claude_projects_dir, format_session_jsonl, resolve_session_jsonl_path_in},
     commands::{
         is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
-        ExecutionContext,
+        resolve_run_target, ExecutionContext,
     },
     parcelle,
     store::{now_iso8601_utc, RunReceipt, RunStatus, VignobleStore},
 };
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use clap::Args;
 use cli_core::ui::render_markdown;
 use git_core::worktree::list_worktrees;
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 #[derive(Args, Debug, Clone)]
 pub struct LogsArgs {
-    /// Run ID (or prefix) whose log to view
+    /// Target cep, branch, or run ID whose log to view
     pub run_id: String,
 
     /// Follow log output as the saisonnier runs
@@ -61,10 +61,7 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?;
     }
 
-    let mut receipt = ctx
-        .store
-        .find_receipt(&args.run_id)?
-        .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+    let mut receipt = resolve_run_target(ctx, &args.run_id)?;
     let was_running = receipt.status == RunStatus::Running;
     ctx.store.mark_receipt_seen(&mut receipt);
 

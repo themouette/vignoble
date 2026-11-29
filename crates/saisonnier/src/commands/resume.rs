@@ -1,5 +1,8 @@
 use crate::{
-    commands::{exec, is_worktree_owned_by_run, reconcile_running_receipts, ExecutionContext},
+    commands::{
+        exec, is_worktree_owned_by_run, reconcile_running_receipts, resolve_default_resume_target,
+        resolve_run_target, ExecutionContext,
+    },
     parcelle,
     store::RunStatus,
     tmux,
@@ -14,8 +17,8 @@ use git_core::{
 
 #[derive(Args, Debug, Clone)]
 pub struct ResumeArgs {
-    /// Run ID to resume interactively in the current terminal
-    pub run_id: String,
+    /// Target cep, branch, or run ID to resume or attach to (auto-selects when omitted)
+    pub run_id: Option<String>,
 
     /// Override model when resuming the session
     #[arg(short = 'm', long = "model")]
@@ -40,7 +43,10 @@ pub struct ResumeArgs {
 
 pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
-        let mut forwarded = vec!["resume".to_string(), args.run_id.clone()];
+        let mut forwarded = vec!["resume".to_string()];
+        if let Some(ref run_id) = args.run_id {
+            forwarded.push(run_id.clone());
+        }
         if let Some(ref model) = args.model {
             forwarded.push("--model".to_string());
             forwarded.push(model.clone());
@@ -59,75 +65,94 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
 
     let force_inline = args.inline || (!args.tmux && ExecutionContext::should_run_inline(false));
     let use_tmux = !force_inline && tmux::is_tmux_available();
-    let (receipt, prev_receipt, cep, was_already_owned) = {
+    let (receipt, prev_receipt, cep, attach_session, was_already_owned) = {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
 
-        let mut receipt = ctx
-            .store
-            .find_receipt(&args.run_id)?
-            .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+        let mut receipt = match args.run_id.as_deref() {
+            Some(target) => resolve_run_target(ctx, target)?,
+            None => resolve_default_resume_target(ctx)?,
+        };
         if receipt.status == RunStatus::Running {
-            if !receipt.tmux_session.is_empty() {
+            if !receipt.tmux_session.is_empty() && tmux::is_session_alive(&receipt.tmux_session) {
+                if !receipt.seen {
+                    receipt.seen = true;
+                    ctx.store.write_receipt(&receipt)?;
+                }
+                let session = receipt.tmux_session.clone();
+                (receipt, None, None, Some(session), false)
+            } else {
                 bail!(
-                    "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}', attach with 'tmux attach -t {}', or stop it with 'saisonnier cancel {}'.",
+                    "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}' or stop it with 'saisonnier cancel {}'.",
                     receipt.run_id,
                     receipt.run_id,
-                    receipt.tmux_session,
                     receipt.run_id
                 );
             }
-            bail!(
-                "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}' or stop it with 'saisonnier cancel {}'.",
-                receipt.run_id,
-                receipt.run_id,
-                receipt.run_id
-            );
-        }
-
-        let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {
-            anyhow!(
-                "Profile '{}' not found in configuration for run '{}'",
-                receipt.profile,
-                receipt.run_id
-            )
-        })?;
-        if profile.resume.is_none() {
-            bail!(
-                "Profile '{}' does not define a 'resume' command.",
-                receipt.profile
-            );
-        }
-
-        let worktrees = list_worktrees(&ctx.git)?;
-        let was_already_owned = worktrees
-            .iter()
-            .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
-        let cep = select_or_claim_cep_for_resume(
-            ctx,
-            &worktrees,
-            &receipt.run_id,
-            &receipt.cep,
-            &receipt.branch,
-            args.any_cep,
-        )?;
-
-        let prev_receipt = receipt.clone();
-        receipt.cep = cep.short_name.clone();
-        receipt.seen = true;
-        receipt.status = RunStatus::Running;
-        receipt.finished_at = None;
-        receipt.exit_code = None;
-        if use_tmux {
-            receipt.tmux_session = tmux::run_session_name(&receipt.run_id);
-            receipt.pid = None;
         } else {
-            receipt.tmux_session = String::new();
-            receipt.pid = Some(std::process::id());
+            let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {
+                anyhow!(
+                    "Profile '{}' not found in configuration for run '{}'",
+                    receipt.profile,
+                    receipt.run_id
+                )
+            })?;
+            if profile.resume.is_none() {
+                bail!(
+                    "Profile '{}' does not define a 'resume' command.",
+                    receipt.profile
+                );
+            }
+
+            let worktrees = list_worktrees(&ctx.git)?;
+            let was_already_owned = worktrees
+                .iter()
+                .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
+            let cep = select_or_claim_cep_for_resume(
+                ctx,
+                &worktrees,
+                &receipt.run_id,
+                &receipt.cep,
+                &receipt.branch,
+                args.any_cep,
+            )?;
+
+            let prev_receipt = receipt.clone();
+            receipt.cep = cep.short_name.clone();
+            receipt.seen = true;
+            receipt.status = RunStatus::Running;
+            receipt.finished_at = None;
+            receipt.exit_code = None;
+            if use_tmux {
+                receipt.tmux_session = tmux::run_session_name(&receipt.run_id);
+                receipt.pid = None;
+            } else {
+                receipt.tmux_session = String::new();
+                receipt.pid = Some(std::process::id());
+            }
+            ctx.store.write_receipt(&receipt)?;
+            (
+                receipt,
+                Some(prev_receipt),
+                Some(cep),
+                None,
+                was_already_owned,
+            )
         }
-        ctx.store.write_receipt(&receipt)?;
-        (receipt, prev_receipt, cep, was_already_owned)
     };
+
+    if let Some(session) = attach_session {
+        eprintln!(
+            "{}Attaching to running session {} in worktree {} ({})",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(&receipt.run_id, "cyan"),
+            color_str(&receipt.cep, "green"),
+            session
+        );
+        return tmux::attach_or_switch_session(&session);
+    }
+
+    let cep = cep.expect("cep must be selected when resuming a finished run");
 
     eprintln!(
         "{}Resuming run {} in worktree {} (branch {})",
@@ -147,7 +172,9 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         if let Err(err) =
             tmux::spawn_or_reuse_detached_session(&receipt.tmux_session, &cep.path, &shell_cmd)
         {
-            rollback_failed_resume_spawn(ctx, &prev_receipt, &cep, was_already_owned);
+            if let Some(ref prev) = prev_receipt {
+                rollback_failed_resume_spawn(ctx, prev, &cep, was_already_owned);
+            }
             return Err(err);
         }
         tmux::attach_or_switch_session(&receipt.tmux_session)?;

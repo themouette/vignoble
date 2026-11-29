@@ -581,6 +581,30 @@ impl VignobleStore {
             _ => bail!("Run ID prefix '{}' is ambiguous", id),
         }
     }
+
+    pub fn find_receipt_by_branch(&self, branch: &str) -> Result<Option<RunReceipt>> {
+        if branch.is_empty() {
+            return Ok(None);
+        }
+        let receipts = self.list_receipts()?;
+        Ok(select_most_recent_branch_receipt(&receipts, branch))
+    }
+}
+
+pub fn select_most_recent_branch_receipt(
+    receipts: &[RunReceipt],
+    branch: &str,
+) -> Option<RunReceipt> {
+    receipts
+        .iter()
+        .filter(|r| r.branch == branch)
+        .max_by(|a, b| {
+            (a.status == RunStatus::Running)
+                .cmp(&(b.status == RunStatus::Running))
+                .then_with(|| a.run_id.cmp(&b.run_id))
+                .then_with(|| a.started_at.cmp(&b.started_at))
+        })
+        .cloned()
 }
 
 fn validate_store_id(id: &str) -> Result<()> {
@@ -930,5 +954,66 @@ mod tests {
 
         let f4 = parse_label_filters(["missing"]).unwrap();
         assert!(!matches_label_filters(&labels, &f4));
+    }
+
+    #[test]
+    fn test_select_most_recent_branch_receipt_prioritizes_running_then_latest_run_id() {
+        let sample = |run_id: &str, branch: &str, status: RunStatus, started_at: &str| RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            task_id: format!("{}-task", run_id),
+            cep: "syrah".to_string(),
+            branch: branch.to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: "1111111".to_string(),
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: PathBuf::from("/tmp/prompt.md"),
+            log_path: PathBuf::from("/tmp/run.log"),
+            session_path: PathBuf::from("/tmp/session.jsonl"),
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            tmux_session: String::new(),
+            pid: None,
+            started_at: started_at.to_string(),
+            finished_at: None,
+            exit_code: None,
+            status,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+        };
+
+        let receipts = vec![
+            sample(
+                "20261128-0001-aaa",
+                "feat/target",
+                RunStatus::Completed,
+                "2026-11-28T00:01:00Z",
+            ),
+            sample(
+                "20261128-0002-bbb",
+                "feat/target",
+                RunStatus::NoChanges,
+                "2026-11-28T00:02:00Z",
+            ),
+            sample(
+                "20261128-0003-ccc",
+                "feat/other",
+                RunStatus::Running,
+                "2026-11-28T00:03:00Z",
+            ),
+        ];
+
+        let latest = select_most_recent_branch_receipt(&receipts, "feat/target").unwrap();
+        assert_eq!(latest.run_id, "20261128-0002-bbb");
+
+        // A Running receipt on the branch wins even if its run_id is older (e.g. resumed run).
+        let mut with_running = receipts.clone();
+        with_running[0].status = RunStatus::Running;
+        let running = select_most_recent_branch_receipt(&with_running, "feat/target").unwrap();
+        assert_eq!(running.run_id, "20261128-0001-aaa");
+
+        assert!(select_most_recent_branch_receipt(&receipts, "feat/missing").is_none());
     }
 }

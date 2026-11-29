@@ -1088,7 +1088,11 @@ fn collect_run_detail(
             .and_then(|p| p.resume.as_ref())
             .is_some();
 
-    let resume_cli_command = format!("saisonnier resume {}", receipt.run_id);
+    let resume_cli_command = if receipt.status == RunStatus::Running || cep_held {
+        format!("saisonnier resume {}", receipt.cep)
+    } else {
+        format!("saisonnier resume {}", receipt.branch)
+    };
 
     Ok(RunDetailResponse {
         receipt,
@@ -1632,7 +1636,7 @@ fn handle_resume_run(
     resume::execute(
         ctx,
         &ResumeArgs {
-            run_id: receipt.run_id.clone(),
+            run_id: Some(receipt.run_id.clone()),
             model: model_override,
             tmux: false,
             inline: true,
@@ -2074,6 +2078,11 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(detail_code, 200);
         let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
         assert_eq!(detail_json["receipt"]["seen"], true);
+        assert_eq!(detail_json["cep_held"], false);
+        assert_eq!(
+            detail_json["resume_cli_command"],
+            "saisonnier resume feat/ui-edited"
+        );
         assert_eq!(detail_json["commits"].as_array().unwrap().len(), 1);
         assert!(detail_json["diff"]
             .as_str()
@@ -2090,6 +2099,35 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(seen_code, 200);
         let seen_json: Value = serde_json::from_str(&seen_body).unwrap();
         assert_eq!(seen_json["receipt"]["seen"], false);
+
+        // Lock syrah under this run to verify `resume_cli_command` uses `<cep>` while held.
+        let git = GitRunner::new(&repo_dir, false);
+        let syrah_wt = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        git_core::worktree::lock_worktree(
+            &git,
+            &syrah_wt.path,
+            Some(&format!("saisonnier:{} (feat/ui-edited)", run_id)),
+        )
+        .unwrap();
+        let (held_detail_code, held_detail_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/runs/{}", run_id),
+            Some("test-secret-token"),
+            None,
+        );
+        assert_eq!(held_detail_code, 200);
+        let held_detail_json: Value = serde_json::from_str(&held_detail_body).unwrap();
+        assert_eq!(held_detail_json["cep_held"], true);
+        assert_eq!(
+            held_detail_json["resume_cli_command"],
+            "saisonnier resume syrah"
+        );
+        git_core::worktree::unlock_worktree(&git, &syrah_wt.path).unwrap();
 
         // 7. Trigger resume on the finished run (inline mode).
         let expected_session_path = detail_json["receipt"]["session_path"]
