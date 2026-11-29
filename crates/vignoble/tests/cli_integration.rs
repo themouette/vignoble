@@ -74,6 +74,15 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
             "Run autonomous coding-agent tasks across a pool of cep worktrees",
         ));
 
+    // Also verify `vignoble ui --help`
+    Command::new(&vignoble_dst)
+        .args(["ui", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Start the web UI to manage the saisonnier queue, review runs, and resume tasks",
+        ));
+
     // Also verify `vignoble sarment --help`, `vignoble cep --help`, and `vignoble saisonnier --help` fallback dispatch
     Command::new(&vignoble_dst)
         .args(["sarment", "--help"])
