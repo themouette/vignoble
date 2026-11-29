@@ -5,6 +5,12 @@ function getSessionToken(): string {
   const urlToken = params.get("token");
   if (urlToken) {
     sessionStorage.setItem("vignoble_ui_token", urlToken);
+    params.delete("token");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${
+      nextSearch ? `?${nextSearch}` : ""
+    }${window.location.hash}`;
+    window.history.replaceState(null, "", nextUrl);
     return urlToken;
   }
   return sessionStorage.getItem("vignoble_ui_token") ?? "";

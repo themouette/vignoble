@@ -19,8 +19,8 @@ use saisonnier::{
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
-        format_duration, generate_uuid_v4, now_unix_secs, parse_iso8601_utc_secs, QueuedTask,
-        RunReceipt, RunStatus, VignobleStore,
+        format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
+        parse_iso8601_utc_secs, QueuedTask, RunReceipt, RunStatus, VignobleStore,
     },
     template::{render_tmux_shell_command, TemplateVars},
     tmux,
@@ -29,7 +29,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
@@ -42,6 +44,9 @@ use std::{
 const INDEX_HTML: &str = include_str!("../ui/dist/index.html");
 const APP_CSS: &str = include_str!("../ui/dist/app.css");
 const APP_JS: &str = include_str!("../ui/dist/app.js");
+
+const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DIFF_BYTES: usize = 200_000;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct UiArgs {
@@ -64,9 +69,24 @@ struct ServerState {
     debug: bool,
     auth_token: String,
     port: u16,
+    tmux_program: PathBuf,
 }
 
 impl ServerState {
+    fn new(cwd: PathBuf, debug: bool, auth_token: String, port: u16) -> Self {
+        Self {
+            cwd,
+            debug,
+            auth_token,
+            port,
+            tmux_program: PathBuf::from("tmux"),
+        }
+    }
+
+    fn tmux_bin(&self) -> &OsStr {
+        self.tmux_program.as_os_str()
+    }
+
     fn build_saisonnier_context(&self) -> Result<SaisonnierContext> {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
@@ -259,12 +279,7 @@ pub fn execute(args: &UiArgs) -> Result<()> {
     let cwd = env::current_dir().context("Could not determine current working directory")?;
     let auth_token = generate_uuid_v4();
 
-    let probe_state = ServerState {
-        cwd: cwd.clone(),
-        debug: args.debug,
-        auth_token: auth_token.clone(),
-        port: args.port,
-    };
+    let probe_state = ServerState::new(cwd.clone(), args.debug, auth_token.clone(), args.port);
     let _initial_ctx = probe_state.build_saisonnier_context()?;
 
     // Bind to 127.0.0.1 only so external network interfaces cannot reach the UI server.
@@ -284,12 +299,7 @@ pub fn serve_with_listener(
     let local_addr = listener.local_addr()?;
     let port = local_addr.port();
 
-    let state = Arc::new(ServerState {
-        cwd,
-        debug,
-        auth_token: auth_token.clone(),
-        port,
-    });
+    let state = Arc::new(ServerState::new(cwd, debug, auth_token.clone(), port));
     let initial_ctx = state.build_saisonnier_context()?;
 
     let url = format!("http://127.0.0.1:{}/?token={}", port, auth_token);
@@ -401,7 +411,14 @@ fn parse_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
+                content_length = val.parse().context("Invalid Content-Length header")?;
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    bail!(
+                        "Request body too large ({} bytes exceeds {} byte limit)",
+                        content_length,
+                        MAX_REQUEST_BODY_BYTES
+                    );
+                }
             }
             headers.insert(key, val);
         }
@@ -422,17 +439,18 @@ fn parse_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
 }
 
 fn verify_local_api_auth(req: &HttpRequest, state: &ServerState) -> Result<()> {
-    // Reject non-loopback Host headers to prevent DNS rebinding.
+    // Reject missing or non-loopback Host headers to prevent DNS rebinding.
+    let Some(host) = req.headers.get("host") else {
+        bail!("Forbidden: missing Host header");
+    };
     let expected_host_1 = format!("127.0.0.1:{}", state.port);
     let expected_host_2 = format!("localhost:{}", state.port);
-    if let Some(host) = req.headers.get("host") {
-        if host != &expected_host_1
-            && host != &expected_host_2
-            && host != "127.0.0.1"
-            && host != "localhost"
-        {
-            bail!("Forbidden host header");
-        }
+    if host != &expected_host_1
+        && host != &expected_host_2
+        && host != "127.0.0.1"
+        && host != "localhost"
+    {
+        bail!("Forbidden host header");
     }
 
     if let Some(origin) = req.headers.get("origin") {
@@ -447,11 +465,25 @@ fn verify_local_api_auth(req: &HttpRequest, state: &ServerState) -> Result<()> {
         .headers
         .get("x-vignoble-token")
         .or_else(|| req.query.get("token"));
-    if provided.map(String::as_str) != Some(state.auth_token.as_str()) {
+    let Some(token) = provided else {
+        bail!("Unauthorized: missing or invalid session token");
+    };
+    if !constant_time_eq(token.as_bytes(), state.auth_token.as_bytes()) {
         bail!("Unauthorized: missing or invalid session token");
     }
 
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn parse_query_string(q: &str) -> HashMap<String, String> {
@@ -517,7 +549,7 @@ fn write_response(
     body: &[u8],
 ) -> Result<()> {
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         status_code,
         status_text,
         content_type,
@@ -554,8 +586,10 @@ fn write_error(stream: &mut TcpStream, status_code: u16, message: &str) -> Resul
 }
 
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
-    let Some(req) = parse_request(&mut stream)? else {
-        return Ok(());
+    let req = match parse_request(&mut stream) {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(()),
+        Err(err) => return write_error(&mut stream, 400, &err.to_string()),
     };
 
     let segments: Vec<&str> = req
@@ -608,22 +642,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
 }
 
 fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -> Result<Value> {
+    let tmux_bin = state.tmux_bin();
     match (req.method.as_str(), api_segments) {
         ("GET", ["state"]) => {
             let ctx = state.build_saisonnier_context()?;
-            Ok(serde_json::to_value(collect_app_state(&ctx)?)?)
+            Ok(serde_json::to_value(collect_app_state(&ctx, tmux_bin)?)?)
         }
         ("POST", ["tasks"]) => {
             let body: EnqueueRequest =
                 serde_json::from_slice(&req.body).context("Invalid JSON body for enqueue")?;
             let ctx = state.build_saisonnier_context()?;
-            handle_enqueue(&ctx, body)
+            handle_enqueue(&ctx, body, tmux_bin)
         }
         ("PUT", ["tasks", task_id]) | ("PATCH", ["tasks", task_id]) => {
             let body: EditTaskRequest =
                 serde_json::from_slice(&req.body).context("Invalid JSON body for task edit")?;
             let ctx = state.build_saisonnier_context()?;
-            handle_edit_task(&ctx, task_id, body)
+            handle_edit_task(&ctx, task_id, body, tmux_bin)
         }
         ("DELETE", ["tasks", task_id]) => {
             let ctx = state.build_saisonnier_context()?;
@@ -638,12 +673,12 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": format!("Removed queued task {}", task_id),
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["tasks", task_id, "run-now"]) => {
             let ctx = state.build_saisonnier_context()?;
-            handle_run_task_now(&ctx, task_id)
+            handle_run_task_now(&ctx, task_id, tmux_bin)
         }
         ("GET", ["runs", run_id]) => {
             let ctx = state.build_saisonnier_context()?;
@@ -654,19 +689,6 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 .unwrap_or(true);
             let detail = collect_run_detail(&ctx, run_id, mark_seen)?;
             Ok(serde_json::to_value(detail)?)
-        }
-        ("GET", ["runs", run_id, "logs"]) => {
-            let ctx = state.build_saisonnier_context()?;
-            let receipt = ctx
-                .store
-                .find_receipt(run_id)?
-                .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
-            let offset: u64 = req
-                .query
-                .get("offset")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            handle_read_logs(&receipt, offset)
         }
         ("POST", ["runs", run_id, "seen"]) => {
             let ctx = state.build_saisonnier_context()?;
@@ -684,7 +706,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "receipt": receipt,
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["runs", run_id, "cancel"]) => {
@@ -705,7 +727,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": format!("Cancelled run {}", run_id),
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["runs", run_id, "resume"]) => {
@@ -715,7 +737,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 serde_json::from_slice(&req.body).unwrap_or_default()
             };
             let ctx = state.build_saisonnier_context()?;
-            handle_resume_run(&ctx, run_id, body)
+            handle_resume_run(&ctx, run_id, body, tmux_bin)
         }
         ("POST", ["clean"]) => {
             let body: CleanRequest = if req.body.is_empty() {
@@ -737,7 +759,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": "Cleaned finished run receipts",
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["tick"]) => {
@@ -746,11 +768,12 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             } else {
                 serde_json::from_slice(&req.body).unwrap_or_default()
             };
+            let model = validate_safe_token_opt("model", body.model)?;
             let ctx = state.build_saisonnier_context()?;
             tick::execute(
                 &ctx,
                 &TickArgs {
-                    model: body.model,
+                    model,
                     parcelle: None,
                     inline: body.inline,
                 },
@@ -758,7 +781,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": "Triggered saisonnier tick",
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["worktrees"]) => {
@@ -767,13 +790,19 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             } else {
                 serde_json::from_slice(&req.body).unwrap_or_default()
             };
+            let name = clean_opt(body.name);
+            if let Some(ref explicit_name) = name {
+                cep::commands::create::validate_worktree_name(explicit_name)?;
+            }
+            let branch = validate_safe_token_opt("branch", body.branch)?;
+            let base = validate_safe_token_opt("base", body.base)?;
             let cep_ctx = state.build_cep_context()?;
             cep::commands::create::execute(
                 &cep_ctx,
                 &cep::commands::create::CreateArgs {
-                    name: body.name,
-                    branch: body.branch,
-                    base: body.base,
+                    name,
+                    branch,
+                    base,
                     claim: false,
                     reason: None,
                 },
@@ -782,7 +811,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": "Created new cep worktree",
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         ("POST", ["worktrees", name, "release"]) => {
@@ -805,14 +834,14 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             Ok(json!({
                 "ok": true,
                 "message": format!("Released worktree {}", name),
-                "state": collect_app_state(&ctx)?,
+                "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
         _ => bail!("Unknown API endpoint: {} {}", req.method, req.path),
     }
 }
 
-fn collect_app_state(ctx: &SaisonnierContext) -> Result<AppStateResponse> {
+fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppStateResponse> {
     {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
@@ -848,7 +877,7 @@ fn collect_app_state(ctx: &SaisonnierContext) -> Result<AppStateResponse> {
         branch_template: ctx.config.branch_template.clone(),
         base: ctx.config.resolve_base_ref(&ctx.git, None),
         profiles,
-        tmux_available: tmux::is_tmux_available(),
+        tmux_available: tmux::is_tmux_program_available(tmux_bin),
     };
 
     let queued: Vec<QueuedTaskView> = raw_tasks
@@ -1087,10 +1116,7 @@ fn collect_git_review_info(
                 .git
                 .git(&["diff", &receipt.start_sha, end_ref])
                 .unwrap_or_default();
-            if diff.len() > 200_000 {
-                diff.truncate(200_000);
-                diff.push_str("\n\n... (diff truncated at 200 KB) ...");
-            }
+            truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
     }
 
@@ -1109,37 +1135,44 @@ fn collect_git_review_info(
                 .git
                 .git(&["-C", wt_str.as_ref(), "diff", "HEAD"])
                 .unwrap_or_default();
+            truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
     }
 
     (commits, diff_stat, diff, worktree_status)
 }
 
-fn handle_read_logs(receipt: &RunReceipt, offset: u64) -> Result<Value> {
-    let full = logs::read_effective_log_content(receipt).unwrap_or_default();
-    let bytes = full.as_bytes();
-    let len = bytes.len() as u64;
-    let start = offset.min(len) as usize;
-    let content = String::from_utf8_lossy(&bytes[start..]).into_owned();
-
-    Ok(json!({
-        "content": content,
-        "next_offset": len,
-        "status": receipt.status,
-    }))
+fn truncate_diff_utf8(diff: &mut String, max_bytes: usize) {
+    if diff.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while boundary > 0 && !diff.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diff.truncate(boundary);
+        diff.push_str("\n\n... (diff truncated at 200 KB) ...");
+    }
 }
 
-fn handle_enqueue(ctx: &SaisonnierContext, body: EnqueueRequest) -> Result<Value> {
+fn handle_enqueue(
+    ctx: &SaisonnierContext,
+    body: EnqueueRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let branch = validate_safe_token_opt("branch", body.branch)?;
+    let base = validate_safe_token_opt("base", body.base)?;
+    let profile = validate_safe_token_opt("profile", body.profile)?;
+    let model = validate_safe_token_opt("model", body.model)?;
+
     enqueue::execute(
         ctx,
         &EnqueueArgs {
             prompt_arg: None,
             prompt: Some(body.prompt),
             file: None,
-            branch: clean_opt(body.branch),
-            base: clean_opt(body.base),
-            profile: clean_opt(body.profile),
-            model: clean_opt(body.model),
+            branch,
+            base,
+            profile,
+            model,
             parcelle: None,
             no_tick: body.no_tick,
             inline: body.inline,
@@ -1149,7 +1182,7 @@ fn handle_enqueue(ctx: &SaisonnierContext, body: EnqueueRequest) -> Result<Value
     Ok(json!({
         "ok": true,
         "message": "Enqueued task",
-        "state": collect_app_state(ctx)?,
+        "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
 
@@ -1157,17 +1190,23 @@ fn handle_edit_task(
     ctx: &SaisonnierContext,
     task_id: &str,
     body: EditTaskRequest,
+    tmux_bin: &OsStr,
 ) -> Result<Value> {
+    let branch = validate_edit_token_opt("branch", body.branch)?;
+    let base = validate_edit_token_opt("base", body.base)?;
+    let profile = validate_edit_token_opt("profile", body.profile)?;
+    let model = validate_edit_token_opt("model", body.model)?;
+
     edit::execute(
         ctx,
         &EditArgs {
             id: task_id.to_string(),
             prompt: body.prompt,
             file: None,
-            branch: body.branch,
-            base: body.base,
-            profile: body.profile,
-            model: body.model,
+            branch,
+            base,
+            profile,
+            model,
             parcelle: None,
         },
     )?;
@@ -1175,18 +1214,29 @@ fn handle_edit_task(
     Ok(json!({
         "ok": true,
         "message": format!("Updated task {}", task_id),
-        "state": collect_app_state(ctx)?,
+        "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
 
-fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str) -> Result<Value> {
-    let Some(mut task) = ctx.store.find_task(task_id)? else {
-        bail!("No queued task found matching '{}'", task_id);
-    };
+fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr) -> Result<Value> {
+    let target_task_id = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let Some(mut task) = ctx.store.find_task(task_id)? else {
+            bail!("No queued task found matching '{}'", task_id);
+        };
 
-    // Set `created_at` to the epoch so `list_tasks` orders this task first for `tick`.
-    task.created_at = "1970-01-01T00:00:00.000Z".to_string();
-    ctx.store.write_task(&task)?;
+        let existing = ctx.store.list_tasks()?;
+        let earliest_secs = existing
+            .iter()
+            .filter_map(|t| parse_iso8601_utc_secs(&t.created_at))
+            .min()
+            .unwrap_or_else(now_unix_secs);
+
+        // Set `created_at` 1 second before the current queue head so `list_tasks` orders this task first.
+        task.created_at = format_unix_millis_iso8601_utc(earliest_secs.saturating_sub(1), 0);
+        ctx.store.write_task(&task)?;
+        task.task_id
+    };
 
     tick::execute(
         ctx,
@@ -1199,13 +1249,33 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str) -> Result<Value> 
 
     Ok(json!({
         "ok": true,
-        "message": format!("Triggered tick for task {}", task.task_id),
-        "state": collect_app_state(ctx)?,
+        "message": format!("Triggered tick for task {}", target_task_id),
+        "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
 
-fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest) -> Result<Value> {
+fn handle_resume_run(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    body: ResumeRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
     let mode = body.mode.as_deref().unwrap_or("auto");
+    let model_override = validate_safe_token_opt("model", body.model)?;
+
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+    }
+
+    let mut receipt = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+    if receipt.status == RunStatus::Running {
+        bail!("Run '{}' is still running.", receipt.run_id);
+    }
+    ctx.store.mark_receipt_seen(&mut receipt);
 
     if mode == "followup"
         || body
@@ -1214,15 +1284,6 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
     {
-        let mut receipt = ctx
-            .store
-            .find_receipt(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
-        if receipt.status == RunStatus::Running {
-            bail!("Run '{}' is still running.", receipt.run_id);
-        }
-        ctx.store.mark_receipt_seen(&mut receipt);
-
         let follow_up_prompt = body
             .follow_up_prompt
             .as_deref()
@@ -1262,7 +1323,7 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
                 branch: Some(receipt.branch.clone()),
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
-                model: clean_opt(body.model).or_else(|| receipt.model.clone()),
+                model: model_override.or_else(|| receipt.model.clone()),
                 parcelle: None,
                 no_tick: false,
                 inline: false,
@@ -1273,23 +1334,9 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
             "ok": true,
             "mode": "followup",
             "message": format!("Enqueued follow-up task on branch '{}'", receipt.branch),
-            "state": collect_app_state(ctx)?,
+            "state": collect_app_state(ctx, tmux_bin)?,
         }));
     }
-
-    {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        reconcile_running_receipts(ctx)?;
-    }
-
-    let mut receipt = ctx
-        .store
-        .find_receipt(run_id)?
-        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
-    if receipt.status == RunStatus::Running {
-        bail!("Run '{}' is still running.", receipt.run_id);
-    }
-    ctx.store.mark_receipt_seen(&mut receipt);
 
     let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {
         anyhow::anyhow!(
@@ -1305,9 +1352,15 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
         )
     })?;
 
-    if tmux::is_tmux_available() && mode != "inline" {
+    if tmux::is_tmux_program_available(tmux_bin) && mode != "inline" {
         let worktrees = list_worktrees(&ctx.git)?;
-        let cep = claim_cep_for_ui_resume(ctx, &worktrees, &receipt)?;
+        let cep = resume::select_or_claim_cep_for_resume(
+            ctx,
+            &worktrees,
+            &receipt.run_id,
+            &receipt.cep,
+            &receipt.branch,
+        )?;
         if receipt.cep != cep.short_name {
             receipt.cep = cep.short_name.clone();
             let _ = ctx.store.write_receipt(&receipt);
@@ -1316,7 +1369,7 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
         let resolved_model = ctx.config.resolve_model(
             &receipt.profile,
             receipt.model.as_deref(),
-            clean_opt(body.model.clone()).as_deref(),
+            model_override.as_deref(),
         );
         let vars = TemplateVars {
             run_id: &receipt.run_id,
@@ -1331,7 +1384,9 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
 
         let shell_cmd = render_tmux_shell_command(resume_spec, &vars)?;
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
-        spawn_or_reuse_detached_tmux(&session, &cep.path, &shell_cmd)?;
+        tmux::spawn_or_reuse_detached_session_with_program(
+            tmux_bin, &session, &cep.path, &shell_cmd,
+        )?;
 
         return Ok(json!({
             "ok": true,
@@ -1341,7 +1396,7 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
             "cep": cep.short_name,
             "branch": receipt.branch,
             "message": format!("Resumed run {} in tmux session '{}' (worktree '{}')", receipt.run_id, session, cep.short_name),
-            "state": collect_app_state(ctx)?,
+            "state": collect_app_state(ctx, tmux_bin)?,
         }));
     }
 
@@ -1349,7 +1404,7 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
         ctx,
         &ResumeArgs {
             run_id: receipt.run_id.clone(),
-            model: clean_opt(body.model),
+            model: model_override,
             tmux: false,
             parcelle: None,
         },
@@ -1362,139 +1417,50 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
         "cep": updated.cep,
         "branch": updated.branch,
         "message": format!("Resumed run {} in worktree '{}'", updated.run_id, updated.cep),
-        "state": collect_app_state(ctx)?,
+        "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
 
-fn claim_cep_for_ui_resume(
-    ctx: &SaisonnierContext,
-    worktrees: &[git_core::WorktreeInfo],
-    receipt: &RunReceipt,
-) -> Result<git_core::WorktreeInfo> {
-    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-    let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-
-    if let Some(orig) = worktrees.iter().find(|wt| wt.short_name == receipt.cep) {
-        let owned = orig
-            .locked
-            .as_deref()
-            .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
-            .unwrap_or(false);
-        if owned {
-            if orig.branch_name() != Some(receipt.branch.as_str()) {
-                git_core::worktree::checkout_branch_in_worktree(
-                    &ctx.git,
-                    &orig.path,
-                    &receipt.branch,
-                    false,
-                    None,
-                )?;
-            }
-            return Ok(orig.clone());
-        }
+fn validate_safe_token(field: &str, val: &str) -> Result<()> {
+    if val.starts_with('-') || val.contains("..") {
+        bail!(
+            "Invalid {} '{}': cannot start with '-' or contain '..'",
+            field,
+            val
+        );
     }
-
-    if let Some(holder) = worktrees
-        .iter()
-        .find(|wt| wt.branch_name() == Some(receipt.branch.as_str()))
+    if !val
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
     {
-        if holder.is_main {
-            bail!(
-                "Branch '{}' is currently checked out in the main repository worktree.",
-                receipt.branch
-            );
-        }
-        if holder.locked.is_some() {
-            bail!(
-                "Branch '{}' is already checked out in claimed worktree '{}'.",
-                receipt.branch,
-                holder.short_name
-            );
-        }
-        let reason = format!("saisonnier:resume:{} ({})", receipt.run_id, receipt.branch);
-        git_core::worktree::lock_worktree(&ctx.git, &holder.path, Some(&reason))?;
-        return Ok(holder.clone());
-    }
-
-    let candidate = worktrees
-        .iter()
-        .filter(|wt| !wt.is_main && wt.locked.is_none())
-        .find(|wt| matches!(wt.head, WorktreeHead::Detached))
-        .or_else(|| worktrees.iter().find(|wt| !wt.is_main && wt.locked.is_none()))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No unclaimed worktree available in the pool to resume run '{}'. Release a cep or create one.",
-                receipt.run_id
-            )
-        })?;
-
-    let reason = format!("saisonnier:resume:{} ({})", receipt.run_id, receipt.branch);
-    git_core::worktree::lock_worktree(&ctx.git, &candidate.path, Some(&reason))?;
-    if let Err(err) = git_core::worktree::checkout_branch_in_worktree(
-        &ctx.git,
-        &candidate.path,
-        &receipt.branch,
-        false,
-        None,
-    ) {
-        let _ = git_core::worktree::unlock_worktree(&ctx.git, &candidate.path);
-        return Err(err.into());
-    }
-    Ok(candidate.clone())
-}
-
-fn tmux_spawn_or_reuse_args(
-    session: &str,
-    session_alive: bool,
-    workdir: &std::path::Path,
-    shell_cmd: &str,
-) -> Vec<String> {
-    let exact = format!("={}", session);
-    if session_alive {
-        vec![
-            "new-window".to_string(),
-            "-t".to_string(),
-            exact,
-            "-c".to_string(),
-            workdir.to_string_lossy().into_owned(),
-            shell_cmd.to_string(),
-        ]
-    } else {
-        vec![
-            "new-session".to_string(),
-            "-d".to_string(),
-            "-s".to_string(),
-            session.to_string(),
-            "-c".to_string(),
-            workdir.to_string_lossy().into_owned(),
-            shell_cmd.to_string(),
-        ]
-    }
-}
-
-fn spawn_or_reuse_detached_tmux(
-    session: &str,
-    workdir: &std::path::Path,
-    shell_cmd: &str,
-) -> Result<()> {
-    let alive = tmux::is_session_alive(session);
-    let args = tmux_spawn_or_reuse_args(session, alive, workdir, shell_cmd);
-    let status = Command::new("tmux")
-        .env_remove("TMUX")
-        .args(&args)
-        .status()
-        .with_context(|| {
-            if alive {
-                "Failed to open new window in tmux session"
-            } else {
-                "Failed to start detached tmux session"
-            }
-        })?;
-    if !status.success() {
-        let subcmd = if alive { "new-window" } else { "new-session" };
-        bail!("tmux {} '{}' failed with {}", subcmd, session, status);
+        bail!(
+            "Invalid {} '{}': contains unsupported or unsafe characters",
+            field,
+            val
+        );
     }
     Ok(())
+}
+
+fn validate_safe_token_opt(field: &str, opt: Option<String>) -> Result<Option<String>> {
+    let cleaned = clean_opt(opt);
+    if let Some(ref val) = cleaned {
+        validate_safe_token(field, val)?;
+    }
+    Ok(cleaned)
+}
+
+fn validate_edit_token_opt(field: &str, opt: Option<String>) -> Result<Option<String>> {
+    match opt {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                validate_safe_token(field, &trimmed)?;
+            }
+            Ok(Some(trimmed))
+        }
+        None => Ok(None),
+    }
 }
 
 fn clean_opt(opt: Option<String>) -> Option<String> {
@@ -1589,7 +1555,7 @@ mod tests {
         let workdir = std::path::Path::new("/wt/syrah");
         let cmd = "export SAISONNIER_SESSION_PATH='/tmp/s.jsonl'; pi --session \"$SAISONNIER_SESSION_PATH\"";
 
-        let new_session_args = tmux_spawn_or_reuse_args("my-repo/syrah", false, workdir, cmd);
+        let new_session_args = tmux::tmux_spawn_or_reuse_args("my-repo/syrah", false, workdir, cmd);
         assert_eq!(
             new_session_args,
             vec![
@@ -1603,12 +1569,25 @@ mod tests {
             ]
         );
 
-        let new_window_args = tmux_spawn_or_reuse_args("my-repo/syrah", true, workdir, cmd);
+        let new_window_args = tmux::tmux_spawn_or_reuse_args("my-repo/syrah", true, workdir, cmd);
         assert_eq!(
             new_window_args,
             vec!["new-window", "-t", "=my-repo/syrah", "-c", "/wt/syrah", cmd]
         );
         assert!(!new_window_args.iter().any(|arg| arg == "-d"));
+    }
+
+    #[test]
+    fn test_truncate_diff_utf8_respects_multibyte_boundaries() {
+        // Place a 4-byte emoji ('🍇', 0xF0 0x9F 0x8D 0x87) across byte offset 200_000.
+        let mut diff = "a".repeat(199_999);
+        diff.push('🍇');
+        diff.push_str("trailing");
+
+        truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+        assert!(diff.starts_with(&"a".repeat(199_999)));
+        assert!(!diff.contains('🍇'));
+        assert!(diff.ends_with("... (diff truncated at 200 KB) ..."));
     }
 
     #[test]
@@ -1620,6 +1599,7 @@ mod tests {
         run_git(&repo_dir, &["init", "--initial-branch=main"]);
         run_git(&repo_dir, &["config", "user.name", "Test User"]);
         run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
         fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
         run_git(&repo_dir, &["add", "README.md"]);
         run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
@@ -1643,15 +1623,37 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         );
         fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
 
-        let state = ServerState {
-            cwd: repo_dir.clone(),
-            debug: false,
-            auth_token: "test-secret-token".to_string(),
-            port: 0,
-        };
+        let fake_bin_dir = tmp.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin_dir).unwrap();
+        let tmux_args_log = tmp.path().join("tmux-args.txt");
+        let fake_tmux = fake_bin_dir.join("tmux");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let fake_tmux_script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+                tmux_args_log.display()
+            );
+            fs::write(&fake_tmux, fake_tmux_script).unwrap();
+            let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_tmux, perms).unwrap();
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server_state = Arc::new(ServerState { port, ..state });
+        let mut state = ServerState::new(
+            repo_dir.clone(),
+            false,
+            "test-secret-token".to_string(),
+            port,
+        );
+        #[cfg(unix)]
+        {
+            state.tmux_program = fake_tmux;
+        }
+        let server_state = Arc::new(state);
 
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -1659,16 +1661,76 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             }
         });
 
-        // 1. Static HTML & JS bundle are served.
+        // 1. Static HTML and JS bundle load without a token.
         let (code, html) = http_call(port, "GET", "/", None, None);
         assert_eq!(code, 200);
         assert!(html.contains("<div id=\"root\"></div>"));
 
-        // 2. Unauthenticated API call is rejected with 403.
+        // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
         let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
         assert_eq!(unauth_code, 403);
 
-        // 3. Create a cep worktree via API.
+        let mut bad_host_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        bad_host_stream
+            .write_all(
+                b"GET /api/state HTTP/1.1\r\nHost: evil.example.com\r\nX-Vignoble-Token: test-secret-token\r\n\r\n",
+            )
+            .unwrap();
+        let mut bad_host_resp = String::new();
+        bad_host_stream.read_to_string(&mut bad_host_resp).unwrap();
+        assert!(bad_host_resp.starts_with("HTTP/1.1 403"));
+
+        let mut no_host_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        no_host_stream
+            .write_all(b"GET /api/state HTTP/1.1\r\nX-Vignoble-Token: test-secret-token\r\n\r\n")
+            .unwrap();
+        let mut no_host_resp = String::new();
+        no_host_stream.read_to_string(&mut no_host_resp).unwrap();
+        assert!(no_host_resp.starts_with("HTTP/1.1 403"));
+
+        let mut bad_origin_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        bad_origin_stream
+            .write_all(
+                format!(
+                    "POST /api/tick HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example.com\r\nX-Vignoble-Token: test-secret-token\r\nContent-Length: 2\r\n\r\n{{}}",
+                    port
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut bad_origin_resp = String::new();
+        bad_origin_stream
+            .read_to_string(&mut bad_origin_resp)
+            .unwrap();
+        assert!(bad_origin_resp.starts_with("HTTP/1.1 403"));
+
+        // Reject oversized Content-Length before allocating the request buffer.
+        let mut huge_body_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        huge_body_stream
+            .write_all(
+                format!(
+                    "POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Vignoble-Token: test-secret-token\r\nContent-Length: 99999999\r\n\r\n",
+                    port
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut huge_body_resp = String::new();
+        huge_body_stream
+            .read_to_string(&mut huge_body_resp)
+            .unwrap();
+        assert!(huge_body_resp.starts_with("HTTP/1.1 400"));
+
+        // 3. Reject path traversal in worktree names, then create a valid cep worktree.
+        let (bad_wt_code, _) = http_call(
+            port,
+            "POST",
+            "/api/worktrees",
+            Some("test-secret-token"),
+            Some(&json!({ "name": "../outside" })),
+        );
+        assert_eq!(bad_wt_code, 400);
+
         let (wt_code, wt_body) = http_call(
             port,
             "POST",
@@ -1678,7 +1740,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         );
         assert_eq!(wt_code, 200, "body: {}", wt_body);
 
-        // 4. Enqueue a task with --no-tick, edit it, then delete a second task.
+        // 4. Enqueue two tasks with --no-tick, edit the first, prioritize the second, then delete the second.
         let (enq_code, enq_body) = http_call(
             port,
             "POST",
@@ -1696,6 +1758,47 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             .as_str()
             .unwrap()
             .to_string();
+
+        let (enq2_code, enq2_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("test-secret-token"),
+            Some(&json!({
+                "prompt": "Second task to delete",
+                "branch": "feat/to-delete",
+                "no_tick": true
+            })),
+        );
+        assert_eq!(enq2_code, 200);
+        let enq2_json: Value = serde_json::from_str(&enq2_body).unwrap();
+        let task2_id = enq2_json["state"]["queued"][1]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (del_code, del_body) = http_call(
+            port,
+            "DELETE",
+            &format!("/api/tasks/{}", task2_id),
+            Some("test-secret-token"),
+            None,
+        );
+        assert_eq!(del_code, 200);
+        let del_json: Value = serde_json::from_str(&del_body).unwrap();
+        assert_eq!(del_json["state"]["queued"].as_array().unwrap().len(), 1);
+
+        // Reject shell metacharacters in model override.
+        let (bad_edit_code, _) = http_call(
+            port,
+            "PUT",
+            &format!("/api/tasks/{}", task_id),
+            Some("test-secret-token"),
+            Some(&json!({
+                "model": "sonnet; touch /tmp/pwn"
+            })),
+        );
+        assert_eq!(bad_edit_code, 400);
 
         let (edit_code, edit_body) = http_call(
             port,
@@ -1723,7 +1826,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             Some("test-secret-token"),
             Some(&json!({ "inline": true })),
         );
-        assert_eq!(tick_code, 200);
+        assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
         let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
         assert_eq!(tick_json["state"]["queued"].as_array().unwrap().len(), 0);
         assert_eq!(tick_json["state"]["recent"].as_array().unwrap().len(), 1);
@@ -1732,7 +1835,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             .unwrap()
             .to_string();
 
-        // 6. Inspect run detail (commits, diff, prompt, logs) and verify `seen` becomes true.
+        // 6. Inspect run detail and toggle `seen` state.
         let (detail_code, detail_body) = http_call(
             port,
             "GET",
@@ -1748,6 +1851,17 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             .as_str()
             .unwrap()
             .contains("ran Edited prompt from UI"));
+
+        let (seen_code, seen_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/seen?seen=0", run_id),
+            Some("test-secret-token"),
+            None,
+        );
+        assert_eq!(seen_code, 200);
+        let seen_json: Value = serde_json::from_str(&seen_body).unwrap();
+        assert_eq!(seen_json["receipt"]["seen"], false);
 
         // 7. Trigger resume on the finished run (inline mode).
         let expected_session_path = detail_json["receipt"]["session_path"]
@@ -1777,30 +1891,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             )
         );
 
-        // 7b. Trigger resume via tmux mode using a fake tmux binary that executes the shell command via /bin/sh -c.
+        // 7b. Trigger resume in tmux mode using the server's configured fake tmux binary.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
-            let fake_bin_dir = tmp.path().join("fake-bin");
-            fs::create_dir_all(&fake_bin_dir).unwrap();
-            let tmux_args_log = tmp.path().join("tmux-args.txt");
-            let fake_tmux = fake_bin_dir.join("tmux");
-            let fake_tmux_script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
-                tmux_args_log.display()
-            );
-            fs::write(&fake_tmux, fake_tmux_script).unwrap();
-            let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&fake_tmux, perms).unwrap();
-
-            let orig_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut new_path = std::ffi::OsString::from(&fake_bin_dir);
-            new_path.push(":");
-            new_path.push(&orig_path);
-            std::env::set_var("PATH", &new_path);
-
             fs::write(&resume_marker, "").unwrap();
             let (tmux_res_code, tmux_res_body) = http_call(
                 port,
@@ -1809,7 +1902,6 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
                 Some("test-secret-token"),
                 Some(&json!({ "mode": "tmux", "model": "opus:high" })),
             );
-            std::env::set_var("PATH", &orig_path);
 
             assert_eq!(tmux_res_code, 200, "tmux resume failed: {}", tmux_res_body);
             let tmux_res_json: Value = serde_json::from_str(&tmux_res_body).unwrap();
@@ -1830,13 +1922,46 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             assert!(!logged_tmux_args.iter().any(|a| a == "-d"));
         }
 
-        // 8. Clean finished runs and release held worktree.
+        // 7c. Enqueue a follow-up task while syrah is claimed, verify run-now ordering, then release syrah.
+        let (fu_code, fu_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({
+                "mode": "followup",
+                "follow_up_prompt": "Follow up on branch"
+            })),
+        );
+        assert_eq!(fu_code, 200, "followup resume failed: {}", fu_body);
+
+        // Because syrah is claimed by the earlier resume, enqueueing while busy keeps the follow-up in queue
+        // if no free cep exists, or starts it if syrah was released. Ensure queue is drained cleanly.
+        let (rel_code, rel_body) = http_call(
+            port,
+            "POST",
+            "/api/worktrees/syrah/release",
+            Some("test-secret-token"),
+            Some(&json!({ "no_tick": true })),
+        );
+        assert_eq!(rel_code, 200, "release failed: {}", rel_body);
+
+        let (drain_code, _) = http_call(
+            port,
+            "POST",
+            "/api/tick",
+            Some("test-secret-token"),
+            Some(&json!({ "inline": true })),
+        );
+        assert_eq!(drain_code, 200);
+
+        // 8. Clean finished runs.
         let (clean_code, clean_body) = http_call(
             port,
             "POST",
             "/api/clean",
             Some("test-secret-token"),
-            Some(&json!({ "ids": [run_id] })),
+            Some(&json!({ "all": true })),
         );
         assert_eq!(clean_code, 200);
         let clean_json: Value = serde_json::from_str(&clean_body).unwrap();

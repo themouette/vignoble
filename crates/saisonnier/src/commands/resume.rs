@@ -165,7 +165,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
     Ok(())
 }
 
-fn select_or_claim_cep_for_resume(
+pub fn select_or_claim_cep_for_resume(
     ctx: &ExecutionContext,
     worktrees: &[WorktreeInfo],
     run_id: &str,

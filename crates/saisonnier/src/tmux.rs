@@ -1,5 +1,6 @@
 use crate::template::shell_quote;
 use anyhow::{bail, Context, Result};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -22,7 +23,11 @@ pub fn sanitize_tmux_session_name(raw: &str) -> String {
 }
 
 pub fn is_tmux_available() -> bool {
-    Command::new("tmux")
+    is_tmux_program_available(OsStr::new("tmux"))
+}
+
+pub fn is_tmux_program_available(program: &OsStr) -> bool {
+    Command::new(program)
         .arg("-V")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -33,11 +38,15 @@ pub fn is_tmux_available() -> bool {
 }
 
 pub fn is_session_alive(session: &str) -> bool {
+    is_session_alive_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
     if session.is_empty() {
         return false;
     }
     let exact = format!("={}", session);
-    Command::new("tmux")
+    Command::new(program)
         .args(["has-session", "-t", &exact])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -122,41 +131,73 @@ fn build_exec_shell_command(exe_path: &Path, run_id: &str) -> String {
     }
 }
 
-pub fn open_interactive_session(session: &str, workdir: &Path, shell_cmd: &str) -> Result<()> {
+pub fn tmux_spawn_or_reuse_args(
+    session: &str,
+    session_alive: bool,
+    workdir: &Path,
+    shell_cmd: &str,
+) -> Vec<String> {
     let exact = format!("={}", session);
-    if is_session_alive(session) {
-        let status = Command::new("tmux")
-            .args([
-                "new-window",
-                "-t",
-                &exact,
-                "-c",
-                &workdir.to_string_lossy(),
-                shell_cmd,
-            ])
-            .status()
-            .context("Failed to open new window in tmux session")?;
-        if !status.success() {
-            bail!("tmux new-window '{}' failed with {}", session, status);
-        }
+    if session_alive {
+        vec![
+            "new-window".to_string(),
+            "-t".to_string(),
+            exact,
+            "-c".to_string(),
+            workdir.to_string_lossy().into_owned(),
+            shell_cmd.to_string(),
+        ]
     } else {
-        let status = Command::new("tmux")
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                session,
-                "-c",
-                &workdir.to_string_lossy(),
-                shell_cmd,
-            ])
-            .status()
-            .context("Failed to start tmux session")?;
-        if !status.success() {
-            bail!("tmux new-session '{}' failed with {}", session, status);
-        }
+        vec![
+            "new-session".to_string(),
+            "-d".to_string(),
+            "-s".to_string(),
+            session.to_string(),
+            "-c".to_string(),
+            workdir.to_string_lossy().into_owned(),
+            shell_cmd.to_string(),
+        ]
     }
+}
 
+pub fn spawn_or_reuse_detached_session(
+    session: &str,
+    workdir: &Path,
+    shell_cmd: &str,
+) -> Result<()> {
+    spawn_or_reuse_detached_session_with_program(OsStr::new("tmux"), session, workdir, shell_cmd)
+}
+
+pub fn spawn_or_reuse_detached_session_with_program(
+    program: &OsStr,
+    session: &str,
+    workdir: &Path,
+    shell_cmd: &str,
+) -> Result<()> {
+    let alive = is_session_alive_with_program(program, session);
+    let args = tmux_spawn_or_reuse_args(session, alive, workdir, shell_cmd);
+    let status = Command::new(program)
+        .env_remove("TMUX")
+        .args(&args)
+        .status()
+        .with_context(|| {
+            if alive {
+                "Failed to open new window in tmux session"
+            } else {
+                "Failed to start detached tmux session"
+            }
+        })?;
+    if !status.success() {
+        let subcmd = if alive { "new-window" } else { "new-session" };
+        bail!("tmux {} '{}' failed with {}", subcmd, session, status);
+    }
+    Ok(())
+}
+
+pub fn open_interactive_session(session: &str, workdir: &Path, shell_cmd: &str) -> Result<()> {
+    spawn_or_reuse_detached_session(session, workdir, shell_cmd)?;
+
+    let exact = format!("={}", session);
     let inside_tmux = std::env::var_os("TMUX").is_some();
     let args = if inside_tmux {
         ["switch-client", "-t", exact.as_str()]

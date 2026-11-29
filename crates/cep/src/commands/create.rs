@@ -36,6 +36,7 @@ pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
 
     let wt_name = match &args.name {
         Some(explicit) => {
+            validate_worktree_name(explicit)?;
             if existing_names.contains(explicit) {
                 bail!("Worktree '{}' already exists", explicit);
             }
@@ -83,5 +84,31 @@ pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
         target_path.display()
     );
 
+    Ok(())
+}
+
+pub fn validate_worktree_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name {
+        bail!(
+            "Invalid worktree name '{}': must not be empty or have surrounding whitespace",
+            name
+        );
+    }
+    if name.starts_with('-') || name.starts_with('.') || name.contains("..") {
+        bail!(
+            "Invalid worktree name '{}': cannot start with '-' or '.' or contain '..'",
+            name
+        );
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        bail!(
+            "Invalid worktree name '{}': only ASCII letters, digits, '-', '_', and '.' are allowed",
+            name
+        );
+    }
     Ok(())
 }

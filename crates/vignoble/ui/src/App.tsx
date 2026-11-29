@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   cancelRun,
   cleanRuns,
@@ -74,6 +80,8 @@ export function App(): React.ReactElement {
   const [selection, setSelection] = useState<SelectionTarget | null>(null);
   const [runDetail, setRunDetail] = useState<RunDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
+  const selectedRunIdRef = useRef<string | null>(null);
+  selectedRunIdRef.current = selection?.kind === "run" ? selection.id : null;
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -144,14 +152,22 @@ export function App(): React.ReactElement {
     async (runId: string, markSeen: boolean) => {
       try {
         const detail = await fetchRunDetail(runId, markSeen);
+        if (selectedRunIdRef.current !== runId) {
+          return;
+        }
         setRunDetail(detail);
       } catch (err) {
+        if (selectedRunIdRef.current !== runId) {
+          return;
+        }
         notify(
           err instanceof Error ? err.message : "Failed to load run details",
           "error"
         );
       } finally {
-        setDetailLoading(false);
+        if (selectedRunIdRef.current === runId) {
+          setDetailLoading(false);
+        }
       }
     },
     [notify]
@@ -160,8 +176,12 @@ export function App(): React.ReactElement {
   useEffect(() => {
     if (!selection || selection.kind !== "run") {
       setRunDetail(null);
+      setDetailLoading(false);
       return;
     }
+    setRunDetail((prev) =>
+      prev?.receipt.run_id === selection.id ? prev : null
+    );
     setDetailLoading(true);
     void refreshRunDetail(selection.id, true).then(() => {
       void loadState();
@@ -294,10 +314,18 @@ export function App(): React.ReactElement {
     }
   };
 
-  const handleReleaseCep = async (name: string, force = false) => {
+  const handleReleaseCep = async (name: string, dirty = false) => {
+    if (
+      dirty &&
+      !window.confirm(
+        `Worktree '${name}' has uncommitted changes. Force release it anyway?`
+      )
+    ) {
+      return;
+    }
     setBusyAction(`release-${name}`);
     try {
-      const res = await releaseWorktree(name, { force });
+      const res = await releaseWorktree(name, { force: dirty });
       setState(res.state);
       notify(res.message, "success");
     } catch (err) {
@@ -358,6 +386,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-secondary"
+            aria-expanded={showWorktreeDrawer}
             onClick={() => setShowWorktreeDrawer((v) => !v)}
           >
             🌿 Worktree Pool ({poolWorktrees.length})
@@ -511,6 +540,7 @@ export function App(): React.ReactElement {
             <input
               type="search"
               className="input search-input"
+              aria-label="Filter tasks, runs, branches, and ceps"
               placeholder="Filter tasks, runs, branches, ceps…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -639,11 +669,14 @@ export function App(): React.ReactElement {
                   { id: "completed", label: "✔ Completed" },
                   { id: "no_changes", label: "💬 No Changes" },
                   { id: "dirty", label: "⚠️ Dirty" },
+                  { id: "crashed", label: "⚠️ Crashed" },
                   { id: "failed", label: "✖ Failed" },
+                  { id: "cancelled", label: "✖ Cancelled" },
                 ].map((chip) => (
                   <button
                     key={chip.id}
                     type="button"
+                    aria-pressed={statusFilter === chip.id}
                     className={`chip ${
                       statusFilter === chip.id ? "chip-active" : ""
                     }`}
@@ -716,13 +749,27 @@ export function App(): React.ReactElement {
               task={selectedTask}
               state={state}
               onStateUpdate={(next) => setState(next)}
+              onRunStarted={(next, taskId) => {
+                setState(next);
+                const started =
+                  next.active.find((r) => r.task_id === taskId) ??
+                  next.recent.find((r) => r.task_id === taskId);
+                if (started) {
+                  setSelection({ kind: "run", id: started.run_id });
+                } else if (!next.queued.some((t) => t.task_id === taskId)) {
+                  setSelection(null);
+                }
+              }}
               onDeleted={() => setSelection(null)}
               notify={notify}
             />
           ) : selection?.kind === "run" ? (
             <RunInspector
+              key={selection.id}
               runId={selection.id}
-              detail={runDetail}
+              detail={
+                runDetail?.receipt.run_id === selection.id ? runDetail : null
+              }
               loading={detailLoading}
               state={state}
               onStateUpdate={(next) => setState(next)}
@@ -768,13 +815,21 @@ export function App(): React.ReactElement {
           state={state}
           onClose={() => setShowEnqueueModal(false)}
           onCreated={(nextState) => {
+            const prevActiveIds = new Set(state.active.map((r) => r.run_id));
+            const prevRecentIds = new Set(state.recent.map((r) => r.run_id));
+            const prevQueuedIds = new Set(state.queued.map((t) => t.task_id));
             setState(nextState);
             setShowEnqueueModal(false);
-            if (nextState.active.length > 0) {
-              setSelection({
-                kind: "run",
-                id: nextState.active[0].run_id,
-              });
+            const newRun =
+              nextState.active.find((r) => !prevActiveIds.has(r.run_id)) ??
+              nextState.recent.find((r) => !prevRecentIds.has(r.run_id));
+            const newTask = nextState.queued.find(
+              (t) => !prevQueuedIds.has(t.task_id)
+            );
+            if (newRun) {
+              setSelection({ kind: "run", id: newRun.run_id });
+            } else if (newTask) {
+              setSelection({ kind: "task", id: newTask.task_id });
             } else if (nextState.queued.length > 0) {
               const newest = nextState.queued[nextState.queued.length - 1];
               setSelection({ kind: "task", id: newest.task_id });
@@ -791,6 +846,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="toast-close"
+            aria-label="Dismiss notification"
             onClick={() => setToast(null)}
           >
             ×
@@ -809,6 +865,7 @@ interface QueuedTaskInspectorProps {
   task: QueuedTask;
   state: AppStateResponse;
   onStateUpdate: (state: AppStateResponse) => void;
+  onRunStarted: (state: AppStateResponse, taskId: string) => void;
   onDeleted: () => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
@@ -817,6 +874,7 @@ function QueuedTaskInspector({
   task,
   state,
   onStateUpdate,
+  onRunStarted,
   onDeleted,
   notify,
 }: QueuedTaskInspectorProps): React.ReactElement {
@@ -871,7 +929,7 @@ function QueuedTaskInspector({
         });
       }
       const res = await runTaskNow(task.task_id);
-      onStateUpdate(res.state);
+      onRunStarted(res.state, task.task_id);
       notify(res.message, "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
@@ -1078,7 +1136,10 @@ function RunInspector({
     setLastResumeResult(null);
     setFollowUpPrompt("");
     setResumeModel(detail?.receipt.model ?? "");
-  }, [runId, detail?.receipt.model]);
+    if (detail?.receipt.status === "running") {
+      setActiveTab((prev) => (prev === "resume" ? "review" : prev));
+    }
+  }, [runId, detail?.receipt.model, detail?.receipt.status]);
 
   if (loading && !detail) {
     return (
@@ -1119,10 +1180,18 @@ function RunInspector({
     }
   };
 
-  const handleCleanRun = async (force = false) => {
+  const handleCleanRun = async (dirty = false) => {
+    if (
+      dirty &&
+      !window.confirm(
+        `Run '${receipt.run_id}' left worktree '${receipt.cep}' with uncommitted changes. Clean and force-release it anyway?`
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
-      const res = await cleanRuns({ ids: [receipt.run_id], force });
+      const res = await cleanRuns({ ids: [receipt.run_id], force: dirty });
       onStateUpdate(res.state);
       onRemoved();
       notify(`Cleaned run ${receipt.run_id}`, "success");
@@ -1272,9 +1341,11 @@ function RunInspector({
       </div>
 
       {/* Navigation Tabs */}
-      <div className="tabs-bar">
+      <div className="tabs-bar" role="tablist">
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === "review"}
           className={`tab-btn ${activeTab === "review" ? "tab-active" : ""}`}
           onClick={() => setActiveTab("review")}
         >
@@ -1283,6 +1354,8 @@ function RunInspector({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === "logs"}
           className={`tab-btn ${activeTab === "logs" ? "tab-active" : ""}`}
           onClick={() => setActiveTab("logs")}
         >
@@ -1290,6 +1363,8 @@ function RunInspector({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={activeTab === "prompt"}
           className={`tab-btn ${activeTab === "prompt" ? "tab-active" : ""}`}
           onClick={() => setActiveTab("prompt")}
         >
@@ -1298,6 +1373,8 @@ function RunInspector({
         {!isRunning && (
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "resume"}
             className={`tab-btn ${activeTab === "resume" ? "tab-active" : ""}`}
             onClick={() => setActiveTab("resume")}
           >
@@ -1307,7 +1384,7 @@ function RunInspector({
       </div>
 
       {/* Tab Content */}
-      <div className="tab-content">
+      <div className="tab-content" role="tabpanel">
         {activeTab === "review" && (
           <div className="review-tab">
             {receipt.summary && (
@@ -1723,6 +1800,16 @@ function EnqueueModal({
   const [noTick, setNoTick] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, submitting]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prompt.trim()) {
@@ -1759,7 +1846,12 @@ function EnqueueModal({
       >
         <div className="modal-header">
           <h2 id="enqueue-modal-title">Enqueue New Saisonnier Task</h2>
-          <button type="button" className="btn-close" onClick={onClose}>
+          <button
+            type="button"
+            className="btn-close"
+            aria-label="Close modal"
+            onClick={onClose}
+          >
             ×
           </button>
         </div>
