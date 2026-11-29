@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
 ### Added
 - `vignoble`: Launch a local web UI with `vignoble ui` (`--port`, `--no-open`) to manage the `saisonnier` task queue, monitor your `cep` worktree pool, inspect live and finished runs (commits, diffs, and logs), and resume tasks with follow-up prompts.
 - `saisonnier`: Support per-profile environment variable maps via `[saisonnier.profiles.<name>.env]` (with `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholder expansion) that merge across cascading config files without clearing built-in `run` or `resume` commands.
@@ -47,7 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/themouette/vignoble/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/themouette/vignoble/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/themouette/vignoble/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/themouette/vignoble/compare/v0.1.1...v0.1.2
