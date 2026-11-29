@@ -1,4 +1,5 @@
 use crate::config::CommandSpec;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -168,13 +169,37 @@ pub fn render_shell_command_string(
     }
 }
 
-/// Render a `CommandSpec` for `tmux` with `SAISONNIER_*` variables exported before command expansion.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Render a `CommandSpec` for `tmux` with profile env and `SAISONNIER_*` variables exported before command expansion.
 pub fn render_tmux_shell_command(
     spec: &CommandSpec,
     vars: &TemplateVars<'_>,
+    profile_env: &BTreeMap<String, String>,
 ) -> anyhow::Result<String> {
     let rendered = render_shell_command_string(spec, vars)?;
-    let mut exports = vec![
+    let mut exports = Vec::new();
+    for (key, val) in profile_env {
+        if !is_valid_env_var_name(key) {
+            anyhow::bail!("Invalid environment variable name '{}' in profile env", key);
+        }
+        let rendered_val = render_placeholders(val, vars);
+        exports.push(format!("{}={}", key, shell_quote(&rendered_val)));
+    }
+    exports.extend([
         format!("SAISONNIER_RUN_ID={}", shell_quote(vars.run_id)),
         format!(
             "SAISONNIER_PROMPT_FILE={}",
@@ -187,7 +212,7 @@ pub fn render_tmux_shell_command(
         format!("SAISONNIER_SESSION_ID={}", shell_quote(vars.session_id)),
         format!("SAISONNIER_CEP={}", shell_quote(vars.cep)),
         format!("SAISONNIER_BRANCH={}", shell_quote(vars.branch)),
-    ];
+    ]);
     if !vars.model.is_empty() {
         exports.push(format!("SAISONNIER_MODEL={}", shell_quote(vars.model)));
         Ok(format!("export {}; {}", exports.join(" "), rendered))
@@ -198,10 +223,6 @@ pub fn render_tmux_shell_command(
             rendered
         ))
     }
-}
-
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -261,6 +282,7 @@ mod tests {
         let default_cfg = EffectiveConfig::default();
         let pi_resume = default_cfg.profiles["pi"].resume.as_ref().unwrap();
         let claude_resume = default_cfg.profiles["claude"].resume.as_ref().unwrap();
+        let empty_env = BTreeMap::new();
 
         let vars_with_model = TemplateVars {
             run_id: "r1",
@@ -275,7 +297,7 @@ mod tests {
 
         // Replace leading `pi ` / `claude ` binary invocation with `printf '%s\n'` so `/bin/sh -c`
         // prints the expanded argument list after evaluating the exported variables.
-        let pi_cmd = render_tmux_shell_command(pi_resume, &vars_with_model)
+        let pi_cmd = render_tmux_shell_command(pi_resume, &vars_with_model, &empty_env)
             .unwrap()
             .replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_out = Command::new("/bin/sh")
@@ -297,7 +319,7 @@ mod tests {
             ]
         );
 
-        let claude_cmd = render_tmux_shell_command(claude_resume, &vars_with_model)
+        let claude_cmd = render_tmux_shell_command(claude_resume, &vars_with_model, &empty_env)
             .unwrap()
             .replacen("; claude ", "; printf '%s\\n' ", 1);
         let claude_out = Command::new("/bin/sh")
@@ -324,7 +346,7 @@ mod tests {
             model: "",
             ..vars_with_model
         };
-        let pi_no_model_cmd = render_tmux_shell_command(pi_resume, &vars_without_model)
+        let pi_no_model_cmd = render_tmux_shell_command(pi_resume, &vars_without_model, &empty_env)
             .unwrap()
             .replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_no_model_out = Command::new("/bin/sh")
@@ -341,5 +363,38 @@ mod tests {
             pi_no_model_args,
             vec!["--session", "/repo/.git/vignoble/runs/r1.session.jsonl"]
         );
+    }
+
+    #[test]
+    fn test_render_tmux_shell_command_exports_profile_env_and_validates_names() {
+        let vars = TemplateVars {
+            run_id: "r1",
+            prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            branch: "saisonnier/r1",
+            cep: "syrah",
+            path: Path::new("/wt/syrah"),
+            session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
+            session_id: "00000000-0000-4000-8000-000000000001",
+            model: "opus",
+        };
+        let mut profile_env = BTreeMap::new();
+        profile_env.insert(
+            "PI_AUTOMODE_SETTINGS_JSON".to_string(),
+            r#"{"cep":"{cep}","quote":"it's"}"#.to_string(),
+        );
+        let spec = CommandSpec::Shell(
+            r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#
+                .to_string(),
+        );
+
+        let cmd = render_tmux_shell_command(&spec, &vars, &profile_env).unwrap();
+        assert!(cmd.starts_with(
+            "export PI_AUTOMODE_SETTINGS_JSON='{\"cep\":\"syrah\",\"quote\":\"it'\\''s\"}' SAISONNIER_RUN_ID='r1'"
+        ));
+        assert!(cmd.contains("SAISONNIER_MODEL='opus'; pi "));
+
+        let mut invalid_env = BTreeMap::new();
+        invalid_env.insert("BAD-NAME".to_string(), "1".to_string());
+        assert!(render_tmux_shell_command(&spec, &vars, &invalid_env).is_err());
     }
 }

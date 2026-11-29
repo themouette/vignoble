@@ -2,7 +2,10 @@ use crate::{
     commands::{reconcile_running_receipts, ExecutionContext},
     parcelle,
     store::RunStatus,
-    template::{build_command, render_tmux_shell_command, TemplateVars},
+    template::{
+        build_command, is_valid_env_var_name, render_placeholders, render_tmux_shell_command,
+        TemplateVars,
+    },
     tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -127,11 +130,17 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
 
     if args.tmux && tmux::is_tmux_available() {
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
-        let shell_cmd = render_tmux_shell_command(resume_spec, &vars)?;
+        let shell_cmd = render_tmux_shell_command(resume_spec, &vars, &profile.env)?;
         return tmux::open_interactive_session(&session, &cep.path, &shell_cmd);
     }
 
     let mut cmd = build_command(resume_spec, &vars)?;
+    for (key, val) in &profile.env {
+        if !is_valid_env_var_name(key) {
+            bail!("Invalid environment variable name '{}' in profile env", key);
+        }
+        cmd.env(key, render_placeholders(val, &vars));
+    }
     cmd.env("SAISONNIER_RUN_ID", &receipt.run_id)
         .env("SAISONNIER_PROMPT_FILE", &receipt.prompt_file)
         .env("SAISONNIER_SESSION_PATH", &receipt.session_path)

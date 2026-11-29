@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `saisonnier`: Support per-profile environment variable maps via `[saisonnier.profiles.<name>.env]` (with `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholder expansion) that merge across cascading config files without clearing built-in `run` or `resume` commands.
 - `saisonnier`: Stream live agent activity (assistant responses, tool calls, and results) in `saisonnier logs` and `saisonnier inspect` while a Pi or Claude Code worker is still running, instead of waiting for the run to finish.
 
 ### Fixed

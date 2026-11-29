@@ -3,6 +3,7 @@ use crate::{
     store::RunReceipt,
 };
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,7 @@ impl BuiltInAgent {
                     r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#.to_string(),
                 )),
                 model: None,
+                env: BTreeMap::new(),
             },
             Self::Claude => ProfileConfig {
                 run: Some(CommandSpec::Shell(
@@ -56,6 +58,7 @@ impl BuiltInAgent {
                     r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID""#.to_string(),
                 )),
                 model: None,
+                env: BTreeMap::new(),
             },
         }
     }

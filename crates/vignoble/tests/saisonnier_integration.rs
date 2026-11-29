@@ -1778,3 +1778,103 @@ git commit -m "Finish pi task"
         )
     );
 }
+
+#[test]
+fn test_profile_env_passed_to_builtin_pi_profile_without_redefining_run() {
+    let env = TestEnv::setup(&["syrah"]);
+    let bin_dir = env.saisonnier_bin.parent().unwrap();
+    let fake_pi = bin_dir.join("pi");
+    let resume_env_out = env._tmp.path().join("pi-resume-env.txt");
+
+    fs::write(
+        &fake_pi,
+        format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "-p" ]; then
+  printf 'automode=%s\nglobal=%s\ncep=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" > env-report.txt
+  git add env-report.txt
+  git commit -m "Record profile env"
+else
+  printf 'automode=%s|global=%s|cep=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" > '{}'
+fi
+"#,
+            resume_env_out.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_pi).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_pi, perms).unwrap();
+    }
+
+    // Lower-precedence home config defines two env vars on the built-in `pi` profile.
+    fs::write(
+        env._tmp.path().join(".vignoble.toml"),
+        r#"
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"scope":"global"}'
+GLOBAL_WORKER_VAR = "from-home-{cep}"
+"#,
+    )
+    .unwrap();
+
+    // Repo config overrides PI_AUTOMODE_SETTINGS_JSON and attempts to override SAISONNIER_CEP,
+    // without redefining `profiles.pi.run` or `profiles.pi.resume`.
+    env.write_config(
+        r#"
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"cep":"{cep}","branch":"{branch}"}'
+SAISONNIER_CEP = "spoofed-cep"
+"#,
+    );
+
+    let path_with_bin = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    env.cmd()
+        .env("PATH", &path_with_bin)
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/profile-env",
+            "Verify built-in pi profile env",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .env("PATH", &path_with_bin)
+        .args(["tick", "--inline"])
+        .assert()
+        .success();
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, RunStatus::Completed);
+
+    let log_content = run_git(&env.repo_dir, &["show", "feat/profile-env:env-report.txt"]);
+    assert_eq!(
+        log_content,
+        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\"}\nglobal=from-home-syrah\ncep=syrah"
+    );
+
+    env.cmd()
+        .env("PATH", &path_with_bin)
+        .args(["resume", &receipts[0].run_id])
+        .assert()
+        .success();
+
+    let resume_content = fs::read_to_string(&resume_env_out).unwrap();
+    assert_eq!(
+        resume_content.trim(),
+        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\"}|global=from-home-syrah|cep=syrah"
+    );
+}
