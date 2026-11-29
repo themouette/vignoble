@@ -1376,6 +1376,97 @@ resume = "true"
     writer.join().unwrap();
     let final_follow = env.store().read_receipt(&follow_run_id).unwrap();
     assert!(final_follow.seen);
+
+    // 5. When `.log` is empty while a run is in progress, `inspect`, `logs`, and `logs -f` read and tail `.session.jsonl`.
+    let session_run_id = "20261128-100004-sess01".to_string();
+    let session_log_path = env.store().log_path(&session_run_id);
+    let session_jsonl_path = env.store().session_path(&session_run_id);
+    fs::write(&session_log_path, "").unwrap();
+    fs::write(
+        &session_jsonl_path,
+        concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"Cargo.toml"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cargo check"}}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let session_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: session_run_id.clone(),
+        task_id: "20261128-100004-task4".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/session-follow".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "pi".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&session_run_id),
+        log_path: session_log_path.clone(),
+        session_path: session_jsonl_path.clone(),
+        session_id: "00000000-0000-4000-8000-000000000013".to_string(),
+        tmux_session: String::new(),
+        pid: Some(std::process::id()),
+        started_at: "2026-11-28T10:00:05Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&session_receipt).unwrap();
+
+    env.cmd()
+        .args(["inspect", &session_run_id, "-n", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[bash] cargo check"))
+        .stdout(predicate::str::contains("(empty)").not());
+
+    let store_for_session = env.store();
+    let session_id_for_thread = session_run_id.clone();
+    let jsonl_for_thread = session_jsonl_path.clone();
+    let log_for_session = session_log_path.clone();
+    let session_writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&jsonl_for_thread)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Session finished cleanly."}}]}}}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+        fs::write(&log_for_session, "Session finished cleanly.\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut current = store_for_session
+            .read_receipt(&session_id_for_thread)
+            .unwrap();
+        current.status = RunStatus::Completed;
+        current.finished_at = Some("2026-11-28T10:00:06Z".to_string());
+        store_for_session.write_receipt(&current).unwrap();
+    });
+
+    let follow_out = env
+        .cmd()
+        .args(["logs", "-f", "-n", "1", "--raw", &session_run_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    session_writer.join().unwrap();
+
+    let follow_text = String::from_utf8(follow_out).unwrap();
+    assert_eq!(
+        follow_text,
+        "[bash] cargo check\nSession finished cleanly.\n"
+    );
 }
 
 #[test]
