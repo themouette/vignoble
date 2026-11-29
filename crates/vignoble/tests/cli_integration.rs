@@ -72,6 +72,15 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .success()
         .stdout(predicate::str::contains(
             "Run autonomous coding-agent tasks across a pool of cep worktrees",
+        ))
+        .stdout(predicate::str::contains("detach"));
+
+    Command::new(&saisonnier_link)
+        .args(["detach", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Detach from the current interactive saisonnier tmux session",
         ));
 
     // Also verify `vignoble ui --help`

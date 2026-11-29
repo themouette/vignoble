@@ -248,9 +248,11 @@ fn live_saisonnier_tmux_session(git: &GitRunner, run_id: &str) -> Option<String>
         return None;
     }
 
+    let socket = cli_core::tmux_socket_name();
     let exact = format!("={}", session);
     let alive = Command::new("tmux")
-        .args(["has-session", "-t", &exact])
+        .env_remove("TMUX")
+        .args(["-L", &socket, "has-session", "-t", &exact])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -303,9 +305,11 @@ fn kill_saisonnier_tmux_session_if_alive(git: &GitRunner, run_id: &str) {
     let Some(session) = live_saisonnier_tmux_session(git, run_id) else {
         return;
     };
+    let socket = cli_core::tmux_socket_name();
     let exact = format!("={}", session);
     let _ = Command::new("tmux")
-        .args(["kill-session", "-t", &exact])
+        .env_remove("TMUX")
+        .args(["-L", &socket, "kill-session", "-t", &exact])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

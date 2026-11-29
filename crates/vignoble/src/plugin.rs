@@ -241,7 +241,8 @@ version: {version}
 - **Add, update, or remove labels on a task or run:** `saisonnier label <task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`
-- **Resume a past run interactively:** `saisonnier resume [-m <model>] [--tmux] <run-id>`
+- **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [--tmux] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
+- **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
 - **Cancel a queued task or active worker:** `saisonnier cancel <task-or-run-id>`
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
 "#,
@@ -296,6 +297,23 @@ export default function (pi: ExtensionAPI) {{
       // Ignore errors outside git repositories
     }}
   }});
+
+  if (process.env.VIGNOBLE_SAISONNIER === "1") {{
+    pi.registerCommand("detach", {{
+      description: "Detach from the current saisonnier tmux session (keep worker running)",
+      handler: async (_args, ctx) => {{
+        try {{
+          await pi.exec("saisonnier", ["detach"], {{ cwd: ctx.cwd }});
+        }} catch {{
+          const socket = process.env.VIGNOBLE_TMUX_SOCKET?.trim() || "vignoble";
+          const tmuxSocket = process.env.TMUX?.split(",")[0]?.trim().split("/").pop();
+          if (!tmuxSocket || tmuxSocket === socket) {{
+            await pi.exec("tmux", ["-L", socket, "detach-client"], {{ cwd: ctx.cwd }});
+          }}
+        }}
+      }},
+    }});
+  }}
 }}
 "#,
         working = AGENT_WORKING_SYMBOL,
@@ -566,13 +584,19 @@ fn uninstall_pi(paths: &PluginPaths) -> Result<()> {
     Ok(())
 }
 
+fn render_claude_detach_command_md() -> &'static str {
+    "---\ndescription: Detach from the current attached saisonnier tmux session while keeping the worker running\n---\n\nRun `!saisonnier detach` (or press `Ctrl-\\`) to detach from the current `saisonnier` `tmux` session without stopping the agent.\n"
+}
+
 fn install_claude(paths: &PluginPaths, version: &str) -> Result<()> {
     let meta_dir = paths.claude_plugin_dir.join(".claude-plugin");
     let skill_dir = paths.claude_plugin_dir.join("skills").join("vignoble");
+    let commands_dir = paths.claude_plugin_dir.join("commands");
     let hooks_dir = paths.claude_plugin_dir.join("hooks");
 
     fs::create_dir_all(&meta_dir)?;
     fs::create_dir_all(&skill_dir)?;
+    fs::create_dir_all(&commands_dir)?;
     fs::create_dir_all(&hooks_dir)?;
 
     fs::write(
@@ -584,6 +608,10 @@ fn install_claude(paths: &PluginPaths, version: &str) -> Result<()> {
         render_claude_plugin_json(version),
     )?;
     fs::write(skill_dir.join("SKILL.md"), render_skill_md(version))?;
+    fs::write(
+        commands_dir.join("detach.md"),
+        render_claude_detach_command_md(),
+    )?;
     fs::write(hooks_dir.join("hooks.json"), render_claude_hooks_json())?;
 
     let mut settings = read_claude_settings(&paths.claude_settings_path)?;
@@ -725,6 +753,14 @@ mod tests {
         assert!(paths.pi_skill_path().is_file());
         assert!(paths.pi_extension_path().is_file());
         assert!(paths.claude_skill_path().is_file());
+        assert!(paths.claude_plugin_dir.join("commands/detach.md").is_file());
+        let pi_ext = fs::read_to_string(paths.pi_extension_path()).unwrap();
+        assert!(pi_ext.contains(r#"process.env.VIGNOBLE_SAISONNIER === "1""#));
+        assert!(pi_ext.contains(r#"pi.registerCommand("detach""#));
+        assert!(pi_ext.contains("VIGNOBLE_TMUX_SOCKET"));
+        let skill_md = fs::read_to_string(paths.claude_skill_path()).unwrap();
+        assert!(skill_md.contains("/detach"));
+        assert!(skill_md.contains("saisonnier detach"));
         assert_eq!(
             installed_skill_version(&paths.pi_skill_path()).as_deref(),
             Some("0.1.0")

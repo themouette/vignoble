@@ -70,7 +70,10 @@ export interface RunView extends RunReceipt {
   duration_label: string;
   prompt_preview: string | null;
   cep_held: boolean;
+  attached: boolean;
 }
+
+export type ActiveRunView = RunView;
 
 export interface WorktreeView {
   short_name: string;
@@ -84,6 +87,7 @@ export interface WorktreeView {
   locked: string | null;
   marker: string | null;
   dirty: boolean;
+  attached: boolean;
 }
 
 export interface AppStateResponse {
@@ -117,6 +121,7 @@ export interface RunDetailResponse {
   diff: string;
   worktree_status: string;
   cep_held: boolean;
+  attached: boolean;
   can_resume: boolean;
   resume_cli_command: string;
 }

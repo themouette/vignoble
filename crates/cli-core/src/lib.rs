@@ -5,3 +5,37 @@ pub mod update;
 pub mod version;
 
 pub use error::{CliError, Result};
+
+pub const DEFAULT_TMUX_SOCKET: &str = "vignoble";
+
+pub fn tmux_socket_name_from(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TMUX_SOCKET)
+        .to_string()
+}
+
+pub fn tmux_socket_name() -> String {
+    let raw = std::env::var("VIGNOBLE_TMUX_SOCKET").ok();
+    tmux_socket_name_from(raw.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tmux_socket_name_defaults_to_vignoble_when_unset_or_empty() {
+        assert_eq!(tmux_socket_name_from(None), "vignoble");
+        assert_eq!(tmux_socket_name_from(Some("")), "vignoble");
+        assert_eq!(tmux_socket_name_from(Some("   ")), "vignoble");
+        assert_eq!(
+            tmux_socket_name_from(Some("vignoble-test-123")),
+            "vignoble-test-123"
+        );
+        assert_eq!(
+            tmux_socket_name_from(Some("  custom-sock  ")),
+            "custom-sock"
+        );
+    }
+}
