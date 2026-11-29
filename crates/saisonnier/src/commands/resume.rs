@@ -1,7 +1,7 @@
 use crate::{
     commands::{reconcile_running_receipts, ExecutionContext},
     parcelle,
-    store::RunStatus,
+    store::{format_labels_env, RunStatus},
     template::{
         build_command, is_valid_env_var_name, render_placeholders, render_tmux_shell_command,
         TemplateVars,
@@ -116,6 +116,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         receipt.model.as_deref(),
         args.model.as_deref(),
     );
+    let labels_env = format_labels_env(&receipt.labels);
 
     let vars = TemplateVars {
         run_id: &receipt.run_id,
@@ -126,6 +127,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         session_path: &receipt.session_path,
         session_id: &receipt.session_id,
         model: resolved_model.as_deref().unwrap_or(""),
+        labels: &labels_env,
     };
 
     if args.tmux && tmux::is_tmux_available() {
@@ -147,6 +149,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
         .env("SAISONNIER_SESSION_ID", &receipt.session_id)
         .env("SAISONNIER_CEP", &cep.short_name)
         .env("SAISONNIER_BRANCH", &receipt.branch)
+        .env("SAISONNIER_LABELS", &labels_env)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());

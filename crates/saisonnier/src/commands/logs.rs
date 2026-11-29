@@ -428,6 +428,7 @@ mod tests {
             status,
             summary: None,
             seen: false,
+            labels: Default::default(),
         }
     }
 

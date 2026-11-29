@@ -234,9 +234,10 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [--json]`; marks unread runs with `{unread}` and zero-commit runs with `{waiting}` `no_changes`).
-- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] "<prompt>"` (or `-f <file>`).
-- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-l <label-filter>] [--json]`; marks unread runs with `{unread}` and zero-commit runs with `{waiting}` `no_changes`).
+- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] "<prompt>"` (or `-f <file>`).
+- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m` / `-l`).
+- **Add, update, or remove labels on a task or run:** `saisonnier label <task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`
 - **Resume a past run interactively:** `saisonnier resume [-m <model>] [--tmux] <run-id>`

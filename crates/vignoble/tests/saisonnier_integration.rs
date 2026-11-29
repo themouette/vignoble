@@ -468,6 +468,7 @@ echo "line 4"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -523,6 +524,7 @@ echo "line 4"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -577,6 +579,7 @@ echo "line 4"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1201,6 +1204,7 @@ resume = "true"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1253,6 +1257,7 @@ resume = "true"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1342,6 +1347,7 @@ resume = "true"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1415,6 +1421,7 @@ resume = "true"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1519,6 +1526,7 @@ resume = "true"
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: Default::default(),
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -1877,4 +1885,216 @@ SAISONNIER_CEP = "spoofed-cep"
         resume_content.trim(),
         "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\"}|global=from-home-syrah|cep=syrah"
     );
+}
+
+#[test]
+fn test_labels_enqueue_edit_label_command_propagation_and_filtering() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "labels=$SAISONNIER_LABELS"
+echo "$SAISONNIER_LABELS" > labels-$SAISONNIER_RUN_ID.txt
+git add labels-$SAISONNIER_RUN_ID.txt
+git commit -m "Commit with labels"
+'''
+"#,
+    );
+
+    // 1. Enqueue task 1 with multiple `-l a:b -l c=1` flags and verify stored labels + inspect output.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/labeled-one",
+            "-l",
+            "feature:auth",
+            "-l",
+            "env=staging",
+            "-l",
+            "old:val",
+            "First labeled task",
+        ])
+        .assert()
+        .success();
+
+    let tasks = env.store().list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task1_id = tasks[0].task_id.clone();
+    assert_eq!(
+        tasks[0].labels.get("feature").map(String::as_str),
+        Some("auth")
+    );
+    assert_eq!(
+        tasks[0].labels.get("env").map(String::as_str),
+        Some("staging")
+    );
+    assert_eq!(tasks[0].labels.get("old").map(String::as_str), Some("val"));
+
+    // 2. Edit labels on queued task 1 via `saisonnier edit -l +new:val -l -old:val`.
+    env.cmd()
+        .args(["edit", &task1_id, "-l", "+new:val", "-l", "-old:val"])
+        .assert()
+        .success();
+
+    let task1_after_edit = env.store().find_task(&task1_id).unwrap().unwrap();
+    assert_eq!(
+        task1_after_edit.labels.get("new").map(String::as_str),
+        Some("val")
+    );
+    assert!(!task1_after_edit.labels.contains_key("old"));
+
+    // 3. Mutate labels on queued task 1 via `saisonnier label <id> +team:core -new`.
+    env.cmd()
+        .args(["label", &task1_id, "+team:core", "-new"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "[env:staging, feature:auth, team:core]",
+        ));
+
+    // Inspect queued task in human and JSON modes.
+    env.cmd()
+        .args(["inspect", &task1_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Labels:      env:staging, feature:auth, team:core",
+        ));
+
+    let inspect_task_out = env
+        .cmd()
+        .args(["inspect", "--json", &task1_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let inspect_task_json: Value = serde_json::from_slice(&inspect_task_out).unwrap();
+    assert_eq!(inspect_task_json["task"]["labels"]["feature"], "auth");
+    assert_eq!(inspect_task_json["task"]["labels"]["env"], "staging");
+    assert_eq!(inspect_task_json["task"]["labels"]["team"], "core");
+
+    // 4. Drain task 1 inline and verify labels propagate to RunReceipt and SAISONNIER_LABELS env var.
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let run1 = &receipts[0];
+    assert_eq!(run1.status, RunStatus::Completed);
+    assert_eq!(run1.labels.get("env").map(String::as_str), Some("staging"));
+    assert_eq!(run1.labels.get("feature").map(String::as_str), Some("auth"));
+    assert_eq!(run1.labels.get("team").map(String::as_str), Some("core"));
+    let log1 = fs::read_to_string(&run1.log_path).unwrap();
+    assert!(log1.contains("labels=env:staging,feature:auth,team:core"));
+
+    // 5. Mutate labels on finished run receipt via `saisonnier label <run-id> +feature:ui -team`.
+    env.cmd()
+        .args(["label", &run1.run_id, "+feature:ui", "-team"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[env:staging, feature:ui]"));
+
+    let run1_updated = env.store().read_receipt(&run1.run_id).unwrap();
+    assert_eq!(
+        run1_updated.labels.get("feature").map(String::as_str),
+        Some("ui")
+    );
+    assert!(!run1_updated.labels.contains_key("team"));
+
+    env.cmd()
+        .args(["inspect", &run1.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Labels:      env:staging, feature:ui",
+        ));
+
+    let inspect_run_out = env
+        .cmd()
+        .args(["inspect", "--json", &run1.run_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let inspect_run_json: Value = serde_json::from_slice(&inspect_run_out).unwrap();
+    assert_eq!(inspect_run_json["receipt"]["labels"]["feature"], "ui");
+    assert_eq!(inspect_run_json["receipt"]["labels"]["env"], "staging");
+
+    // 6. Enqueue two more tasks with different labels to test `saisonnier list` filtering.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/queued-ui",
+            "-l",
+            "feature:ui",
+            "-l",
+            "env:prod",
+            "Queued UI prod task",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/queued-backend",
+            "-l",
+            "feature:api",
+            "-l",
+            "env:staging",
+            "Queued API staging task",
+        ])
+        .assert()
+        .success();
+
+    // Human `saisonnier list` displays label badges and filters with `-l`.
+    env.cmd()
+        .args(["list", "-l", "feature:ui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[env:prod, feature:ui]"))
+        .stdout(predicate::str::contains("[env:staging, feature:ui]"))
+        .stdout(predicate::str::contains("feat/queued-backend").not());
+
+    // JSON `saisonnier list --json` with conjunction (`-l feature:ui -l -env:prod`).
+    let filtered_out = env
+        .cmd()
+        .args(["list", "--json", "-l", "feature:ui", "-l", "-env:prod"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let filtered_json: Value = serde_json::from_slice(&filtered_out).unwrap();
+    assert_eq!(filtered_json["queued"].as_array().unwrap().len(), 0);
+    assert_eq!(filtered_json["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_json["recent"][0]["run_id"], run1.run_id);
+    assert_eq!(filtered_json["recent"][0]["labels"]["feature"], "ui");
+
+    // Key-presence filter (`-l feature`) and key-exclusion filter (`-l -env:staging`).
+    let prod_only_out = env
+        .cmd()
+        .args(["list", "--json", "-l", "feature", "-l", "-env:staging"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let prod_only_json: Value = serde_json::from_slice(&prod_only_out).unwrap();
+    assert_eq!(prod_only_json["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(prod_only_json["queued"][0]["branch"], "feat/queued-ui");
+    assert_eq!(prod_only_json["recent"].as_array().unwrap().len(), 0);
 }

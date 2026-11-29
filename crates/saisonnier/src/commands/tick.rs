@@ -229,6 +229,7 @@ fn claim_and_prepare(
         status: RunStatus::Running,
         summary: None,
         seen: false,
+        labels: task.labels.clone(),
     };
 
     ctx.store.write_receipt(&receipt)?;
