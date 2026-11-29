@@ -32,6 +32,7 @@ export interface QueuedTask {
   base: string | null;
   profile: string | null;
   model: string | null;
+  labels: Record<string, string>;
   effective_profile: string;
   effective_model: string | null;
 }
@@ -59,6 +60,7 @@ export interface RunReceipt {
   status: RunStatus;
   summary: string | null;
   seen: boolean;
+  labels: Record<string, string>;
 }
 
 export interface RunView extends RunReceipt {

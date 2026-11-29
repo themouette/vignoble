@@ -1,4 +1,9 @@
-import type { AppStateResponse, RunDetailResponse } from "./types";
+import type {
+  AppStateResponse,
+  QueuedTask,
+  RunDetailResponse,
+  RunReceipt,
+} from "./types";
 
 function getSessionToken(): string {
   const params = new URLSearchParams(window.location.search);
@@ -57,6 +62,8 @@ export async function enqueueTask(payload: {
   base?: string;
   profile?: string;
   model?: string;
+  labels?: Record<string, string>;
+  label?: string[];
   no_tick?: boolean;
 }): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/tasks`, {
@@ -73,11 +80,28 @@ export async function editTask(
     base?: string;
     profile?: string;
     model?: string;
+    labels?: Record<string, string>;
+    label?: string[];
   }
 ): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: "PUT",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function updateTaskLabels(
+  taskId: string,
+  specs: string[]
+): Promise<{
+  ok: boolean;
+  message: string;
+  task: QueuedTask;
+  state: AppStateResponse;
+}> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/labels`, {
+    method: "PATCH",
+    body: JSON.stringify({ specs }),
   });
 }
 
@@ -140,6 +164,24 @@ export async function setRunSeen(
       method: "POST",
     }
   );
+}
+
+export async function updateRunLabels(
+  runId: string,
+  payload: {
+    labels?: Record<string, string>;
+    specs?: string[];
+  }
+): Promise<{
+  ok: boolean;
+  message: string;
+  receipt: RunReceipt;
+  state: AppStateResponse;
+}> {
+  return request(`/api/runs/${encodeURIComponent(runId)}/labels`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function cleanRuns(payload: {

@@ -1432,48 +1432,48 @@ resume = "true"
         .stdout(predicate::str::contains("[bash] cargo check"))
         .stdout(predicate::str::contains("(empty)").not());
 
-    let store_for_session = env.store();
-    let session_id_for_thread = session_run_id.clone();
-    let jsonl_for_thread = session_jsonl_path.clone();
-    let log_for_session = session_log_path.clone();
-    let session_writer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        use std::io::Write;
-        let mut f = fs::OpenOptions::new()
-            .append(true)
-            .open(&jsonl_for_thread)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Session finished cleanly."}}]}}}}"#
-        )
-        .unwrap();
-        f.flush().unwrap();
-        fs::write(&log_for_session, "Session finished cleanly.\n").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let mut current = store_for_session
-            .read_receipt(&session_id_for_thread)
-            .unwrap();
-        current.status = RunStatus::Completed;
-        current.finished_at = Some("2026-11-28T10:00:06Z".to_string());
-        store_for_session.write_receipt(&current).unwrap();
-    });
-
-    let follow_out = env
-        .cmd()
+    let mut follow_child = StdCommand::new(&env.saisonnier_bin)
         .args(["logs", "-f", "-n", "1", "--raw", &session_run_id])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    session_writer.join().unwrap();
+        .current_dir(&env.repo_dir)
+        .env("HOME", env._tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
 
-    let follow_text = String::from_utf8(follow_out).unwrap();
-    assert_eq!(
-        follow_text,
-        "[bash] cargo check\nSession finished cleanly.\n"
-    );
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut stdout_reader = BufReader::new(follow_child.stdout.take().unwrap());
+    let mut first_line = String::new();
+    stdout_reader.read_line(&mut first_line).unwrap();
+    assert_eq!(first_line, "[bash] cargo check\n");
+
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&session_jsonl_path)
+        .unwrap();
+    writeln!(
+        f,
+        r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Session finished cleanly."}}]}}}}"#
+    )
+    .unwrap();
+    f.flush().unwrap();
+    fs::write(&session_log_path, "Session finished cleanly.\n").unwrap();
+
+    let mut second_line = String::new();
+    stdout_reader.read_line(&mut second_line).unwrap();
+    assert_eq!(second_line, "Session finished cleanly.\n");
+
+    let mut current = env.store().read_receipt(&session_run_id).unwrap();
+    current.status = RunStatus::Completed;
+    current.finished_at = Some("2026-11-28T10:00:06Z".to_string());
+    env.store().write_receipt(&current).unwrap();
+
+    let mut remainder = String::new();
+    stdout_reader.read_to_string(&mut remainder).unwrap();
+    assert_eq!(remainder, "");
+    let follow_status = follow_child.wait().unwrap();
+    assert!(follow_status.success());
 
     // 6. Claude Code session JSONL under `~/.claude/projects/<project-slug>/<session_id>.jsonl` is resolved
     //    and `saisonnier logs -f` exits cleanly (reconciling to `Crashed`) when the worker terminates unexpectedly.
@@ -2097,4 +2097,57 @@ git commit -m "Commit with labels"
     assert_eq!(prod_only_json["queued"].as_array().unwrap().len(), 1);
     assert_eq!(prod_only_json["queued"][0]["branch"], "feat/queued-ui");
     assert_eq!(prod_only_json["recent"].as_array().unwrap().len(), 0);
+
+    // 7. Labels added to a RunReceipt while the worker is actively `Running` are preserved when `exec` finishes.
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "midrun"
+
+[saisonnier.profiles.midrun]
+run = '''
+set -eu
+"{saisonnier_bin}" label "$SAISONNIER_RUN_ID" +midrun:preserved
+echo "done" > midrun-$SAISONNIER_RUN_ID.txt
+git add midrun-$SAISONNIER_RUN_ID.txt
+git commit -m "Commit after midrun label"
+'''
+"#,
+        saisonnier_bin = env.saisonnier_bin.display()
+    ));
+
+    // Clear queued tasks first so `tick --inline` runs only the midrun task.
+    for q in env.store().list_tasks().unwrap() {
+        env.store().remove_task(&q.task_id).unwrap();
+    }
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "-b",
+            "feat/midrun-label",
+            "-l",
+            "initial:yes",
+            "Task that labels itself mid-run",
+        ])
+        .assert()
+        .success();
+
+    let midrun_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/midrun-label")
+        .unwrap();
+    assert_eq!(midrun_receipt.status, RunStatus::Completed);
+    assert_eq!(
+        midrun_receipt.labels.get("initial").map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(
+        midrun_receipt.labels.get("midrun").map(String::as_str),
+        Some("preserved")
+    );
 }

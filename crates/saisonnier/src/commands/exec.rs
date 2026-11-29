@@ -157,6 +157,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         if latest.status == RunStatus::Cancelled {
             return Ok(());
         }
+        receipt.labels = latest.labels;
     }
 
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();

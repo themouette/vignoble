@@ -375,6 +375,225 @@ pre {
 .sidebar-Search {
   padding: 12px;
   border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sidebar-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.group-by-control {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+
+.group-by-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.group-by-select {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.label-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.label-group {
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: rgba(18, 21, 31, 0.55);
+  overflow: hidden;
+}
+
+.label-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(30, 35, 48, 0.75);
+  border-bottom: 1px solid rgba(42, 49, 66, 0.65);
+}
+
+.label-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: none;
+  border: none;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  padding: 0;
+  min-width: 0;
+  text-align: left;
+}
+
+.group-chevron {
+  color: var(--text-secondary);
+  font-size: 11px;
+  width: 12px;
+}
+
+.group-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-key {
+  color: var(--text-secondary);
+}
+
+.group-val {
+  color: #ddd6fe;
+}
+
+.group-unlabeled {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.label-group-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.group-add-btn {
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 5px;
+}
+
+.label-group-items {
+  padding: 8px;
+}
+
+/* Label Chips & Editors */
+.label-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.label-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(139, 92, 246, 0.14);
+  border: 1px solid rgba(139, 92, 246, 0.36);
+  color: #ddd6fe;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.label-chip:hover {
+  background: rgba(139, 92, 246, 0.25);
+  border-color: rgba(139, 92, 246, 0.6);
+}
+
+.label-chip-feature {
+  background: rgba(6, 182, 212, 0.14);
+  border-color: rgba(6, 182, 212, 0.42);
+  color: #a5f3fc;
+}
+
+.label-chip-feature:hover {
+  background: rgba(6, 182, 212, 0.24);
+  border-color: rgba(6, 182, 212, 0.65);
+}
+
+.label-chip-active {
+  box-shadow: 0 0 0 1px #c4b5fd;
+  background: rgba(139, 92, 246, 0.32);
+}
+
+.label-chip-editable {
+  cursor: default;
+  padding-right: 4px;
+}
+
+.label-chip-key {
+  opacity: 0.82;
+}
+
+.label-chip-sep {
+  opacity: 0.6;
+}
+
+.label-chip-val {
+  font-weight: 600;
+}
+
+.label-chip-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.label-chip-remove {
+  background: none;
+  border: none;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+  margin-left: 3px;
+  border-radius: 999px;
+}
+
+.label-chip-remove:hover:not(:disabled) {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.label-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.label-editor-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.label-editor-input-row .input {
+  flex: 1;
 }
 
 .sidebar-scroll {
@@ -646,6 +865,41 @@ pre {
   gap: 16px;
   padding-bottom: 16px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.detail-header-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.run-labels-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.run-labels-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.run-label-inline-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.input-xs {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+
+.run-label-input {
+  width: 155px;
 }
 
 .detail-badges {
@@ -1032,6 +1286,10 @@ pre {
 .kv-key {
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.kv-full {
+  grid-column: 1 / -1;
 }
 
 .resume-controls {
