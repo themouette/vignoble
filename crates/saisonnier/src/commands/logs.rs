@@ -69,13 +69,13 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
     ctx.store.mark_receipt_seen(&mut receipt);
 
     let mut stdout = io::stdout();
-    stream_run_logs(
+    let stream_res = stream_run_logs(
         &ctx.store,
         &receipt,
         args,
         &mut stdout,
         Duration::from_millis(150),
-    )?;
+    );
 
     if args.follow && was_running {
         if let Ok(updated) = ctx.store.read_receipt(&receipt.run_id) {
@@ -88,7 +88,7 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         }
     }
 
-    Ok(())
+    stream_res
 }
 
 pub fn stream_run_logs<W: Write>(
@@ -699,6 +699,30 @@ not valid json line
         empty_sid.session_id = "   ".to_string();
         assert_eq!(
             resolve_session_jsonl_path_in(&empty_sid, Some(&claude_projects)),
+            None
+        );
+
+        // When `receipt.profile` is `"pi"`, it does not fall back to `claude_projects`.
+        let mut pi_receipt = receipt.clone();
+        pi_receipt.profile = "pi".to_string();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&pi_receipt, Some(&claude_projects)),
+            None
+        );
+
+        // Custom profile names fall back to `claude_projects` when `receipt.session_path` is absent.
+        let mut custom_receipt = receipt.clone();
+        custom_receipt.profile = "custom-claude".to_string();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&custom_receipt, Some(&claude_projects)),
+            Some(claude_jsonl.clone())
+        );
+
+        // Unsafe `session_id` characters are rejected.
+        let mut bad_sid = receipt.clone();
+        bad_sid.session_id = "../outside".to_string();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&bad_sid, Some(&claude_projects)),
             None
         );
 

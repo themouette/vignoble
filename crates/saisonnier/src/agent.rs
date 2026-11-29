@@ -113,13 +113,20 @@ fn find_claude_session_file(
     claude_projects_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let session_id = raw_session_id.trim();
-    if session_id.is_empty() || session_id.contains('/') || session_id.contains('\\') {
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return None;
     }
     let projects_dir = claude_projects_dir?;
     let file_name = format!("{}.jsonl", session_id);
     let entries = fs::read_dir(projects_dir).ok()?;
     for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
         let candidate = entry.path().join(&file_name);
         if candidate.is_file() {
             return Some(candidate);
