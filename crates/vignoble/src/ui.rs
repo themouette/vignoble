@@ -12,7 +12,7 @@ use saisonnier::{
         clean::{self, CleanArgs},
         edit::{self, EditArgs},
         enqueue::{self, EnqueueArgs},
-        reconcile_running_receipts,
+        logs, reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
         ExecutionContext as SaisonnierContext,
@@ -997,7 +997,7 @@ fn collect_run_detail(
         .unwrap_or_else(|| "-".to_string());
 
     let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
-    let log = fs::read_to_string(&receipt.log_path).unwrap_or_default();
+    let log = logs::read_effective_log_content(&receipt).unwrap_or_default();
 
     let owned_prefix = format!("saisonnier:{}", receipt.run_id);
     let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
@@ -1116,25 +1116,15 @@ fn collect_git_review_info(
 }
 
 fn handle_read_logs(receipt: &RunReceipt, offset: u64) -> Result<Value> {
-    if !receipt.log_path.is_file() {
-        return Ok(json!({
-            "content": "",
-            "next_offset": 0,
-            "status": receipt.status,
-        }));
-    }
-
-    let mut file = fs::File::open(&receipt.log_path)?;
-    let len = file.metadata()?.len();
-    let start = offset.min(len);
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    let full = logs::read_effective_log_content(receipt).unwrap_or_default();
+    let bytes = full.as_bytes();
+    let len = bytes.len() as u64;
+    let start = offset.min(len) as usize;
+    let content = String::from_utf8_lossy(&bytes[start..]).into_owned();
 
     Ok(json!({
-        "content": String::from_utf8_lossy(&buf),
-        "next_offset": start + buf.len() as u64,
+        "content": content,
+        "next_offset": len,
         "status": receipt.status,
     }))
 }
