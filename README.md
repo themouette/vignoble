@@ -51,7 +51,9 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 saisonnier                                    # Show queued tasks, active workers, and recent runs
 saisonnier enqueue "Add token refresh tests"  # Queue a task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
-saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m)
+saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier -l feature:auth')
+saisonnier label <id> +env:staging -old       # Add or remove key:value labels on a queued task or run receipt
+saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m/-l)
 saisonnier cancel <task-or-run-id>            # Remove a queued task or stop an active worker
 saisonnier clean [<run-id>...]                # Remove reviewed run receipts and release held ceps
 
