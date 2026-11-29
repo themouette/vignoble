@@ -22,7 +22,7 @@ use saisonnier::{
         format_duration, generate_uuid_v4, now_unix_secs, parse_iso8601_utc_secs, QueuedTask,
         RunReceipt, RunStatus, VignobleStore,
     },
-    template::{render_shell_command_string, shell_quote, TemplateVars},
+    template::{render_tmux_shell_command, TemplateVars},
     tmux,
 };
 use serde::{Deserialize, Serialize};
@@ -1339,25 +1339,7 @@ fn handle_resume_run(ctx: &SaisonnierContext, run_id: &str, body: ResumeRequest)
             model: resolved_model.as_deref().unwrap_or(""),
         };
 
-        let rendered = render_shell_command_string(resume_spec, &vars)?;
-        let mut env_prefix = vec![
-            format!("SAISONNIER_RUN_ID={}", shell_quote(&receipt.run_id)),
-            format!(
-                "SAISONNIER_PROMPT_FILE={}",
-                shell_quote(&receipt.prompt_file.to_string_lossy())
-            ),
-            format!(
-                "SAISONNIER_SESSION_PATH={}",
-                shell_quote(&receipt.session_path.to_string_lossy())
-            ),
-            format!("SAISONNIER_SESSION_ID={}", shell_quote(&receipt.session_id)),
-            format!("SAISONNIER_CEP={}", shell_quote(&cep.short_name)),
-            format!("SAISONNIER_BRANCH={}", shell_quote(&receipt.branch)),
-        ];
-        if let Some(ref model) = resolved_model {
-            env_prefix.push(format!("SAISONNIER_MODEL={}", shell_quote(model)));
-        }
-        let shell_cmd = format!("{} {}", env_prefix.join(" "), rendered);
+        let shell_cmd = render_tmux_shell_command(resume_spec, &vars)?;
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
         spawn_or_reuse_detached_tmux(&session, &cep.path, &shell_cmd)?;
 
@@ -1471,46 +1453,56 @@ fn claim_cep_for_ui_resume(
     Ok(candidate.clone())
 }
 
+fn tmux_spawn_or_reuse_args(
+    session: &str,
+    session_alive: bool,
+    workdir: &std::path::Path,
+    shell_cmd: &str,
+) -> Vec<String> {
+    let exact = format!("={}", session);
+    if session_alive {
+        vec![
+            "new-window".to_string(),
+            "-t".to_string(),
+            exact,
+            "-c".to_string(),
+            workdir.to_string_lossy().into_owned(),
+            shell_cmd.to_string(),
+        ]
+    } else {
+        vec![
+            "new-session".to_string(),
+            "-d".to_string(),
+            "-s".to_string(),
+            session.to_string(),
+            "-c".to_string(),
+            workdir.to_string_lossy().into_owned(),
+            shell_cmd.to_string(),
+        ]
+    }
+}
+
 fn spawn_or_reuse_detached_tmux(
     session: &str,
     workdir: &std::path::Path,
     shell_cmd: &str,
 ) -> Result<()> {
-    let exact = format!("={}", session);
-    if tmux::is_session_alive(session) {
-        let status = Command::new("tmux")
-            .env_remove("TMUX")
-            .args([
-                "new-window",
-                "-d",
-                "-t",
-                &exact,
-                "-c",
-                &workdir.to_string_lossy(),
-                shell_cmd,
-            ])
-            .status()
-            .context("Failed to open new window in tmux session")?;
-        if !status.success() {
-            bail!("tmux new-window '{}' failed with {}", session, status);
-        }
-    } else {
-        let status = Command::new("tmux")
-            .env_remove("TMUX")
-            .args([
-                "new-session",
-                "-d",
-                "-s",
-                session,
-                "-c",
-                &workdir.to_string_lossy(),
-                shell_cmd,
-            ])
-            .status()
-            .context("Failed to start detached tmux session")?;
-        if !status.success() {
-            bail!("tmux new-session '{}' failed with {}", session, status);
-        }
+    let alive = tmux::is_session_alive(session);
+    let args = tmux_spawn_or_reuse_args(session, alive, workdir, shell_cmd);
+    let status = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(&args)
+        .status()
+        .with_context(|| {
+            if alive {
+                "Failed to open new window in tmux session"
+            } else {
+                "Failed to start detached tmux session"
+            }
+        })?;
+    if !status.success() {
+        let subcmd = if alive { "new-window" } else { "new-session" };
+        bail!("tmux {} '{}' failed with {}", subcmd, session, status);
     }
     Ok(())
 }
@@ -1603,6 +1595,33 @@ mod tests {
     }
 
     #[test]
+    fn test_tmux_spawn_or_reuse_args_omits_detached_flag_on_new_window() {
+        let workdir = std::path::Path::new("/wt/syrah");
+        let cmd = "export SAISONNIER_SESSION_PATH='/tmp/s.jsonl'; pi --session \"$SAISONNIER_SESSION_PATH\"";
+
+        let new_session_args = tmux_spawn_or_reuse_args("my-repo/syrah", false, workdir, cmd);
+        assert_eq!(
+            new_session_args,
+            vec![
+                "new-session",
+                "-d",
+                "-s",
+                "my-repo/syrah",
+                "-c",
+                "/wt/syrah",
+                cmd,
+            ]
+        );
+
+        let new_window_args = tmux_spawn_or_reuse_args("my-repo/syrah", true, workdir, cmd);
+        assert_eq!(
+            new_window_args,
+            vec!["new-window", "-t", "=my-repo/syrah", "-c", "/wt/syrah", cmd]
+        );
+        assert!(!new_window_args.iter().any(|arg| arg == "-d"));
+    }
+
+    #[test]
     fn test_ui_server_lifecycle_tasks_review_and_resume() {
         let tmp = tempdir().unwrap();
         let repo_dir = tmp.path().join("my-repo");
@@ -1628,7 +1647,7 @@ echo "ran $SAISONNIER_PROMPT" >> README.md
 git add README.md
 git commit -m "Worker commit"
 '''
-resume = "printf '%s|%s\n' '{{cep}}' '{{branch}}' > '{}'"
+resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION_PATH\" \"$SAISONNIER_SESSION_ID\" \"${{SAISONNIER_MODEL:-none}}\" > '{}'"
 "#,
             resume_marker.display()
         );
@@ -1741,18 +1760,85 @@ resume = "printf '%s|%s\n' '{{cep}}' '{{branch}}' > '{}'"
             .contains("ran Edited prompt from UI"));
 
         // 7. Trigger resume on the finished run (inline mode).
+        let expected_session_path = detail_json["receipt"]["session_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_session_id = detail_json["receipt"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!expected_session_path.is_empty());
+        assert!(!expected_session_id.is_empty());
+
         let (res_code, res_body) = http_call(
             port,
             "POST",
             &format!("/api/runs/{}/resume", run_id),
             Some("test-secret-token"),
-            Some(&json!({ "mode": "inline" })),
+            Some(&json!({ "mode": "inline", "model": "sonnet:high" })),
         );
         assert_eq!(res_code, 200, "resume failed: {}", res_body);
         assert_eq!(
             fs::read_to_string(&resume_marker).unwrap().trim(),
-            "syrah|feat/ui-edited"
+            format!(
+                "syrah|feat/ui-edited|{}|{}|sonnet:high",
+                expected_session_path, expected_session_id
+            )
         );
+
+        // 7b. Trigger resume via tmux mode using a fake tmux binary that executes the shell command via /bin/sh -c.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let fake_bin_dir = tmp.path().join("fake-bin");
+            fs::create_dir_all(&fake_bin_dir).unwrap();
+            let tmux_args_log = tmp.path().join("tmux-args.txt");
+            let fake_tmux = fake_bin_dir.join("tmux");
+            let fake_tmux_script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+                tmux_args_log.display()
+            );
+            fs::write(&fake_tmux, fake_tmux_script).unwrap();
+            let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_tmux, perms).unwrap();
+
+            let orig_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut new_path = std::ffi::OsString::from(&fake_bin_dir);
+            new_path.push(":");
+            new_path.push(&orig_path);
+            std::env::set_var("PATH", &new_path);
+
+            fs::write(&resume_marker, "").unwrap();
+            let (tmux_res_code, tmux_res_body) = http_call(
+                port,
+                "POST",
+                &format!("/api/runs/{}/resume", run_id),
+                Some("test-secret-token"),
+                Some(&json!({ "mode": "tmux", "model": "opus:high" })),
+            );
+            std::env::set_var("PATH", &orig_path);
+
+            assert_eq!(tmux_res_code, 200, "tmux resume failed: {}", tmux_res_body);
+            let tmux_res_json: Value = serde_json::from_str(&tmux_res_body).unwrap();
+            assert_eq!(tmux_res_json["mode"], "tmux");
+            assert_eq!(
+                fs::read_to_string(&resume_marker).unwrap().trim(),
+                format!(
+                    "syrah|feat/ui-edited|{}|{}|opus:high",
+                    expected_session_path, expected_session_id
+                )
+            );
+            let logged_tmux_args: Vec<String> = fs::read_to_string(&tmux_args_log)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(logged_tmux_args[0], "new-window");
+            assert!(!logged_tmux_args.iter().any(|a| a == "-d"));
+        }
 
         // 8. Clean finished runs and release held worktree.
         let (clean_code, clean_body) = http_call(
