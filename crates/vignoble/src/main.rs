@@ -1,6 +1,7 @@
 pub mod agent_state;
 pub mod plugin;
 pub mod postinstall;
+pub mod ui;
 
 use agent_state::AgentStateCommand;
 use anyhow::Result;
@@ -13,6 +14,7 @@ use cli_core::{
 use plugin::PluginCommand;
 use postinstall::PostinstallArgs;
 use std::{env, ffi::OsString, path::Path, process::Command};
+use ui::UiArgs;
 
 pub const VERSION: &str = env!("VIGNOBLE_VERSION");
 
@@ -171,6 +173,9 @@ enum Commands {
         command: PluginCommand,
     },
 
+    /// Start the web UI to manage the saisonnier queue, review runs, and resume tasks
+    Ui(UiArgs),
+
     /// Internal helper invoked by coding-agent hooks to set or clear worktree status markers
     #[command(hide = true)]
     AgentState {
@@ -238,6 +243,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Plugin { ref command } => plugin::execute(command, VERSION),
+        Commands::Ui(ref args) => ui::execute(args),
         Commands::AgentState { ref command } => agent_state::execute(command),
         Commands::External(ext_args) => {
             let Some((subtool, rest)) = ext_args.split_first() else {

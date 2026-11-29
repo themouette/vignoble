@@ -1,0 +1,2049 @@
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  cancelRun,
+  cleanRuns,
+  createWorktree,
+  deleteTask,
+  editTask,
+  enqueueTask,
+  fetchAppState,
+  fetchRunDetail,
+  releaseWorktree,
+  resumeRun,
+  runTaskNow,
+  setRunSeen,
+  triggerTick,
+} from "./api";
+import type {
+  AppStateResponse,
+  QueuedTask,
+  RunDetailResponse,
+  RunStatus,
+  RunView,
+  SelectionTarget,
+  WorktreeView,
+} from "./types";
+
+function statusMeta(status: RunStatus): {
+  badge: string;
+  label: string;
+  tone: string;
+} {
+  switch (status) {
+    case "running":
+      return { badge: "🤖", label: "running", tone: "cyan" };
+    case "completed":
+      return { badge: "✔", label: "completed", tone: "green" };
+    case "no_changes":
+      return { badge: "💬", label: "no_changes", tone: "yellow" };
+    case "dirty":
+      return { badge: "⚠️", label: "dirty", tone: "orange" };
+    case "crashed":
+      return { badge: "⚠️", label: "crashed", tone: "orange" };
+    case "failed":
+      return { badge: "✖", label: "failed", tone: "red" };
+    case "cancelled":
+      return { badge: "✖", label: "cancelled", tone: "red" };
+  }
+}
+
+function shortSha(sha: string | null | undefined): string {
+  if (!sha) return "-";
+  return sha.slice(0, 7);
+}
+
+function firstLine(text: string, maxLen = 85): string {
+  const line =
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.length > 0) ?? "";
+  if (line.length <= maxLen) return line;
+  return line.slice(0, maxLen) + "…";
+}
+
+export function App(): React.ReactElement {
+  const [state, setState] = useState<AppStateResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: "success" | "error" | "info";
+  } | null>(null);
+
+  const [selection, setSelection] = useState<SelectionTarget | null>(null);
+  const [runDetail, setRunDetail] = useState<RunDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState<boolean>(false);
+  const selectedRunIdRef = useRef<string | null>(null);
+  selectedRunIdRef.current = selection?.kind === "run" ? selection.id : null;
+
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [showEnqueueModal, setShowEnqueueModal] = useState<boolean>(false);
+  const [showWorktreeDrawer, setShowWorktreeDrawer] = useState<boolean>(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const notify = useCallback(
+    (message: string, tone: "success" | "error" | "info" = "success") => {
+      setToast({ message, tone });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const loadState = useCallback(async () => {
+    try {
+      const next = await fetchAppState();
+      setState(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadState();
+    const interval = window.setInterval(() => {
+      void loadState();
+    }, 2500);
+    return () => window.clearInterval(interval);
+  }, [loadState]);
+
+  useEffect(() => {
+    if (!state || selection) return;
+    const params = new URLSearchParams(window.location.search);
+    const urlRun = params.get("run");
+    const urlTask = params.get("task");
+    const urlDrawer = params.get("pool");
+    if (urlDrawer === "1") {
+      setShowWorktreeDrawer(true);
+    }
+    if (urlRun) {
+      setSelection({ kind: "run", id: urlRun });
+      return;
+    }
+    if (urlTask) {
+      setSelection({ kind: "task", id: urlTask });
+      return;
+    }
+    if (state.active.length > 0) {
+      setSelection({ kind: "run", id: state.active[0].run_id });
+    } else if (state.queued.length > 0) {
+      setSelection({ kind: "task", id: state.queued[0].task_id });
+    } else if (state.recent.length > 0) {
+      setSelection({ kind: "run", id: state.recent[0].run_id });
+    }
+  }, [state, selection]);
+
+  const refreshRunDetail = useCallback(
+    async (runId: string, markSeen: boolean) => {
+      try {
+        const detail = await fetchRunDetail(runId, markSeen);
+        if (selectedRunIdRef.current !== runId) {
+          return;
+        }
+        setRunDetail(detail);
+      } catch (err) {
+        if (selectedRunIdRef.current !== runId) {
+          return;
+        }
+        notify(
+          err instanceof Error ? err.message : "Failed to load run details",
+          "error"
+        );
+      } finally {
+        if (selectedRunIdRef.current === runId) {
+          setDetailLoading(false);
+        }
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    if (!selection || selection.kind !== "run") {
+      setRunDetail(null);
+      setDetailLoading(false);
+      return;
+    }
+    setRunDetail((prev) =>
+      prev?.receipt.run_id === selection.id ? prev : null
+    );
+    setDetailLoading(true);
+    void refreshRunDetail(selection.id, true).then(() => {
+      void loadState();
+    });
+  }, [selection, refreshRunDetail, loadState]);
+
+  useEffect(() => {
+    if (!selection || selection.kind !== "run") return;
+    const isRunning =
+      state?.active.some((r) => r.run_id === selection.id) ||
+      runDetail?.receipt.status === "running";
+    if (!isRunning) return;
+
+    const timer = window.setInterval(() => {
+      void refreshRunDetail(selection.id, false);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [selection, state, runDetail?.receipt.status, refreshRunDetail]);
+
+  const selectedTask: QueuedTask | null = useMemo(() => {
+    if (!state || !selection || selection.kind !== "task") return null;
+    return state.queued.find((t) => t.task_id === selection.id) ?? null;
+  }, [state, selection]);
+
+  const filteredQueued = useMemo(() => {
+    if (!state) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return state.queued.filter((t) => {
+      if (!q) return true;
+      return (
+        t.task_id.toLowerCase().includes(q) ||
+        t.prompt.toLowerCase().includes(q) ||
+        (t.branch ?? "").toLowerCase().includes(q) ||
+        t.effective_profile.toLowerCase().includes(q)
+      );
+    });
+  }, [state, searchQuery]);
+
+  const filteredActive = useMemo(() => {
+    if (!state) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return state.active.filter((r) => {
+      if (!q) return true;
+      return (
+        r.run_id.toLowerCase().includes(q) ||
+        r.cep.toLowerCase().includes(q) ||
+        r.branch.toLowerCase().includes(q) ||
+        (r.prompt_preview ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [state, searchQuery]);
+
+  const filteredRecent = useMemo(() => {
+    if (!state) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return state.recent.filter((r) => {
+      if (statusFilter === "unread" && r.seen) return false;
+      if (
+        statusFilter !== "all" &&
+        statusFilter !== "unread" &&
+        r.status !== statusFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        r.run_id.toLowerCase().includes(q) ||
+        r.cep.toLowerCase().includes(q) ||
+        r.branch.toLowerCase().includes(q) ||
+        r.status.toLowerCase().includes(q) ||
+        (r.prompt_preview ?? "").toLowerCase().includes(q) ||
+        (r.summary ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [state, searchQuery, statusFilter]);
+
+  const poolWorktrees = useMemo(() => {
+    if (!state) return [];
+    return state.worktrees.filter((w) => !w.is_main);
+  }, [state]);
+
+  const availableCepsCount = useMemo(
+    () => poolWorktrees.filter((w) => !w.locked).length,
+    [poolWorktrees]
+  );
+
+  const handleTick = async () => {
+    setBusyAction("tick");
+    try {
+      const res = await triggerTick();
+      setState(res.state);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCleanCompleted = async (all = false) => {
+    setBusyAction("clean");
+    try {
+      const res = await cleanRuns({ all });
+      setState(res.state);
+      if (
+        selection?.kind === "run" &&
+        !res.state.recent.some((r) => r.run_id === selection.id) &&
+        !res.state.active.some((r) => r.run_id === selection.id)
+      ) {
+        setSelection(null);
+      }
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCreateCep = async () => {
+    setBusyAction("create-cep");
+    try {
+      const res = await createWorktree();
+      setState(res.state);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleReleaseCep = async (name: string, dirty = false) => {
+    if (
+      dirty &&
+      !window.confirm(
+        `Worktree '${name}' has uncommitted changes. Force release it anyway?`
+      )
+    ) {
+      return;
+    }
+    setBusyAction(`release-${name}`);
+    try {
+      const res = await releaseWorktree(name, { force: dirty });
+      setState(res.state);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  if (loading && !state) {
+    return (
+      <div className="app-loading">
+        <div className="spinner" />
+        <p>Loading Vignoble Saisonnier UI…</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      {/* Top Header Bar */}
+      <header className="topbar">
+        <div className="topbar-brand">
+          <span className="brand-logo" aria-hidden="true">
+            🍇
+          </span>
+          <div>
+            <div className="brand-title-row">
+              <h1 className="brand-title">vignoble ui</h1>
+              <span className="repo-badge">{state?.repo_name ?? "repo"}</span>
+              <span className="version-badge">v{state?.version}</span>
+            </div>
+            <p className="brand-subtitle">{state?.main_repo_root}</p>
+          </div>
+        </div>
+
+        <div className="topbar-stats">
+          <div className="stat-pill">
+            <span className="stat-dot dot-cyan" />
+            <span className="stat-label">Active</span>
+            <strong className="stat-value">{state?.active.length ?? 0}</strong>
+          </div>
+          <div className="stat-pill">
+            <span className="stat-dot dot-yellow" />
+            <span className="stat-label">Queued</span>
+            <strong className="stat-value">{state?.queued.length ?? 0}</strong>
+          </div>
+          <div className="stat-pill">
+            <span className="stat-dot dot-green" />
+            <span className="stat-label">Free Ceps</span>
+            <strong className="stat-value">
+              {availableCepsCount} / {poolWorktrees.length}
+            </strong>
+          </div>
+        </div>
+
+        <div className="topbar-actions">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            aria-expanded={showWorktreeDrawer}
+            onClick={() => setShowWorktreeDrawer((v) => !v)}
+          >
+            🌿 Worktree Pool ({poolWorktrees.length})
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busyAction === "tick"}
+            onClick={handleTick}
+            title="Claim available ceps for queued tasks and reconcile crashed sessions"
+          >
+            ⚡ Tick Queue
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busyAction === "clean"}
+            onClick={() => void handleCleanCompleted(false)}
+            title="Remove completed & no_changes run receipts and release held ceps"
+          >
+            🧹 Clean Completed
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setShowEnqueueModal(true)}
+          >
+            + Enqueue Task
+          </button>
+        </div>
+      </header>
+
+      {/* Optional Worktree Pool Drawer */}
+      {showWorktreeDrawer && state && (
+        <section className="worktree-drawer">
+          <div className="drawer-header">
+            <div>
+              <h2>Cep Worktree Pool</h2>
+              <p className="muted-text">
+                Long-living reusable worktrees available for saisonnier workers
+              </p>
+            </div>
+            <div className="drawer-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busyAction === "create-cep"}
+                onClick={handleCreateCep}
+              >
+                + Create Cep Worktree
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowWorktreeDrawer(false)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+
+          {poolWorktrees.length === 0 ? (
+            <div className="empty-inline">
+              No pooled cep worktrees yet. Click{" "}
+              <strong>+ Create Cep Worktree</strong> to add a grape worktree to
+              the pool.
+            </div>
+          ) : (
+            <div className="worktree-grid">
+              {poolWorktrees.map((wt: WorktreeView) => (
+                <div
+                  key={wt.short_name}
+                  className={`worktree-card ${
+                    wt.locked ? "wt-locked" : "wt-free"
+                  }`}
+                >
+                  <div className="wt-card-top">
+                    <span className="wt-name">
+                      {wt.marker ? `${wt.marker} ` : ""}
+                      {wt.short_name}
+                    </span>
+                    <span
+                      className={`badge ${
+                        wt.locked ? "badge-orange" : "badge-green"
+                      }`}
+                    >
+                      {wt.locked ? "🔒 claimed" : "available"}
+                    </span>
+                  </div>
+                  <div className="wt-branch">
+                    {wt.branch ? (
+                      <>
+                        <code>{wt.branch}</code>
+                        {wt.dirty && (
+                          <span className="badge badge-red">dirty</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="muted-text">
+                        (detached @ {shortSha(wt.head_sha)})
+                      </span>
+                    )}
+                  </div>
+                  {wt.locked && (
+                    <div className="wt-lock-reason" title={wt.locked}>
+                      {wt.locked}
+                    </div>
+                  )}
+                  <div className="wt-card-footer">
+                    <span className="wt-path" title={wt.path}>
+                      {wt.path}
+                    </span>
+                    {(wt.locked || !wt.is_detached) && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs"
+                        disabled={busyAction === `release-${wt.short_name}`}
+                        onClick={() =>
+                          void handleReleaseCep(wt.short_name, wt.dirty)
+                        }
+                      >
+                        Release
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {error && (
+        <div className="error-banner">
+          <span>Connection error: {error}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-secondary"
+            onClick={() => void loadState()}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Main Split Workspace */}
+      <div className="workspace">
+        {/* Left Sidebar: Queue, Active Workers & Run History */}
+        <aside className="sidebar">
+          <div className="sidebar-Search">
+            <input
+              type="search"
+              className="input search-input"
+              aria-label="Filter tasks, runs, branches, and ceps"
+              placeholder="Filter tasks, runs, branches, ceps…"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+          </div>
+
+          <div className="sidebar-scroll">
+            {/* Section 1: Active Workers */}
+            <div className="list-section">
+              <div className="section-header">
+                <h3>Active Workers</h3>
+                <span className="count-pill">{filteredActive.length}</span>
+              </div>
+              {filteredActive.length === 0 ? (
+                <div className="empty-section">No active workers running</div>
+              ) : (
+                <div className="item-list">
+                  {filteredActive.map((run) => {
+                    const isSelected =
+                      selection?.kind === "run" && selection.id === run.run_id;
+                    return (
+                      <button
+                        key={run.run_id}
+                        type="button"
+                        className={`list-card ${isSelected ? "selected" : ""}`}
+                        onClick={() =>
+                          setSelection({ kind: "run", id: run.run_id })
+                        }
+                      >
+                        <div className="card-row-top">
+                          <span className="status-badge badge-cyan">
+                            {run.marker ?? "🤖"} running
+                          </span>
+                          <span className="cep-tag">🌿 {run.cep}</span>
+                          <span className="duration-tag">
+                            {run.duration_label}
+                          </span>
+                        </div>
+                        <div className="card-title">
+                          {run.prompt_preview || run.branch}
+                        </div>
+                        <div className="card-meta">
+                          <code>{run.branch}</code>
+                          <span>
+                            {run.profile}
+                            {run.model ? `:${run.model}` : ""}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Section 2: Queued Tasks */}
+            <div className="list-section">
+              <div className="section-header">
+                <h3>Queued Tasks</h3>
+                <div className="section-header-right">
+                  <span className="count-pill">{filteredQueued.length}</span>
+                  <button
+                    type="button"
+                    className="btn-link"
+                    onClick={() => setShowEnqueueModal(true)}
+                  >
+                    + Add
+                  </button>
+                </div>
+              </div>
+              {filteredQueued.length === 0 ? (
+                <div className="empty-section">
+                  Queue is empty. Enqueue a task to run on an available cep.
+                </div>
+              ) : (
+                <div className="item-list">
+                  {filteredQueued.map((task, idx) => {
+                    const isSelected =
+                      selection?.kind === "task" &&
+                      selection.id === task.task_id;
+                    return (
+                      <button
+                        key={task.task_id}
+                        type="button"
+                        className={`list-card ${isSelected ? "selected" : ""}`}
+                        onClick={() =>
+                          setSelection({ kind: "task", id: task.task_id })
+                        }
+                      >
+                        <div className="card-row-top">
+                          <span className="status-badge badge-yellow">
+                            #{idx + 1} queued
+                          </span>
+                          <span className="profile-tag">
+                            {task.effective_profile}
+                            {task.effective_model
+                              ? `:${task.effective_model}`
+                              : ""}
+                          </span>
+                        </div>
+                        <div className="card-title">
+                          {firstLine(task.prompt)}
+                        </div>
+                        <div className="card-meta">
+                          <code>{task.branch ?? "(auto branch)"}</code>
+                          <span className="mono-id">{task.task_id}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Section 3: Recent Runs */}
+            <div className="list-section">
+              <div className="section-header">
+                <h3>Finished Runs</h3>
+                <span className="count-pill">{filteredRecent.length}</span>
+              </div>
+
+              <div className="filter-chips">
+                {[
+                  { id: "all", label: "All" },
+                  { id: "unread", label: "✨ Unread" },
+                  { id: "completed", label: "✔ Completed" },
+                  { id: "no_changes", label: "💬 No Changes" },
+                  { id: "dirty", label: "⚠️ Dirty" },
+                  { id: "crashed", label: "⚠️ Crashed" },
+                  { id: "failed", label: "✖ Failed" },
+                  { id: "cancelled", label: "✖ Cancelled" },
+                ].map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    aria-pressed={statusFilter === chip.id}
+                    className={`chip ${
+                      statusFilter === chip.id ? "chip-active" : ""
+                    }`}
+                    onClick={() => setStatusFilter(chip.id)}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredRecent.length === 0 ? (
+                <div className="empty-section">No matching finished runs</div>
+              ) : (
+                <div className="item-list">
+                  {filteredRecent.map((run) => {
+                    const isSelected =
+                      selection?.kind === "run" && selection.id === run.run_id;
+                    const meta = statusMeta(run.status);
+                    return (
+                      <button
+                        key={run.run_id}
+                        type="button"
+                        className={`list-card ${isSelected ? "selected" : ""} ${
+                          !run.seen ? "unread-card" : ""
+                        }`}
+                        onClick={() =>
+                          setSelection({ kind: "run", id: run.run_id })
+                        }
+                      >
+                        <div className="card-row-top">
+                          <span className={`status-badge badge-${meta.tone}`}>
+                            {!run.seen ? "✨ " : ""}
+                            {meta.badge} {meta.label}
+                          </span>
+                          <span className="cep-tag">
+                            🌿 {run.cep}
+                            {run.cep_held ? " 🔒" : ""}
+                          </span>
+                          <span className="duration-tag">
+                            {run.duration_label}
+                          </span>
+                        </div>
+                        <div className="card-title">
+                          {run.prompt_preview || run.summary || run.branch}
+                        </div>
+                        <div className="card-meta">
+                          <code>{run.branch}</code>
+                          <span>
+                            {run.end_sha && run.end_sha !== run.start_sha
+                              ? `${shortSha(run.start_sha)}..${shortSha(
+                                  run.end_sha
+                                )}`
+                              : "no commits"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Detail Inspector: Edit Queued Task OR Review/Manage/Resume Run */}
+        <main className="inspector">
+          {selection?.kind === "task" && selectedTask && state ? (
+            <QueuedTaskInspector
+              key={selectedTask.task_id}
+              task={selectedTask}
+              state={state}
+              onStateUpdate={(next) => setState(next)}
+              onRunStarted={(next, taskId) => {
+                setState(next);
+                const started =
+                  next.active.find((r) => r.task_id === taskId) ??
+                  next.recent.find((r) => r.task_id === taskId);
+                if (started) {
+                  setSelection({ kind: "run", id: started.run_id });
+                } else if (!next.queued.some((t) => t.task_id === taskId)) {
+                  setSelection(null);
+                }
+              }}
+              onDeleted={() => setSelection(null)}
+              notify={notify}
+            />
+          ) : selection?.kind === "run" ? (
+            <RunInspector
+              key={selection.id}
+              runId={selection.id}
+              detail={
+                runDetail?.receipt.run_id === selection.id ? runDetail : null
+              }
+              loading={detailLoading}
+              state={state}
+              onStateUpdate={(next) => setState(next)}
+              onRefreshDetail={() => void refreshRunDetail(selection.id, false)}
+              onRemoved={() => setSelection(null)}
+              notify={notify}
+            />
+          ) : (
+            <div className="empty-inspector">
+              <div className="empty-icon">🍇</div>
+              <h2>Select a queued task or run to inspect</h2>
+              <p className="muted-text">
+                Choose a queued task on the left to edit its prompt, branch,
+                base ref, profile, or model, or select an active/finished run to
+                review commits, diffs, logs, and resume sessions.
+              </p>
+              <div className="empty-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => setShowEnqueueModal(true)}
+                >
+                  + Enqueue New Task
+                </button>
+                {poolWorktrees.length === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleCreateCep}
+                  >
+                    + Create Pool Worktree
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Enqueue Modal */}
+      {showEnqueueModal && state && (
+        <EnqueueModal
+          state={state}
+          onClose={() => setShowEnqueueModal(false)}
+          onCreated={(nextState) => {
+            const prevActiveIds = new Set(state.active.map((r) => r.run_id));
+            const prevRecentIds = new Set(state.recent.map((r) => r.run_id));
+            const prevQueuedIds = new Set(state.queued.map((t) => t.task_id));
+            setState(nextState);
+            setShowEnqueueModal(false);
+            const newRun =
+              nextState.active.find((r) => !prevActiveIds.has(r.run_id)) ??
+              nextState.recent.find((r) => !prevRecentIds.has(r.run_id));
+            const newTask = nextState.queued.find(
+              (t) => !prevQueuedIds.has(t.task_id)
+            );
+            if (newRun) {
+              setSelection({ kind: "run", id: newRun.run_id });
+            } else if (newTask) {
+              setSelection({ kind: "task", id: newTask.task_id });
+            } else if (nextState.queued.length > 0) {
+              const newest = nextState.queued[nextState.queued.length - 1];
+              setSelection({ kind: "task", id: newest.task_id });
+            }
+          }}
+          notify={notify}
+        />
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div className={`toast toast-${toast.tone}`} role="status">
+          <span>{toast.message}</span>
+          <button
+            type="button"
+            className="toast-close"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * Queued Task Inspector & Editor
+ * ========================================================================== */
+
+interface QueuedTaskInspectorProps {
+  task: QueuedTask;
+  state: AppStateResponse;
+  onStateUpdate: (state: AppStateResponse) => void;
+  onRunStarted: (state: AppStateResponse, taskId: string) => void;
+  onDeleted: () => void;
+  notify: (msg: string, tone?: "success" | "error" | "info") => void;
+}
+
+function QueuedTaskInspector({
+  task,
+  state,
+  onStateUpdate,
+  onRunStarted,
+  onDeleted,
+  notify,
+}: QueuedTaskInspectorProps): React.ReactElement {
+  const [prompt, setPrompt] = useState<string>(task.prompt);
+  const [branch, setBranch] = useState<string>(task.branch ?? "");
+  const [base, setBase] = useState<string>(task.base ?? "");
+  const [profile, setProfile] = useState<string>(task.profile ?? "");
+  const [model, setModel] = useState<string>(task.model ?? "");
+  const [saving, setSaving] = useState<boolean>(false);
+
+  const isDirty =
+    prompt !== task.prompt ||
+    branch !== (task.branch ?? "") ||
+    base !== (task.base ?? "") ||
+    profile !== (task.profile ?? "") ||
+    model !== (task.model ?? "");
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!prompt.trim()) {
+      notify("Task prompt cannot be empty", "error");
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await editTask(task.task_id, {
+        prompt,
+        branch,
+        base,
+        profile,
+        model,
+      });
+      onStateUpdate(res.state);
+      notify(`Saved changes to task ${task.task_id}`, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRunNow = async () => {
+    setSaving(true);
+    try {
+      if (isDirty) {
+        await editTask(task.task_id, {
+          prompt,
+          branch,
+          base,
+          profile,
+          model,
+        });
+      }
+      const res = await runTaskNow(task.task_id);
+      onRunStarted(res.state, task.task_id);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    setSaving(true);
+    try {
+      const res = await deleteTask(task.task_id);
+      onStateUpdate(res.state);
+      onDeleted();
+      notify(res.message, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="detail-pane">
+      <div className="detail-header">
+        <div>
+          <div className="detail-badges">
+            <span className="status-badge badge-yellow">• Queued Task</span>
+            <span className="mono-id">{task.task_id}</span>
+            {isDirty && (
+              <span className="badge badge-orange">Unsaved edits</span>
+            )}
+          </div>
+          <h2 className="detail-title">{firstLine(task.prompt, 90)}</h2>
+          <p className="muted-text">Created at {task.created_at}</p>
+        </div>
+
+        <div className="detail-actions">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
+            onClick={handleRunNow}
+            title="Prioritize this task and run saisonnier tick immediately"
+          >
+            ▶ Run Now
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={saving}
+            onClick={handleCancel}
+          >
+            ✖ Cancel Task
+          </button>
+        </div>
+      </div>
+
+      <form className="editor-form" onSubmit={handleSave}>
+        <div className="form-grid">
+          <label className="form-field">
+            <span>Target Branch</span>
+            <input
+              type="text"
+              className="input"
+              placeholder={`Auto (${state.config.branch_template})`}
+              value={branch}
+              onChange={(e) => setBranch(e.target.value)}
+            />
+          </label>
+
+          <label className="form-field">
+            <span>Base Ref</span>
+            <input
+              type="text"
+              className="input"
+              placeholder={`Default (${state.config.base ?? "origin/main"})`}
+              value={base}
+              onChange={(e) => setBase(e.target.value)}
+            />
+          </label>
+
+          <label className="form-field">
+            <span>Agent Profile</span>
+            <select
+              className="input"
+              value={profile}
+              onChange={(e) => setProfile(e.target.value)}
+            >
+              <option value="">
+                Default ({state.config.default_profile})
+              </option>
+              {state.config.profiles.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="form-field">
+            <span>Model Override</span>
+            <input
+              type="text"
+              className="input"
+              placeholder={
+                task.effective_model
+                  ? `Default (${task.effective_model})`
+                  : "Agent default model"
+              }
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+            />
+          </label>
+        </div>
+
+        <label className="form-field prompt-field">
+          <div className="field-label-row">
+            <span>Task Prompt (Markdown)</span>
+            <span className="muted-text">{prompt.length} chars</span>
+          </div>
+          <textarea
+            className="textarea prompt-textarea"
+            rows={14}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder="Describe the autonomous task for saisonnier…"
+          />
+        </label>
+
+        <div className="form-footer">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!isDirty || saving}
+            onClick={() => {
+              setPrompt(task.prompt);
+              setBranch(task.branch ?? "");
+              setBase(task.base ?? "");
+              setProfile(task.profile ?? "");
+              setModel(task.model ?? "");
+            }}
+          >
+            Reset Changes
+          </button>
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!isDirty || saving}
+          >
+            {saving ? "Saving…" : "💾 Save Task"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * Run Inspector (Review, Logs, Diff, Lifecycle & Resume)
+ * ========================================================================== */
+
+interface RunInspectorProps {
+  runId: string;
+  detail: RunDetailResponse | null;
+  loading: boolean;
+  state: AppStateResponse | null;
+  onStateUpdate: (state: AppStateResponse) => void;
+  onRefreshDetail: () => void;
+  onRemoved: () => void;
+  notify: (msg: string, tone?: "success" | "error" | "info") => void;
+}
+
+interface ResumeResultData {
+  mode: string;
+  message: string;
+  tmux_session?: string;
+  attach_command?: string;
+  cep?: string;
+}
+
+function ResumeResultBox({
+  result,
+  busy,
+  onCopy,
+  onReleaseWorktree,
+}: {
+  result: ResumeResultData;
+  busy: boolean;
+  onCopy: (text: string, label: string) => void;
+  onReleaseWorktree: (cepName: string) => void;
+}): React.ReactElement {
+  return (
+    <div className="resume-result-box">
+      <div className="resume-result-header">
+        <strong>✔ {result.message}</strong>
+        {result.cep && <span className="cep-tag">🌿 {result.cep}</span>}
+      </div>
+      {result.attach_command && (
+        <>
+          <div className="resume-step">
+            <span className="resume-step-label">
+              <strong>1. Attach in terminal:</strong>
+            </span>
+            <div className="cli-copy-row">
+              <code>{result.attach_command}</code>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() =>
+                  onCopy(result.attach_command!, "tmux attach command")
+                }
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <ul className="resume-tips">
+            <li>
+              <strong>Detach (keep session running in background):</strong> press{" "}
+              <code>Ctrl-b</code> then <code>d</code> inside <code>tmux</code>
+            </li>
+            <li>
+              <strong>Exit agent &amp; close tmux session:</strong> press{" "}
+              <code>Ctrl-d</code> (or <code>/exit</code> / <code>/quit</code>)
+              inside the agent
+            </li>
+          </ul>
+        </>
+      )}
+      {result.cep && (
+        <div className="resume-step">
+          <span className="resume-step-label">
+            <strong>
+              {result.attach_command ? "2. " : ""}Release worktree back to pool
+              when done:
+            </strong>
+          </span>
+          <div className="cli-copy-row">
+            <code>cep release {result.cep}</code>
+            <div className="cli-copy-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() =>
+                  onCopy(`cep release ${result.cep}`, "cep release command")
+                }
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                disabled={busy}
+                onClick={() => onReleaseWorktree(result.cep!)}
+              >
+                🔓 Release {result.cep}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RunInspector({
+  runId,
+  detail,
+  loading,
+  state,
+  onStateUpdate,
+  onRefreshDetail,
+  onRemoved,
+  notify,
+}: RunInspectorProps): React.ReactElement {
+  const [activeTab, setActiveTab] = useState<
+    "review" | "logs" | "prompt" | "resume"
+  >(() => {
+    const params = new URLSearchParams(window.location.search);
+    const t = params.get("tab");
+    if (t === "logs" || t === "prompt" || t === "resume") return t;
+    return "review";
+  });
+  const [busy, setBusy] = useState<boolean>(false);
+  const [followUpPrompt, setFollowUpPrompt] = useState<string>("");
+  const [resumeModel, setResumeModel] = useState<string>("");
+  const [lastResumeResult, setLastResumeResult] =
+    useState<ResumeResultData | null>(null);
+
+  useEffect(() => {
+    setLastResumeResult(null);
+    setFollowUpPrompt("");
+    setResumeModel(detail?.receipt.model ?? "");
+    if (detail?.receipt.status === "running") {
+      setActiveTab((prev) => (prev === "resume" ? "review" : prev));
+    }
+  }, [runId, detail?.receipt.model, detail?.receipt.status]);
+
+  if (loading && !detail) {
+    return (
+      <div className="detail-pane">
+        <div className="empty-inspector">
+          <div className="spinner" />
+          <p>Loading run {runId}…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <div className="detail-pane">
+        <div className="empty-inspector">
+          <p>Run {runId} not found.</p>
+        </div>
+      </div>
+    );
+  }
+
+  const { receipt } = detail;
+  const meta = statusMeta(receipt.status);
+  const isRunning = receipt.status === "running";
+
+  const handleStopRun = async (release: boolean) => {
+    setBusy(true);
+    try {
+      const res = await cancelRun(receipt.run_id, release);
+      onStateUpdate(res.state);
+      onRefreshDetail();
+      notify(res.message, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCleanRun = async (dirty = false) => {
+    if (
+      dirty &&
+      !window.confirm(
+        `Run '${receipt.run_id}' left worktree '${receipt.cep}' with uncommitted changes. Clean and force-release it anyway?`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await cleanRuns({ ids: [receipt.run_id], force: dirty });
+      onStateUpdate(res.state);
+      onRemoved();
+      notify(`Cleaned run ${receipt.run_id}`, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleSeen = async () => {
+    try {
+      const res = await setRunSeen(receipt.run_id, !receipt.seen);
+      onStateUpdate(res.state);
+      onRefreshDetail();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+
+  const handleTriggerResume = async (mode: "auto" | "followup") => {
+    setBusy(true);
+    try {
+      const res = await resumeRun(receipt.run_id, {
+        mode,
+        model: resumeModel.trim() || undefined,
+        follow_up_prompt:
+          mode === "followup" ? followUpPrompt.trim() : undefined,
+      });
+      onStateUpdate(res.state);
+      setLastResumeResult(res);
+      if (mode === "followup") {
+        setFollowUpPrompt("");
+      }
+      onRefreshDetail();
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReleaseWorktree = async (
+    cepName: string,
+    force = false,
+    keepBranch = false
+  ) => {
+    setBusy(true);
+    try {
+      const res = await releaseWorktree(cepName, {
+        force,
+        keep_branch: keepBranch,
+        no_tick: false,
+      });
+      onStateUpdate(res.state);
+      onRefreshDetail();
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard.writeText(text);
+    notify(`Copied ${label} to clipboard`, "info");
+  };
+
+  return (
+    <div className="detail-pane">
+      {/* Header */}
+      <div className="detail-header">
+        <div>
+          <div className="detail-badges">
+            <span className={`status-badge badge-${meta.tone}`}>
+              {detail.marker ?? meta.badge} {meta.label}
+            </span>
+            <span className="cep-tag">
+              🌿 {receipt.cep}
+              {detail.cep_held ? " (held 🔒)" : ""}
+            </span>
+            <code className="branch-pill">{receipt.branch}</code>
+            <span className="profile-tag">
+              {receipt.profile}
+              {receipt.model ? `:${receipt.model}` : ""}
+            </span>
+            <span className="duration-tag">⏱ {detail.duration_label}</span>
+          </div>
+          <h2 className="detail-title">{firstLine(detail.prompt, 100)}</h2>
+          <div className="detail-submeta">
+            <span>
+              Run ID: <code>{receipt.run_id}</code>
+            </span>
+            <span>•</span>
+            <span>Started: {receipt.started_at}</span>
+            {receipt.finished_at && (
+              <>
+                <span>•</span>
+                <span>Finished: {receipt.finished_at}</span>
+              </>
+            )}
+            {receipt.exit_code !== null && (
+              <>
+                <span>•</span>
+                <span>Exit code: {receipt.exit_code}</span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="detail-actions">
+          {isRunning ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() => void handleStopRun(false)}
+              >
+                ⏹ Stop Worker
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={() => void handleStopRun(true)}
+                title="Stop the worker and release the cep back to the pool if clean"
+              >
+                ⏹ Stop &amp; Release Cep
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={handleToggleSeen}
+              >
+                {receipt.seen ? "Mark Unread ✨" : "✔ Reviewed"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!detail.can_resume || busy}
+                onClick={() => {
+                  setActiveTab("resume");
+                  void handleTriggerResume("auto");
+                }}
+                title="Claim or reuse a cep and resume this finished task session"
+              >
+                🔄 Resume Task
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() =>
+                  void handleCleanRun(receipt.status === "dirty")
+                }
+                title="Remove this run receipt and release any held cep"
+              >
+                🧹 Clean Run
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Navigation Tabs */}
+      <div className="tabs-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "review"}
+          className={`tab-btn ${activeTab === "review" ? "tab-active" : ""}`}
+          onClick={() => setActiveTab("review")}
+        >
+          🔍 Review &amp; Diff ({detail.commits.length} commit
+          {detail.commits.length === 1 ? "" : "s"})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "logs"}
+          className={`tab-btn ${activeTab === "logs" ? "tab-active" : ""}`}
+          onClick={() => setActiveTab("logs")}
+        >
+          📜 Output Logs
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "prompt"}
+          className={`tab-btn ${activeTab === "prompt" ? "tab-active" : ""}`}
+          onClick={() => setActiveTab("prompt")}
+        >
+          📝 Prompt &amp; Receipt
+        </button>
+        {!isRunning && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "resume"}
+            className={`tab-btn ${activeTab === "resume" ? "tab-active" : ""}`}
+            onClick={() => setActiveTab("resume")}
+          >
+            🔄 Resume &amp; Follow-up
+          </button>
+        )}
+      </div>
+
+      {/* Tab Content */}
+      <div className="tab-content" role="tabpanel">
+        {activeTab === "review" && (
+          <div className="review-tab">
+            {receipt.summary && (
+              <div className="summary-card">
+                <span className="summary-label">Worker Summary</span>
+                <p>{receipt.summary}</p>
+              </div>
+            )}
+
+            {/* Quick Resume Callout for finished runs */}
+            {!isRunning && (
+              <div className="resume-banner">
+                <div>
+                  <strong>Want to iterate on this finished task?</strong>
+                  <p className="muted-text">
+                    Resume the saved session ({receipt.session_id.slice(0, 8)}…)
+                    on branch <code>{receipt.branch}</code> or queue a follow-up
+                    prompt.
+                  </p>
+                </div>
+                <div className="resume-banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy || !detail.can_resume}
+                    onClick={() => void handleTriggerResume("auto")}
+                  >
+                    🔄 Trigger Resume Now
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setActiveTab("resume")}
+                  >
+                    Configure / Follow-up…
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {lastResumeResult && (
+              <ResumeResultBox
+                result={lastResumeResult}
+                busy={busy}
+                onCopy={copyText}
+                onReleaseWorktree={(cepName) =>
+                  void handleReleaseWorktree(cepName, false, false)
+                }
+              />
+            )}
+
+            {/* Uncommitted Worktree Status */}
+            {detail.worktree_status && (
+              <div className="panel-card">
+                <div className="panel-card-header">
+                  <h3>Uncommitted Worktree Changes ({receipt.cep})</h3>
+                </div>
+                <pre className="code-block">{detail.worktree_status}</pre>
+              </div>
+            )}
+
+            {/* Commits Table */}
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>
+                  Commits ({shortSha(receipt.start_sha)}..
+                  {shortSha(receipt.end_sha ?? receipt.branch)})
+                </h3>
+              </div>
+              {detail.commits.length === 0 ? (
+                <div className="empty-inline">
+                  No new commits recorded on branch <code>{receipt.branch}</code>
+                  .
+                </div>
+              ) : (
+                <div className="commits-list">
+                  {detail.commits.map((c) => (
+                    <div key={c.sha} className="commit-row">
+                      <code className="commit-sha">{c.short_sha}</code>
+                      <span className="commit-subject">{c.subject}</span>
+                      <span className="commit-meta">
+                        {c.author} • {c.relative_time}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Diff Stat & Patch */}
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>Changes Diff</h3>
+                {detail.diff_stat && (
+                  <span className="muted-text">
+                    Against start commit {shortSha(receipt.start_sha)}
+                  </span>
+                )}
+              </div>
+              {detail.diff_stat && (
+                <pre className="code-block diff-stat-block">
+                  {detail.diff_stat}
+                </pre>
+              )}
+              {detail.diff ? (
+                <DiffViewer diff={detail.diff} />
+              ) : (
+                <div className="empty-inline">No diff changes to display.</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === "logs" && (
+          <div className="logs-tab">
+            <div className="logs-toolbar">
+              <span className="muted-text">{receipt.log_path}</span>
+              <div className="logs-toolbar-actions">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-secondary"
+                  onClick={onRefreshDetail}
+                >
+                  ↻ Refresh Logs
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-secondary"
+                  onClick={() => copyText(detail.log, "run logs")}
+                >
+                  Copy Logs
+                </button>
+              </div>
+            </div>
+            <pre className="code-block logs-block">
+              {detail.log || "(Log output is empty)"}
+            </pre>
+          </div>
+        )}
+
+        {activeTab === "prompt" && (
+          <div className="prompt-tab">
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>Task Prompt</h3>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-secondary"
+                  onClick={() => copyText(detail.prompt, "prompt")}
+                >
+                  Copy Prompt
+                </button>
+              </div>
+              <pre className="code-block prompt-block">{detail.prompt}</pre>
+            </div>
+
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>Receipt Metadata</h3>
+              </div>
+              <div className="kv-grid">
+                <div>
+                  <span className="kv-key">Run ID</span>
+                  <code>{receipt.run_id}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Task ID</span>
+                  <code>{receipt.task_id}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Worktree (Cep)</span>
+                  <code>{receipt.cep}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Branch</span>
+                  <code>{receipt.branch}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Base Ref</span>
+                  <code>{receipt.base ?? "-"}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Start SHA</span>
+                  <code>{receipt.start_sha}</code>
+                </div>
+                <div>
+                  <span className="kv-key">End SHA</span>
+                  <code>{receipt.end_sha ?? "-"}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Session ID</span>
+                  <code>{receipt.session_id}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Session Path</span>
+                  <code>{receipt.session_path}</code>
+                </div>
+                <div>
+                  <span className="kv-key">Tmux Session</span>
+                  <code>{receipt.tmux_session || "(inline)"}</code>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === "resume" && !isRunning && (
+          <div className="resume-tab">
+            {lastResumeResult && (
+              <ResumeResultBox
+                result={lastResumeResult}
+                busy={busy}
+                onCopy={copyText}
+                onReleaseWorktree={(cepName) =>
+                  void handleReleaseWorktree(cepName, false, false)
+                }
+              />
+            )}
+
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>1. Trigger Interactive Session Resume</h3>
+              </div>
+              <p className="muted-text">
+                Claims an available cep worktree (or reuses{" "}
+                <code>{receipt.cep}</code>), checks out{" "}
+                <code>{receipt.branch}</code>, and launches the configured{" "}
+                <code>{receipt.profile}</code> resume command (in a{" "}
+                {state?.config.tmux_available ? "tmux session" : "process"}{" "}
+                attached to session <code>{receipt.session_id}</code>).
+              </p>
+
+              <div className="resume-controls">
+                <label className="form-field">
+                  <span>Model Override (optional)</span>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder={
+                      receipt.model
+                        ? `Current (${receipt.model})`
+                        : "Default model"
+                    }
+                    value={resumeModel}
+                    onChange={(e) => setResumeModel(e.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy || !detail.can_resume}
+                  onClick={() => void handleTriggerResume("auto")}
+                >
+                  {busy ? "Resuming…" : "🔄 Trigger Resume Session"}
+                </button>
+              </div>
+
+              <div className="cli-hint">
+                <span className="muted-text">
+                  Or run directly in your terminal:
+                </span>
+                <div className="cli-copy-row">
+                  <code>
+                    {detail.resume_cli_command}
+                    {resumeModel.trim() && resumeModel !== receipt.model
+                      ? ` -m ${resumeModel.trim()}`
+                      : ""}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-secondary"
+                    onClick={() =>
+                      copyText(
+                        `${detail.resume_cli_command}${
+                          resumeModel.trim() && resumeModel !== receipt.model
+                            ? ` -m ${resumeModel.trim()}`
+                            : ""
+                        }`,
+                        "resume command"
+                      )
+                    }
+                  >
+                    Copy CLI Command
+                  </button>
+                </div>
+                <span className="muted-text">
+                  In <code>--tmux</code> mode: detach with{" "}
+                  <code>Ctrl-b d</code>, exit the agent with{" "}
+                  <code>Ctrl-d</code>, and release the worktree when finished
+                  with <code>cep release {receipt.cep}</code>.
+                </span>
+              </div>
+            </div>
+
+            <div className="panel-card">
+              <div className="panel-card-header">
+                <h3>2. Continue Branch with Autonomous Follow-up Task</h3>
+              </div>
+              <p className="muted-text">
+                Enqueue a follow-up autonomous worker run on the same branch (
+                <code>{receipt.branch}</code>) using profile{" "}
+                <code>{receipt.profile}</code>.
+              </p>
+              <label className="form-field">
+                <span>Follow-up Instructions</span>
+                <textarea
+                  className="textarea"
+                  rows={5}
+                  placeholder="Address review feedback, add tests, or fix remaining edge cases on this branch…"
+                  value={followUpPrompt}
+                  onChange={(e) => setFollowUpPrompt(e.target.value)}
+                />
+              </label>
+              <div className="form-footer">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy || !followUpPrompt.trim()}
+                  onClick={() => void handleTriggerResume("followup")}
+                >
+                  🚀 Enqueue Follow-up on {receipt.branch}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * Syntax-Highlighted Unified Diff Viewer
+ * ========================================================================== */
+
+function DiffViewer({ diff }: { diff: string }): React.ReactElement {
+  const lines = useMemo(() => diff.split("\n"), [diff]);
+  return (
+    <div className="diff-viewer">
+      {lines.map((line, i) => {
+        let cls = "diff-line";
+        if (line.startsWith("+++") || line.startsWith("---")) {
+          cls += " diff-file-header";
+        } else if (line.startsWith("@@")) {
+          cls += " diff-hunk";
+        } else if (line.startsWith("+")) {
+          cls += " diff-add";
+        } else if (line.startsWith("-")) {
+          cls += " diff-del";
+        } else if (line.startsWith("diff --git")) {
+          cls += " diff-git-header";
+        }
+        return (
+          <div key={i} className={cls}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * Enqueue Task Modal
+ * ========================================================================== */
+
+interface EnqueueModalProps {
+  state: AppStateResponse;
+  onClose: () => void;
+  onCreated: (nextState: AppStateResponse) => void;
+  notify: (msg: string, tone?: "success" | "error" | "info") => void;
+}
+
+function EnqueueModal({
+  state,
+  onClose,
+  onCreated,
+  notify,
+}: EnqueueModalProps): React.ReactElement {
+  const [prompt, setPrompt] = useState<string>("");
+  const [branch, setBranch] = useState<string>("");
+  const [base, setBase] = useState<string>("");
+  const [profile, setProfile] = useState<string>("");
+  const [model, setModel] = useState<string>("");
+  const [noTick, setNoTick] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, submitting]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!prompt.trim()) {
+      notify("Please enter a task prompt", "error");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await enqueueTask({
+        prompt,
+        branch: branch.trim() || undefined,
+        base: base.trim() || undefined,
+        profile: profile.trim() || undefined,
+        model: model.trim() || undefined,
+        no_tick: noTick,
+      });
+      notify(res.message, "success");
+      onCreated(res.state);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="enqueue-modal-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-header">
+          <h2 id="enqueue-modal-title">Enqueue New Saisonnier Task</h2>
+          <button
+            type="button"
+            className="btn-close"
+            aria-label="Close modal"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="modal-form">
+          <label className="form-field">
+            <span>Task Prompt</span>
+            <textarea
+              className="textarea"
+              rows={7}
+              autoFocus
+              required
+              placeholder="Describe the feature, bugfix, or refactoring for the autonomous coding agent…"
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+            />
+          </label>
+
+          <div className="form-grid">
+            <label className="form-field">
+              <span>Target Branch (optional)</span>
+              <input
+                type="text"
+                className="input"
+                placeholder={`Auto (${state.config.branch_template})`}
+                value={branch}
+                onChange={(e) => setBranch(e.target.value)}
+              />
+            </label>
+
+            <label className="form-field">
+              <span>Base Ref (optional)</span>
+              <input
+                type="text"
+                className="input"
+                placeholder={`Default (${state.config.base ?? "origin/main"})`}
+                value={base}
+                onChange={(e) => setBase(e.target.value)}
+              />
+            </label>
+
+            <label className="form-field">
+              <span>Profile</span>
+              <select
+                className="input"
+                value={profile}
+                onChange={(e) => setProfile(e.target.value)}
+              >
+                <option value="">
+                  Default ({state.config.default_profile})
+                </option>
+                {state.config.profiles.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="form-field">
+              <span>Model Override (optional)</span>
+              <input
+                type="text"
+                className="input"
+                placeholder={
+                  state.config.default_model
+                    ? `Default (${state.config.default_model})`
+                    : "e.g. sonnet, opus"
+                }
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+              />
+            </label>
+          </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={noTick}
+              onChange={(e) => setNoTick(e.target.checked)}
+            />
+            <span>
+              Queue only (<code>--no-tick</code>): hold in queue without
+              starting immediately on a free cep
+            </span>
+          </label>
+
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={onClose}
+              disabled={submitting}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting}
+            >
+              {submitting
+                ? "Enqueuing…"
+                : noTick
+                ? "Add to Queue"
+                : "Enqueue & Drain Queue"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

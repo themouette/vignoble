@@ -1,0 +1,182 @@
+import type { AppStateResponse, RunDetailResponse } from "./types";
+
+function getSessionToken(): string {
+  const params = new URLSearchParams(window.location.search);
+  const urlToken = params.get("token");
+  if (urlToken) {
+    sessionStorage.setItem("vignoble_ui_token", urlToken);
+    params.delete("token");
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${
+      nextSearch ? `?${nextSearch}` : ""
+    }${window.location.hash}`;
+    window.history.replaceState(null, "", nextUrl);
+    return urlToken;
+  }
+  return sessionStorage.getItem("vignoble_ui_token") ?? "";
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getSessionToken();
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (token) {
+    headers.set("X-Vignoble-Token", token);
+  }
+
+  const response = await fetch(path, {
+    ...init,
+    headers,
+  });
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `Request failed (${response.status})`);
+  }
+  return data as T;
+}
+
+export async function fetchAppState(): Promise<AppStateResponse> {
+  return request<AppStateResponse>("/api/state");
+}
+
+export async function fetchRunDetail(
+  runId: string,
+  markSeen = true
+): Promise<RunDetailResponse> {
+  return request<RunDetailResponse>(
+    `/api/runs/${encodeURIComponent(runId)}?mark_seen=${markSeen ? "1" : "0"}`
+  );
+}
+
+export async function enqueueTask(payload: {
+  prompt: string;
+  branch?: string;
+  base?: string;
+  profile?: string;
+  model?: string;
+  no_tick?: boolean;
+}): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function editTask(
+  taskId: string,
+  payload: {
+    prompt?: string;
+    branch?: string;
+    base?: string;
+    profile?: string;
+    model?: string;
+  }
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteTask(
+  taskId: string
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function runTaskNow(
+  taskId: string
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/run-now`, {
+    method: "POST",
+  });
+}
+
+export async function cancelRun(
+  runId: string,
+  release: boolean
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({ release }),
+  });
+}
+
+export async function resumeRun(
+  runId: string,
+  payload: {
+    model?: string;
+    follow_up_prompt?: string;
+    mode?: string;
+  }
+): Promise<{
+  ok: boolean;
+  mode: string;
+  tmux_session?: string;
+  attach_command?: string;
+  cep?: string;
+  branch?: string;
+  message: string;
+  state: AppStateResponse;
+}> {
+  return request(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function setRunSeen(
+  runId: string,
+  seen: boolean
+): Promise<{ ok: boolean; state: AppStateResponse }> {
+  return request(
+    `/api/runs/${encodeURIComponent(runId)}/seen?seen=${seen ? "1" : "0"}`,
+    {
+      method: "POST",
+    }
+  );
+}
+
+export async function cleanRuns(payload: {
+  ids?: string[];
+  all?: boolean;
+  force?: boolean;
+}): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/clean`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function triggerTick(payload?: {
+  model?: string;
+}): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tick`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export async function createWorktree(payload?: {
+  name?: string;
+}): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/worktrees`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export async function releaseWorktree(
+  name: string,
+  payload?: { force?: boolean; keep_branch?: boolean; no_tick?: boolean }
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/worktrees/${encodeURIComponent(name)}/release`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}

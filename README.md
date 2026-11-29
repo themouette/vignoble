@@ -65,6 +65,7 @@ saisonnier tick                               # Claim available ceps for queued 
 ### `vignoble` — Suite & Agent Plugin Management
 
 ```bash
+vignoble ui                       # Start the web UI on a random port and open the browser
 vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
 vignoble postinstall              # Ensure cep, sarment, and saisonnier links exist next to vignoble
 vignoble plugin install [agents]  # Install skill & hooks for Pi / Claude Code (interactive menu when omitted)

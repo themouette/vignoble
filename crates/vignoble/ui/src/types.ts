@@ -1,0 +1,123 @@
+export type RunStatus =
+  | "running"
+  | "completed"
+  | "no_changes"
+  | "dirty"
+  | "failed"
+  | "crashed"
+  | "cancelled";
+
+export interface ProfileView {
+  name: string;
+  model: string | null;
+  has_run: boolean;
+  has_resume: boolean;
+}
+
+export interface ConfigView {
+  default_profile: string;
+  default_model: string | null;
+  branch_template: string;
+  base: string | null;
+  profiles: ProfileView[];
+  tmux_available: boolean;
+}
+
+export interface QueuedTask {
+  schema_version: number;
+  task_id: string;
+  created_at: string;
+  prompt: string;
+  branch: string | null;
+  base: string | null;
+  profile: string | null;
+  model: string | null;
+  effective_profile: string;
+  effective_model: string | null;
+}
+
+export interface RunReceipt {
+  schema_version: number;
+  run_id: string;
+  task_id: string;
+  cep: string;
+  branch: string;
+  base: string | null;
+  start_sha: string;
+  end_sha: string | null;
+  profile: string;
+  model: string | null;
+  prompt_file: string;
+  log_path: string;
+  session_path: string;
+  session_id: string;
+  tmux_session: string;
+  pid: number | null;
+  started_at: string;
+  finished_at: string | null;
+  exit_code: number | null;
+  status: RunStatus;
+  summary: string | null;
+  seen: boolean;
+}
+
+export interface RunView extends RunReceipt {
+  marker: string | null;
+  elapsed_secs: number | null;
+  duration_label: string;
+  prompt_preview: string | null;
+  cep_held: boolean;
+}
+
+export interface WorktreeView {
+  short_name: string;
+  path: string;
+  head_sha: string;
+  branch: string | null;
+  sync_status: string | null;
+  is_detached: boolean;
+  is_main: boolean;
+  is_current: boolean;
+  locked: string | null;
+  marker: string | null;
+  dirty: boolean;
+}
+
+export interface AppStateResponse {
+  repo_name: string;
+  main_repo_root: string;
+  version: string;
+  config: ConfigView;
+  queued: QueuedTask[];
+  active: RunView[];
+  recent: RunView[];
+  worktrees: WorktreeView[];
+}
+
+export interface CommitEntry {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author: string;
+  relative_time: string;
+}
+
+export interface RunDetailResponse {
+  receipt: RunReceipt;
+  marker: string | null;
+  elapsed_secs: number | null;
+  duration_label: string;
+  prompt: string;
+  log: string;
+  commits: CommitEntry[];
+  diff_stat: string;
+  diff: string;
+  worktree_status: string;
+  cep_held: boolean;
+  can_resume: boolean;
+  resume_cli_command: string;
+}
+
+export type SelectionTarget =
+  | { kind: "task"; id: string }
+  | { kind: "run"; id: string };
