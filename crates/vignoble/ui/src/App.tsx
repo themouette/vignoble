@@ -78,24 +78,6 @@ function sortedLabelEntries(
   return Object.entries(labels).sort(([a], [b]) => a.localeCompare(b));
 }
 
-function labelsEqual(
-  a: Record<string, string> | undefined | null,
-  b: Record<string, string> | undefined | null
-): boolean {
-  const entriesA = sortedLabelEntries(a);
-  const entriesB = sortedLabelEntries(b);
-  if (entriesA.length !== entriesB.length) return false;
-  for (let i = 0; i < entriesA.length; i++) {
-    if (
-      entriesA[i][0] !== entriesB[i][0] ||
-      entriesA[i][1] !== entriesB[i][1]
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function applyLabelSpecsClient(
   current: Record<string, string>,
   rawInput: string
@@ -1546,11 +1528,6 @@ function QueuedTaskInspector({
   const [base, setBase] = useState<string>(task.base ?? "");
   const [profile, setProfile] = useState<string>(task.profile ?? "");
   const [model, setModel] = useState<string>(task.model ?? "");
-  const [labels, setLabels] = useState<Record<string, string>>(
-    task.labels ?? {}
-  );
-  const [labelsDirty, setLabelsDirty] = useState<boolean>(false);
-  const [pendingLabelInput, setPendingLabelInput] = useState<string>("");
   const [showAddLabel, setShowAddLabel] = useState<boolean>(false);
   const [newLabelInput, setNewLabelInput] = useState<string>("");
   const [saving, setSaving] = useState<boolean>(false);
@@ -1560,28 +1537,17 @@ function QueuedTaskInspector({
     branch !== (task.branch ?? "") ||
     base !== (task.base ?? "") ||
     profile !== (task.profile ?? "") ||
-    model !== (task.model ?? "") ||
-    (labelsDirty && !labelsEqual(labels, task.labels)) ||
-    pendingLabelInput.trim().length > 0;
-
-  useEffect(() => {
-    if (
-      !isDirty &&
-      JSON.stringify(labels) !== JSON.stringify(task.labels ?? {})
-    ) {
-      setLabels(task.labels ?? {});
-    }
-  }, [isDirty, labels, task.labels]);
+    model !== (task.model ?? "");
 
   const headerLabelEntries = useMemo(
-    () => sortedLabelEntries(labels),
-    [labels]
+    () => sortedLabelEntries(task.labels),
+    [task.labels]
   );
 
   const handleAddTaskLabel = async (raw: string) => {
     const trimmed = raw.trim();
     if (!trimmed) return;
-    const { specs, error } = applyLabelSpecsClient(labels, trimmed);
+    const { specs, error } = applyLabelSpecsClient(task.labels ?? {}, trimmed);
     if (error) {
       notify(error, "error");
       return;
@@ -1589,8 +1555,6 @@ function QueuedTaskInspector({
     setSaving(true);
     try {
       const res = await updateTaskLabels(task.task_id, specs);
-      setLabels(res.task.labels ?? {});
-      setLabelsDirty(false);
       onStateUpdate(res.state);
       setNewLabelInput("");
       setShowAddLabel(false);
@@ -1606,8 +1570,6 @@ function QueuedTaskInspector({
     setSaving(true);
     try {
       const res = await updateTaskLabels(task.task_id, [`-${key}`]);
-      setLabels(res.task.labels ?? {});
-      setLabelsDirty(false);
       onStateUpdate(res.state);
       notify(`Removed label '${key}' from task ${task.task_id}`, "info");
     } catch (err) {
@@ -1617,28 +1579,12 @@ function QueuedTaskInspector({
     }
   };
 
-  const resolveEffectiveLabels = (): Record<string, string> | null => {
-    if (!pendingLabelInput.trim()) {
-      return labels;
-    }
-    const { next, error } = applyLabelSpecsClient(labels, pendingLabelInput);
-    if (error) {
-      notify(error, "error");
-      return null;
-    }
-    setLabels(next);
-    setPendingLabelInput("");
-    return next;
-  };
-
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prompt.trim()) {
       notify("Task prompt cannot be empty", "error");
       return;
     }
-    const effectiveLabels = resolveEffectiveLabels();
-    if (!effectiveLabels) return;
 
     setSaving(true);
     try {
@@ -1648,9 +1594,7 @@ function QueuedTaskInspector({
         base,
         profile,
         model,
-        labels: effectiveLabels,
       });
-      setLabelsDirty(false);
       onStateUpdate(res.state);
       notify(`Saved changes to task ${task.task_id}`, "success");
     } catch (err) {
@@ -1661,9 +1605,6 @@ function QueuedTaskInspector({
   };
 
   const handleRunNow = async () => {
-    const effectiveLabels = resolveEffectiveLabels();
-    if (!effectiveLabels) return;
-
     setSaving(true);
     try {
       if (isDirty) {
@@ -1673,9 +1614,7 @@ function QueuedTaskInspector({
           base,
           profile,
           model,
-          labels: effectiveLabels,
         });
-        setLabelsDirty(false);
       }
       const res = await runTaskNow(task.task_id);
       onRunStarted(res.state, task.task_id);
@@ -1888,21 +1827,6 @@ function QueuedTaskInspector({
           </label>
         </div>
 
-        <div className="form-field">
-          <span>Labels (key:value)</span>
-          <LabelEditor
-            labels={labels}
-            onChange={(next) => {
-              setLabels(next);
-              setLabelsDirty(true);
-            }}
-            pendingInput={pendingLabelInput}
-            onPendingInputChange={setPendingLabelInput}
-            disabled={saving}
-            notify={notify}
-          />
-        </div>
-
         <label className="form-field prompt-field">
           <div className="field-label-row">
             <span>Task Prompt (Markdown)</span>
@@ -1928,9 +1852,6 @@ function QueuedTaskInspector({
               setBase(task.base ?? "");
               setProfile(task.profile ?? "");
               setModel(task.model ?? "");
-              setLabels(task.labels ?? {});
-              setLabelsDirty(false);
-              setPendingLabelInput("");
             }}
           >
             Reset Changes

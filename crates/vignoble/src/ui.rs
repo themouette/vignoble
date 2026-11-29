@@ -1299,11 +1299,7 @@ fn handle_edit_task(
             };
         }
         if let Some(base) = base {
-            task.base = if base.is_empty() {
-                None
-            } else {
-                Some(base)
-            };
+            task.base = if base.is_empty() { None } else { Some(base) };
         }
         if let Some(profile) = profile {
             if profile.is_empty() {
@@ -1320,11 +1316,7 @@ fn handle_edit_task(
             }
         }
         if let Some(model) = model {
-            task.model = if model.is_empty() {
-                None
-            } else {
-                Some(model)
-            };
+            task.model = if model.is_empty() { None } else { Some(model) };
         }
         if let Some(map) = validated_labels {
             task.labels = map;
