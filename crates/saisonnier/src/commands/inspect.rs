@@ -1,7 +1,7 @@
 use crate::{
     commands::{logs, ExecutionContext},
     parcelle,
-    store::{QueuedTask, RunReceipt},
+    store::{format_labels_display, QueuedTask, RunReceipt},
 };
 use anyhow::{bail, Result};
 use clap::Args;
@@ -99,6 +99,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         if let Some(ref model) = receipt.model {
             println!("  Model:       {}", model);
         }
+        if !receipt.labels.is_empty() {
+            println!("  Labels:      {}", format_labels_display(&receipt.labels));
+        }
         println!("  Started:     {}", receipt.started_at);
         if let Some(ref finished) = receipt.finished_at {
             println!("  Finished:    {}", finished);
@@ -168,6 +171,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             .resolve_model(profile_name, task.model.as_deref(), None)
         {
             println!("  Model:       {}", model);
+        }
+        if !task.labels.is_empty() {
+            println!("  Labels:      {}", format_labels_display(&task.labels));
         }
         println!("\n{}", color_str("Prompt:", "bold"));
         println!("{}", render_markdown(task.prompt.trim_end()));

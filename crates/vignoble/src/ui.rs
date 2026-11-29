@@ -19,8 +19,8 @@ use saisonnier::{
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
-        format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
-        parse_iso8601_utc_secs, QueuedTask, RunReceipt, RunStatus, VignobleStore,
+        format_duration, format_labels_env, format_unix_millis_iso8601_utc, generate_uuid_v4,
+        now_unix_secs, parse_iso8601_utc_secs, QueuedTask, RunReceipt, RunStatus, VignobleStore,
     },
     template::{render_tmux_shell_command, TemplateVars},
     tmux,
@@ -1177,6 +1177,7 @@ fn handle_enqueue(
             base,
             profile,
             model,
+            label: Vec::new(),
             parcelle: None,
             no_tick: body.no_tick,
             inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
@@ -1211,6 +1212,7 @@ fn handle_edit_task(
             base,
             profile,
             model,
+            label: Vec::new(),
             parcelle: None,
         },
     )?;
@@ -1328,6 +1330,11 @@ fn handle_resume_run(
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
                 model: model_override.or_else(|| receipt.model.clone()),
+                label: receipt
+                    .labels
+                    .iter()
+                    .map(|(k, v)| format!("{}:{}", k, v))
+                    .collect(),
                 parcelle: None,
                 no_tick: body.no_tick,
                 inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
@@ -1375,6 +1382,7 @@ fn handle_resume_run(
             receipt.model.as_deref(),
             model_override.as_deref(),
         );
+        let labels_env = format_labels_env(&receipt.labels);
         let vars = TemplateVars {
             run_id: &receipt.run_id,
             prompt_file: &receipt.prompt_file,
@@ -1384,6 +1392,7 @@ fn handle_resume_run(
             session_path: &receipt.session_path,
             session_id: &receipt.session_id,
             model: resolved_model.as_deref().unwrap_or(""),
+            labels: &labels_env,
         };
 
         let shell_cmd = render_tmux_shell_command(resume_spec, &vars, &profile.env)?;

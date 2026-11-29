@@ -19,12 +19,18 @@ saisonnier
 # Enqueue a task and immediately drain onto a free cep
 saisonnier enqueue "Add unit tests for token refresh"
 
-# Enqueue with explicit branch, agent profile, model, or prompt file
-saisonnier run -b feat/token-tests --profile claude -m opus -f task.md
+# Enqueue with explicit branch, agent profile, model, labels, or prompt file
+saisonnier run -b feat/token-tests --profile claude -m opus -l feature:auth -l env=staging -f task.md
 
 # Edit a queued task in $EDITOR or via flags
 saisonnier edit <task-id>
-saisonnier edit <task-id> -b feat/new-branch -m sonnet
+saisonnier edit <task-id> -b feat/new-branch -m sonnet -l +priority:high -l -env:staging
+
+# Add, update, or remove key:value labels on a queued task or run receipt
+saisonnier label <task-or-run-id> +feature:ui -old
+
+# Filter queued tasks, active workers, and recent runs by label
+saisonnier list -l feature:auth -l -env:prod
 
 # View or follow (-f) run logs (rendered as Markdown; pass --raw for plain text)
 saisonnier logs -f <run-id>

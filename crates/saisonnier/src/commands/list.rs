@@ -2,7 +2,8 @@ use crate::{
     commands::{reconcile_running_receipts, ExecutionContext},
     parcelle,
     store::{
-        format_duration, now_unix_secs, parse_iso8601_utc_secs, QueuedTask, RunReceipt, RunStatus,
+        format_duration, format_labels_display, matches_label_filters, now_unix_secs,
+        parse_iso8601_utc_secs, parse_label_filters, QueuedTask, RunReceipt, RunStatus,
     },
 };
 use anyhow::Result;
@@ -10,6 +11,7 @@ use clap::Args;
 use cli_core::ui::{color_str, RUN_UNREAD_SYMBOL};
 use git_core::worktree::list_agent_markers;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ListArgs {
@@ -24,6 +26,15 @@ pub struct ListArgs {
     /// Show all recent runs (ignores --limit)
     #[arg(short = 'a', long = "all")]
     pub all: bool,
+
+    /// Filter tasks and runs by label (e.g. key:value, key, -key, -key:value)
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub label: Vec<String>,
 
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
@@ -46,6 +57,8 @@ pub struct StatusReport {
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
+    let label_filters = parse_label_filters(&args.label)?;
+
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["list".to_string()];
         if args.json {
@@ -57,6 +70,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             forwarded.push("--limit".to_string());
             forwarded.push(args.limit.to_string());
         }
+        for filter in &args.label {
+            forwarded.push("--label".to_string());
+            forwarded.push(filter.clone());
+        }
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
@@ -65,7 +82,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?;
     }
 
-    let queued = ctx.store.list_tasks()?;
+    let mut queued = ctx.store.list_tasks()?;
+    if !label_filters.is_empty() {
+        queued.retain(|task| matches_label_filters(&task.labels, &label_filters));
+    }
     let receipts = ctx.store.list_receipts()?;
     let markers = list_agent_markers(&ctx.git);
     let now = now_unix_secs();
@@ -73,6 +93,9 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     let mut active = Vec::new();
     let mut recent = Vec::new();
     for receipt in receipts {
+        if !label_filters.is_empty() && !matches_label_filters(&receipt.labels, &label_filters) {
+            continue;
+        }
         if receipt.status == RunStatus::Running {
             let marker = markers.get(&receipt.cep).cloned();
             let elapsed_secs =
@@ -121,13 +144,15 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 Some(model) => format!("{}:{}", r.profile, model),
                 None => r.profile.clone(),
             };
+            let labels_suffix = format_labels_suffix(&r.labels);
             println!(
-                "  {} {}  {}  {}  [{}]  {}",
+                "  {} {}  {}  {}  [{}]{}  {}",
                 marker,
                 color_str(&r.run_id, "cyan"),
                 color_str(&r.cep, "green"),
                 r.branch,
                 profile_label,
+                labels_suffix,
                 color_str(&elapsed, "grey"),
             );
         }
@@ -152,12 +177,14 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 Some(model) => format!("{}:{}", profile, model),
                 None => profile.to_string(),
             };
+            let labels_suffix = format_labels_suffix(&task.labels);
             let preview = prompt_preview(&task.prompt, 60);
             println!(
-                "  • {}  {}  [{}]  {}",
+                "  • {}  {}  [{}]{}  {}",
                 color_str(&task.task_id, "cyan"),
                 color_str(branch, "yellow"),
                 profile_label,
+                labels_suffix,
                 color_str(&preview, "grey"),
             );
         }
@@ -178,9 +205,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             let badge = color_str(r.status.badge(), r.status.color());
             let status_label = color_str(&format!("{:<10}", r.status.as_str()), r.status.color());
             let commit_state = format_commit_state(r);
+            let labels_suffix = format_labels_suffix(&r.labels);
             let duration = format_run_duration(r);
             println!(
-                "  {}{} {}  {}  {}  {}  ({})  {}",
+                "  {}{} {}  {}  {}  {}  ({}){}  {}",
                 unread,
                 badge,
                 color_str(&r.run_id, "cyan"),
@@ -188,12 +216,24 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 color_str(&r.cep, "green"),
                 r.branch,
                 commit_state,
+                labels_suffix,
                 color_str(&duration, "grey"),
             );
         }
     }
 
     Ok(())
+}
+
+fn format_labels_suffix(labels: &BTreeMap<String, String>) -> String {
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "  [{}]",
+            color_str(&format_labels_display(labels), "magenta")
+        )
+    }
 }
 
 fn prompt_preview(prompt: &str, max_chars: usize) -> String {

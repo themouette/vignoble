@@ -22,6 +22,7 @@ use commands::{
     enqueue::{self, EnqueueArgs},
     exec::{self, ExecArgs},
     inspect::{self, InspectArgs},
+    label::{self, LabelArgs},
     list::{self, ListArgs},
     logs::{self, LogsArgs},
     resume::{self, ResumeArgs},
@@ -69,6 +70,7 @@ fn grouped_commands_help() -> String {
          \x20 {:<10} Show queued tasks, active saisonniers, and recent runs (default) [aliases: status, ls]\n\
          \x20 {:<10} Enqueue an autonomous task and trigger the worker queue [aliases: run, add]\n\
          \x20 {:<10} Edit a queued task's prompt or options ($EDITOR or flags)\n\
+         \x20 {:<10} Add, update, or remove key:value labels on a queued task or run receipt\n\
          \x20 {:<10} Remove a queued task or stop an active saisonnier [alias: stop]\n\
          \x20 {:<10} Remove finished run receipts and release held ceps [aliases: rm, prune]\n\n\
          {}\n\
@@ -81,6 +83,7 @@ fn grouped_commands_help() -> String {
         color_str("list", "cyan"),
         color_str("enqueue", "cyan"),
         color_str("edit", "cyan"),
+        color_str("label", "cyan"),
         color_str("cancel", "cyan"),
         color_str("clean", "cyan"),
         color_str("Worker & Run Execution:", "bold"),
@@ -197,6 +200,9 @@ pub enum Commands {
     /// Edit a queued task's prompt or options ($EDITOR or flags)
     Edit(EditArgs),
 
+    /// Add, update, or remove key:value labels on a queued task or run receipt
+    Label(LabelArgs),
+
     /// Remove a queued task or stop an active saisonnier
     #[command(visible_alias = "stop")]
     Cancel(CancelArgs),
@@ -224,6 +230,7 @@ impl Commands {
             Commands::List(a) => a.parcelle.is_some(),
             Commands::Enqueue(a) => a.parcelle.is_some(),
             Commands::Edit(a) => a.parcelle.is_some(),
+            Commands::Label(a) => a.has_parcelle(),
             Commands::Cancel(a) => a.parcelle.is_some(),
             Commands::Clean(a) => a.parcelle.is_some(),
             Commands::Logs(a) => a.parcelle.is_some(),
@@ -322,6 +329,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::List(args) => list::execute(&ctx, &args),
         Commands::Enqueue(args) => enqueue::execute(&ctx, &args),
         Commands::Edit(args) => edit::execute(&ctx, &args),
+        Commands::Label(args) => label::execute(&ctx, &args),
         Commands::Cancel(args) => cancel::execute(&ctx, &args),
         Commands::Clean(args) => clean::execute(&ctx, &args),
         Commands::Logs(args) => logs::execute(&ctx, &args),

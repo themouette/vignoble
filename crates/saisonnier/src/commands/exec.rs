@@ -3,7 +3,7 @@ use crate::{
         tick::{self, TickArgs},
         ExecutionContext,
     },
-    store::{now_iso8601_utc, RunStatus},
+    store::{format_labels_env, now_iso8601_utc, RunStatus},
     template::{build_command, is_valid_env_var_name, render_placeholders, TemplateVars},
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -69,6 +69,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
     let resolved_model = ctx
         .config
         .resolve_model(&receipt.profile, receipt.model.as_deref(), None);
+    let labels_env = format_labels_env(&receipt.labels);
 
     let vars = TemplateVars {
         run_id: &receipt.run_id,
@@ -79,6 +80,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         session_path: &receipt.session_path,
         session_id: &receipt.session_id,
         model: resolved_model.as_deref().unwrap_or(""),
+        labels: &labels_env,
     };
 
     let mut cmd = build_command(run_spec, &vars)?;
@@ -97,6 +99,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         .env("SAISONNIER_SESSION_ID", &receipt.session_id)
         .env("SAISONNIER_CEP", &receipt.cep)
         .env("SAISONNIER_BRANCH", &receipt.branch)
+        .env("SAISONNIER_LABELS", &labels_env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -1,7 +1,12 @@
-use crate::{commands::ExecutionContext, parcelle};
+use crate::{
+    commands::ExecutionContext,
+    parcelle,
+    store::{apply_label_spec, apply_label_specs, format_labels_display, QueuedTask},
+};
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -35,6 +40,15 @@ pub struct EditArgs {
     /// Update model name (pass "" to reset to default model)
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
+
+    /// Add, overwrite, or remove key:value labels (e.g. -l key:val -l +a:b -l -old)
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "SPEC",
+        allow_hyphen_values = true
+    )]
+    pub label: Vec<String>,
 
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
@@ -70,12 +84,17 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
             forwarded.push("--model".to_string());
             forwarded.push(model.clone());
         }
+        for spec in &args.label {
+            forwarded.push("--label".to_string());
+            forwarded.push(spec.clone());
+        }
         let interactive = args.prompt.is_none()
             && args.file.is_none()
             && args.branch.is_none()
             && args.base.is_none()
             && args.profile.is_none()
-            && args.model.is_none();
+            && args.model.is_none()
+            && args.label.is_empty();
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, interactive);
     }
 
@@ -94,7 +113,8 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         || args.branch.is_some()
         || args.base.is_some()
         || args.profile.is_some()
-        || args.model.is_some();
+        || args.model.is_some()
+        || !args.label.is_empty();
 
     if has_flag_edits {
         if let Some(ref file) = args.file {
@@ -150,15 +170,22 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
                 Some(trimmed.to_string())
             };
         }
-    } else {
-        let edited = edit_prompt_in_editor(&task.task_id, &task.prompt)?;
-        if edited.trim().is_empty() {
-            bail!(
-                "Edited prompt is empty; aborting update for task '{}'",
-                task.task_id
-            );
+        if !args.label.is_empty() {
+            apply_label_specs(&mut task.labels, &args.label)?;
         }
-        task.prompt = edited;
+    } else {
+        let initial_buffer = render_editor_buffer(&task);
+        let edited = edit_prompt_in_editor(&task.task_id, &initial_buffer)?;
+        parse_editor_buffer(&mut task, &edited)?;
+        if let Some(ref profile) = task.profile {
+            if !ctx.config.profiles.contains_key(profile) {
+                bail!(
+                    "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
+                    profile,
+                    profile
+                );
+            }
+        }
     }
 
     ctx.store.write_task(&task)?;
@@ -167,6 +194,122 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         color_str(GREEN_TICK_SYMBOL, "green"),
         color_str(&task.task_id, "cyan")
     );
+    Ok(())
+}
+
+pub fn render_editor_buffer(task: &QueuedTask) -> String {
+    let branch = task.branch.as_deref().unwrap_or("");
+    let base = task.base.as_deref().unwrap_or("");
+    let profile = task.profile.as_deref().unwrap_or("");
+    let model = task.model.as_deref().unwrap_or("");
+    let labels = format_labels_display(&task.labels);
+    format!(
+        "# Edit queued task {}\n\
+         # branch: {}\n\
+         # base: {}\n\
+         # profile: {}\n\
+         # model: {}\n\
+         # labels: {}\n\
+         #\n\
+         {}",
+        task.task_id, branch, base, profile, model, labels, task.prompt
+    )
+}
+
+pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
+    let mut branch_opt: Option<String> = None;
+    let mut base_opt: Option<String> = None;
+    let mut profile_opt: Option<String> = None;
+    let mut model_opt: Option<String> = None;
+    let mut labels_line: Option<String> = None;
+    let mut label_ops: Vec<String> = Vec::new();
+
+    let mut prompt_byte_offset = 0;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_header = if trimmed == "#" || trimmed.starts_with("# Edit queued task") {
+            true
+        } else if let Some(comment) = trimmed.strip_prefix('#') {
+            let directive = comment.trim_start();
+            if let Some(val) = directive.strip_prefix("branch:") {
+                branch_opt = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("base:") {
+                base_opt = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("profile:") {
+                profile_opt = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("model:") {
+                model_opt = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("labels:") {
+                labels_line = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("label:") {
+                let spec = val.trim();
+                if !spec.is_empty() {
+                    label_ops.push(spec.to_string());
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if is_header {
+            prompt_byte_offset += line.len();
+        } else {
+            break;
+        }
+    }
+
+    let prompt_body = &content[prompt_byte_offset..];
+    if prompt_body.trim().is_empty() {
+        bail!(
+            "Edited prompt is empty; aborting update for task '{}'",
+            task.task_id
+        );
+    }
+
+    if let Some(branch) = branch_opt {
+        task.branch = if branch.is_empty() {
+            None
+        } else {
+            Some(branch)
+        };
+    }
+    if let Some(base) = base_opt {
+        task.base = if base.is_empty() { None } else { Some(base) };
+    }
+    if let Some(profile) = profile_opt {
+        task.profile = if profile.is_empty() {
+            None
+        } else {
+            Some(profile)
+        };
+    }
+    if let Some(model) = model_opt {
+        task.model = if model.is_empty() { None } else { Some(model) };
+    }
+    if let Some(labels_raw) = labels_line {
+        let mut updated = BTreeMap::new();
+        for spec in labels_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            apply_label_spec(&mut updated, spec)?;
+        }
+        apply_label_specs(&mut updated, &label_ops)?;
+        task.labels = updated;
+    } else if !label_ops.is_empty() {
+        apply_label_specs(&mut task.labels, &label_ops)?;
+    }
+
+    task.prompt = prompt_body.to_string();
     Ok(())
 }
 
@@ -217,4 +360,68 @@ fn edit_prompt_in_editor(task_id: &str, current_prompt: &str) -> Result<String> 
         .with_context(|| format!("Failed to read edited prompt from {}", edit_path.display()));
     let _ = fs::remove_file(&edit_path);
     updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SCHEMA_VERSION;
+
+    fn sample_task() -> QueuedTask {
+        let mut labels = BTreeMap::new();
+        labels.insert("env".to_string(), "staging".to_string());
+        labels.insert("feature".to_string(), "auth".to_string());
+        QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: "20261129-0001-abcdef".to_string(),
+            created_at: "2026-11-29T00:00:00Z".to_string(),
+            prompt: "Implement OAuth login\nWith refresh tokens\n".to_string(),
+            branch: Some("feat/oauth".to_string()),
+            base: Some("origin/main".to_string()),
+            profile: Some("pi".to_string()),
+            model: Some("opus".to_string()),
+            labels,
+        }
+    }
+
+    #[test]
+    fn test_render_and_parse_editor_buffer_roundtrip_and_mutations() {
+        let mut task = sample_task();
+        let rendered = render_editor_buffer(&task);
+        assert!(rendered.contains("# labels: env:staging, feature:auth\n"));
+
+        // Roundtrip without changes preserves all fields and prompt.
+        parse_editor_buffer(&mut task, &rendered).unwrap();
+        assert_eq!(task, sample_task());
+
+        // Editing headers and repeatable `# label:` directives mutates task metadata and labels.
+        let edited = "\
+# Edit queued task 20261129-0001-abcdef
+# branch: feat/new-oauth
+# base: 
+# profile: claude
+# model: sonnet
+# labels: env=prod, team:security
+# label: +priority:high
+# label: -team:security
+#
+# Markdown Heading Preserved
+Updated body line
+";
+        parse_editor_buffer(&mut task, edited).unwrap();
+        assert_eq!(task.branch.as_deref(), Some("feat/new-oauth"));
+        assert_eq!(task.base, None);
+        assert_eq!(task.profile.as_deref(), Some("claude"));
+        assert_eq!(task.model.as_deref(), Some("sonnet"));
+        assert_eq!(task.labels.len(), 2);
+        assert_eq!(task.labels.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(
+            task.labels.get("priority").map(String::as_str),
+            Some("high")
+        );
+        assert_eq!(
+            task.prompt,
+            "# Markdown Heading Preserved\nUpdated body line\n"
+        );
+    }
 }

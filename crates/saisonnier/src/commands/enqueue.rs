@@ -4,11 +4,12 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{generate_sortable_id, now_iso8601_utc, QueuedTask, SCHEMA_VERSION},
+    store::{apply_label_specs, generate_sortable_id, now_iso8601_utc, QueuedTask, SCHEMA_VERSION},
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -41,6 +42,15 @@ pub struct EnqueueArgs {
     /// Model name or pattern for the worker (defaults to profile or [saisonnier].default_model)
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
+
+    /// Attach or remove key:value labels (repeatable, e.g. -l feature:auth -l env=staging)
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "SPEC",
+        allow_hyphen_values = true
+    )]
+    pub label: Vec<String>,
 
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
@@ -100,6 +110,8 @@ fn resolve_prompt(args: &EnqueueArgs) -> Result<String> {
 
 pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
     let prompt = resolve_prompt(args)?;
+    let mut labels = BTreeMap::new();
+    apply_label_specs(&mut labels, &args.label)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["enqueue".to_string(), "--file".to_string(), "-".to_string()];
@@ -118,6 +130,10 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         if let Some(ref model) = args.model {
             forwarded.push("--model".to_string());
             forwarded.push(model.clone());
+        }
+        for spec in &args.label {
+            forwarded.push("--label".to_string());
+            forwarded.push(spec.clone());
         }
         if args.no_tick {
             forwarded.push("--no-tick".to_string());
@@ -158,6 +174,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from),
+        labels,
     };
 
     ctx.store.write_task(&task)?;

@@ -13,6 +13,7 @@ pub struct TemplateVars<'a> {
     pub session_path: &'a Path,
     pub session_id: &'a str,
     pub model: &'a str,
+    pub labels: &'a str,
 }
 
 pub fn slugify_prompt(prompt: &str) -> String {
@@ -212,6 +213,7 @@ pub fn render_tmux_shell_command(
         format!("SAISONNIER_SESSION_ID={}", shell_quote(vars.session_id)),
         format!("SAISONNIER_CEP={}", shell_quote(vars.cep)),
         format!("SAISONNIER_BRANCH={}", shell_quote(vars.branch)),
+        format!("SAISONNIER_LABELS={}", shell_quote(vars.labels)),
     ]);
     if !vars.model.is_empty() {
         exports.push(format!("SAISONNIER_MODEL={}", shell_quote(vars.model)));
@@ -263,6 +265,7 @@ mod tests {
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "sonnet:high",
+            labels: "env=staging,feature=auth",
         };
         let rendered = render_placeholders(
             "run --id {run_id} --prompt {prompt_file} --branch {branch} --cep {cep} --path {path} --session {session_path} --sid {session_id} --model {model}",
@@ -293,13 +296,15 @@ mod tests {
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "sonnet:high",
+            labels: "env=staging,feature=auth",
         };
 
         // Replace leading `pi ` / `claude ` binary invocation with `printf '%s\n'` so `/bin/sh -c`
         // prints the expanded argument list after evaluating the exported variables.
-        let pi_cmd = render_tmux_shell_command(pi_resume, &vars_with_model, &empty_env)
-            .unwrap()
-            .replacen("; pi ", "; printf '%s\\n' ", 1);
+        let raw_pi_cmd =
+            render_tmux_shell_command(pi_resume, &vars_with_model, &empty_env).unwrap();
+        assert!(raw_pi_cmd.contains("SAISONNIER_LABELS='env=staging,feature=auth'"));
+        let pi_cmd = raw_pi_cmd.replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_out = Command::new("/bin/sh")
             .args(["-c", &pi_cmd])
             .output()
@@ -376,6 +381,7 @@ mod tests {
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "opus",
+            labels: "feature=auth",
         };
         let mut profile_env = BTreeMap::new();
         profile_env.insert(
@@ -391,7 +397,7 @@ mod tests {
         assert!(cmd.starts_with(
             "export PI_AUTOMODE_SETTINGS_JSON='{\"cep\":\"syrah\",\"quote\":\"it'\\''s\"}' SAISONNIER_RUN_ID='r1'"
         ));
-        assert!(cmd.contains("SAISONNIER_MODEL='opus'; pi "));
+        assert!(cmd.contains("SAISONNIER_LABELS='feature=auth' SAISONNIER_MODEL='opus'; pi "));
 
         let mut invalid_env = BTreeMap::new();
         invalid_env.insert("BAD-NAME".to_string(), "1".to_string());

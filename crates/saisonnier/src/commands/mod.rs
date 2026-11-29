@@ -4,6 +4,7 @@ pub mod edit;
 pub mod enqueue;
 pub mod exec;
 pub mod inspect;
+pub mod label;
 pub mod list;
 pub mod logs;
 pub mod resume;
