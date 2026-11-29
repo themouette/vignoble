@@ -168,6 +168,38 @@ pub fn render_shell_command_string(
     }
 }
 
+/// Render a `CommandSpec` for `tmux` with `SAISONNIER_*` variables exported before command expansion.
+pub fn render_tmux_shell_command(
+    spec: &CommandSpec,
+    vars: &TemplateVars<'_>,
+) -> anyhow::Result<String> {
+    let rendered = render_shell_command_string(spec, vars)?;
+    let mut exports = vec![
+        format!("SAISONNIER_RUN_ID={}", shell_quote(vars.run_id)),
+        format!(
+            "SAISONNIER_PROMPT_FILE={}",
+            shell_quote(&vars.prompt_file.to_string_lossy())
+        ),
+        format!(
+            "SAISONNIER_SESSION_PATH={}",
+            shell_quote(&vars.session_path.to_string_lossy())
+        ),
+        format!("SAISONNIER_SESSION_ID={}", shell_quote(vars.session_id)),
+        format!("SAISONNIER_CEP={}", shell_quote(vars.cep)),
+        format!("SAISONNIER_BRANCH={}", shell_quote(vars.branch)),
+    ];
+    if !vars.model.is_empty() {
+        exports.push(format!("SAISONNIER_MODEL={}", shell_quote(vars.model)));
+        Ok(format!("export {}; {}", exports.join(" "), rendered))
+    } else {
+        Ok(format!(
+            "export {}; unset SAISONNIER_MODEL; {}",
+            exports.join(" "),
+            rendered
+        ))
+    }
+}
+
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -218,6 +250,96 @@ mod tests {
         assert_eq!(
             rendered,
             "run --id r1 --prompt /repo/.git/vignoble/runs/r1.prompt.md --branch saisonnier/r1 --cep syrah --path /wt/syrah --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_render_tmux_shell_command_expands_env_vars_in_posix_sh() {
+        use crate::config::EffectiveConfig;
+
+        let default_cfg = EffectiveConfig::default();
+        let pi_resume = default_cfg.profiles["pi"].resume.as_ref().unwrap();
+        let claude_resume = default_cfg.profiles["claude"].resume.as_ref().unwrap();
+
+        let vars_with_model = TemplateVars {
+            run_id: "r1",
+            prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            branch: "saisonnier/r1",
+            cep: "syrah",
+            path: Path::new("/wt/syrah"),
+            session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
+            session_id: "00000000-0000-4000-8000-000000000001",
+            model: "sonnet:high",
+        };
+
+        // Replace leading `pi ` / `claude ` binary invocation with `printf '%s\n'` so `/bin/sh -c`
+        // prints the expanded argument list after evaluating the exported variables.
+        let pi_cmd = render_tmux_shell_command(pi_resume, &vars_with_model)
+            .unwrap()
+            .replacen("; pi ", "; printf '%s\\n' ", 1);
+        let pi_out = Command::new("/bin/sh")
+            .args(["-c", &pi_cmd])
+            .output()
+            .unwrap();
+        assert!(pi_out.status.success());
+        let pi_args: Vec<String> = String::from_utf8_lossy(&pi_out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            pi_args,
+            vec![
+                "--model",
+                "sonnet:high",
+                "--session",
+                "/repo/.git/vignoble/runs/r1.session.jsonl"
+            ]
+        );
+
+        let claude_cmd = render_tmux_shell_command(claude_resume, &vars_with_model)
+            .unwrap()
+            .replacen("; claude ", "; printf '%s\\n' ", 1);
+        let claude_out = Command::new("/bin/sh")
+            .args(["-c", &claude_cmd])
+            .output()
+            .unwrap();
+        assert!(claude_out.status.success());
+        let claude_args: Vec<String> = String::from_utf8_lossy(&claude_out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            claude_args,
+            vec![
+                "--model",
+                "sonnet:high",
+                "--resume",
+                "00000000-0000-4000-8000-000000000001"
+            ]
+        );
+
+        // When no model is resolved, stale `SAISONNIER_MODEL` in the parent environment is unset.
+        let vars_without_model = TemplateVars {
+            model: "",
+            ..vars_with_model
+        };
+        let pi_no_model_cmd = render_tmux_shell_command(pi_resume, &vars_without_model)
+            .unwrap()
+            .replacen("; pi ", "; printf '%s\\n' ", 1);
+        let pi_no_model_out = Command::new("/bin/sh")
+            .env("SAISONNIER_MODEL", "stale-tmux-model")
+            .args(["-c", &pi_no_model_cmd])
+            .output()
+            .unwrap();
+        assert!(pi_no_model_out.status.success());
+        let pi_no_model_args: Vec<String> = String::from_utf8_lossy(&pi_no_model_out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            pi_no_model_args,
+            vec!["--session", "/repo/.git/vignoble/runs/r1.session.jsonl"]
         );
     }
 }

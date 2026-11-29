@@ -2,7 +2,7 @@ use crate::{
     commands::{reconcile_running_receipts, ExecutionContext},
     parcelle,
     store::RunStatus,
-    template::{build_command, render_shell_command_string, shell_quote, TemplateVars},
+    template::{build_command, render_tmux_shell_command, TemplateVars},
     tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -127,25 +127,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
 
     if args.tmux && tmux::is_tmux_available() {
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
-        let rendered = render_shell_command_string(resume_spec, &vars)?;
-        let mut env_prefix = vec![
-            format!("SAISONNIER_RUN_ID={}", shell_quote(&receipt.run_id)),
-            format!(
-                "SAISONNIER_PROMPT_FILE={}",
-                shell_quote(&receipt.prompt_file.to_string_lossy())
-            ),
-            format!(
-                "SAISONNIER_SESSION_PATH={}",
-                shell_quote(&receipt.session_path.to_string_lossy())
-            ),
-            format!("SAISONNIER_SESSION_ID={}", shell_quote(&receipt.session_id)),
-            format!("SAISONNIER_CEP={}", shell_quote(&cep.short_name)),
-            format!("SAISONNIER_BRANCH={}", shell_quote(&receipt.branch)),
-        ];
-        if let Some(ref model) = resolved_model {
-            env_prefix.push(format!("SAISONNIER_MODEL={}", shell_quote(model)));
-        }
-        let shell_cmd = format!("{} {}", env_prefix.join(" "), rendered);
+        let shell_cmd = render_tmux_shell_command(resume_spec, &vars)?;
         return tmux::open_interactive_session(&session, &cep.path, &shell_cmd);
     }
 
