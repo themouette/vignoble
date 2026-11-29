@@ -5,38 +5,13 @@ use cli_core::ui::{
     RED_CROSS_SYMBOL,
 };
 use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect};
+pub use saisonnier::agent::BuiltInAgent as AgentSlug;
 use serde_json::{json, Value};
 use std::{
     env, fs,
     io::IsTerminal,
     path::{Path, PathBuf},
 };
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum AgentSlug {
-    Claude,
-    Pi,
-}
-
-impl AgentSlug {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Pi => "pi",
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Pi => "Pi",
-        }
-    }
-
-    pub fn all() -> &'static [AgentSlug] {
-        &[Self::Claude, Self::Pi]
-    }
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum AgentTarget {
@@ -87,7 +62,7 @@ pub fn parse_agent_args(
             AgentTarget::Claude => push_unique(AgentSlug::Claude),
             AgentTarget::Pi => push_unique(AgentSlug::Pi),
             AgentTarget::All => {
-                for &s in AgentSlug::all() {
+                for &s in AgentSlug::ALL {
                     push_unique(s);
                 }
             }
@@ -95,15 +70,23 @@ pub fn parse_agent_args(
     }
 
     for arg in agents {
-        match arg.to_lowercase().as_str() {
-            "claude" => push_unique(AgentSlug::Claude),
-            "pi" => push_unique(AgentSlug::Pi),
-            "all" => {
-                for &s in AgentSlug::all() {
-                    push_unique(s);
-                }
+        if arg.eq_ignore_ascii_case("all") {
+            for &s in AgentSlug::ALL {
+                push_unique(s);
             }
-            other => bail!("Unknown agent '{}'. Valid agents: claude, pi, all", other),
+        } else if let Some(slug) = AgentSlug::from_slug(arg) {
+            push_unique(slug);
+        } else {
+            let valid: Vec<&str> = AgentSlug::ALL
+                .iter()
+                .map(|a| a.slug())
+                .chain(std::iter::once("all"))
+                .collect();
+            bail!(
+                "Unknown agent '{}'. Valid agents: {}",
+                arg,
+                valid.join(", ")
+            );
         }
     }
 
@@ -133,16 +116,12 @@ fn resolve_agents_or_pick(
 }
 
 fn show_agent_picker(paths: &PluginPaths, prompt: &str) -> Result<Vec<AgentSlug>> {
-    let all = AgentSlug::all();
+    let all = AgentSlug::ALL;
 
     let items: Vec<String> = all
         .iter()
         .map(|&slug| {
-            let installed = match slug {
-                AgentSlug::Claude => is_claude_installed(paths),
-                AgentSlug::Pi => is_pi_installed(paths),
-            };
-            if installed {
+            if is_agent_installed(slug, paths) {
                 format!("{} (installed)", slug.display_name())
             } else {
                 slug.display_name().to_string()
@@ -152,10 +131,7 @@ fn show_agent_picker(paths: &PluginPaths, prompt: &str) -> Result<Vec<AgentSlug>
 
     let defaults: Vec<bool> = all
         .iter()
-        .map(|&slug| match slug {
-            AgentSlug::Claude => is_claude_installed(paths),
-            AgentSlug::Pi => is_pi_installed(paths),
-        })
+        .map(|&slug| is_agent_installed(slug, paths))
         .collect();
 
     let selections = MultiSelect::with_theme(&ColorfulTheme::default())
@@ -438,24 +414,13 @@ pub fn execute_with_paths(cmd: &PluginCommand, paths: &PluginPaths, version: &st
                 "vignoble plugin install claude pi",
             )?;
             for slug in selected {
-                match slug {
-                    AgentSlug::Pi => {
-                        install_pi(paths, version)?;
-                        println!(
-                            "{}Installed vignoble plugin for Pi ({})",
-                            color_str(GREEN_TICK_SYMBOL, "green"),
-                            paths.pi_agent_dir.display()
-                        );
-                    }
-                    AgentSlug::Claude => {
-                        install_claude(paths, version)?;
-                        println!(
-                            "{}Installed vignoble plugin for Claude Code ({})",
-                            color_str(GREEN_TICK_SYMBOL, "green"),
-                            paths.claude_plugin_dir.display()
-                        );
-                    }
-                }
+                install_agent(slug, paths, version)?;
+                println!(
+                    "{}Installed vignoble plugin for {} ({})",
+                    color_str(GREEN_TICK_SYMBOL, "green"),
+                    slug.display_name(),
+                    agent_install_dir(slug, paths).display()
+                );
             }
             Ok(())
         }
@@ -484,22 +449,12 @@ pub fn execute_with_paths(cmd: &PluginCommand, paths: &PluginPaths, version: &st
                 "vignoble plugin uninstall claude pi",
             )?;
             for slug in selected {
-                match slug {
-                    AgentSlug::Pi => {
-                        uninstall_pi(paths)?;
-                        println!(
-                            "{}Removed vignoble plugin from Pi",
-                            color_str(GREEN_TICK_SYMBOL, "green")
-                        );
-                    }
-                    AgentSlug::Claude => {
-                        uninstall_claude(paths)?;
-                        println!(
-                            "{}Removed vignoble plugin from Claude Code",
-                            color_str(GREEN_TICK_SYMBOL, "green")
-                        );
-                    }
-                }
+                uninstall_agent(slug, paths)?;
+                println!(
+                    "{}Removed vignoble plugin from {}",
+                    color_str(GREEN_TICK_SYMBOL, "green"),
+                    slug.display_name()
+                );
             }
             Ok(())
         }
@@ -520,15 +475,48 @@ pub fn upgrade_installed_with_paths(
     version: &str,
 ) -> Result<Vec<&'static str>> {
     let mut upgraded = Vec::new();
-    if is_pi_installed(paths) {
-        install_pi(paths, version)?;
-        upgraded.push("Pi");
-    }
-    if is_claude_installed(paths) {
-        install_claude(paths, version)?;
-        upgraded.push("Claude Code");
+    for &slug in AgentSlug::ALL {
+        if is_agent_installed(slug, paths) {
+            install_agent(slug, paths, version)?;
+            upgraded.push(slug.display_name());
+        }
     }
     Ok(upgraded)
+}
+
+pub fn is_agent_installed(slug: AgentSlug, paths: &PluginPaths) -> bool {
+    match slug {
+        AgentSlug::Pi => is_pi_installed(paths),
+        AgentSlug::Claude => is_claude_installed(paths),
+    }
+}
+
+pub fn agent_skill_path(slug: AgentSlug, paths: &PluginPaths) -> PathBuf {
+    match slug {
+        AgentSlug::Pi => paths.pi_skill_path(),
+        AgentSlug::Claude => paths.claude_skill_path(),
+    }
+}
+
+pub fn agent_install_dir(slug: AgentSlug, paths: &PluginPaths) -> &Path {
+    match slug {
+        AgentSlug::Pi => &paths.pi_agent_dir,
+        AgentSlug::Claude => &paths.claude_plugin_dir,
+    }
+}
+
+fn install_agent(slug: AgentSlug, paths: &PluginPaths, version: &str) -> Result<()> {
+    match slug {
+        AgentSlug::Pi => install_pi(paths, version),
+        AgentSlug::Claude => install_claude(paths, version),
+    }
+}
+
+fn uninstall_agent(slug: AgentSlug, paths: &PluginPaths) -> Result<()> {
+    match slug {
+        AgentSlug::Pi => uninstall_pi(paths),
+        AgentSlug::Claude => uninstall_claude(paths),
+    }
 }
 
 pub fn is_pi_installed(paths: &PluginPaths) -> bool {
@@ -675,52 +663,32 @@ fn read_claude_settings(path: &Path) -> Result<Value> {
 }
 
 fn print_status(paths: &PluginPaths, current_version: &str) {
-    let pi_ver = installed_skill_version(&paths.pi_skill_path());
-    if let Some(v) = pi_ver {
-        let state = if v == current_version {
-            color_str(&format!("installed (v{})", v), "green")
+    for &slug in AgentSlug::ALL {
+        let skill_path = agent_skill_path(slug, paths);
+        if let Some(v) = installed_skill_version(&skill_path) {
+            let state = if v == current_version {
+                color_str(&format!("installed (v{})", v), "green")
+            } else {
+                color_str(
+                    &format!("outdated (v{}, current: v{})", v, current_version),
+                    "orange",
+                )
+            };
+            println!(
+                "{}{}: {} ({})",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                slug.display_name(),
+                state,
+                agent_install_dir(slug, paths).display()
+            );
         } else {
-            color_str(
-                &format!("outdated (v{}, current: v{})", v, current_version),
-                "orange",
-            )
-        };
-        println!(
-            "{}Pi: {} ({})",
-            color_str(GREEN_TICK_SYMBOL, "green"),
-            state,
-            paths.pi_agent_dir.display()
-        );
-    } else {
-        println!(
-            "{}Pi: {}",
-            color_str(RED_CROSS_SYMBOL, "red"),
-            color_str("not installed", "grey")
-        );
-    }
-
-    let claude_ver = installed_skill_version(&paths.claude_skill_path());
-    if let Some(v) = claude_ver {
-        let state = if v == current_version {
-            color_str(&format!("installed (v{})", v), "green")
-        } else {
-            color_str(
-                &format!("outdated (v{}, current: v{})", v, current_version),
-                "orange",
-            )
-        };
-        println!(
-            "{}Claude Code: {} ({})",
-            color_str(GREEN_TICK_SYMBOL, "green"),
-            state,
-            paths.claude_plugin_dir.display()
-        );
-    } else {
-        println!(
-            "{}Claude Code: {}",
-            color_str(RED_CROSS_SYMBOL, "red"),
-            color_str("not installed", "grey")
-        );
+            println!(
+                "{}{}: {}",
+                color_str(RED_CROSS_SYMBOL, "red"),
+                slug.display_name(),
+                color_str("not installed", "grey")
+            );
+        }
     }
 }
 
@@ -816,7 +784,7 @@ mod tests {
         );
         assert_eq!(
             parse_agent_args(&["all".to_string()], None).unwrap(),
-            vec![AgentSlug::Claude, AgentSlug::Pi]
+            vec![AgentSlug::Pi, AgentSlug::Claude]
         );
         assert!(parse_agent_args(&["unknown".to_string()], None).is_err());
     }

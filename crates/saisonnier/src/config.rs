@@ -1,3 +1,4 @@
+use crate::agent::BuiltInAgent;
 use cli_core::{
     config::{discover_cascading_paths, load_toml_file, resolve_repo_name},
     Result as CliResult,
@@ -120,30 +121,9 @@ pub struct EffectiveConfig {
 impl Default for EffectiveConfig {
     fn default() -> Self {
         let mut profiles = HashMap::new();
-        profiles.insert(
-            "pi".to_string(),
-            ProfileConfig {
-                run: Some(CommandSpec::Shell(
-                    r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT""#.to_string(),
-                )),
-                resume: Some(CommandSpec::Shell(
-                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#.to_string(),
-                )),
-                model: None,
-            },
-        );
-        profiles.insert(
-            "claude".to_string(),
-            ProfileConfig {
-                run: Some(CommandSpec::Shell(
-                    r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT""#.to_string(),
-                )),
-                resume: Some(CommandSpec::Shell(
-                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID""#.to_string(),
-                )),
-                model: None,
-            },
-        );
+        for &agent in BuiltInAgent::ALL {
+            profiles.insert(agent.slug().to_string(), agent.default_profile());
+        }
 
         Self {
             default_profile: DEFAULT_PROFILE.to_string(),

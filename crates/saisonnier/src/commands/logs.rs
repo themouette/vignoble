@@ -1,4 +1,6 @@
+pub use crate::agent::{format_session_jsonl_line, resolve_session_jsonl_path};
 use crate::{
+    agent::{default_claude_projects_dir, format_session_jsonl, resolve_session_jsonl_path_in},
     commands::{
         is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
         ExecutionContext,
@@ -10,10 +12,9 @@ use anyhow::{anyhow, Context, Result};
 use clap::Args;
 use cli_core::ui::render_markdown;
 use git_core::worktree::list_worktrees;
-use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -88,44 +89,6 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-pub fn default_claude_projects_dir() -> Option<PathBuf> {
-    if let Some(config_dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_dir).join("projects"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .map(|home| home.join(".claude").join("projects"))
-}
-
-pub fn resolve_session_jsonl_path(receipt: &RunReceipt) -> Option<PathBuf> {
-    resolve_session_jsonl_path_in(receipt, default_claude_projects_dir().as_deref())
-}
-
-pub fn resolve_session_jsonl_path_in(
-    receipt: &RunReceipt,
-    claude_projects_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if receipt.session_path.is_file() {
-        return Some(receipt.session_path.clone());
-    }
-    let session_id = receipt.session_id.trim();
-    if session_id.is_empty() || session_id.contains('/') || session_id.contains('\\') {
-        return None;
-    }
-    let projects_dir = claude_projects_dir?;
-    let file_name = format!("{}.jsonl", session_id);
-    let entries = fs::read_dir(projects_dir).ok()?;
-    for entry in entries.flatten() {
-        let candidate = entry.path().join(&file_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 pub fn stream_run_logs<W: Write>(
@@ -321,209 +284,6 @@ pub fn read_inspect_log_tail_in(
     }
     let content = read_effective_log_content_in(receipt, claude_projects_dir).ok()?;
     Some(tail_lines(&content, max_lines))
-}
-
-const PRIORITY_ARG_KEYS: &[&str] = &[
-    "command",
-    "cmd",
-    "path",
-    "file_path",
-    "filePath",
-    "query",
-    "pattern",
-    "search",
-    "url",
-    "task",
-    "prompt",
-    "workflow",
-    "tool",
-    "server",
-    "agent",
-    "action",
-    "id",
-    "run_id",
-    "session_id",
-    "name",
-    "title",
-    "message",
-];
-
-const IGNORED_FALLBACK_KEYS: &[&str] = &[
-    "content",
-    "edits",
-    "oldText",
-    "newText",
-    "old_string",
-    "new_string",
-    "patch",
-    "diff",
-    "timeout",
-    "offset",
-    "limit",
-];
-
-pub fn format_session_jsonl(content: &str) -> String {
-    let mut out = String::new();
-    for line in content.lines() {
-        out.push_str(&format_session_jsonl_line(line));
-    }
-    out
-}
-
-pub fn format_session_jsonl_line(line: &str) -> String {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return String::new();
-    };
-    format_session_event_value(&val)
-}
-
-fn format_session_event_value(val: &Value) -> String {
-    if matches!(
-        val.get("type").and_then(Value::as_str),
-        Some("toolCall" | "tool_use" | "tool_call" | "function_call")
-    ) {
-        if let Some(formatted) = format_tool_call_block(val) {
-            return format!("{}\n", formatted);
-        }
-        return String::new();
-    }
-
-    let msg = val.get("message").unwrap_or(val);
-    let role = msg
-        .get("role")
-        .and_then(Value::as_str)
-        .or_else(|| val.get("type").and_then(Value::as_str));
-    if role != Some("assistant") {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    match msg.get("content") {
-        Some(Value::String(text)) => {
-            append_assistant_text(&mut out, text);
-        }
-        Some(Value::Array(items)) => {
-            for item in items {
-                match item.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            append_assistant_text(&mut out, text);
-                        }
-                    }
-                    Some("toolCall" | "tool_use" | "tool_call" | "function_call") => {
-                        if let Some(formatted) = format_tool_call_block(item) {
-                            out.push_str(&formatted);
-                            out.push('\n');
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-
-    if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
-        for tc in tool_calls {
-            let target = tc.get("function").unwrap_or(tc);
-            if let Some(formatted) = format_tool_call_block(target) {
-                out.push_str(&formatted);
-                out.push('\n');
-            }
-        }
-    }
-
-    out
-}
-
-fn append_assistant_text(out: &mut String, text: &str) {
-    let cleaned = text.trim_matches('\n').trim_end();
-    if !cleaned.trim().is_empty() {
-        out.push_str(cleaned);
-        out.push('\n');
-    }
-}
-
-fn format_tool_call_block(block: &Value) -> Option<String> {
-    let name = block
-        .get("name")
-        .or_else(|| block.get("tool"))
-        .and_then(Value::as_str)?
-        .trim();
-    if name.is_empty() {
-        return None;
-    }
-
-    let args_val = block
-        .get("arguments")
-        .or_else(|| block.get("input"))
-        .or_else(|| block.get("args"));
-
-    match extract_tool_key_arg(args_val) {
-        Some(arg) if !arg.is_empty() => Some(format!("[{}] {}", name, arg)),
-        _ => Some(format!("[{}]", name)),
-    }
-}
-
-fn extract_tool_key_arg(args_val: Option<&Value>) -> Option<String> {
-    let val = args_val?;
-    match val {
-        Value::String(s) => {
-            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-                if parsed.is_object() {
-                    return extract_tool_key_arg(Some(&parsed));
-                }
-            }
-            summarize_arg_str(s)
-        }
-        Value::Object(map) => {
-            for key in PRIORITY_ARG_KEYS {
-                if let Some(v) = map.get(*key) {
-                    if let Some(s) = value_to_arg_summary(v) {
-                        return Some(s);
-                    }
-                }
-            }
-            for (k, v) in map {
-                if !IGNORED_FALLBACK_KEYS.contains(&k.as_str()) {
-                    if let Some(s) = value_to_arg_summary(v) {
-                        return Some(s);
-                    }
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn value_to_arg_summary(val: &Value) -> Option<String> {
-    match val {
-        Value::String(s) => summarize_arg_str(s),
-        _ => None,
-    }
-}
-
-fn summarize_arg_str(s: &str) -> Option<String> {
-    let joined = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if joined.is_empty() {
-        return None;
-    }
-    const MAX_ARG_CHARS: usize = 200;
-    let mut out: String = joined.chars().take(MAX_ARG_CHARS).collect();
-    if joined.chars().count() > MAX_ARG_CHARS {
-        out.push_str("...");
-    }
-    Some(out)
 }
 
 fn drain_complete_session_lines(session_line_buf: &mut String) -> String {
