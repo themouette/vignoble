@@ -21,6 +21,7 @@ use commands::{
     edit::{self, EditArgs},
     enqueue::{self, EnqueueArgs},
     exec::{self, ExecArgs},
+    hold::{self, HoldArgs, UnholdArgs},
     inspect::{self, InspectArgs},
     label::{self, LabelArgs},
     list::{self, ListArgs},
@@ -70,6 +71,8 @@ fn grouped_commands_help() -> String {
          \x20 {:<10} Show queued tasks, active saisonniers, and recent runs (default) [aliases: status, ls]\n\
          \x20 {:<10} Enqueue an autonomous task and trigger the worker queue [aliases: run, add]\n\
          \x20 {:<10} Edit a queued task's prompt or options ($EDITOR or flags)\n\
+         \x20 {:<10} Put one or more queued tasks on hold so workers skip them\n\
+         \x20 {:<10} Release hold on queued tasks and trigger the worker queue\n\
          \x20 {:<10} Add, update, or remove key:value labels on a queued task or run receipt\n\
          \x20 {:<10} Remove a queued task or stop an active saisonnier [alias: stop]\n\
          \x20 {:<10} Remove finished run receipts and release held ceps [aliases: rm, prune]\n\n\
@@ -83,6 +86,8 @@ fn grouped_commands_help() -> String {
         color_str("list", "cyan"),
         color_str("enqueue", "cyan"),
         color_str("edit", "cyan"),
+        color_str("hold", "cyan"),
+        color_str("unhold", "cyan"),
         color_str("label", "cyan"),
         color_str("cancel", "cyan"),
         color_str("clean", "cyan"),
@@ -106,6 +111,7 @@ fn status_format_and_symbols_help_section() -> String {
          \x20 * {} : worker is blocked on a question or permission prompt\n\
          \x20 * {} : worker is waiting for user input, or finished with no commits (`no_changes`)\n\
          \x20 * •  : task is queued waiting for a free cep\n\
+         \x20 * ⏸  : task is queued on hold (skipped by tick until unheld)\n\
          \x20 * {} : finished run is unread (clears after `inspect`, `logs`, or `resume`)\n\
          \x20 * {} : run completed cleanly with new commits (`completed`)\n\
          \x20 * {} : run left uncommitted changes (`dirty`) or terminated unexpectedly (`crashed`)\n\
@@ -200,6 +206,12 @@ pub enum Commands {
     /// Edit a queued task's prompt or options ($EDITOR or flags)
     Edit(EditArgs),
 
+    /// Put one or more queued tasks on hold so workers skip them
+    Hold(HoldArgs),
+
+    /// Release hold on queued tasks and trigger the worker queue
+    Unhold(UnholdArgs),
+
     /// Add, update, or remove key:value labels on a queued task or run receipt
     Label(LabelArgs),
 
@@ -230,6 +242,8 @@ impl Commands {
             Commands::List(a) => a.parcelle.is_some(),
             Commands::Enqueue(a) => a.parcelle.is_some(),
             Commands::Edit(a) => a.parcelle.is_some(),
+            Commands::Hold(a) => a.parcelle.is_some(),
+            Commands::Unhold(a) => a.parcelle.is_some(),
             Commands::Label(a) => a.has_parcelle(),
             Commands::Cancel(a) => a.parcelle.is_some(),
             Commands::Clean(a) => a.parcelle.is_some(),
@@ -329,6 +343,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::List(args) => list::execute(&ctx, &args),
         Commands::Enqueue(args) => enqueue::execute(&ctx, &args),
         Commands::Edit(args) => edit::execute(&ctx, &args),
+        Commands::Hold(args) => hold::execute_hold(&ctx, &args),
+        Commands::Unhold(args) => hold::execute_unhold(&ctx, &args),
         Commands::Label(args) => label::execute(&ctx, &args),
         Commands::Cancel(args) => cancel::execute(&ctx, &args),
         Commands::Clean(args) => clean::execute(&ctx, &args),

@@ -148,11 +148,24 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             return Ok(());
         }
 
+        let badge = if task.hold {
+            color_str("⏸", "yellow")
+        } else {
+            "•".to_string()
+        };
+        let status_label = if task.hold {
+            "queued (on hold)"
+        } else {
+            "queued"
+        };
         println!(
-            "• {} ({})",
+            "{} {} ({})",
+            badge,
             color_str(&task.task_id, "bold"),
-            color_str("queued", "yellow")
+            color_str(status_label, "yellow")
         );
+        println!("  Status:      {}", status_label);
+        println!("  Hold:        {}", task.hold);
         println!("  Created:     {}", task.created_at);
         println!(
             "  Branch:      {}",

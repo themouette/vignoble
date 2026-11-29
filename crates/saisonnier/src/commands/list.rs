@@ -36,6 +36,14 @@ pub struct ListArgs {
     )]
     pub label: Vec<String>,
 
+    /// Show only queued tasks that are currently on hold
+    #[arg(long = "held", conflicts_with = "ready")]
+    pub held: bool,
+
+    /// Show only queued tasks that are ready to run (not on hold)
+    #[arg(long = "ready", conflicts_with = "held")]
+    pub ready: bool,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -74,6 +82,12 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             forwarded.push("--label".to_string());
             forwarded.push(filter.clone());
         }
+        if args.held {
+            forwarded.push("--held".to_string());
+        }
+        if args.ready {
+            forwarded.push("--ready".to_string());
+        }
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
@@ -83,6 +97,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     }
 
     let mut queued = ctx.store.list_tasks()?;
+    if args.held {
+        queued.retain(|task| task.hold);
+    } else if args.ready {
+        queued.retain(|task| !task.hold);
+    }
     if !label_filters.is_empty() {
         queued.retain(|task| matches_label_filters(&task.labels, &label_filters));
     }
@@ -177,13 +196,25 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 Some(model) => format!("{}:{}", profile, model),
                 None => profile.to_string(),
             };
+            let badge = if task.hold {
+                color_str("⏸", "yellow")
+            } else {
+                "•".to_string()
+            };
+            let hold_suffix = if task.hold {
+                format!("  {}", color_str("(on hold)", "yellow"))
+            } else {
+                String::new()
+            };
             let labels_suffix = format_labels_suffix(&task.labels);
             let preview = prompt_preview(&task.prompt, 60);
             println!(
-                "  • {}  {}  [{}]{}  {}",
+                "  {} {}  {}  [{}]{}{}  {}",
+                badge,
                 color_str(&task.task_id, "cyan"),
                 color_str(branch, "yellow"),
                 profile_label,
+                hold_suffix,
                 labels_suffix,
                 color_str(&preview, "grey"),
             );

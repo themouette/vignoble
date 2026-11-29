@@ -220,24 +220,31 @@ struct EnqueueRequest {
     #[serde(default)]
     specs: Vec<String>,
     #[serde(default)]
+    hold: bool,
+    #[serde(default)]
     no_tick: bool,
     #[serde(default)]
     inline: bool,
 }
 
 #[derive(Debug, Deserialize)]
-struct EditTaskRequest {
+struct UpdateTaskRequest {
     prompt: Option<String>,
     branch: Option<String>,
     base: Option<String>,
     profile: Option<String>,
     model: Option<String>,
+    hold: Option<bool>,
     #[serde(default)]
     labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
     label: Vec<String>,
     #[serde(default)]
     specs: Vec<String>,
+    #[serde(default)]
+    tick: bool,
+    #[serde(default)]
+    inline: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -681,7 +688,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             handle_enqueue(&ctx, body, tmux_bin)
         }
         ("PUT", ["tasks", task_id]) | ("PATCH", ["tasks", task_id]) => {
-            let body: EditTaskRequest =
+            let body: UpdateTaskRequest =
                 serde_json::from_slice(&req.body).context("Invalid JSON body for task edit")?;
             let ctx = state.build_saisonnier_context()?;
             handle_edit_task(&ctx, task_id, body, tmux_bin)
@@ -710,7 +717,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
-        ("POST", ["tasks", task_id, "run-now"]) => {
+        ("POST", ["tasks", task_id, "run-now"]) | ("POST", ["tasks", task_id, "run"]) => {
             let ctx = state.build_saisonnier_context()?;
             handle_run_task_now(&ctx, task_id, tmux_bin)
         }
@@ -1228,6 +1235,7 @@ fn handle_enqueue(
             profile,
             model,
             label: label_specs,
+            hold: body.hold,
             parcelle: None,
             no_tick: body.no_tick,
             inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
@@ -1244,7 +1252,7 @@ fn handle_enqueue(
 fn handle_edit_task(
     ctx: &SaisonnierContext,
     task_id: &str,
-    body: EditTaskRequest,
+    body: UpdateTaskRequest,
     tmux_bin: &OsStr,
 ) -> Result<Value> {
     let branch = validate_edit_token_opt("branch", body.branch)?;
@@ -1263,7 +1271,8 @@ fn handle_edit_task(
         || branch.is_some()
         || base.is_some()
         || profile.is_some()
-        || model.is_some();
+        || model.is_some()
+        || body.hold.is_some();
     let has_label_edits = validated_labels.is_some() || !extra_specs.is_empty();
 
     if !has_field_edits && !has_label_edits {
@@ -1318,6 +1327,9 @@ fn handle_edit_task(
         if let Some(model) = model {
             task.model = if model.is_empty() { None } else { Some(model) };
         }
+        if let Some(hold) = body.hold {
+            task.hold = hold;
+        }
         if let Some(map) = validated_labels {
             task.labels = map;
         }
@@ -1326,6 +1338,17 @@ fn handle_edit_task(
         }
 
         ctx.store.write_task(&task)?;
+    }
+
+    if body.tick {
+        tick::execute(
+            ctx,
+            &TickArgs {
+                model: None,
+                parcelle: None,
+                inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+            },
+        )?;
     }
 
     Ok(json!({
@@ -1440,6 +1463,7 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
 
         // Set `created_at` 1 second before the current queue head so `list_tasks` orders this task first.
         task.created_at = format_unix_millis_iso8601_utc(earliest_secs.saturating_sub(1), 0);
+        task.hold = false;
         ctx.store.write_task(&task)?;
         task.task_id
     };
@@ -1535,6 +1559,7 @@ fn handle_resume_run(
                     .iter()
                     .map(|(k, v)| format!("{}:{}", k, v))
                     .collect(),
+                hold: false,
                 parcelle: None,
                 no_tick: body.no_tick,
                 inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
@@ -2375,5 +2400,116 @@ git commit -m "Labeled worker commit"
                 "stage": "review"
             })
         );
+    }
+
+    #[test]
+    fn test_ui_server_hold_creation_toggling_and_run_task_now() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("hold-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "ran $SAISONNIER_PROMPT" >> README.md
+git add README.md
+git commit -m "Held worker commit"
+'''
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state =
+            ServerState::new(repo_dir.clone(), false, "hold-test-token".to_string(), port);
+        state.tmux_program = PathBuf::from("/nonexistent/tmux");
+        let server_state = Arc::new(state);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (wt_code, _) = http_call(
+            port,
+            "POST",
+            "/api/worktrees",
+            Some("hold-test-token"),
+            Some(&json!({ "name": "pinot" })),
+        );
+        assert_eq!(wt_code, 200);
+
+        // 1. Enqueue a task with `hold: true` while a free cep (`pinot`) is available.
+        let (enq_code, enq_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("hold-test-token"),
+            Some(&json!({
+                "prompt": "Held UI task",
+                "branch": "feat/ui-held",
+                "hold": true
+            })),
+        );
+        assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+        let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+        assert_eq!(enq_json["state"]["queued"].as_array().unwrap().len(), 1);
+        assert_eq!(enq_json["state"]["recent"].as_array().unwrap().len(), 0);
+        assert_eq!(enq_json["state"]["queued"][0]["hold"], true);
+        let task_id = enq_json["state"]["queued"][0]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 2. Toggle `hold` off and back on via PATCH /api/tasks/:id.
+        let (unhold_code, unhold_body) = http_call(
+            port,
+            "PATCH",
+            &format!("/api/tasks/{}", task_id),
+            Some("hold-test-token"),
+            Some(&json!({ "hold": false })),
+        );
+        assert_eq!(unhold_code, 200);
+        let unhold_json: Value = serde_json::from_str(&unhold_body).unwrap();
+        assert_eq!(unhold_json["state"]["queued"][0]["hold"], false);
+
+        let (rehold_code, rehold_body) = http_call(
+            port,
+            "PATCH",
+            &format!("/api/tasks/{}", task_id),
+            Some("hold-test-token"),
+            Some(&json!({ "hold": true })),
+        );
+        assert_eq!(rehold_code, 200);
+        let rehold_json: Value = serde_json::from_str(&rehold_body).unwrap();
+        assert_eq!(rehold_json["state"]["queued"][0]["hold"], true);
+
+        // 3. Call `POST /api/tasks/:id/run` on the held task: it clears `hold` and runs immediately on `pinot`.
+        let (run_code, run_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/tasks/{}/run", task_id),
+            Some("hold-test-token"),
+            None,
+        );
+        assert_eq!(run_code, 200, "run_task_now failed: {}", run_body);
+        let run_json: Value = serde_json::from_str(&run_body).unwrap();
+        assert_eq!(run_json["state"]["queued"].as_array().unwrap().len(), 0);
+        assert_eq!(run_json["state"]["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(run_json["state"]["recent"][0]["branch"], "feat/ui-held");
+        assert_eq!(run_json["state"]["recent"][0]["status"], "completed");
     }
 }

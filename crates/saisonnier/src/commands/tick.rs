@@ -54,7 +54,12 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
             let _lock = ctx.store.acquire_tick_lock()?;
             reconcile_running_receipts(ctx)?;
 
-            let tasks = ctx.store.list_tasks()?;
+            let tasks: Vec<QueuedTask> = ctx
+                .store
+                .list_tasks()?
+                .into_iter()
+                .filter(|t| !t.hold)
+                .collect();
             if tasks.is_empty() {
                 break;
             }

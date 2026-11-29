@@ -2151,3 +2151,215 @@ git commit -m "Commit after midrun label"
         Some("preserved")
     );
 }
+
+#[test]
+fn test_hold_unhold_lifecycle_scheduler_bypass_and_list_filters() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "ran $SAISONNIER_PROMPT" > work-$SAISONNIER_RUN_ID.txt
+git add work-$SAISONNIER_RUN_ID.txt
+git commit -m "Commit for $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    // 1. Enqueue a held task when a free cep is available. It stays in the queue on hold.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/held-first",
+            "-l",
+            "feature:payments",
+            "Held task 1",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("⏸ Enqueued task"))
+        .stdout(predicate::str::contains("(on hold)"));
+
+    let tasks = env.store().list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].hold);
+    let held1_id = tasks[0].task_id.clone();
+
+    // 2. Enqueue a ready task behind the held task. It claims syrah and runs while the held task stays queued.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/ready-second", "Ready task 2"])
+        .assert()
+        .success();
+
+    let remaining = env.store().list_tasks().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].task_id, held1_id);
+    assert!(remaining[0].hold);
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].branch, "feat/ready-second");
+    assert_eq!(receipts[0].status, RunStatus::Completed);
+
+    // 3. Enqueue two more ready tasks with `--no-tick`, then hold one by label and one by edit `--hold`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/labeled-hold",
+            "-l",
+            "feature:billing",
+            "Task 3 for label hold",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/ready-third",
+            "-l",
+            "feature:search",
+            "Task 4 ready",
+        ])
+        .assert()
+        .success();
+
+    // Hold and unhold require at least one target or `--label` filter.
+    env.cmd()
+        .args(["hold"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Provide at least one"));
+    env.cmd()
+        .args(["unhold"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Provide at least one"));
+
+    // Hold matching tasks by label filter.
+    env.cmd()
+        .args(["hold", "-l", "feature:billing"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("⏸ Held task"))
+        .stdout(predicate::str::contains("(feat/labeled-hold)"));
+
+    // 4. Verify `list --held`, `list --ready`, and `inspect` human + JSON output.
+    env.cmd()
+        .args(["list", "--held"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("⏸"))
+        .stdout(predicate::str::contains("(on hold)"))
+        .stdout(predicate::str::contains("feat/held-first"))
+        .stdout(predicate::str::contains("feat/labeled-hold"))
+        .stdout(predicate::str::contains("feat/ready-third").not());
+
+    env.cmd()
+        .args(["list", "--ready"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/ready-third"))
+        .stdout(predicate::str::contains("feat/held-first").not())
+        .stdout(predicate::str::contains("feat/labeled-hold").not());
+
+    let held_json_out = env
+        .cmd()
+        .args(["list", "--held", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let held_json: Value = serde_json::from_slice(&held_json_out).unwrap();
+    let held_arr = held_json["queued"].as_array().unwrap();
+    assert_eq!(held_arr.len(), 2);
+    assert_eq!(held_arr[0]["hold"], true);
+    assert_eq!(held_arr[1]["hold"], true);
+
+    env.cmd()
+        .args(["inspect", &held1_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Status:      queued (on hold)"))
+        .stdout(predicate::str::contains("Hold:        true"));
+
+    let inspect_json_out = env
+        .cmd()
+        .args(["inspect", "--json", &held1_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let inspect_json: Value = serde_json::from_slice(&inspect_json_out).unwrap();
+    assert_eq!(inspect_json["task"]["hold"], true);
+
+    // 5. Hold `feat/ready-third` via `edit --hold`, then unhold it via `edit --unhold` (which triggers tick).
+    let ready3_id = env
+        .store()
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.branch.as_deref() == Some("feat/ready-third"))
+        .unwrap()
+        .task_id;
+
+    env.cmd()
+        .args(["edit", &ready3_id, "--hold"])
+        .assert()
+        .success();
+    assert!(env.store().find_task(&ready3_id).unwrap().unwrap().hold);
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["edit", &ready3_id, "--unhold"])
+        .assert()
+        .success();
+    assert!(env.store().find_task(&ready3_id).unwrap().is_none());
+    assert!(env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .iter()
+        .any(|r| r.branch == "feat/ready-third" && r.status == RunStatus::Completed));
+
+    // 6. Unhold by branch name (`saisonnier unhold feat/held-first`) and by label (`saisonnier unhold -l feature:billing`).
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["unhold", "feat/held-first"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✔ Unheld task"))
+        .stdout(predicate::str::contains("(feat/held-first)"));
+
+    assert!(env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .iter()
+        .any(|r| r.branch == "feat/held-first" && r.status == RunStatus::Completed));
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["unhold", "-l", "feature:billing"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✔ Unheld task"))
+        .stdout(predicate::str::contains("(feat/labeled-hold)"));
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    assert_eq!(env.store().list_receipts().unwrap().len(), 4);
+}
