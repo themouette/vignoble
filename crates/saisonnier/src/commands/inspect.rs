@@ -110,9 +110,11 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             println!("  Summary:     {}", summary);
         }
         println!("  Log:         {}", receipt.log_path.display());
+        let display_session_path = logs::resolve_session_jsonl_path(&receipt)
+            .unwrap_or_else(|| receipt.session_path.clone());
         println!(
             "  Session:     {} ({})",
-            receipt.session_path.display(),
+            display_session_path.display(),
             receipt.session_id
         );
 

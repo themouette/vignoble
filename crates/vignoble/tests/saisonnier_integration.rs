@@ -1492,6 +1492,10 @@ resume = "true"
     .unwrap();
     let claude_log_path = env.store().log_path(&claude_run_id);
     fs::write(&claude_log_path, "").unwrap();
+    let mut crashing_worker = std::process::Command::new("sleep")
+        .arg("0.25")
+        .spawn()
+        .unwrap();
     let claude_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: claude_run_id.clone(),
@@ -1507,8 +1511,8 @@ resume = "true"
         log_path: claude_log_path,
         session_path: env.store().session_path(&claude_run_id),
         session_id: claude_session_id,
-        tmux_session: "nonexistent-vignoble-claude-crash-session/syrah".to_string(),
-        pid: None,
+        tmux_session: String::new(),
+        pid: Some(crashing_worker.id()),
         started_at: "2026-11-28T10:00:07Z".to_string(),
         finished_at: None,
         exit_code: None,
@@ -1517,6 +1521,9 @@ resume = "true"
         seen: false,
     };
     env.store().write_receipt(&claude_receipt).unwrap();
+    let crash_waiter = std::thread::spawn(move || {
+        let _ = crashing_worker.wait();
+    });
 
     let claude_follow_out = env
         .cmd()
@@ -1526,6 +1533,7 @@ resume = "true"
         .get_output()
         .stdout
         .clone();
+    crash_waiter.join().unwrap();
     assert_eq!(
         String::from_utf8(claude_follow_out).unwrap(),
         "[Read] src/main.rs\nInspected src/main.rs before crash.\n"
