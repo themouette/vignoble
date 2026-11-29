@@ -1,5 +1,5 @@
 use crate::{
-    commands::ExecutionContext,
+    commands::{logs, ExecutionContext},
     parcelle,
     store::{QueuedTask, RunReceipt},
 };
@@ -58,9 +58,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
         let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
         ctx.store.mark_receipt_seen(&mut receipt);
         let prompt = fs::read_to_string(&receipt.prompt_file).ok();
-        let log_tail = fs::read_to_string(&receipt.log_path)
-            .ok()
-            .map(|content| tail_lines(&content, args.lines));
+        let log_tail = logs::read_inspect_log_tail(&receipt, args.lines);
 
         if args.json {
             let output = InspectOutput::Run {
@@ -179,13 +177,4 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
 
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
-}
-
-fn tail_lines(content: &str, max_lines: usize) -> String {
-    if max_lines == 0 {
-        return String::new();
-    }
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
 }
