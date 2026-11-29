@@ -26,6 +26,8 @@ pub struct QueuedTask {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub hold: bool,
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,6 +105,8 @@ pub struct RunReceipt {
     pub seen: bool,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,6 +986,7 @@ mod tests {
             summary: None,
             seen: false,
             labels: Default::default(),
+            interactive: false,
         };
 
         let receipts = vec![

@@ -80,12 +80,23 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 let receipt = claim_and_prepare(ctx, &task, &cep, inline, args.model.as_deref())?;
                 if !inline {
                     let exe_path = env::current_exe()?;
-                    if let Err(err) = tmux::spawn_detached_exec(
-                        &receipt.tmux_session,
-                        &cep.path,
-                        &exe_path,
-                        &receipt.run_id,
-                    ) {
+                    let spawn_res = if receipt.interactive {
+                        tmux::spawn_detached_interactive_exec(
+                            &receipt.tmux_session,
+                            &cep.path,
+                            &exe_path,
+                            &receipt.run_id,
+                            None,
+                        )
+                    } else {
+                        tmux::spawn_detached_exec(
+                            &receipt.tmux_session,
+                            &cep.path,
+                            &exe_path,
+                            &receipt.run_id,
+                        )
+                    };
+                    if let Err(err) = spawn_res {
                         let mut failed = receipt.clone();
                         failed.status = RunStatus::Failed;
                         failed.finished_at = Some(now_iso8601_utc());
@@ -117,7 +128,7 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
     Ok(())
 }
 
-fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>> {
+pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>> {
     let worktrees = list_worktrees(&ctx.git)?;
     let mut detached = Vec::new();
     let mut other = Vec::new();
@@ -135,7 +146,7 @@ fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>> {
     Ok(detached)
 }
 
-fn claim_and_prepare(
+pub(crate) fn claim_and_prepare(
     ctx: &ExecutionContext,
     task: &QueuedTask,
     cep: &WorktreeInfo,
@@ -155,7 +166,14 @@ fn claim_and_prepare(
             profile_name
         );
     };
-    if profile.run.is_none() {
+    if task.interactive {
+        if profile.interactive.is_none() && profile.resume.is_none() && profile.run.is_none() {
+            bail!(
+                "Profile '{}' does not define an 'interactive', 'resume', or 'run' command.",
+                profile_name
+            );
+        }
+    } else if profile.run.is_none() {
         bail!(
             "Profile '{}' does not define a 'run' command.",
             profile_name
@@ -235,6 +253,7 @@ fn claim_and_prepare(
         summary: None,
         seen: false,
         labels: task.labels.clone(),
+        interactive: task.interactive,
     };
 
     ctx.store.write_receipt(&receipt)?;

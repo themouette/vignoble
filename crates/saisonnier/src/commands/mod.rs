@@ -10,7 +10,10 @@ pub mod label;
 pub mod list;
 pub mod logs;
 pub mod resume;
+pub mod run;
+pub mod send;
 pub mod tick;
+pub mod wait;
 
 use crate::{
     config::EffectiveConfig,
@@ -433,6 +436,7 @@ mod tests {
             summary: None,
             seen: false,
             labels: Default::default(),
+            interactive: false,
         }
     }
 
@@ -515,6 +519,7 @@ mod tests {
             model: None,
             labels: Default::default(),
             hold: false,
+            interactive: false,
         };
         store.write_task(&task).unwrap();
 

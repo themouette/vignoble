@@ -8,8 +8,8 @@
 - **`crates/git-core`**: Shared raw-`git` runner, porcelain worktree parser, batched ref/upstream sync inspector, squash-merge detector, and waterfall stage resolver.
 - **`crates/sarment`**: Library crate implementing the `sarment` CLI (`all`, `list`, `clean`, `remove`).
 - **`crates/cep`**: Library crate implementing the `cep` worktree pool CLI (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
-- **`crates/saisonnier`**: Library crate implementing the `saisonnier` autonomous worker CLI (`list`, `enqueue`, `edit`, `cancel`, `clean`, `logs`, `inspect`, `resume`, `tick`).
-- **`crates/vignoble`**: The single compiled binary (`vignoble`) handling `argv[0]` multicall dispatch, `update`, `postinstall`, `shell-init`, `plugin`, and `agent-state`.
+- **`crates/saisonnier`**: Library crate implementing the `saisonnier` autonomous worker CLI (`list`, `run`, `enqueue`, `edit`, `hold`, `unhold`, `label`, `cancel`, `clean`, `logs`, `inspect`, `resume`, `detach`, `send`, `wait`, `tick`).
+- **`crates/vignoble`**: The single compiled binary (`vignoble`) handling `argv[0]` multicall dispatch, `ui`, `update`, `postinstall`, `shell-init`, `plugin`, and `agent-state`.
 
 ---
 

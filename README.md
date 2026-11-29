@@ -49,18 +49,23 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 ```bash
 # Task & Queue Management
 saisonnier                                    # Show queued tasks, active workers, and recent runs
-saisonnier enqueue "Add token refresh tests"  # Queue a task and drain onto a free cep
+saisonnier run ["Add token refresh tests"]    # Start an interactive worker in a cep and attach (-d to detach)
+saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
 saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier -l feature:auth')
+saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
 saisonnier label <id> +env:staging -old       # Add or remove key:value labels on a queued task or run receipt
-saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m/-l)
-saisonnier cancel <task-or-run-id>            # Remove a queued task or stop an active worker
+saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m/-l/--hold/--unhold)
+saisonnier cancel <cep|branch|id>             # Remove a queued task or stop an active worker
 saisonnier clean [<run-id>...]                # Remove reviewed run receipts and release held ceps
 
 # Worker & Run Execution
-saisonnier logs -f <run-id>                   # View or follow (-f) output logs (pass --raw to disable Markdown)
-saisonnier inspect <task-or-run-id>           # Inspect a queued task or run receipt, prompt, and log tail
-saisonnier resume <run-id>                    # Claim a cep and resume the saved agent session interactively
+saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker or claim a cep and resume a past run (alias: attach)
+saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
+saisonnier send <target> "Update tests too"   # Send a prompt to a live interactive worker (pass -w to wait for turn)
+saisonnier wait [<target>]                    # Wait until an active worker needs input (❓/💬) or finishes
+saisonnier logs -f <cep|branch|run-id>        # View or follow (-f) output logs (pass --raw to disable Markdown)
+saisonnier inspect <cep|branch|id>            # Inspect a queued task or run receipt, prompt, and log tail
 saisonnier tick                               # Claim available ceps for queued tasks and reconcile crashed runs
 ```
 

@@ -368,6 +368,85 @@ mod tests {
             pi_no_model_args,
             vec!["--session", "/repo/.git/vignoble/runs/r1.session.jsonl"]
         );
+
+        let pi_interactive = default_cfg.profiles["pi"].interactive.as_ref().unwrap();
+        let claude_interactive = default_cfg.profiles["claude"].interactive.as_ref().unwrap();
+
+        let pi_inter_script = render_shell_command_string(pi_interactive, &vars_with_model)
+            .unwrap()
+            .replacen("pi ", "printf '%s\\n' ", 1);
+        let pi_inter_with_prompt = Command::new("/bin/sh")
+            .env("SAISONNIER_MODEL", "sonnet:high")
+            .env(
+                "SAISONNIER_SESSION_PATH",
+                "/repo/.git/vignoble/runs/r1.session.jsonl",
+            )
+            .env("SAISONNIER_PROMPT", "Fix token refresh")
+            .args(["-c", &pi_inter_script])
+            .output()
+            .unwrap();
+        let pi_inter_args: Vec<String> = String::from_utf8_lossy(&pi_inter_with_prompt.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            pi_inter_args,
+            vec![
+                "--model",
+                "sonnet:high",
+                "--session",
+                "/repo/.git/vignoble/runs/r1.session.jsonl",
+                "Fix token refresh"
+            ]
+        );
+
+        let pi_inter_no_prompt = Command::new("/bin/sh")
+            .env_remove("SAISONNIER_MODEL")
+            .env(
+                "SAISONNIER_SESSION_PATH",
+                "/repo/.git/vignoble/runs/r1.session.jsonl",
+            )
+            .env("SAISONNIER_PROMPT", "")
+            .args(["-c", &pi_inter_script])
+            .output()
+            .unwrap();
+        let pi_inter_empty_args: Vec<String> = String::from_utf8_lossy(&pi_inter_no_prompt.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            pi_inter_empty_args,
+            vec!["--session", "/repo/.git/vignoble/runs/r1.session.jsonl"]
+        );
+
+        let claude_inter_script = render_shell_command_string(claude_interactive, &vars_with_model)
+            .unwrap()
+            .replacen("claude ", "printf '%s\\n' ", 1);
+        let claude_inter_with_prompt = Command::new("/bin/sh")
+            .env("SAISONNIER_MODEL", "opus")
+            .env(
+                "SAISONNIER_SESSION_ID",
+                "00000000-0000-4000-8000-000000000001",
+            )
+            .env("SAISONNIER_PROMPT", "Review PR")
+            .args(["-c", &claude_inter_script])
+            .output()
+            .unwrap();
+        let claude_inter_args: Vec<String> =
+            String::from_utf8_lossy(&claude_inter_with_prompt.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+        assert_eq!(
+            claude_inter_args,
+            vec![
+                "--model",
+                "opus",
+                "--session-id",
+                "00000000-0000-4000-8000-000000000001",
+                "Review PR"
+            ]
+        );
     }
 
     #[test]

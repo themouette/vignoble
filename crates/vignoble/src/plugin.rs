@@ -235,15 +235,18 @@ version: {version}
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
 - **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-l <label-filter>] [--held | --ready] [--json]`; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
+- **Start an interactive session in a pooled worktree:** `saisonnier run [-d] [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] ["<prompt>"]` (pass `--print` for one-shot autonomous mode).
 - **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] "<prompt>"` (or `-f <file>`).
 - **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-l <label-filter>]` and `saisonnier unhold [<target>...] [-l <label-filter>] [--no-tick]`.
+- **Send a prompt to an active session:** `saisonnier send [-w] [--until <blocked|waiting|finished>] <cep|branch|run-id> "<prompt>"` (alias: `saisonnier prompt`).
+- **Wait for a worker to request input or finish:** `saisonnier wait [--until <blocked|waiting|finished>] [--timeout <secs>] [--json] [<cep|branch|run-id>]`
 - **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
-- **Add, update, or remove labels on a task or run:** `saisonnier label <task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
-- **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
-- **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`
-- **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [--tmux] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
+- **Add, update, or remove labels on a task or run:** `saisonnier label <cep|branch|task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
+- **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`
+- **Inspect a task or run receipt:** `saisonnier inspect <cep|branch|task-or-run-id>`
+- **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
 - **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
-- **Cancel a queued task or active worker:** `saisonnier cancel <task-or-run-id>`
+- **Cancel a queued task or active worker:** `saisonnier cancel <cep|branch|task-or-run-id>`
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
 "#,
         working = AGENT_WORKING_SYMBOL,
@@ -759,6 +762,9 @@ mod tests {
         assert!(pi_ext.contains(r#"pi.registerCommand("detach""#));
         assert!(pi_ext.contains("VIGNOBLE_TMUX_SOCKET"));
         let skill_md = fs::read_to_string(paths.claude_skill_path()).unwrap();
+        assert!(skill_md.contains("saisonnier run"));
+        assert!(skill_md.contains("saisonnier send"));
+        assert!(skill_md.contains("saisonnier wait"));
         assert!(skill_md.contains("/detach"));
         assert!(skill_md.contains("saisonnier detach"));
         assert_eq!(

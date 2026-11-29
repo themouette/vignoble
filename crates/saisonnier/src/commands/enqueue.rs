@@ -183,6 +183,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             .map(String::from),
         labels,
         hold: args.hold,
+        interactive: false,
     };
 
     ctx.store.write_task(&task)?;

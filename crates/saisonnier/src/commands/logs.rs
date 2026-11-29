@@ -7,6 +7,7 @@ use crate::{
     },
     parcelle,
     store::{now_iso8601_utc, RunReceipt, RunStatus, VignobleStore},
+    tmux,
 };
 use anyhow::{Context, Result};
 use clap::Args;
@@ -141,13 +142,22 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
         String::new()
     };
 
+    let mut captured_snapshot = String::new();
+    let mut emitted_from_capture = false;
     let (initial_content, mut using_session, mut emitted_from_session) =
         if !session_initial.is_empty() {
             (session_initial, true, true)
-        } else if log_content.trim().is_empty() {
-            (String::new(), false, false)
-        } else {
+        } else if !log_content.trim().is_empty() {
             (log_content, false, false)
+        } else if receipt.status == RunStatus::Running && !receipt.tmux_session.is_empty() {
+            let captured = tmux::capture_pane_scrollback(&receipt.tmux_session).unwrap_or_default();
+            if !captured.is_empty() {
+                captured_snapshot = captured.clone();
+                emitted_from_capture = true;
+            }
+            (captured, false, false)
+        } else {
+            (String::new(), false, false)
         };
 
     let to_print = match args.lines {
@@ -184,7 +194,32 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
         }
 
         if !using_session {
-            read_new_bytes(&receipt.log_path, &mut log_offset, &mut log_pending);
+            if emitted_from_capture && log_offset == 0 {
+                if let Ok(full_log) = fs::read_to_string(&receipt.log_path) {
+                    if !full_log.is_empty() {
+                        log_offset = full_log.len() as u64;
+                        let delta = diff_scrollback_suffix(&captured_snapshot, &full_log);
+                        if !delta.is_empty() {
+                            log_pending.push_str(delta);
+                        }
+                        captured_snapshot = full_log;
+                    }
+                }
+            } else {
+                read_new_bytes(&receipt.log_path, &mut log_offset, &mut log_pending);
+            }
+            if log_offset == 0 && !receipt.tmux_session.is_empty() {
+                if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                    let delta = diff_scrollback_suffix(&captured_snapshot, &captured);
+                    if !delta.is_empty() {
+                        log_pending.push_str(delta);
+                    }
+                    if !captured.is_empty() {
+                        captured_snapshot = captured;
+                        emitted_from_capture = true;
+                    }
+                }
+            }
             flush_ready_markdown_to(out, &mut log_pending, args.raw, false)?;
         }
 
@@ -222,7 +257,18 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
             // `pi -p` / `claude -p` flushes the final assistant message to `.log` on exit.
             // Skip `.log` when `.session.jsonl` already emitted session events.
             if !emitted_from_session {
-                read_new_bytes(&receipt.log_path, &mut log_offset, &mut log_pending);
+                if emitted_from_capture && log_offset == 0 {
+                    if let Ok(full_log) = fs::read_to_string(&receipt.log_path) {
+                        if !full_log.is_empty() {
+                            let delta = diff_scrollback_suffix(&captured_snapshot, &full_log);
+                            if !delta.is_empty() {
+                                log_pending.push_str(delta);
+                            }
+                        }
+                    }
+                } else {
+                    read_new_bytes(&receipt.log_path, &mut log_offset, &mut log_pending);
+                }
                 flush_ready_markdown_to(out, &mut log_pending, args.raw, true)?;
             }
 
@@ -255,8 +301,28 @@ pub fn read_effective_log_content_in(
         if let Some(session_path) = resolve_session_jsonl_path_in(receipt, claude_projects_dir) {
             if let Ok(session_raw) = fs::read_to_string(&session_path) {
                 let formatted = format_session_jsonl(&session_raw);
-                if !formatted.trim().is_empty() || log_content.trim().is_empty() {
+                if !formatted.trim().is_empty() {
                     return Ok(formatted);
+                }
+                if receipt.status == RunStatus::Running && !receipt.tmux_session.is_empty() {
+                    if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                        if !captured.trim().is_empty() {
+                            return Ok(captured);
+                        }
+                    }
+                }
+                if log_content.trim().is_empty() {
+                    return Ok(formatted);
+                }
+            }
+        }
+        if log_content.trim().is_empty()
+            && receipt.status == RunStatus::Running
+            && !receipt.tmux_session.is_empty()
+        {
+            if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                if !captured.trim().is_empty() {
+                    return Ok(captured);
                 }
             }
         }
@@ -274,12 +340,16 @@ pub fn read_inspect_log_tail_in(
     max_lines: usize,
     claude_projects_dir: Option<&Path>,
 ) -> Option<String> {
-    if !receipt.log_path.is_file()
-        && resolve_session_jsonl_path_in(receipt, claude_projects_dir).is_none()
-    {
+    let has_log_file = receipt.log_path.is_file();
+    let has_session_file = resolve_session_jsonl_path_in(receipt, claude_projects_dir).is_some();
+    let can_capture_tmux = receipt.status == RunStatus::Running && !receipt.tmux_session.is_empty();
+    if !has_log_file && !has_session_file && !can_capture_tmux {
         return None;
     }
     let content = read_effective_log_content_in(receipt, claude_projects_dir).ok()?;
+    if !has_log_file && !has_session_file && content.trim().is_empty() {
+        return None;
+    }
     Some(tail_lines(&content, max_lines))
 }
 
@@ -297,6 +367,25 @@ fn drain_all_session_lines(session_line_buf: &mut String) -> String {
     }
     let remaining = std::mem::take(session_line_buf);
     format_session_jsonl(&remaining)
+}
+
+fn diff_scrollback_suffix<'a>(prev: &str, next: &'a str) -> &'a str {
+    if prev.is_empty() {
+        return next;
+    }
+    if let Some(rest) = next.strip_prefix(prev) {
+        return rest;
+    }
+    let prev_trimmed = prev.trim_end_matches('\n');
+    if !prev_trimmed.is_empty() {
+        if let Some(rest) = next.strip_prefix(prev_trimmed) {
+            return rest.strip_prefix('\n').unwrap_or(rest);
+        }
+    }
+    if prev.contains(next) {
+        return "";
+    }
+    next
 }
 
 fn read_new_bytes(path: &Path, offset: &mut u64, pending: &mut String) {
@@ -426,6 +515,7 @@ mod tests {
             summary: None,
             seen: false,
             labels: Default::default(),
+            interactive: false,
         }
     }
 
@@ -903,5 +993,19 @@ not valid json line
             Some("inline worker process terminated unexpectedly")
         );
         assert!(reconciled_pid.seen);
+    }
+
+    #[test]
+    fn test_diff_scrollback_suffix_extracts_new_lines_without_duplicating_prefix() {
+        assert_eq!(diff_scrollback_suffix("", "line 1\n"), "line 1\n");
+        assert_eq!(diff_scrollback_suffix("line 1\n", "line 1\n"), "");
+        assert_eq!(
+            diff_scrollback_suffix("line 1\n", "line 1\nline 2\n"),
+            "line 2\n"
+        );
+        assert_eq!(
+            diff_scrollback_suffix("line 1\n\n", "line 1\nline 2\n"),
+            "line 2\n"
+        );
     }
 }

@@ -16,11 +16,17 @@ This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 # Show queued tasks, active workers, and recent runs (marks unread runs with ✨ and zero-commit runs with 💬)
 saisonnier
 
-# Enqueue a task and immediately drain onto a free cep
+# Start an interactive session in tmux and attach immediately (prompt is optional)
+saisonnier run "Add unit tests for token refresh"
+
+# Start or queue an interactive session in the background (-d / --detach, or --hold to stage on hold)
+saisonnier run -d -b feat/token-tests --profile claude -m opus -l feature:auth -f task.md
+
+# Enqueue a one-shot autonomous task (`enqueue` or `run --print`)
 saisonnier enqueue "Add unit tests for token refresh"
 
 # Enqueue with explicit branch, agent profile, model, labels, or prompt file
-saisonnier run -b feat/token-tests --profile claude -m opus -l feature:auth -l env=staging -f task.md
+saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth -l env=staging -f task.md
 
 # Enqueue a task on hold (skipped by tick until unheld)
 saisonnier enqueue --hold -b feat/staged-work "Prepare migration plan"
@@ -31,13 +37,19 @@ saisonnier hold -l feature:auth
 saisonnier unhold <task-id-or-branch>
 saisonnier unhold -l feature:auth
 
+# Send a follow-up prompt to a running session and wait for its turn to finish
+saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
+
+# Wait for a target (or any active run) to enter blocked (❓), waiting (💬), or finished
+saisonnier wait [<cep|branch|run-id>] [--until blocked|waiting|finished] [--timeout <secs>]
+
 # Edit a queued task in $EDITOR or via flags
 saisonnier edit <task-id>
 saisonnier edit <task-id> -b feat/new-branch -m sonnet -l +priority:high -l -env:staging --hold
 saisonnier edit <task-id> --unhold
 
 # Add, update, or remove key:value labels on a queued task or run receipt
-saisonnier label <task-or-run-id> +feature:ui -old
+saisonnier label <cep|branch|task-or-run-id> +feature:ui -old
 
 # Filter queued tasks, active workers, and recent runs by label or hold state
 saisonnier list -l feature:auth -l -env:prod
@@ -45,18 +57,19 @@ saisonnier list --held
 saisonnier list --ready
 
 # View or follow (-f) run logs (rendered as Markdown; pass --raw for plain text)
-saisonnier logs -f <run-id>
-saisonnier logs --raw -n 100 <run-id>
+saisonnier logs -f <cep|branch|run-id>
+saisonnier logs --raw -n 100 <cep|branch|run-id>
 
 # Inspect a queued task or run receipt, prompt, and trailing log output
-saisonnier inspect <task-or-run-id>
+saisonnier inspect <cep|branch|task-or-run-id>
 
-# Claim an available cep and resume a saved agent session interactively
-saisonnier resume <run-id>
-saisonnier resume -m opus --tmux <run-id>
+# Resume a past run or attach to an active run (auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
+saisonnier resume [<cep|branch|run-id>]
+saisonnier attach [<cep|branch|run-id>]
+saisonnier detach
 
 # Cancel a queued task or stop a running worker
-saisonnier cancel <task-or-run-id>
+saisonnier cancel <cep|branch|task-or-run-id>
 
 # Remove finished run receipts and release held ceps
 saisonnier clean
@@ -80,6 +93,7 @@ base = "origin/main"
 [saisonnier.profiles.pi]
 model = "opus"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
+interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
 [saisonnier.profiles.pi.env]
@@ -87,6 +101,7 @@ PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{bran
 
 [saisonnier.profiles.claude]
 run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
+interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
 
 [parcelle.devbox]

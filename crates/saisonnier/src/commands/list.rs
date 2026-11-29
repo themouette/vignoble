@@ -159,6 +159,8 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         return Ok(());
     }
 
+    sort_active_runs_by_attention(&mut active);
+
     if queued.is_empty() && active.is_empty() && recent.is_empty() {
         println!("No queued tasks, active saisonniers, or past runs.");
         return Ok(());
@@ -317,6 +319,23 @@ fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(7)]
 }
 
+fn marker_attention_priority(marker: Option<&str>) -> u8 {
+    match marker.unwrap_or("🤖") {
+        "❓" => 0,
+        "💬" => 1,
+        "🤖" => 2,
+        _ => 3,
+    }
+}
+
+fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {
+    active.sort_by(|a, b| {
+        marker_attention_priority(a.marker.as_deref())
+            .cmp(&marker_attention_priority(b.marker.as_deref()))
+            .then_with(|| b.receipt.run_id.cmp(&a.receipt.run_id))
+    });
+}
+
 fn format_run_duration(receipt: &RunReceipt) -> String {
     let start = parse_iso8601_utc_secs(&receipt.started_at);
     let end = receipt
@@ -326,5 +345,71 @@ fn format_run_duration(receipt: &RunReceipt) -> String {
     match (start, end) {
         (Some(s), Some(e)) => format_duration(e.saturating_sub(s)),
         _ => "-".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SCHEMA_VERSION;
+    use std::path::PathBuf;
+
+    fn sample_active_view(run_id: &str, cep: &str, marker: Option<&str>) -> ActiveRunView {
+        ActiveRunView {
+            receipt: RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.to_string(),
+                task_id: format!("{}-task", run_id),
+                cep: cep.to_string(),
+                branch: format!("feat/{}", cep),
+                base: Some("origin/main".to_string()),
+                start_sha: "0000000000000000000000000000000000000000".to_string(),
+                end_sha: None,
+                profile: "pi".to_string(),
+                model: None,
+                prompt_file: PathBuf::from("/tmp/prompt.md"),
+                log_path: PathBuf::from("/tmp/run.log"),
+                session_path: PathBuf::from("/tmp/session.jsonl"),
+                session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+                tmux_session: format!("saisonnier-{}", run_id),
+                pid: None,
+                started_at: "2026-11-30T00:00:00Z".to_string(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: Default::default(),
+                interactive: true,
+            },
+            marker: marker.map(str::to_string),
+            elapsed_secs: Some(10),
+            attached: false,
+        }
+    }
+
+    #[test]
+    fn test_sort_active_runs_orders_blocked_then_waiting_then_working_with_newest_first() {
+        let mut active = vec![
+            sample_active_view("20261130-010000-work1", "syrah", Some("🤖")),
+            sample_active_view("20261130-020000-wait1", "merlot", Some("💬")),
+            sample_active_view("20261130-030000-work2", "pinot", None),
+            sample_active_view("20261130-040000-block1", "gamay", Some("❓")),
+            sample_active_view("20261130-050000-wait2", "chenin", Some("💬")),
+        ];
+
+        sort_active_runs_by_attention(&mut active);
+
+        let ordered_ids: Vec<&str> = active.iter().map(|v| v.receipt.run_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "20261130-040000-block1",
+                "20261130-050000-wait2",
+                "20261130-020000-wait1",
+                "20261130-030000-work2",
+                "20261130-010000-work1",
+            ]
+        );
     }
 }

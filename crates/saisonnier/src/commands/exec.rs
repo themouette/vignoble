@@ -5,6 +5,7 @@ use crate::{
     },
     store::{format_labels_env, now_iso8601_utc, RunStatus},
     template::{build_command, is_valid_env_var_name, render_placeholders, TemplateVars},
+    tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
@@ -32,6 +33,10 @@ pub struct ExecArgs {
     #[arg(long = "resume", hide = true)]
     pub resume: bool,
 
+    /// Execute the profile's interactive command in the terminal / tmux pane
+    #[arg(long = "interactive", hide = true)]
+    pub interactive: bool,
+
     /// Override model when resuming the session
     #[arg(short = 'm', long = "model", hide = true)]
     pub model: Option<String>,
@@ -48,6 +53,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
             run_id: run_id.to_string(),
             inline,
             resume: false,
+            interactive: false,
             model: None,
         },
     )
@@ -57,6 +63,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
     let run_id = &args.run_id;
     let inline = ExecutionContext::should_run_inline(args.inline);
     let mut receipt = ctx.store.read_receipt(run_id)?;
+    let is_interactive = args.interactive || receipt.interactive;
 
     let worktrees = list_worktrees(&ctx.git)?;
     let cep = worktrees
@@ -78,6 +85,18 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 receipt.profile
             )
         })?
+    } else if is_interactive {
+        profile
+            .interactive
+            .as_ref()
+            .or(profile.resume.as_ref())
+            .or(profile.run.as_ref())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Profile '{}' has no 'interactive', 'resume', or 'run' command configured",
+                    receipt.profile
+                )
+            })?
     } else {
         profile.run.as_ref().ok_or_else(|| {
             anyhow!(
@@ -87,7 +106,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         })?
     };
 
-    let prompt = if args.resume {
+    let raw_prompt = if args.resume || is_interactive {
         fs::read_to_string(&receipt.prompt_file)
             .ok()
             .unwrap_or_default()
@@ -99,8 +118,13 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             )
         })?
     };
+    let prompt = if (args.resume || is_interactive) && raw_prompt.trim().is_empty() {
+        String::new()
+    } else {
+        raw_prompt
+    };
 
-    let initial_marker = if args.resume {
+    let initial_marker = if args.resume || (is_interactive && prompt.is_empty()) {
         cli_core::ui::AGENT_WAITING_SYMBOL
     } else {
         cli_core::ui::AGENT_WORKING_SYMBOL
@@ -149,14 +173,34 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         cmd.env_remove("SAISONNIER_MODEL");
     }
 
-    let exit_code = if args.resume {
+    let exit_code = if args.resume || is_interactive {
+        if !receipt.tmux_session.is_empty() {
+            tmux::configure_session(&receipt.tmux_session, &receipt.cep, &receipt.branch);
+        }
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        match cmd.status() {
+        let code = match cmd.status() {
             Ok(status) => status.code().unwrap_or(-1),
             Err(_) => 127,
+        };
+        if !receipt.tmux_session.is_empty() {
+            let has_non_empty_print_log = !is_interactive
+                && fs::read_to_string(&receipt.log_path)
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            if !has_non_empty_print_log {
+                if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                    if !captured.trim().is_empty() {
+                        if let Some(parent) = receipt.log_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&receipt.log_path, captured);
+                    }
+                }
+            }
         }
+        code
     } else {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -213,6 +257,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             return Ok(());
         }
         receipt.labels = latest.labels;
+        receipt.seen = receipt.seen || latest.seen;
     }
 
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
@@ -223,7 +268,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
     receipt.exit_code = Some(exit_code);
     receipt.end_sha = end_sha.clone();
     receipt.summary = summary;
-    receipt.seen = args.resume;
+    receipt.seen = receipt.seen || args.resume;
 
     if exit_code == 0 && !dirty {
         let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
@@ -238,7 +283,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         unlock_worktree(&ctx.git, &cep.path)?;
         clear_agent_marker(&ctx.git, &receipt.cep)?;
 
-        if args.resume || !inline {
+        if args.resume || is_interactive || !inline {
             tick::execute(
                 ctx,
                 &TickArgs {
