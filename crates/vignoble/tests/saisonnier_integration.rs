@@ -2097,4 +2097,57 @@ git commit -m "Commit with labels"
     assert_eq!(prod_only_json["queued"].as_array().unwrap().len(), 1);
     assert_eq!(prod_only_json["queued"][0]["branch"], "feat/queued-ui");
     assert_eq!(prod_only_json["recent"].as_array().unwrap().len(), 0);
+
+    // 7. Labels added to a RunReceipt while the worker is actively `Running` are preserved when `exec` finishes.
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "midrun"
+
+[saisonnier.profiles.midrun]
+run = '''
+set -eu
+"{saisonnier_bin}" label "$SAISONNIER_RUN_ID" +midrun:preserved
+echo "done" > midrun-$SAISONNIER_RUN_ID.txt
+git add midrun-$SAISONNIER_RUN_ID.txt
+git commit -m "Commit after midrun label"
+'''
+"#,
+        saisonnier_bin = env.saisonnier_bin.display()
+    ));
+
+    // Clear queued tasks first so `tick --inline` runs only the midrun task.
+    for q in env.store().list_tasks().unwrap() {
+        env.store().remove_task(&q.task_id).unwrap();
+    }
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "-b",
+            "feat/midrun-label",
+            "-l",
+            "initial:yes",
+            "Task that labels itself mid-run",
+        ])
+        .assert()
+        .success();
+
+    let midrun_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/midrun-label")
+        .unwrap();
+    assert_eq!(midrun_receipt.status, RunStatus::Completed);
+    assert_eq!(
+        midrun_receipt.labels.get("initial").map(String::as_str),
+        Some("yes")
+    );
+    assert_eq!(
+        midrun_receipt.labels.get("midrun").map(String::as_str),
+        Some("preserved")
+    );
 }
