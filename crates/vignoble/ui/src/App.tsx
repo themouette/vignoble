@@ -2001,8 +2001,9 @@ function ResumeResultBox({
         <div className="resume-step">
           <span className="resume-step-label">
             <strong>
-              {result.attach_command ? "2. " : ""}Release worktree back to pool
-              when done:
+              {result.attach_command ? "2. " : ""}Clean <code>/exit</code>{" "}
+              releases <code>{result.cep}</code> automatically (or run{" "}
+              <code>cep release {result.cep}</code> manually if needed):
             </strong>
           </span>
           <div className="cli-copy-row">
@@ -2742,10 +2743,10 @@ function RunInspector({
                   </button>
                 </div>
                 <span className="muted-text">
-                  In <code>--tmux</code> mode: detach with{" "}
-                  <code>Ctrl-b d</code>, exit the agent with{" "}
-                  <code>Ctrl-d</code>, and release the worktree when finished
-                  with <code>cep release {receipt.cep}</code>.
+                  In <code>tmux</code> mode: detach with <code>Ctrl-b d</code>,
+                  or exit cleanly with <code>/exit</code> to auto-release{" "}
+                  <code>{receipt.cep}</code> (or run{" "}
+                  <code>cep release {receipt.cep}</code> manually if needed).
                 </span>
               </div>
             </div>

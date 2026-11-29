@@ -1,5 +1,6 @@
 use crate::{
     commands::{
+        is_worktree_owned_by_run,
         tick::{self, TickArgs},
         ExecutionContext,
     },
@@ -82,21 +83,16 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
 
         let mut released_cep: Option<String> = None;
         if let Ok(worktrees) = list_worktrees(&ctx.git) {
-            let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-            let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-            let is_owned_by_run = |w: &git_core::WorktreeInfo| {
-                w.locked
-                    .as_deref()
-                    .map(|reason| {
-                        reason.starts_with(&owned_prefix) || reason.starts_with(&resume_prefix)
-                    })
-                    .unwrap_or(false)
-            };
-
             if let Some(wt) = worktrees
                 .iter()
-                .find(|w| w.short_name == receipt.cep && is_owned_by_run(w))
-                .or_else(|| worktrees.iter().find(|w| is_owned_by_run(w)))
+                .find(|w| {
+                    w.short_name == receipt.cep && is_worktree_owned_by_run(w, &receipt.run_id)
+                })
+                .or_else(|| {
+                    worktrees
+                        .iter()
+                        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+                })
             {
                 let dirty = is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
                 if args.release && !dirty {

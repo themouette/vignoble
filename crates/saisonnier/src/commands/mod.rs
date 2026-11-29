@@ -88,31 +88,48 @@ pub fn is_receipt_process_alive(receipt: &crate::store::RunReceipt) -> bool {
     }
 }
 
+pub fn is_worktree_owned_by_run(wt: &git_core::WorktreeInfo, run_id: &str) -> bool {
+    if run_id.is_empty() {
+        return false;
+    }
+    let owned_prefix = format!("saisonnier:{}", run_id);
+    let resume_prefix = format!("saisonnier:resume:{}", run_id);
+    wt.locked
+        .as_deref()
+        .map(|reason| {
+            matches_lock_prefix(reason, &owned_prefix)
+                || matches_lock_prefix(reason, &resume_prefix)
+        })
+        .unwrap_or(false)
+}
+
+fn matches_lock_prefix(reason: &str, prefix: &str) -> bool {
+    match reason.strip_prefix(prefix) {
+        Some(rest) => rest.is_empty() || rest.starts_with(' '),
+        None => false,
+    }
+}
+
 pub(crate) fn reconcile_crashed_worktree(
     ctx: &ExecutionContext,
     worktrees: &[git_core::WorktreeInfo],
     receipt: &crate::store::RunReceipt,
 ) {
-    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-    if let Some(wt) = worktrees.iter().find(|w| w.short_name == receipt.cep) {
-        let is_owned = wt
-            .locked
-            .as_deref()
-            .map(|r| r.starts_with(&owned_prefix))
-            .unwrap_or(false);
+    if let Some(wt) = worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+    {
         let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
         let head_unchanged = worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
             == Some(receipt.start_sha.as_str());
 
-        if is_owned && clean && head_unchanged {
+        if clean && head_unchanged {
             let _ = detach_worktree_head(&ctx.git, &wt.path);
             let _ = unlock_worktree(&ctx.git, &wt.path);
-            let _ = clear_agent_marker(&ctx.git, &receipt.cep);
+            let _ = clear_agent_marker(&ctx.git, &wt.short_name);
         } else {
-            let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+            let _ = set_agent_marker(&ctx.git, &wt.short_name, "⚠️");
         }
-    } else {
-        let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
     }
 }
 
@@ -121,14 +138,9 @@ fn reconcile_released_receipt_branch(
     worktrees: &[git_core::WorktreeInfo],
     receipt: &mut crate::store::RunReceipt,
 ) -> Result<bool> {
-    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-    let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-    let still_locked_by_run = worktrees.iter().any(|w| {
-        w.locked
-            .as_deref()
-            .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
-            .unwrap_or(false)
-    });
+    let still_locked_by_run = worktrees
+        .iter()
+        .any(|w| is_worktree_owned_by_run(w, &receipt.run_id));
     if still_locked_by_run {
         return Ok(false);
     }

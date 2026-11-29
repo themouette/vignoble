@@ -276,11 +276,29 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
     }
     idx += 1;
     let mut inline = false;
+    let mut resume = false;
+    let mut model: Option<String> = None;
     let mut run_id: Option<String> = None;
     while idx < args.len() {
         match args[idx].to_str()? {
             "-d" | "--debug" => debug = true,
             "--inline" => inline = true,
+            "--resume" => resume = true,
+            "-m" | "--model" => {
+                idx += 1;
+                let val = args.get(idx)?.to_str()?;
+                if val.is_empty() {
+                    return None;
+                }
+                model = Some(val.to_string());
+            }
+            val if val.starts_with("--model=") => {
+                let m = val.strip_prefix("--model=")?;
+                if m.is_empty() {
+                    return None;
+                }
+                model = Some(m.to_string());
+            }
             val if !val.starts_with('-') && run_id.is_none() => {
                 run_id = Some(val.to_string());
             }
@@ -293,6 +311,8 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
         ExecArgs {
             run_id: run_id?,
             inline,
+            resume,
+            model,
         },
     ))
 }
@@ -415,10 +435,43 @@ mod tests {
         .unwrap();
         assert!(debug);
         assert!(parsed.inline);
+        assert!(!parsed.resume);
+        assert_eq!(parsed.model, None);
         assert_eq!(parsed.run_id, "20261128-0002-d4e5f6");
+
+        let (debug, parsed) = try_parse_internal_exec(&to_os_args(&[
+            "saisonnier",
+            "exec",
+            "--resume",
+            "--model",
+            "opus:high",
+            "20261128-0003-a1b2c3",
+        ]))
+        .unwrap();
+        assert!(!debug);
+        assert!(!parsed.inline);
+        assert!(parsed.resume);
+        assert_eq!(parsed.model.as_deref(), Some("opus:high"));
+        assert_eq!(parsed.run_id, "20261128-0003-a1b2c3");
+
+        let (_, parsed_eq) = try_parse_internal_exec(&to_os_args(&[
+            "saisonnier",
+            "exec",
+            "--resume",
+            "--model=sonnet:high",
+            "20261128-0004-a1b2c3",
+        ]))
+        .unwrap();
+        assert!(parsed_eq.resume);
+        assert_eq!(parsed_eq.model.as_deref(), Some("sonnet:high"));
+        assert_eq!(parsed_eq.run_id, "20261128-0004-a1b2c3");
 
         assert!(try_parse_internal_exec(&to_os_args(&["saisonnier", "list"])).is_none());
         assert!(try_parse_internal_exec(&to_os_args(&["saisonnier", "exec"])).is_none());
+        assert!(
+            try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "--model", "r1"]))
+                .is_none()
+        );
         assert!(
             try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "--unknown", "r1"]))
                 .is_none()

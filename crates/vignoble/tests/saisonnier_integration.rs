@@ -443,8 +443,57 @@ echo "line 4"
         .stdout(predicate::str::contains("line 4"))
         .stdout(predicate::str::contains("line 1").not());
 
-    // 3. Crash reconciliation: a running receipt with a dead tmux session becomes `crashed` + ⚠️.
+    // 3. Crash reconciliation: a running receipt with a dead tmux session becomes `crashed` + ⚠️ when it owns the cep,
+    //    and leaves the cep marker untouched when the cep is not owned by the crashed run.
+    let unowned_crashed_id = "20261127-000001-unowned".to_string();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    let unowned_crashed_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: unowned_crashed_id.clone(),
+        task_id: "20261127-000000-unowned".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/unowned-dead".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "logger".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&unowned_crashed_id),
+        log_path: env.store().log_path(&unowned_crashed_id),
+        session_path: env.store().session_path(&unowned_crashed_id),
+        session_id: "00000000-0000-4000-8000-000000000090".to_string(),
+        tmux_session: "nonexistent-vignoble-unowned-session/syrah".to_string(),
+        pid: None,
+        started_at: "2026-11-27T00:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&unowned_crashed_receipt).unwrap();
+    env.cmd().args(["list"]).assert().success();
+    assert_eq!(
+        env.store()
+            .read_receipt(&unowned_crashed_id)
+            .unwrap()
+            .status,
+        RunStatus::Crashed
+    );
+    assert_eq!(
+        get_agent_marker(&env.git(), "syrah").as_deref(),
+        Some("🤖"),
+        "expected crashed unowned receipt not to overwrite syrah's marker"
+    );
+
     let crashed_run_id = "20261127-000001-dead01".to_string();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (saisonnier/dead)", crashed_run_id)),
+    )
+    .unwrap();
     let crashed_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: crashed_run_id.clone(),
@@ -483,6 +532,7 @@ echo "line 4"
     assert_eq!(updated.status, RunStatus::Crashed);
     assert!(updated.finished_at.is_some());
     assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path("syrah")).unwrap();
 
     // 4. Crash reconciliation on a clean zero-commit run auto-releases the owned cep and clears marker.
     let clean_crashed_id = "20261127-000001-dead02".to_string();
@@ -639,7 +689,7 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
     assert!(!noop_run.seen);
 
     env.cmd()
-        .args(["resume", &noop_run.run_id])
+        .args(["resume", "--inline", &noop_run.run_id])
         .assert()
         .success();
     assert!(env.store().read_receipt(&noop_run.run_id).unwrap().seen);
@@ -649,18 +699,16 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
         format!("syrah|feat/needs-input|{}", noop_run.session_id)
     );
 
-    // Release syrah so Case 2 can run a completed task that auto-releases syrah.
-    run_git(&env.cep_path("syrah"), &["checkout", "--detach"]);
-    run_git(
-        &env.repo_dir,
-        &[
-            "worktree",
-            "unlock",
-            env.cep_path("syrah").to_str().unwrap(),
-        ],
-    );
+    let syrah_after_case_1 = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_after_case_1.locked.is_none());
+    assert_eq!(syrah_after_case_1.head, WorktreeHead::Detached);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 
-    // Case 2: completed run auto-releases syrah; resume claims free syrah and checks out its branch.
+    // Case 2: completed run auto-releases syrah; resume claims free syrah, checks out its branch, and auto-releases on clean exit.
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args([
@@ -683,7 +731,7 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
     assert_eq!(completed_run.status, RunStatus::Completed);
 
     env.cmd()
-        .args(["resume", &completed_run.run_id])
+        .args(["resume", "--inline", &completed_run.run_id])
         .assert()
         .success();
     let resume_output_2 = fs::read_to_string(&marker_file).unwrap();
@@ -692,11 +740,14 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
         format!("syrah|feat/completed-work|{}", completed_run.session_id)
     );
 
-    let current_branch = run_git(
-        &env.cep_path("syrah"),
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-    );
-    assert_eq!(current_branch, "feat/completed-work");
+    let syrah_after_case_2 = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_after_case_2.locked.is_none());
+    assert_eq!(syrah_after_case_2.head, WorktreeHead::Detached);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 }
 
 #[test]
@@ -992,14 +1043,23 @@ resume = "printf '%s|%s\n' \"$SAISONNIER_MODEL\" '{{model}}' > '{}'"
     assert!(log2.contains("model=tick-override-model placeholder=tick-override-model"));
 
     // 3. `resume` uses the run receipt's model by default, and `resume -m` overrides it.
-    env.cmd().args(["resume", &run2.run_id]).assert().success();
+    env.cmd()
+        .args(["resume", "--inline", &run2.run_id])
+        .assert()
+        .success();
     assert_eq!(
         fs::read_to_string(&resume_marker).unwrap().trim(),
         "tick-override-model|tick-override-model"
     );
 
     env.cmd()
-        .args(["resume", &run2.run_id, "-m", "resume-override-model"])
+        .args([
+            "resume",
+            "--inline",
+            &run2.run_id,
+            "-m",
+            "resume-override-model",
+        ])
         .assert()
         .success();
     assert_eq!(
@@ -1077,20 +1137,43 @@ exit 0
     assert_eq!(dirty_run.status, RunStatus::Dirty);
     assert_eq!(dirty_run.cep, initial_cep);
 
-    // 3. Resume the completed run: since `initial_cep` is locked by dirty_run, resume claims `alternate_cep`
-    //    and updates completed_run.cep to `alternate_cep`.
+    // 3. By default `resume` is pinned to `initial_cep` and fails while `initial_cep` is locked by `dirty_run`.
+    //    Passing `--any-cep` claims `alternate_cep`, updates `completed_run.cep`, and auto-releases `alternate_cep` on clean exit.
     env.cmd()
-        .args(["resume", &completed_run.run_id])
+        .args(["resume", "--inline", &completed_run.run_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--any-cep"));
+
+    env.cmd()
+        .args(["resume", "--inline", "--any-cep", &completed_run.run_id])
         .assert()
         .success();
     let resumed_receipt = env.store().read_receipt(&completed_run.run_id).unwrap();
     assert_eq!(resumed_receipt.cep, alternate_cep);
-    let alternate_locked = list_worktrees(&env.git())
+    assert_eq!(resumed_receipt.status, RunStatus::Completed);
+    let alternate_after_resume = list_worktrees(&env.git())
         .unwrap()
         .into_iter()
         .find(|w| w.short_name == alternate_cep)
         .unwrap();
-    assert!(alternate_locked.locked.is_some());
+    assert!(alternate_after_resume.locked.is_none());
+    assert_eq!(alternate_after_resume.head, WorktreeHead::Detached);
+
+    // Re-lock `alternate_cep` under `saisonnier:resume:<run_id>` to verify `clean` releases resume-locked worktrees too.
+    run_git(
+        &env.cep_path(alternate_cep),
+        &["checkout", "feat/completed"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path(alternate_cep),
+        Some(&format!(
+            "saisonnier:resume:{} (feat/completed)",
+            completed_run.run_id
+        )),
+    )
+    .unwrap();
 
     // 4. Default `saisonnier clean` removes completed_run, releases `alternate_cep`, and leaves dirty_run untouched.
     env.cmd().args(["clean"]).assert().success();
@@ -1749,10 +1832,11 @@ git commit -m "Finish pi task"
     path_with_fakes.push(":");
     path_with_fakes.push(&orig_path);
 
-    // 1. `saisonnier resume --tmux -m opus:high <run_id>` expands both model and non-empty session_path.
+    // 1. `saisonnier resume -m opus:high <run_id>` defaults to tmux when available, uses `saisonnier-<run_id>`,
+    //    and expands both model and non-empty session_path.
     env.cmd()
         .env("PATH", &path_with_fakes)
-        .args(["resume", "--tmux", "-m", "opus:high", &receipt.run_id])
+        .args(["resume", "-m", "opus:high", &receipt.run_id])
         .assert()
         .success();
 
@@ -1765,6 +1849,13 @@ git commit -m "Finish pi task"
             receipt.session_path.display(),
             receipt.session_id
         )
+    );
+    let tmux_out = fs::read_to_string(&tmux_invocations).unwrap();
+    assert!(
+        tmux_out.contains(&format!("new-session -d -s saisonnier-{}", receipt.run_id)),
+        "expected tmux invocation to spawn session saisonnier-{}, got: {}",
+        receipt.run_id,
+        tmux_out
     );
 
     // 2. `saisonnier resume --tmux <run_id>` with a stale parent SAISONNIER_MODEL unsets it and passes the non-empty session_path.
@@ -1784,6 +1875,59 @@ git commit -m "Finish pi task"
             receipt.session_path.display(),
             receipt.session_id
         )
+    );
+
+    // 3. When `tmux new-session` fails to spawn, `saisonnier resume` rolls back the receipt and unlocks the newly claimed cep.
+    fs::write(
+        &fake_tmux,
+        "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  new-session) exit 1 ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    tmux_perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["resume", &receipt.run_id])
+        .assert()
+        .failure();
+
+    let after_failed_spawn = env.store().read_receipt(&receipt.run_id).unwrap();
+    assert_eq!(after_failed_spawn.status, RunStatus::Completed);
+    let syrah_after_failed_spawn = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(
+        syrah_after_failed_spawn.locked.is_none(),
+        "expected failed tmux spawn to unlock newly claimed syrah"
+    );
+    assert_eq!(syrah_after_failed_spawn.head, WorktreeHead::Detached);
+
+    // 4. When `tmux new-session` succeeds (leaving the detached session alive) and `attach-session` fails,
+    //    `saisonnier resume` does not roll back the `Running` receipt over the live detached session.
+    fs::write(
+        &fake_tmux,
+        "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  new-session) exit 0 ;;\n  attach-session|switch-client) exit 1 ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    tmux_perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["resume", &receipt.run_id])
+        .assert()
+        .failure();
+
+    let after_failed_attach = env.store().read_receipt(&receipt.run_id).unwrap();
+    assert_eq!(after_failed_attach.status, RunStatus::Running);
+    assert_eq!(
+        after_failed_attach.tmux_session,
+        format!("saisonnier-{}", receipt.run_id)
     );
 }
 
@@ -1876,7 +2020,7 @@ SAISONNIER_CEP = "spoofed-cep"
 
     env.cmd()
         .env("PATH", &path_with_bin)
-        .args(["resume", &receipts[0].run_id])
+        .args(["resume", "--inline", &receipts[0].run_id])
         .assert()
         .success();
 
@@ -2362,4 +2506,181 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
 
     assert!(env.store().list_tasks().unwrap().is_empty());
     assert_eq!(env.store().list_receipts().unwrap().len(), 4);
+}
+
+#[test]
+fn test_resume_lifecycle_marks_running_completes_dirty_run_auto_releases_and_drains_queue() {
+    let env = TestEnv::setup(&["syrah"]);
+    let status_during_resume = env._tmp.path().join("status-during-resume.json");
+    let guard_during_resume = env._tmp.path().join("guard-during-resume.txt");
+    let marker_during_resume = env._tmp.path().join("marker-during-resume.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "dirty_then_finish"
+
+[saisonnier.profiles.dirty_then_finish]
+run = '''
+echo "initial log line"
+echo "wip" > wip.txt
+'''
+resume = '''
+cp "{runs_dir}/$SAISONNIER_RUN_ID.json" "{status_out}"
+printf '%s' "${{VIGNOBLE_SAISONNIER:-}}" > "{guard_out}"
+git config --get "cep.state.syrah.marker" > "{marker_out}"
+git add wip.txt
+git commit -m "Commit wip during resume"
+'''
+
+[saisonnier.profiles.queued_after]
+run = '''
+echo "after resume" > after.txt
+git add after.txt
+git commit -m "Commit from queued task after resume auto-release"
+'''
+"#,
+        runs_dir = env.store().runs_dir().display(),
+        status_out = status_during_resume.display(),
+        guard_out = guard_during_resume.display(),
+        marker_out = marker_during_resume.display(),
+    ));
+
+    // 1. Run a task that exits 0 with uncommitted changes (`status = dirty`), keeping `syrah` locked.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/dirty-resume", "Leave dirty file"])
+        .assert()
+        .success();
+
+    let dirty_run = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/dirty-resume")
+        .unwrap();
+    assert_eq!(dirty_run.status, RunStatus::Dirty);
+    assert_eq!(dirty_run.summary.as_deref(), Some("initial log line"));
+
+    // Remove the prompt file to verify `saisonnier resume` does not require it to exist on disk.
+    fs::remove_file(&dirty_run.prompt_file).unwrap();
+
+    // 2. Enqueue a second task while `syrah` is still held by `dirty_run`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "queued_after",
+            "-b",
+            "feat/queued-after-resume",
+            "Drain after resume releases syrah",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    // 3. Resume `dirty_run`: while running it marks `status = running` and sets `VIGNOBLE_SAISONNIER=1`;
+    //    on clean exit after committing `wip.txt`, it preserves `.log`, updates receipt to `completed`,
+    //    auto-releases `syrah`, and triggers `tick` to drain the queued task.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["resume", "--inline", &dirty_run.run_id])
+        .assert()
+        .success();
+
+    let during_json: Value =
+        serde_json::from_str(&fs::read_to_string(&status_during_resume).unwrap()).unwrap();
+    assert_eq!(during_json["status"], "running");
+    assert!(during_json["finished_at"].is_null());
+    assert!(during_json["exit_code"].is_null());
+    assert_eq!(fs::read_to_string(&guard_during_resume).unwrap(), "1");
+    assert_eq!(
+        fs::read_to_string(&marker_during_resume).unwrap().trim(),
+        "💬"
+    );
+
+    let finalized = env.store().read_receipt(&dirty_run.run_id).unwrap();
+    assert_eq!(finalized.status, RunStatus::Completed);
+    assert_eq!(finalized.exit_code, Some(0));
+    assert!(finalized.finished_at.is_some());
+    assert!(finalized.seen);
+    assert_ne!(
+        finalized.end_sha.as_deref(),
+        Some(finalized.start_sha.as_str())
+    );
+    assert_eq!(finalized.summary.as_deref(), Some("initial log line"));
+    assert!(fs::read_to_string(&finalized.log_path)
+        .unwrap()
+        .contains("initial log line"));
+
+    // Queued task was drained onto `syrah` automatically when `resume` released `syrah`.
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let drained = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/queued-after-resume")
+        .unwrap();
+    assert_eq!(drained.status, RunStatus::Completed);
+    assert_eq!(drained.cep, "syrah");
+
+    // 4. Crash reconciliation on a clean zero-commit run locked with `saisonnier:resume:<run_id>` auto-releases `syrah`.
+    let crashed_resume_id = "20261129-120000-rescrash".to_string();
+    let syrah_sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    run_git(
+        &env.cep_path("syrah"),
+        &["checkout", "-b", "feat/resume-crash"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!(
+            "saisonnier:resume:{} (feat/resume-crash)",
+            crashed_resume_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    let crashed_resume_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: crashed_resume_id.clone(),
+        task_id: "20261129-120000-task".to_string(),
+        cep: "syrah".to_string(),
+        branch: "feat/resume-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha,
+        end_sha: None,
+        profile: "dirty_then_finish".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&crashed_resume_id),
+        log_path: env.store().log_path(&crashed_resume_id),
+        session_path: env.store().session_path(&crashed_resume_id),
+        session_id: "00000000-0000-4000-8000-000000000099".to_string(),
+        tmux_session: "nonexistent-vignoble-resume-crash/syrah".to_string(),
+        pid: None,
+        started_at: "2026-11-29T12:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: true,
+        labels: Default::default(),
+    };
+    env.store().write_receipt(&crashed_resume_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+
+    let reconciled = env.store().read_receipt(&crashed_resume_id).unwrap();
+    assert_eq!(reconciled.status, RunStatus::Crashed);
+    let syrah_after_crash = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_after_crash.locked.is_none());
+    assert_eq!(syrah_after_crash.head, WorktreeHead::Detached);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 }
