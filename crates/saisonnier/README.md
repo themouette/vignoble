@@ -64,6 +64,9 @@ model = "opus"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}"}'
+
 [saisonnier.profiles.claude]
 run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
 resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
@@ -72,3 +75,6 @@ resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAI
 host = "user@devbox"
 path = "projects/my-repo"
 ```
+
+`[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `resume`, or `model` settings. Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`.
+

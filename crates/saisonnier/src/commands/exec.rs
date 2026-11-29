@@ -4,7 +4,7 @@ use crate::{
         ExecutionContext,
     },
     store::{now_iso8601_utc, RunStatus},
-    template::{build_command, TemplateVars},
+    template::{build_command, is_valid_env_var_name, render_placeholders, TemplateVars},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
@@ -82,6 +82,12 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
     };
 
     let mut cmd = build_command(run_spec, &vars)?;
+    for (key, val) in &profile.env {
+        if !is_valid_env_var_name(key) {
+            bail!("Invalid environment variable name '{}' in profile env", key);
+        }
+        cmd.env(key, render_placeholders(val, &vars));
+    }
     cmd.env("VIGNOBLE_SAISONNIER", "1")
         .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
         .env("SAISONNIER_RUN_ID", &receipt.run_id)

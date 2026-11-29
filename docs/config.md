@@ -260,6 +260,9 @@ model = "opus"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true}'
+
 [saisonnier.profiles.claude]
 run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
 resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
@@ -280,6 +283,22 @@ path = "projects/my-repo"
 | `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
 | `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, and `$SAISONNIER_MODEL` environment variables. |
 | `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume [-m <model>] [--tmux] <run-id>` (executed directly in the current terminal by default, or in `tmux` when `--tmux` is passed). |
+| `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to both `run` and `resume` (including `saisonnier resume --tmux`). Values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
+
+#### Example: Scoping `PI_AUTOMODE_SETTINGS_JSON` to `saisonnier` Workers
+
+Because `[saisonnier.profiles.<name>.env]` merges into built-in profiles without clearing `run` or `resume`, you can pass environment variables such as `PI_AUTOMODE_SETTINGS_JSON` only when `pi` is launched by `saisonnier`:
+
+```toml
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '''
+{
+  "enabled": true,
+  "worktree": "{path}",
+  "branch": "{branch}"
+}
+'''
+```
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 

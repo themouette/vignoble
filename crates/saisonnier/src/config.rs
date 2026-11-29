@@ -5,7 +5,7 @@ use cli_core::{
 };
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "vignoble";
@@ -30,6 +30,8 @@ pub struct PartialProfileConfig {
     pub resume: Option<CommandSpec>,
     #[serde(alias = "default_model")]
     pub model: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +39,8 @@ pub struct ProfileConfig {
     pub run: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl ProfileConfig {
@@ -54,6 +58,9 @@ impl ProfileConfig {
             } else {
                 Some(trimmed.to_string())
             };
+        }
+        for (key, value) in partial.env {
+            self.env.insert(key, value);
         }
     }
 }
@@ -404,6 +411,49 @@ model = "opus"
             cfg.resolve_model("pi", Some("gpt-5"), Some("haiku"))
                 .as_deref(),
             Some("haiku")
+        );
+    }
+
+    #[test]
+    fn test_profile_env_merges_across_cascading_configs_without_clearing_defaults() {
+        let global_toml = r#"
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"rules":"global"}'
+SHARED_TOKEN = "from-global"
+"#;
+        let repo_toml = r#"
+[saisonnier.profiles.pi.env]
+PI_AUTOMODE_SETTINGS_JSON = '{"rules":"repo-override"}'
+REPO_ONLY = "from-repo"
+
+[repos."web-ui".saisonnier.profiles.pi.env]
+WEB_UI_FLAG = "enabled"
+"#;
+        let partial_global: PartialConfig = toml::from_str(global_toml).unwrap();
+        let partial_repo: PartialConfig = toml::from_str(repo_toml).unwrap();
+
+        let cfg = EffectiveConfig::default()
+            .apply_partial_for_repo(partial_global, Some("web-ui"))
+            .apply_partial_for_repo(partial_repo, Some("web-ui"));
+
+        let pi = &cfg.profiles["pi"];
+        assert!(pi.run.is_some());
+        assert!(pi.resume.is_some());
+        assert_eq!(
+            pi.env.get("PI_AUTOMODE_SETTINGS_JSON").map(String::as_str),
+            Some(r#"{"rules":"repo-override"}"#)
+        );
+        assert_eq!(
+            pi.env.get("SHARED_TOKEN").map(String::as_str),
+            Some("from-global")
+        );
+        assert_eq!(
+            pi.env.get("REPO_ONLY").map(String::as_str),
+            Some("from-repo")
+        );
+        assert_eq!(
+            pi.env.get("WEB_UI_FLAG").map(String::as_str),
+            Some("enabled")
         );
     }
 }
