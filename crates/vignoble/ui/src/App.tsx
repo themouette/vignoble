@@ -430,7 +430,14 @@ export function App(): React.ReactElement {
     if (!state) return [];
     return state.queued.filter((t) =>
       matchesSearchAndLabels(
-        [t.task_id, t.prompt, t.branch, t.effective_profile, t.effective_model],
+        [
+          t.task_id,
+          t.prompt,
+          t.branch,
+          t.effective_profile,
+          t.effective_model,
+          t.hold ? "held" : "ready",
+        ],
         t.labels,
         searchQuery
       )
@@ -654,6 +661,9 @@ export function App(): React.ReactElement {
       >
         <div className="card-row-top">
           <span className="status-badge badge-yellow">#{queuePos} queued</span>
+          {task.hold && (
+            <span className="status-badge badge-orange">⏸ held</span>
+          )}
           <span className="profile-tag">
             {task.effective_profile}
             {task.effective_model ? `:${task.effective_model}` : ""}
@@ -1604,6 +1614,27 @@ function QueuedTaskInspector({
     }
   };
 
+  const handleToggleHold = async () => {
+    const nextHold = !task.hold;
+    setSaving(true);
+    try {
+      const res = await editTask(task.task_id, {
+        hold: nextHold,
+      });
+      onStateUpdate(res.state);
+      notify(
+        nextHold
+          ? `Held task ${task.task_id}`
+          : `Unheld task ${task.task_id}`,
+        "info"
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleRunNow = async () => {
     setSaving(true);
     try {
@@ -1614,6 +1645,7 @@ function QueuedTaskInspector({
           base,
           profile,
           model,
+          hold: false,
         });
       }
       const res = await runTaskNow(task.task_id);
@@ -1645,7 +1677,12 @@ function QueuedTaskInspector({
       <div className="detail-header">
         <div>
           <div className="detail-badges">
-            <span className="status-badge badge-yellow">• Queued Task</span>
+            <span className="status-badge badge-yellow">
+              {task.hold ? "⏸ Queued Task" : "• Queued Task"}
+            </span>
+            {task.hold && (
+              <span className="status-badge badge-orange">⏸ held</span>
+            )}
             <span className="mono-id">{task.task_id}</span>
             {isDirty && (
               <span className="badge badge-orange">Unsaved edits</span>
@@ -1753,8 +1790,21 @@ function QueuedTaskInspector({
             type="button"
             className="btn btn-secondary"
             disabled={saving}
+            onClick={() => void handleToggleHold()}
+            title={
+              task.hold
+                ? "Release hold so saisonnier tick can claim this task"
+                : "Put this task on hold so workers skip it until unheld"
+            }
+          >
+            {task.hold ? "▶ Unhold" : "⏸ Hold"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={saving}
             onClick={handleRunNow}
-            title="Prioritize this task and run saisonnier tick immediately"
+            title="Prioritize this task, clear hold if set, and run saisonnier tick immediately"
           >
             ▶ Run Now
           </button>
@@ -2806,6 +2856,7 @@ function EnqueueModal({
     initialLabels ?? {}
   );
   const [pendingLabelInput, setPendingLabelInput] = useState<string>("");
+  const [hold, setHold] = useState<boolean>(false);
   const [noTick, setNoTick] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
 
@@ -2850,6 +2901,7 @@ function EnqueueModal({
           Object.keys(effectiveLabels).length > 0
             ? effectiveLabels
             : undefined,
+        hold: hold || undefined,
         no_tick: noTick,
       });
       notify(res.message, "success");
@@ -2968,6 +3020,18 @@ function EnqueueModal({
           <label className="checkbox-row">
             <input
               type="checkbox"
+              checked={hold}
+              onChange={(e) => setHold(e.target.checked)}
+            />
+            <span>
+              Hold in queue (<code>--hold</code>): skip this task when claiming
+              free ceps until unheld
+            </span>
+          </label>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
               checked={noTick}
               onChange={(e) => setNoTick(e.target.checked)}
             />
@@ -2993,6 +3057,8 @@ function EnqueueModal({
             >
               {submitting
                 ? "Enqueuing…"
+                : hold
+                ? "Enqueue on Hold"
                 : noTick
                 ? "Add to Queue"
                 : "Enqueue & Drain Queue"}

@@ -52,6 +52,10 @@ pub struct EnqueueArgs {
     )]
     pub label: Vec<String>,
 
+    /// Put the enqueued task on hold so workers skip it until unheld
+    #[arg(short = 'H', long = "hold")]
+    pub hold: bool,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -135,6 +139,9 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             forwarded.push("--label".to_string());
             forwarded.push(spec.clone());
         }
+        if args.hold {
+            forwarded.push("--hold".to_string());
+        }
         if args.no_tick {
             forwarded.push("--no-tick".to_string());
         }
@@ -175,17 +182,27 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             .filter(|s| !s.is_empty())
             .map(String::from),
         labels,
+        hold: args.hold,
     };
 
     ctx.store.write_task(&task)?;
 
-    println!(
-        "{}Enqueued task {}",
-        color_str(GREEN_TICK_SYMBOL, "green"),
-        color_str(&task.task_id, "cyan")
-    );
+    if task.hold {
+        println!(
+            "{} Enqueued task {} {}",
+            color_str("⏸", "yellow"),
+            color_str(&task.task_id, "cyan"),
+            color_str("(on hold)", "yellow")
+        );
+    } else {
+        println!(
+            "{}Enqueued task {}",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(&task.task_id, "cyan")
+        );
+    }
 
-    if !args.no_tick {
+    if !args.no_tick && !args.hold {
         tick::execute(
             ctx,
             &TickArgs {

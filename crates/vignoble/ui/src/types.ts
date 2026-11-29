@@ -33,6 +33,7 @@ export interface QueuedTask {
   profile: string | null;
   model: string | null;
   labels: Record<string, string>;
+  hold: boolean;
   effective_profile: string;
   effective_model: string | null;
 }

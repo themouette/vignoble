@@ -64,6 +64,7 @@ export async function enqueueTask(payload: {
   model?: string;
   labels?: Record<string, string>;
   label?: string[];
+  hold?: boolean;
   no_tick?: boolean;
 }): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/tasks`, {
@@ -80,8 +81,10 @@ export async function editTask(
     base?: string;
     profile?: string;
     model?: string;
+    hold?: boolean;
     labels?: Record<string, string>;
     label?: string[];
+    tick?: boolean;
   }
 ): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/tasks/${encodeURIComponent(taskId)}`, {

@@ -24,6 +24,8 @@ pub struct QueuedTask {
     pub model: Option<String>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub hold: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -837,6 +839,7 @@ mod tests {
         }"#;
         let task: QueuedTask = serde_json::from_str(task_json).unwrap();
         assert!(task.labels.is_empty());
+        assert!(!task.hold);
 
         let receipt_json = r#"{
             "schema_version": 1,

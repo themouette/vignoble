@@ -1,5 +1,8 @@
 use crate::{
-    commands::ExecutionContext,
+    commands::{
+        tick::{self, TickArgs},
+        ExecutionContext,
+    },
     parcelle,
     store::{apply_label_spec, apply_label_specs, format_labels_display, QueuedTask},
 };
@@ -50,6 +53,22 @@ pub struct EditArgs {
     )]
     pub label: Vec<String>,
 
+    /// Put the queued task on hold so workers skip it until unheld
+    #[arg(long = "hold", conflicts_with = "unhold")]
+    pub hold: bool,
+
+    /// Release hold on the queued task so workers can claim it
+    #[arg(long = "unhold", conflicts_with = "hold")]
+    pub unhold: bool,
+
+    /// Do not run tick when unholding a task
+    #[arg(long = "no-tick")]
+    pub no_tick: bool,
+
+    /// Execute claimed tasks inline instead of spawning detached tmux sessions
+    #[arg(long = "inline")]
+    pub inline: bool,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
@@ -88,25 +107,29 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
             forwarded.push("--label".to_string());
             forwarded.push(spec.clone());
         }
+        if args.hold {
+            forwarded.push("--hold".to_string());
+        }
+        if args.unhold {
+            forwarded.push("--unhold".to_string());
+        }
+        if args.no_tick {
+            forwarded.push("--no-tick".to_string());
+        }
+        if args.inline {
+            forwarded.push("--inline".to_string());
+        }
         let interactive = args.prompt.is_none()
             && args.file.is_none()
             && args.branch.is_none()
             && args.base.is_none()
             && args.profile.is_none()
             && args.model.is_none()
-            && args.label.is_empty();
+            && args.label.is_empty()
+            && !args.hold
+            && !args.unhold;
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, interactive);
     }
-
-    let Some(mut task) = ctx.store.find_task(&args.id)? else {
-        if ctx.store.find_receipt(&args.id)?.is_some() {
-            bail!(
-                "Task '{}' has already started or finished; only queued tasks can be edited.",
-                args.id
-            );
-        }
-        bail!("No queued task found matching '{}'", args.id);
-    };
 
     let has_flag_edits = args.prompt.is_some()
         || args.file.is_some()
@@ -114,9 +137,23 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         || args.base.is_some()
         || args.profile.is_some()
         || args.model.is_some()
-        || !args.label.is_empty();
+        || !args.label.is_empty()
+        || args.hold
+        || args.unhold;
 
-    if has_flag_edits {
+    let (task_id, was_held, is_held) = if has_flag_edits {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let Some(mut task) = ctx.store.find_task(&args.id)? else {
+            if ctx.store.find_receipt(&args.id)?.is_some() {
+                bail!(
+                    "Task '{}' has already started or finished; only queued tasks can be edited.",
+                    args.id
+                );
+            }
+            bail!("No queued task found matching '{}'", args.id);
+        };
+        let was_held = task.hold;
+
         if let Some(ref file) = args.file {
             let content = fs::read_to_string(file)
                 .with_context(|| format!("Failed to read prompt file {}", file.display()))?;
@@ -173,7 +210,25 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         if !args.label.is_empty() {
             apply_label_specs(&mut task.labels, &args.label)?;
         }
+        if args.hold {
+            task.hold = true;
+        } else if args.unhold {
+            task.hold = false;
+        }
+
+        ctx.store.write_task(&task)?;
+        (task.task_id, was_held, task.hold)
     } else {
+        let Some(mut task) = ctx.store.find_task(&args.id)? else {
+            if ctx.store.find_receipt(&args.id)?.is_some() {
+                bail!(
+                    "Task '{}' has already started or finished; only queued tasks can be edited.",
+                    args.id
+                );
+            }
+            bail!("No queued task found matching '{}'", args.id);
+        };
+        let was_held = task.hold;
         let initial_buffer = render_editor_buffer(&task);
         let edited = edit_prompt_in_editor(&task.task_id, &initial_buffer)?;
         parse_editor_buffer(&mut task, &edited)?;
@@ -186,14 +241,35 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
                 );
             }
         }
-    }
 
-    ctx.store.write_task(&task)?;
+        let _lock = ctx.store.acquire_tick_lock()?;
+        if ctx.store.find_task(&task.task_id)?.is_none() {
+            bail!(
+                "Task '{}' was claimed or cancelled while editing.",
+                task.task_id
+            );
+        }
+        ctx.store.write_task(&task)?;
+        (task.task_id, was_held, task.hold)
+    };
+
     println!(
         "{}Updated queued task {}",
         color_str(GREEN_TICK_SYMBOL, "green"),
-        color_str(&task.task_id, "cyan")
+        color_str(&task_id, "cyan")
     );
+
+    if was_held && !is_held && !args.no_tick {
+        tick::execute(
+            ctx,
+            &TickArgs {
+                model: None,
+                parcelle: None,
+                inline: args.inline,
+            },
+        )?;
+    }
+
     Ok(())
 }
 
@@ -210,9 +286,10 @@ pub fn render_editor_buffer(task: &QueuedTask) -> String {
          # profile: {}\n\
          # model: {}\n\
          # labels: {}\n\
+         # hold: {}\n\
          #\n\
          {}",
-        task.task_id, branch, base, profile, model, labels, task.prompt
+        task.task_id, branch, base, profile, model, labels, task.hold, task.prompt
     )
 }
 
@@ -223,6 +300,7 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
     let mut model_opt: Option<String> = None;
     let mut labels_line: Option<String> = None;
     let mut label_ops: Vec<String> = Vec::new();
+    let mut hold_opt: Option<String> = None;
 
     let mut prompt_byte_offset = 0;
     for line in content.split_inclusive('\n') {
@@ -251,6 +329,9 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
                 if !spec.is_empty() {
                     label_ops.push(spec.to_string());
                 }
+                true
+            } else if let Some(val) = directive.strip_prefix("hold:") {
+                hold_opt = Some(val.trim().to_string());
                 true
             } else {
                 false
@@ -307,6 +388,16 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
         task.labels = updated;
     } else if !label_ops.is_empty() {
         apply_label_specs(&mut task.labels, &label_ops)?;
+    }
+    if let Some(raw_hold) = hold_opt {
+        match raw_hold.to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" => task.hold = true,
+            "false" | "no" | "0" | "off" | "" => task.hold = false,
+            _ => bail!(
+                "Invalid hold value '{}': expected 'true' or 'false'",
+                raw_hold
+            ),
+        }
     }
 
     task.prompt = prompt_body.to_string();
@@ -381,6 +472,7 @@ mod tests {
             profile: Some("pi".to_string()),
             model: Some("opus".to_string()),
             labels,
+            hold: false,
         }
     }
 
@@ -389,12 +481,13 @@ mod tests {
         let mut task = sample_task();
         let rendered = render_editor_buffer(&task);
         assert!(rendered.contains("# labels: env:staging, feature:auth\n"));
+        assert!(rendered.contains("# hold: false\n"));
 
         // Roundtrip without changes preserves all fields and prompt.
         parse_editor_buffer(&mut task, &rendered).unwrap();
         assert_eq!(task, sample_task());
 
-        // Editing headers and repeatable `# label:` directives mutates task metadata and labels.
+        // Editing headers and repeatable `# label:` directives mutates task metadata, labels, and hold state.
         let edited = "\
 # Edit queued task 20261129-0001-abcdef
 # branch: feat/new-oauth
@@ -404,6 +497,7 @@ mod tests {
 # labels: env=prod, team:security
 # label: +priority:high
 # label: -team:security
+# hold: true
 #
 # Markdown Heading Preserved
 Updated body line
@@ -413,6 +507,7 @@ Updated body line
         assert_eq!(task.base, None);
         assert_eq!(task.profile.as_deref(), Some("claude"));
         assert_eq!(task.model.as_deref(), Some("sonnet"));
+        assert!(task.hold);
         assert_eq!(task.labels.len(), 2);
         assert_eq!(task.labels.get("env").map(String::as_str), Some("prod"));
         assert_eq!(

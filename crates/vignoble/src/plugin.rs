@@ -234,9 +234,10 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-l <label-filter>] [--json]`; marks unread runs with `{unread}` and zero-commit runs with `{waiting}` `no_changes`).
-- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] "<prompt>"` (or `-f <file>`).
-- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m` / `-l`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-l <label-filter>] [--held | --ready] [--json]`; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
+- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] "<prompt>"` (or `-f <file>`).
+- **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-l <label-filter>]` and `saisonnier unhold [<target>...] [-l <label-filter>] [--no-tick]`.
+- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
 - **Add, update, or remove labels on a task or run:** `saisonnier label <task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <task-or-run-id>`

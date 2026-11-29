@@ -3,6 +3,7 @@ pub mod clean;
 pub mod edit;
 pub mod enqueue;
 pub mod exec;
+pub mod hold;
 pub mod inspect;
 pub mod label;
 pub mod list;
