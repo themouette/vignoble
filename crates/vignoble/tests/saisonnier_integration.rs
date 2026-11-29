@@ -1467,6 +1467,72 @@ resume = "true"
         follow_text,
         "[bash] cargo check\nSession finished cleanly.\n"
     );
+
+    // 6. Claude Code session JSONL under `~/.claude/projects/<project-slug>/<session_id>.jsonl` is resolved
+    //    and `saisonnier logs -f` exits cleanly (reconciling to `Crashed`) when the worker terminates unexpectedly.
+    let claude_run_id = "20261128-100005-claude01".to_string();
+    let claude_session_id = "00000000-0000-4000-8000-000000000014".to_string();
+    let claude_slug_dir = env
+        ._tmp
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join("-tmp-vignoble-syrah");
+    fs::create_dir_all(&claude_slug_dir).unwrap();
+    let claude_jsonl_path = claude_slug_dir.join(format!("{}.jsonl", claude_session_id));
+    fs::write(
+        &claude_jsonl_path,
+        concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/main.rs"}}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Inspected src/main.rs before crash."}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let claude_log_path = env.store().log_path(&claude_run_id);
+    fs::write(&claude_log_path, "").unwrap();
+    let claude_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: claude_run_id.clone(),
+        task_id: "20261128-100005-task5".to_string(),
+        cep: "syrah".to_string(),
+        branch: "saisonnier/claude-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "claude".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&claude_run_id),
+        log_path: claude_log_path,
+        session_path: env.store().session_path(&claude_run_id),
+        session_id: claude_session_id,
+        tmux_session: "nonexistent-vignoble-claude-crash-session/syrah".to_string(),
+        pid: None,
+        started_at: "2026-11-28T10:00:07Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+    };
+    env.store().write_receipt(&claude_receipt).unwrap();
+
+    let claude_follow_out = env
+        .cmd()
+        .args(["logs", "-f", "--raw", &claude_run_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        String::from_utf8(claude_follow_out).unwrap(),
+        "[Read] src/main.rs\nInspected src/main.rs before crash.\n"
+    );
+    let reconciled_claude = env.store().read_receipt(&claude_run_id).unwrap();
+    assert_eq!(reconciled_claude.status, RunStatus::Crashed);
+    assert!(reconciled_claude.seen);
 }
 
 #[test]
