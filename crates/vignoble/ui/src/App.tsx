@@ -1103,6 +1103,99 @@ interface RunInspectorProps {
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
 
+interface ResumeResultData {
+  mode: string;
+  message: string;
+  tmux_session?: string;
+  attach_command?: string;
+  cep?: string;
+}
+
+function ResumeResultBox({
+  result,
+  busy,
+  onCopy,
+  onReleaseWorktree,
+}: {
+  result: ResumeResultData;
+  busy: boolean;
+  onCopy: (text: string, label: string) => void;
+  onReleaseWorktree: (cepName: string) => void;
+}): React.ReactElement {
+  return (
+    <div className="resume-result-box">
+      <div className="resume-result-header">
+        <strong>✔ {result.message}</strong>
+        {result.cep && <span className="cep-tag">🌿 {result.cep}</span>}
+      </div>
+      {result.attach_command && (
+        <>
+          <div className="resume-step">
+            <span className="resume-step-label">
+              <strong>1. Attach in terminal:</strong>
+            </span>
+            <div className="cli-copy-row">
+              <code>{result.attach_command}</code>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() =>
+                  onCopy(result.attach_command!, "tmux attach command")
+                }
+              >
+                Copy
+              </button>
+            </div>
+          </div>
+          <ul className="resume-tips">
+            <li>
+              <strong>Detach (keep session running in background):</strong> press{" "}
+              <code>Ctrl-b</code> then <code>d</code> inside <code>tmux</code>
+            </li>
+            <li>
+              <strong>Exit agent &amp; close tmux session:</strong> press{" "}
+              <code>Ctrl-d</code> (or <code>/exit</code> / <code>/quit</code>)
+              inside the agent
+            </li>
+          </ul>
+        </>
+      )}
+      {result.cep && (
+        <div className="resume-step">
+          <span className="resume-step-label">
+            <strong>
+              {result.attach_command ? "2. " : ""}Release worktree back to pool
+              when done:
+            </strong>
+          </span>
+          <div className="cli-copy-row">
+            <code>cep release {result.cep}</code>
+            <div className="cli-copy-actions">
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() =>
+                  onCopy(`cep release ${result.cep}`, "cep release command")
+                }
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                disabled={busy}
+                onClick={() => onReleaseWorktree(result.cep!)}
+              >
+                🔓 Release {result.cep}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function RunInspector({
   runId,
   detail,
@@ -1124,13 +1217,8 @@ function RunInspector({
   const [busy, setBusy] = useState<boolean>(false);
   const [followUpPrompt, setFollowUpPrompt] = useState<string>("");
   const [resumeModel, setResumeModel] = useState<string>("");
-  const [lastResumeResult, setLastResumeResult] = useState<{
-    mode: string;
-    message: string;
-    tmux_session?: string;
-    attach_command?: string;
-    cep?: string;
-  } | null>(null);
+  const [lastResumeResult, setLastResumeResult] =
+    useState<ResumeResultData | null>(null);
 
   useEffect(() => {
     setLastResumeResult(null);
@@ -1226,6 +1314,28 @@ function RunInspector({
       if (mode === "followup") {
         setFollowUpPrompt("");
       }
+      onRefreshDetail();
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReleaseWorktree = async (
+    cepName: string,
+    force = false,
+    keepBranch = false
+  ) => {
+    setBusy(true);
+    try {
+      const res = await releaseWorktree(cepName, {
+        force,
+        keep_branch: keepBranch,
+        no_tick: false,
+      });
+      onStateUpdate(res.state);
       onRefreshDetail();
       notify(res.message, "success");
     } catch (err) {
@@ -1426,31 +1536,14 @@ function RunInspector({
             )}
 
             {lastResumeResult && (
-              <div className="resume-result-box">
-                <div className="resume-result-header">
-                  <strong>✔ {lastResumeResult.message}</strong>
-                  {lastResumeResult.cep && (
-                    <span className="cep-tag">🌿 {lastResumeResult.cep}</span>
-                  )}
-                </div>
-                {lastResumeResult.attach_command && (
-                  <div className="cli-copy-row">
-                    <code>{lastResumeResult.attach_command}</code>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-secondary"
-                      onClick={() =>
-                        copyText(
-                          lastResumeResult.attach_command!,
-                          "tmux attach command"
-                        )
-                      }
-                    >
-                      Copy
-                    </button>
-                  </div>
-                )}
-              </div>
+              <ResumeResultBox
+                result={lastResumeResult}
+                busy={busy}
+                onCopy={copyText}
+                onReleaseWorktree={(cepName) =>
+                  void handleReleaseWorktree(cepName, false, false)
+                }
+              />
             )}
 
             {/* Uncommitted Worktree Status */}
@@ -1611,31 +1704,14 @@ function RunInspector({
         {activeTab === "resume" && !isRunning && (
           <div className="resume-tab">
             {lastResumeResult && (
-              <div className="resume-result-box">
-                <div className="resume-result-header">
-                  <strong>✔ {lastResumeResult.message}</strong>
-                  {lastResumeResult.cep && (
-                    <span className="cep-tag">🌿 {lastResumeResult.cep}</span>
-                  )}
-                </div>
-                {lastResumeResult.attach_command && (
-                  <div className="cli-copy-row">
-                    <code>{lastResumeResult.attach_command}</code>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-secondary"
-                      onClick={() =>
-                        copyText(
-                          lastResumeResult.attach_command!,
-                          "tmux attach command"
-                        )
-                      }
-                    >
-                      Copy
-                    </button>
-                  </div>
-                )}
-              </div>
+              <ResumeResultBox
+                result={lastResumeResult}
+                busy={busy}
+                onCopy={copyText}
+                onReleaseWorktree={(cepName) =>
+                  void handleReleaseWorktree(cepName, false, false)
+                }
+              />
             )}
 
             <div className="panel-card">
@@ -1704,6 +1780,12 @@ function RunInspector({
                     Copy CLI Command
                   </button>
                 </div>
+                <span className="muted-text">
+                  In <code>--tmux</code> mode: detach with{" "}
+                  <code>Ctrl-b d</code>, exit the agent with{" "}
+                  <code>Ctrl-d</code>, and release the worktree when finished
+                  with <code>cep release {receipt.cep}</code>.
+                </span>
               </div>
             </div>
 
