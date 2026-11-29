@@ -1,15 +1,19 @@
 use crate::{
-    commands::ExecutionContext,
+    commands::{
+        is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
+        ExecutionContext,
+    },
     parcelle,
-    store::{RunReceipt, RunStatus, VignobleStore},
+    store::{now_iso8601_utc, RunReceipt, RunStatus, VignobleStore},
 };
 use anyhow::{anyhow, Context, Result};
 use clap::Args;
 use cli_core::ui::render_markdown;
+use git_core::worktree::list_worktrees;
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -51,10 +55,16 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, args.follow);
     }
 
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+    }
+
     let mut receipt = ctx
         .store
         .find_receipt(&args.run_id)?
         .ok_or_else(|| anyhow!("No run receipt found matching '{}'", args.run_id))?;
+    let was_running = receipt.status == RunStatus::Running;
     ctx.store.mark_receipt_seen(&mut receipt);
 
     let mut stdout = io::stdout();
@@ -64,7 +74,58 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         args,
         &mut stdout,
         Duration::from_millis(150),
-    )
+    )?;
+
+    if args.follow && was_running {
+        if let Ok(updated) = ctx.store.read_receipt(&receipt.run_id) {
+            if updated.status == RunStatus::Crashed {
+                if let Ok(_lock) = ctx.store.acquire_tick_lock() {
+                    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                    reconcile_crashed_worktree(ctx, &worktrees, &updated);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn default_claude_projects_dir() -> Option<PathBuf> {
+    if let Some(config_dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(config_dir).join("projects"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(".claude").join("projects"))
+}
+
+pub fn resolve_session_jsonl_path(receipt: &RunReceipt) -> Option<PathBuf> {
+    resolve_session_jsonl_path_in(receipt, default_claude_projects_dir().as_deref())
+}
+
+pub fn resolve_session_jsonl_path_in(
+    receipt: &RunReceipt,
+    claude_projects_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if receipt.session_path.is_file() {
+        return Some(receipt.session_path.clone());
+    }
+    let session_id = receipt.session_id.trim();
+    if session_id.is_empty() || session_id.contains('/') || session_id.contains('\\') {
+        return None;
+    }
+    let projects_dir = claude_projects_dir?;
+    let file_name = format!("{}.jsonl", session_id);
+    let entries = fs::read_dir(projects_dir).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn stream_run_logs<W: Write>(
@@ -73,6 +134,24 @@ pub fn stream_run_logs<W: Write>(
     args: &LogsArgs,
     out: &mut W,
     poll_interval: Duration,
+) -> Result<()> {
+    stream_run_logs_with_claude_dir(
+        store,
+        receipt,
+        args,
+        out,
+        poll_interval,
+        default_claude_projects_dir().as_deref(),
+    )
+}
+
+pub fn stream_run_logs_with_claude_dir<W: Write>(
+    store: &VignobleStore,
+    receipt: &RunReceipt,
+    args: &LogsArgs,
+    out: &mut W,
+    poll_interval: Duration,
+    claude_projects_dir: Option<&Path>,
 ) -> Result<()> {
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
@@ -84,15 +163,15 @@ pub fn stream_run_logs<W: Write>(
 
     let mut session_offset = 0u64;
     let mut session_line_buf = String::new();
-    let prefer_session = receipt.session_path.is_file()
-        && (log_content.trim().is_empty() || receipt.status == RunStatus::Running);
+    let allow_session = log_content.trim().is_empty() || receipt.status == RunStatus::Running;
+    let mut resolved_session_path = if allow_session {
+        resolve_session_jsonl_path_in(receipt, claude_projects_dir)
+    } else {
+        None
+    };
 
-    let session_initial = if prefer_session {
-        read_new_bytes(
-            &receipt.session_path,
-            &mut session_offset,
-            &mut session_line_buf,
-        );
+    let session_initial = if let Some(ref session_path) = resolved_session_path {
+        read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
         if args.follow && receipt.status == RunStatus::Running {
             drain_complete_session_lines(&mut session_line_buf)
         } else {
@@ -128,17 +207,20 @@ pub fn stream_run_logs<W: Write>(
     let mut session_pending = String::new();
 
     loop {
-        read_new_bytes(
-            &receipt.session_path,
-            &mut session_offset,
-            &mut session_line_buf,
-        );
-        let new_session = drain_complete_session_lines(&mut session_line_buf);
-        if !new_session.is_empty() {
-            using_session = true;
-            emitted_from_session = true;
-            session_pending.push_str(&new_session);
-            flush_ready_markdown_to(out, &mut session_pending, args.raw, false)?;
+        if allow_session {
+            if resolved_session_path.is_none() {
+                resolved_session_path = resolve_session_jsonl_path_in(receipt, claude_projects_dir);
+            }
+            if let Some(ref session_path) = resolved_session_path {
+                read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
+                let new_session = drain_complete_session_lines(&mut session_line_buf);
+                if !new_session.is_empty() {
+                    using_session = true;
+                    emitted_from_session = true;
+                    session_pending.push_str(&new_session);
+                    flush_ready_markdown_to(out, &mut session_pending, args.raw, false)?;
+                }
+            }
         }
 
         if !using_session {
@@ -147,20 +229,37 @@ pub fn stream_run_logs<W: Write>(
         }
 
         let mut current = store.read_receipt(&receipt.run_id)?;
-        if current.status != RunStatus::Running {
-            read_new_bytes(
-                &receipt.session_path,
-                &mut session_offset,
-                &mut session_line_buf,
-            );
-            let final_session = drain_all_session_lines(&mut session_line_buf);
-            if !final_session.is_empty() {
-                emitted_from_session = true;
-                session_pending.push_str(&final_session);
+        if current.status == RunStatus::Running && !is_receipt_process_alive(&current) {
+            current = store.read_receipt(&receipt.run_id)?;
+            if current.status == RunStatus::Running {
+                current.status = RunStatus::Crashed;
+                current.finished_at = Some(now_iso8601_utc());
+                current.summary = Some(if !current.tmux_session.is_empty() {
+                    "tmux session terminated unexpectedly".to_string()
+                } else {
+                    "inline worker process terminated unexpectedly".to_string()
+                });
+                store.write_receipt(&current)?;
             }
-            flush_ready_markdown_to(out, &mut session_pending, args.raw, true)?;
+        }
+        if current.status != RunStatus::Running {
+            if allow_session {
+                if resolved_session_path.is_none() {
+                    resolved_session_path =
+                        resolve_session_jsonl_path_in(receipt, claude_projects_dir);
+                }
+                if let Some(ref session_path) = resolved_session_path {
+                    read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
+                }
+                let final_session = drain_all_session_lines(&mut session_line_buf);
+                if !final_session.is_empty() {
+                    emitted_from_session = true;
+                    session_pending.push_str(&final_session);
+                }
+                flush_ready_markdown_to(out, &mut session_pending, args.raw, true)?;
+            }
 
-            // `pi -p` flushes the final assistant message to `.log` on exit.
+            // `pi -p` / `claude -p` flushes the final assistant message to `.log` on exit.
             // Skip `.log` when `.session.jsonl` already emitted session events.
             if !emitted_from_session {
                 read_new_bytes(&receipt.log_path, &mut log_offset, &mut log_pending);
@@ -178,6 +277,13 @@ pub fn stream_run_logs<W: Write>(
 }
 
 pub fn read_effective_log_content(receipt: &RunReceipt) -> Result<String> {
+    read_effective_log_content_in(receipt, default_claude_projects_dir().as_deref())
+}
+
+pub fn read_effective_log_content_in(
+    receipt: &RunReceipt,
+    claude_projects_dir: Option<&Path>,
+) -> Result<String> {
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
             .with_context(|| format!("Failed to read log file {}", receipt.log_path.display()))?
@@ -185,13 +291,13 @@ pub fn read_effective_log_content(receipt: &RunReceipt) -> Result<String> {
         String::new()
     };
 
-    if (log_content.trim().is_empty() || receipt.status == RunStatus::Running)
-        && receipt.session_path.is_file()
-    {
-        if let Ok(session_raw) = fs::read_to_string(&receipt.session_path) {
-            let formatted = format_session_jsonl(&session_raw);
-            if !formatted.trim().is_empty() || log_content.trim().is_empty() {
-                return Ok(formatted);
+    if log_content.trim().is_empty() || receipt.status == RunStatus::Running {
+        if let Some(session_path) = resolve_session_jsonl_path_in(receipt, claude_projects_dir) {
+            if let Ok(session_raw) = fs::read_to_string(&session_path) {
+                let formatted = format_session_jsonl(&session_raw);
+                if !formatted.trim().is_empty() || log_content.trim().is_empty() {
+                    return Ok(formatted);
+                }
             }
         }
     }
@@ -200,10 +306,20 @@ pub fn read_effective_log_content(receipt: &RunReceipt) -> Result<String> {
 }
 
 pub fn read_inspect_log_tail(receipt: &RunReceipt, max_lines: usize) -> Option<String> {
-    if !receipt.log_path.is_file() && !receipt.session_path.is_file() {
+    read_inspect_log_tail_in(receipt, max_lines, default_claude_projects_dir().as_deref())
+}
+
+pub fn read_inspect_log_tail_in(
+    receipt: &RunReceipt,
+    max_lines: usize,
+    claude_projects_dir: Option<&Path>,
+) -> Option<String> {
+    if !receipt.log_path.is_file()
+        && resolve_session_jsonl_path_in(receipt, claude_projects_dir).is_none()
+    {
         return None;
     }
-    let content = read_effective_log_content(receipt).ok()?;
+    let content = read_effective_log_content_in(receipt, claude_projects_dir).ok()?;
     Some(tail_lines(&content, max_lines))
 }
 
@@ -788,5 +904,222 @@ not valid json line
             )
         );
         assert!(store.read_receipt(run_id).unwrap().seen);
+    }
+
+    #[test]
+    fn test_resolve_session_jsonl_path_prefers_receipt_session_path_and_falls_back_to_claude_projects(
+    ) {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let claude_projects = tmp.path().join("claude-projects");
+        let slug_dir = claude_projects.join("-Users-test-Projects-repo-syrah");
+        fs::create_dir_all(&slug_dir).unwrap();
+
+        let mut receipt = sample_receipt(&store, "20261129-010002-claude01", RunStatus::Running);
+        receipt.profile = "claude".to_string();
+
+        // Neither session file exists yet.
+        assert_eq!(
+            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            None
+        );
+
+        // Claude writes `<claude_projects>/<project-slug>/<session_id>.jsonl`.
+        let claude_jsonl = slug_dir.join(format!("{}.jsonl", receipt.session_id));
+        fs::write(&claude_jsonl, "{}\n").unwrap();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            Some(claude_jsonl.clone())
+        );
+
+        // Empty `session_id` does not match anything in `claude_projects`.
+        let mut empty_sid = receipt.clone();
+        empty_sid.session_id = "   ".to_string();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&empty_sid, Some(&claude_projects)),
+            None
+        );
+
+        // When `receipt.session_path` exists on disk, it takes precedence.
+        fs::write(&receipt.session_path, "{}\n").unwrap();
+        assert_eq!(
+            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            Some(receipt.session_path.clone())
+        );
+    }
+
+    #[test]
+    fn test_stream_run_logs_follow_resolves_late_claude_session_jsonl() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let claude_projects = tmp.path().join("claude-projects");
+        let slug_dir = claude_projects.join("-Users-test-Projects-repo-syrah");
+
+        let run_id = "20261129-010003-claude-follow";
+        let mut receipt = sample_receipt(&store, run_id, RunStatus::Running);
+        receipt.profile = "claude".to_string();
+        receipt.session_id = "00000000-0000-4000-8000-000000000099".to_string();
+        fs::write(&receipt.log_path, "").unwrap();
+        store.write_receipt(&receipt).unwrap();
+
+        let claude_jsonl = slug_dir.join(format!("{}.jsonl", receipt.session_id));
+        let claude_jsonl_for_thread = claude_jsonl.clone();
+        let slug_dir_for_thread = slug_dir.clone();
+        let store_for_thread = store.clone();
+        let receipt_for_thread = receipt.clone();
+
+        let writer = thread::spawn(move || {
+            // Simulate Claude creating the project dir and `.jsonl` file after `logs -f` already started polling.
+            thread::sleep(Duration::from_millis(30));
+            fs::create_dir_all(&slug_dir_for_thread).unwrap();
+            let mut f = fs::File::create(&claude_jsonl_for_thread).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"Bash","input":{{"command":"cargo check"}}}}]}}}}"#
+            )
+            .unwrap();
+            f.flush().unwrap();
+
+            thread::sleep(Duration::from_millis(30));
+            writeln!(
+                f,
+                r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"Claude check finished."}}]}}}}"#
+            )
+            .unwrap();
+            f.flush().unwrap();
+
+            fs::write(&receipt_for_thread.log_path, "Claude check finished.\n").unwrap();
+
+            let mut done = store_for_thread
+                .read_receipt(&receipt_for_thread.run_id)
+                .unwrap();
+            done.status = RunStatus::Completed;
+            done.finished_at = Some("2026-11-29T00:00:06Z".to_string());
+            store_for_thread.write_receipt(&done).unwrap();
+        });
+
+        let args = LogsArgs {
+            run_id: run_id.to_string(),
+            follow: true,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let mut out = Vec::new();
+        stream_run_logs_with_claude_dir(
+            &store,
+            &receipt,
+            &args,
+            &mut out,
+            Duration::from_millis(10),
+            Some(&claude_projects),
+        )
+        .unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[Bash] cargo check\nClaude check finished.\n"
+        );
+        assert_eq!(
+            read_inspect_log_tail_in(&receipt, 2, Some(&claude_projects)).unwrap(),
+            "[Bash] cargo check\nClaude check finished."
+        );
+    }
+
+    #[test]
+    fn test_stream_run_logs_follow_reconciles_crashed_tmux_and_dead_pid() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        // 1. Crashed tmux session during `--follow` flushes remaining lines, marks receipt `Crashed`, and exits.
+        let tmux_run_id = "20261129-010004-crashed-tmux";
+        let mut tmux_receipt = sample_receipt(&store, tmux_run_id, RunStatus::Running);
+        tmux_receipt.tmux_session = "nonexistent-saisonnier-logs-test-session/syrah".to_string();
+        tmux_receipt.pid = None;
+        fs::write(&tmux_receipt.log_path, "").unwrap();
+        fs::write(
+            &tmux_receipt.session_path,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cargo build"}}]}}
+"#,
+        )
+        .unwrap();
+        store.write_receipt(&tmux_receipt).unwrap();
+
+        let args = LogsArgs {
+            run_id: tmux_run_id.to_string(),
+            follow: true,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let mut out = Vec::new();
+        stream_run_logs(
+            &store,
+            &tmux_receipt,
+            &args,
+            &mut out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        assert_eq!(String::from_utf8(out).unwrap(), "[bash] cargo build\n");
+        let reconciled_tmux = store.read_receipt(tmux_run_id).unwrap();
+        assert_eq!(reconciled_tmux.status, RunStatus::Crashed);
+        assert!(reconciled_tmux.finished_at.is_some());
+        assert_eq!(
+            reconciled_tmux.summary.as_deref(),
+            Some("tmux session terminated unexpectedly")
+        );
+        assert!(reconciled_tmux.seen);
+
+        // 2. Inline worker process terminating unexpectedly mid-follow reconciles to `Crashed` and exits.
+        let mut child = std::process::Command::new("sleep")
+            .arg("0.05")
+            .spawn()
+            .unwrap();
+        let pid_run_id = "20261129-010005-crashed-pid";
+        let mut pid_receipt = sample_receipt(&store, pid_run_id, RunStatus::Running);
+        pid_receipt.tmux_session = String::new();
+        pid_receipt.pid = Some(child.id());
+        fs::write(&pid_receipt.log_path, "worker started\n").unwrap();
+        store.write_receipt(&pid_receipt).unwrap();
+
+        let waiter = thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        let pid_args = LogsArgs {
+            run_id: pid_run_id.to_string(),
+            follow: true,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let mut pid_out = Vec::new();
+        stream_run_logs(
+            &store,
+            &pid_receipt,
+            &pid_args,
+            &mut pid_out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        waiter.join().unwrap();
+
+        assert_eq!(String::from_utf8(pid_out).unwrap(), "worker started\n");
+        let reconciled_pid = store.read_receipt(pid_run_id).unwrap();
+        assert_eq!(reconciled_pid.status, RunStatus::Crashed);
+        assert!(reconciled_pid.finished_at.is_some());
+        assert_eq!(
+            reconciled_pid.summary.as_deref(),
+            Some("inline worker process terminated unexpectedly")
+        );
+        assert!(reconciled_pid.seen);
     }
 }

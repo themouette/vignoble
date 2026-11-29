@@ -58,13 +58,7 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
             continue;
         }
 
-        let alive = if !receipt.tmux_session.is_empty() {
-            tmux::is_session_alive(&receipt.tmux_session)
-        } else if let Some(pid) = receipt.pid {
-            pid == std::process::id() || is_pid_alive(pid)
-        } else {
-            false
-        };
+        let alive = is_receipt_process_alive(&receipt);
 
         if !alive {
             receipt.status = RunStatus::Crashed;
@@ -75,32 +69,49 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
                 "inline worker process terminated unexpectedly".to_string()
             });
             ctx.store.write_receipt(&receipt)?;
-
-            let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-            if let Some(wt) = worktrees.iter().find(|w| w.short_name == receipt.cep) {
-                let is_owned = wt
-                    .locked
-                    .as_deref()
-                    .map(|r| r.starts_with(&owned_prefix))
-                    .unwrap_or(false);
-                let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
-                let head_unchanged = worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
-                    == Some(receipt.start_sha.as_str());
-
-                if is_owned && clean && head_unchanged {
-                    let _ = detach_worktree_head(&ctx.git, &wt.path);
-                    let _ = unlock_worktree(&ctx.git, &wt.path);
-                    let _ = clear_agent_marker(&ctx.git, &receipt.cep);
-                } else {
-                    let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
-                }
-            } else {
-                let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
-            }
+            reconcile_crashed_worktree(ctx, &worktrees, &receipt);
             reconciled += 1;
         }
     }
     Ok(reconciled)
+}
+
+pub fn is_receipt_process_alive(receipt: &crate::store::RunReceipt) -> bool {
+    if !receipt.tmux_session.is_empty() {
+        tmux::is_session_alive(&receipt.tmux_session)
+    } else if let Some(pid) = receipt.pid {
+        pid == std::process::id() || is_pid_alive(pid)
+    } else {
+        false
+    }
+}
+
+pub(crate) fn reconcile_crashed_worktree(
+    ctx: &ExecutionContext,
+    worktrees: &[git_core::WorktreeInfo],
+    receipt: &crate::store::RunReceipt,
+) {
+    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
+    if let Some(wt) = worktrees.iter().find(|w| w.short_name == receipt.cep) {
+        let is_owned = wt
+            .locked
+            .as_deref()
+            .map(|r| r.starts_with(&owned_prefix))
+            .unwrap_or(false);
+        let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
+        let head_unchanged = worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
+            == Some(receipt.start_sha.as_str());
+
+        if is_owned && clean && head_unchanged {
+            let _ = detach_worktree_head(&ctx.git, &wt.path);
+            let _ = unlock_worktree(&ctx.git, &wt.path);
+            let _ = clear_agent_marker(&ctx.git, &receipt.cep);
+        } else {
+            let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+        }
+    } else {
+        let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+    }
 }
 
 fn reconcile_released_receipt_branch(
