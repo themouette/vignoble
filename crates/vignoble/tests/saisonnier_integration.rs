@@ -1596,3 +1596,111 @@ git commit -m "Commit from queued task triggered by cep release"
     assert_eq!(second_receipt.status, RunStatus::Completed);
     assert_eq!(second_receipt.cep, "syrah");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_resume_tmux_expands_default_pi_session_path_and_model() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah"]);
+
+    // Override only `pi.run` so `pi.resume` uses the built-in default:
+    // `pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"`
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "pi"
+
+[saisonnier.profiles.pi]
+run = '''
+echo '{"event":"saved"}' > "$SAISONNIER_SESSION_PATH"
+echo "done" > done.txt
+git add done.txt
+git commit -m "Finish pi task"
+'''
+"#,
+    );
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/tmux-resume", "Test tmux resume"])
+        .assert()
+        .success();
+
+    let receipt = env.store().list_receipts().unwrap()[0].clone();
+    assert_eq!(receipt.status, RunStatus::Completed);
+    assert!(receipt.session_path.is_file());
+
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let pi_invocations = env._tmp.path().join("pi-invocations.txt");
+    let tmux_invocations = env._tmp.path().join("tmux-invocations.txt");
+
+    let fake_pi = fake_bin_dir.join("pi");
+    fs::write(
+        &fake_pi,
+        format!(
+            "#!/bin/sh\nprintf 'ARGS=%s|SESSION_PATH=%s|SESSION_ID=%s|MODEL=%s\\n' \"$*\" \"$SAISONNIER_SESSION_PATH\" \"$SAISONNIER_SESSION_ID\" \"${{SAISONNIER_MODEL:-}}\" > '{}'\n",
+            pi_invocations.display()
+        ),
+    )
+    .unwrap();
+    let mut pi_perms = fs::metadata(&fake_pi).unwrap().permissions();
+    pi_perms.set_mode(0o755);
+    fs::set_permissions(&fake_pi, pi_perms).unwrap();
+
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  attach-session|switch-client) exit 0 ;;\n  new-session|new-window)\n    printf '%s\\n' \"$*\" > '{}'\n    for last; do :; done\n    exec /bin/sh -c \"$last\"\n    ;;\nesac\nexit 0\n",
+            tmux_invocations.display()
+        ),
+    )
+    .unwrap();
+    let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    tmux_perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    // 1. `saisonnier resume --tmux -m opus:high <run_id>` expands both model and non-empty session_path.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["resume", "--tmux", "-m", "opus:high", &receipt.run_id])
+        .assert()
+        .success();
+
+    let pi_out_with_model = fs::read_to_string(&pi_invocations).unwrap();
+    assert_eq!(
+        pi_out_with_model.trim(),
+        format!(
+            "ARGS=--model opus:high --session {}|SESSION_PATH={}|SESSION_ID={}|MODEL=opus:high",
+            receipt.session_path.display(),
+            receipt.session_path.display(),
+            receipt.session_id
+        )
+    );
+
+    // 2. `saisonnier resume --tmux <run_id>` with a stale parent SAISONNIER_MODEL unsets it and passes the non-empty session_path.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("SAISONNIER_MODEL", "stale-env-model")
+        .args(["resume", "--tmux", &receipt.run_id])
+        .assert()
+        .success();
+
+    let pi_out_without_model = fs::read_to_string(&pi_invocations).unwrap();
+    assert_eq!(
+        pi_out_without_model.trim(),
+        format!(
+            "ARGS=--session {}|SESSION_PATH={}|SESSION_ID={}|MODEL=",
+            receipt.session_path.display(),
+            receipt.session_path.display(),
+            receipt.session_id
+        )
+    );
+}
