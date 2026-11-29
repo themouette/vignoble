@@ -256,6 +256,10 @@ struct ResumeRequest {
     model: Option<String>,
     follow_up_prompt: Option<String>,
     mode: Option<String>,
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -775,7 +779,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 &TickArgs {
                     model,
                     parcelle: None,
-                    inline: body.inline,
+                    inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
                 },
             )?;
             Ok(json!({
@@ -1175,7 +1179,7 @@ fn handle_enqueue(
             model,
             parcelle: None,
             no_tick: body.no_tick,
-            inline: body.inline,
+            inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
         },
     )?;
 
@@ -1243,7 +1247,7 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
         &TickArgs {
             model: None,
             parcelle: None,
-            inline: false,
+            inline: !tmux::is_tmux_program_available(tmux_bin),
         },
     )?;
 
@@ -1325,8 +1329,8 @@ fn handle_resume_run(
                 profile: Some(receipt.profile.clone()),
                 model: model_override.or_else(|| receipt.model.clone()),
                 parcelle: None,
-                no_tick: false,
-                inline: false,
+                no_tick: body.no_tick,
+                inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
             },
         )?;
 
@@ -1382,7 +1386,7 @@ fn handle_resume_run(
             model: resolved_model.as_deref().unwrap_or(""),
         };
 
-        let shell_cmd = render_tmux_shell_command(resume_spec, &vars)?;
+        let shell_cmd = render_tmux_shell_command(resume_spec, &vars, &profile.env)?;
         let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
         tmux::spawn_or_reuse_detached_session_with_program(
             tmux_bin, &session, &cep.path, &shell_cmd,
@@ -1930,7 +1934,8 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             Some("test-secret-token"),
             Some(&json!({
                 "mode": "followup",
-                "follow_up_prompt": "Follow up on branch"
+                "follow_up_prompt": "Follow up on branch",
+                "no_tick": true
             })),
         );
         assert_eq!(fu_code, 200, "followup resume failed: {}", fu_body);
