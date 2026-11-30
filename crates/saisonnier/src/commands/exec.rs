@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecArgs {
     /// Run ID to execute
     pub run_id: String,
@@ -27,14 +27,35 @@ pub struct ExecArgs {
     /// Propagate inline mode when triggering the post-release tick
     #[arg(long = "inline", hide = true)]
     pub inline: bool,
+
+    /// Execute the profile's resume command instead of its run command
+    #[arg(long = "resume", hide = true)]
+    pub resume: bool,
+
+    /// Override model when resuming the session
+    #[arg(short = 'm', long = "model", hide = true)]
+    pub model: Option<String>,
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
-    let inline = ExecutionContext::should_run_inline(args.inline);
-    execute_run(ctx, &args.run_id, inline)
+    execute_with_args(ctx, args)
 }
 
 pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result<()> {
+    execute_with_args(
+        ctx,
+        &ExecArgs {
+            run_id: run_id.to_string(),
+            inline,
+            resume: false,
+            model: None,
+        },
+    )
+}
+
+fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
+    let run_id = &args.run_id;
+    let inline = ExecutionContext::should_run_inline(args.inline);
     let mut receipt = ctx.store.read_receipt(run_id)?;
 
     let worktrees = list_worktrees(&ctx.git)?;
@@ -50,25 +71,47 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
             run_id
         )
     })?;
-    let run_spec = profile.run.as_ref().ok_or_else(|| {
-        anyhow!(
-            "Profile '{}' has no 'run' command configured",
-            receipt.profile
-        )
-    })?;
+    let cmd_spec = if args.resume {
+        profile.resume.as_ref().ok_or_else(|| {
+            anyhow!(
+                "Profile '{}' does not define a 'resume' command.",
+                receipt.profile
+            )
+        })?
+    } else {
+        profile.run.as_ref().ok_or_else(|| {
+            anyhow!(
+                "Profile '{}' has no 'run' command configured",
+                receipt.profile
+            )
+        })?
+    };
 
-    let prompt = fs::read_to_string(&receipt.prompt_file).with_context(|| {
-        format!(
-            "Failed to read prompt file {}",
-            receipt.prompt_file.display()
-        )
-    })?;
+    let prompt = if args.resume {
+        fs::read_to_string(&receipt.prompt_file)
+            .ok()
+            .unwrap_or_default()
+    } else {
+        fs::read_to_string(&receipt.prompt_file).with_context(|| {
+            format!(
+                "Failed to read prompt file {}",
+                receipt.prompt_file.display()
+            )
+        })?
+    };
 
-    set_agent_marker(&ctx.git, &receipt.cep, "🤖")?;
+    let initial_marker = if args.resume {
+        cli_core::ui::AGENT_WAITING_SYMBOL
+    } else {
+        cli_core::ui::AGENT_WORKING_SYMBOL
+    };
+    set_agent_marker(&ctx.git, &receipt.cep, initial_marker)?;
 
-    let resolved_model = ctx
-        .config
-        .resolve_model(&receipt.profile, receipt.model.as_deref(), None);
+    let resolved_model = ctx.config.resolve_model(
+        &receipt.profile,
+        receipt.model.as_deref(),
+        args.model.as_deref(),
+    );
     let labels_env = format_labels_env(&receipt.labels);
 
     let vars = TemplateVars {
@@ -83,7 +126,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         labels: &labels_env,
     };
 
-    let mut cmd = build_command(run_spec, &vars)?;
+    let mut cmd = build_command(cmd_spec, &vars)?;
     for (key, val) in &profile.env {
         if !is_valid_env_var_name(key) {
             bail!("Invalid environment variable name '{}' in profile env", key);
@@ -99,59 +142,71 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         .env("SAISONNIER_SESSION_ID", &receipt.session_id)
         .env("SAISONNIER_CEP", &receipt.cep)
         .env("SAISONNIER_BRANCH", &receipt.branch)
-        .env("SAISONNIER_LABELS", &labels_env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("SAISONNIER_LABELS", &labels_env);
     if let Some(ref model) = resolved_model {
         cmd.env("SAISONNIER_MODEL", model);
     } else {
         cmd.env_remove("SAISONNIER_MODEL");
     }
 
-    if let Some(parent) = receipt.log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let log_file = File::create(&receipt.log_path)
-        .with_context(|| format!("Failed to create log file {}", receipt.log_path.display()))?;
-    let shared_log = Arc::new(Mutex::new(log_file));
-
-    let spawn_result = cmd.spawn();
-    let exit_code = match spawn_result {
-        Ok(mut child) => {
-            let stdout_pipe = child.stdout.take();
-            let stderr_pipe = child.stderr.take();
-
-            let log_out = Arc::clone(&shared_log);
-            let out_handle =
-                stdout_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_out, false)));
-
-            let log_err = Arc::clone(&shared_log);
-            let err_handle =
-                stderr_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_err, true)));
-
-            let status = child
-                .wait()
-                .context("Failed while waiting for agent child process")?;
-
-            if let Some(h) = out_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = err_handle {
-                let _ = h.join();
-            }
-
-            status.code().unwrap_or(-1)
+    let exit_code = if args.resume {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(status) => status.code().unwrap_or(-1),
+            Err(_) => 127,
         }
-        Err(err) => {
-            if let Ok(mut f) = shared_log.lock() {
-                let _ = writeln!(f, "Failed to spawn agent process: {}", err);
-            }
-            127
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(parent) = receipt.log_path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let log_file = File::create(&receipt.log_path)
+            .with_context(|| format!("Failed to create log file {}", receipt.log_path.display()))?;
+        let shared_log = Arc::new(Mutex::new(log_file));
+
+        let spawn_result = cmd.spawn();
+        let code = match spawn_result {
+            Ok(mut child) => {
+                let stdout_pipe = child.stdout.take();
+                let stderr_pipe = child.stderr.take();
+
+                let log_out = Arc::clone(&shared_log);
+                let out_handle =
+                    stdout_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_out, false)));
+
+                let log_err = Arc::clone(&shared_log);
+                let err_handle =
+                    stderr_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_err, true)));
+
+                let status = child
+                    .wait()
+                    .context("Failed while waiting for agent child process")?;
+
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+
+                status.code().unwrap_or(-1)
+            }
+            Err(err) => {
+                if let Ok(mut f) = shared_log.lock() {
+                    let _ = writeln!(f, "Failed to spawn agent process: {}", err);
+                }
+                127
+            }
+        };
+
+        drop(shared_log);
+        code
     };
-
-    drop(shared_log);
 
     if let Ok(latest) = ctx.store.read_receipt(run_id) {
         if latest.status == RunStatus::Cancelled {
@@ -162,13 +217,13 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
 
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
     let dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
-    let summary = extract_log_summary(&receipt.log_path);
+    let summary = extract_log_summary(&receipt.log_path).or_else(|| receipt.summary.take());
 
     receipt.finished_at = Some(now_iso8601_utc());
     receipt.exit_code = Some(exit_code);
     receipt.end_sha = end_sha.clone();
     receipt.summary = summary;
-    receipt.seen = false;
+    receipt.seen = args.resume;
 
     if exit_code == 0 && !dirty {
         let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
@@ -183,7 +238,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         unlock_worktree(&ctx.git, &cep.path)?;
         clear_agent_marker(&ctx.git, &receipt.cep)?;
 
-        if !inline {
+        if args.resume || !inline {
             tick::execute(
                 ctx,
                 &TickArgs {
@@ -203,7 +258,7 @@ pub fn execute_run(ctx: &ExecutionContext, run_id: &str, inline: bool) -> Result
         receipt.status = RunStatus::Failed;
         ctx.store.write_receipt(&receipt)?;
         set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
-        if inline {
+        if inline && !args.resume {
             Ok(())
         } else {
             bail!(

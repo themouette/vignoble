@@ -11,18 +11,17 @@ use saisonnier::{
         cancel::{self, CancelArgs},
         clean::{self, CleanArgs},
         enqueue::{self, EnqueueArgs},
-        logs, reconcile_running_receipts,
+        is_worktree_owned_by_run, logs, reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
         ExecutionContext as SaisonnierContext,
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
-        apply_label_specs, format_duration, format_labels_env, format_unix_millis_iso8601_utc,
-        generate_uuid_v4, now_unix_secs, parse_iso8601_utc_secs, parse_label_spec,
-        validate_label_key, QueuedTask, RunReceipt, RunStatus, VignobleStore,
+        apply_label_specs, format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4,
+        now_unix_secs, parse_iso8601_utc_secs, parse_label_spec, validate_label_key, QueuedTask,
+        RunReceipt, RunStatus, VignobleStore,
     },
-    template::{render_tmux_shell_command, TemplateVars},
     tmux,
 };
 use serde::{Deserialize, Serialize};
@@ -285,6 +284,7 @@ struct ResumeRequest {
     model: Option<String>,
     follow_up_prompt: Option<String>,
     mode: Option<String>,
+    any_cep: Option<bool>,
     #[serde(default)]
     no_tick: bool,
     #[serde(default)]
@@ -970,14 +970,9 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
             .ok()
             .map(|p| first_line_preview(&p, 100));
 
-        let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-        let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-        let cep_held = worktrees.iter().any(|w| {
-            w.locked
-                .as_deref()
-                .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
-                .unwrap_or(false)
-        });
+        let cep_held = worktrees
+            .iter()
+            .any(|w| is_worktree_owned_by_run(w, &receipt.run_id));
 
         let view = RunView {
             receipt: receipt.clone(),
@@ -1077,14 +1072,9 @@ fn collect_run_detail(
     let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
     let log = logs::read_effective_log_content(&receipt).unwrap_or_default();
 
-    let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-    let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-    let held_wt = worktrees.iter().find(|w| {
-        w.locked
-            .as_deref()
-            .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
-            .unwrap_or(false)
-    });
+    let held_wt = worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id));
     let cep_held = held_wt.is_some();
 
     let (commits, diff_stat, diff, worktree_status) =
@@ -1526,14 +1516,10 @@ fn handle_resume_run(
 
         // Release a clean worktree held by this finished run so the follow-up task can claim it.
         if let Ok(worktrees) = list_worktrees(&ctx.git) {
-            let owned_prefix = format!("saisonnier:{}", receipt.run_id);
-            let resume_prefix = format!("saisonnier:resume:{}", receipt.run_id);
-            if let Some(wt) = worktrees.iter().find(|w| {
-                w.locked
-                    .as_deref()
-                    .map(|r| r.starts_with(&owned_prefix) || r.starts_with(&resume_prefix))
-                    .unwrap_or(false)
-            }) {
+            if let Some(wt) = worktrees
+                .iter()
+                .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+            {
                 let dirty =
                     git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
                 if !dirty {
@@ -1581,50 +1567,55 @@ fn handle_resume_run(
             receipt.run_id
         )
     })?;
-    let resume_spec = profile.resume.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
+    if profile.resume.is_none() {
+        bail!(
             "Profile '{}' does not define a 'resume' command.",
             receipt.profile
-        )
-    })?;
+        );
+    }
+
+    let any_cep = body.any_cep.unwrap_or(false);
 
     if tmux::is_tmux_program_available(tmux_bin) && mode != "inline" {
-        let worktrees = list_worktrees(&ctx.git)?;
-        let cep = resume::select_or_claim_cep_for_resume(
-            ctx,
-            &worktrees,
-            &receipt.run_id,
-            &receipt.cep,
-            &receipt.branch,
-        )?;
-        if receipt.cep != cep.short_name {
+        let (cep, session, prev_receipt, was_already_owned) = {
+            let _lock = ctx.store.acquire_tick_lock()?;
+            let worktrees = list_worktrees(&ctx.git)?;
+            let was_already_owned = worktrees
+                .iter()
+                .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
+            let cep = resume::select_or_claim_cep_for_resume(
+                ctx,
+                &worktrees,
+                &receipt.run_id,
+                &receipt.cep,
+                &receipt.branch,
+                any_cep,
+            )?;
+            let session = tmux::run_session_name(&receipt.run_id);
+            let prev_receipt = receipt.clone();
             receipt.cep = cep.short_name.clone();
-            let _ = ctx.store.write_receipt(&receipt);
-        }
-
-        let resolved_model = ctx.config.resolve_model(
-            &receipt.profile,
-            receipt.model.as_deref(),
-            model_override.as_deref(),
-        );
-        let labels_env = format_labels_env(&receipt.labels);
-        let vars = TemplateVars {
-            run_id: &receipt.run_id,
-            prompt_file: &receipt.prompt_file,
-            branch: &receipt.branch,
-            cep: &cep.short_name,
-            path: &cep.path,
-            session_path: &receipt.session_path,
-            session_id: &receipt.session_id,
-            model: resolved_model.as_deref().unwrap_or(""),
-            labels: &labels_env,
+            receipt.seen = true;
+            receipt.status = RunStatus::Running;
+            receipt.finished_at = None;
+            receipt.exit_code = None;
+            receipt.tmux_session = session.clone();
+            receipt.pid = None;
+            ctx.store.write_receipt(&receipt)?;
+            (cep, session, prev_receipt, was_already_owned)
         };
 
-        let shell_cmd = render_tmux_shell_command(resume_spec, &vars, &profile.env)?;
-        let session = tmux::session_name(&ctx.repo_name, &cep.short_name);
-        tmux::spawn_or_reuse_detached_session_with_program(
+        let exe_path = env::current_exe()?;
+        let shell_cmd = tmux::build_resume_exec_shell_command(
+            &exe_path,
+            &receipt.run_id,
+            model_override.as_deref(),
+        );
+        if let Err(err) = tmux::spawn_or_reuse_detached_session_with_program(
             tmux_bin, &session, &cep.path, &shell_cmd,
-        )?;
+        ) {
+            resume::rollback_failed_resume_spawn(ctx, &prev_receipt, &cep, was_already_owned);
+            return Err(err);
+        }
 
         return Ok(json!({
             "ok": true,
@@ -1644,6 +1635,8 @@ fn handle_resume_run(
             run_id: receipt.run_id.clone(),
             model: model_override,
             tmux: false,
+            inline: true,
+            any_cep,
             parcelle: None,
         },
     )?;
@@ -1789,30 +1782,26 @@ mod tests {
     }
 
     #[test]
-    fn test_tmux_spawn_or_reuse_args_omits_detached_flag_on_new_window() {
+    fn test_tmux_spawn_or_reuse_args_always_spawns_detached_new_session() {
         let workdir = std::path::Path::new("/wt/syrah");
-        let cmd = "export SAISONNIER_SESSION_PATH='/tmp/s.jsonl'; pi --session \"$SAISONNIER_SESSION_PATH\"";
+        let cmd = "'/usr/local/bin/vignoble' saisonnier exec --resume 'run-123'";
+        let session = tmux::run_session_name("run-123");
 
-        let new_session_args = tmux::tmux_spawn_or_reuse_args("my-repo/syrah", false, workdir, cmd);
-        assert_eq!(
-            new_session_args,
-            vec![
-                "new-session",
-                "-d",
-                "-s",
-                "my-repo/syrah",
-                "-c",
-                "/wt/syrah",
-                cmd,
-            ]
-        );
-
-        let new_window_args = tmux::tmux_spawn_or_reuse_args("my-repo/syrah", true, workdir, cmd);
-        assert_eq!(
-            new_window_args,
-            vec!["new-window", "-t", "=my-repo/syrah", "-c", "/wt/syrah", cmd]
-        );
-        assert!(!new_window_args.iter().any(|arg| arg == "-d"));
+        for alive in [false, true] {
+            let args = tmux::tmux_spawn_or_reuse_args(&session, alive, workdir, cmd);
+            assert_eq!(
+                args,
+                vec![
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "saisonnier-run-123",
+                    "-c",
+                    "/wt/syrah",
+                    cmd,
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1830,6 +1819,7 @@ mod tests {
 
     #[test]
     fn test_ui_server_lifecycle_tasks_review_and_resume() {
+        std::env::remove_var("VIGNOBLE_SAISONNIER");
         let tmp = tempdir().unwrap();
         let repo_dir = tmp.path().join("my-repo");
         fs::create_dir_all(&repo_dir).unwrap();
@@ -1870,7 +1860,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             use std::os::unix::fs::PermissionsExt;
 
             let fake_tmux_script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 1; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
                 tmux_args_log.display()
             );
             fs::write(&fake_tmux, fake_tmux_script).unwrap();
@@ -2145,6 +2135,10 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             let tmux_res_json: Value = serde_json::from_str(&tmux_res_body).unwrap();
             assert_eq!(tmux_res_json["mode"], "tmux");
             assert_eq!(
+                tmux_res_json["tmux_session"],
+                format!("saisonnier-{}", run_id)
+            );
+            assert_eq!(
                 fs::read_to_string(&resume_marker).unwrap().trim(),
                 format!(
                     "syrah|feat/ui-edited|{}|{}|opus:high",
@@ -2156,8 +2150,15 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
                 .lines()
                 .map(str::to_string)
                 .collect();
-            assert_eq!(logged_tmux_args[0], "new-window");
-            assert!(!logged_tmux_args.iter().any(|a| a == "-d"));
+            assert_eq!(
+                &logged_tmux_args[..4],
+                &[
+                    "new-session".to_string(),
+                    "-d".to_string(),
+                    "-s".to_string(),
+                    format!("saisonnier-{}", run_id),
+                ]
+            );
         }
 
         // 7c. Enqueue a follow-up task while syrah is claimed, verify run-now ordering, then release syrah.

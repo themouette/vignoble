@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `saisonnier` / `vignoble`: Wrap `saisonnier resume` inside the `saisonnier exec` lifecycle so resumed sessions automatically update their receipt, release clean worktrees on exit, and drain the queue.
+
 ## [0.3.1] - 2026-11-30
+
+### Added
+- `saisonnier` / `vignoble`: Add `key:value` labels for tasks and runs (`-l` / `--label` on `enqueue`, `edit`, and `list`, `saisonnier label`, `$EDITOR` directives, `SAISONNIER_LABELS`, and label chips, filtering, and group-by in `vignoble ui`).
+- `saisonnier` / `vignoble`: Add task hold and unhold support (`saisonnier enqueue -H`/`--hold`, `saisonnier hold`, `saisonnier unhold`, `saisonnier edit --hold`/`--unhold`, `saisonnier list --held`/`--ready`, and UI hold controls).
 
 ## [0.3.0] - 2026-11-29
 
