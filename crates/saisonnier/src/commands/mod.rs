@@ -13,19 +13,30 @@ pub mod tick;
 
 use crate::{
     config::EffectiveConfig,
-    store::{now_iso8601_utc, RunStatus, VignobleStore},
+    store::{now_iso8601_utc, QueuedTask, RunReceipt, RunStatus, VignobleStore},
     tmux,
 };
-use anyhow::Result;
+use anyhow::{anyhow, bail, Result};
+use cli_core::ui::{AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL};
+pub use git_core::worktree::extract_saisonnier_run_id;
 use git_core::{
     worktree::{
-        clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees,
-        set_agent_marker, unlock_worktree, worktree_head_sha,
+        clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_agent_markers,
+        list_worktrees, set_agent_marker, unlock_worktree, worktree_head_sha,
     },
     GitRunner,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+pub const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Run(Box<RunReceipt>),
+    Queued(QueuedTask),
+}
 
 pub struct ExecutionContext {
     pub git: GitRunner,
@@ -92,22 +103,188 @@ pub fn is_worktree_owned_by_run(wt: &git_core::WorktreeInfo, run_id: &str) -> bo
     if run_id.is_empty() {
         return false;
     }
-    let owned_prefix = format!("saisonnier:{}", run_id);
-    let resume_prefix = format!("saisonnier:resume:{}", run_id);
     wt.locked
         .as_deref()
-        .map(|reason| {
-            matches_lock_prefix(reason, &owned_prefix)
-                || matches_lock_prefix(reason, &resume_prefix)
-        })
+        .and_then(extract_saisonnier_run_id)
+        .map(|locked_id| locked_id == run_id)
         .unwrap_or(false)
 }
 
-fn matches_lock_prefix(reason: &str, prefix: &str) -> bool {
-    match reason.strip_prefix(prefix) {
-        Some(rest) => rest.is_empty() || rest.starts_with(' '),
-        None => false,
+/// Resolve `target` to a `RunReceipt` in precedence order:
+/// 1. Claimed `cep` short name (`saisonnier:<run_id>` or `saisonnier:resume:<run_id>`)
+/// 2. Branch name (`Running` first, then latest `run_id`)
+/// 3. `run_id` (or `task_id`) exact or prefix match
+pub fn resolve_run_target_in(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    target: &str,
+) -> Result<Option<RunReceipt>> {
+    if target.is_empty() {
+        return Ok(None);
     }
+
+    let pool_wt = worktrees
+        .iter()
+        .find(|wt| !wt.is_main && wt.short_name == target);
+
+    if let Some(wt) = pool_wt {
+        if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
+            if let Ok(receipt) = store.read_receipt(run_id) {
+                return Ok(Some(receipt));
+            }
+        }
+    }
+
+    if let Some(receipt) = store.find_receipt_by_branch(target)? {
+        return Ok(Some(receipt));
+    }
+
+    if let Some(receipt) = store.find_receipt(target)? {
+        return Ok(Some(receipt));
+    }
+
+    if pool_wt.is_some() {
+        bail!(
+            "Worktree '{}' is not currently claimed by any saisonnier run.",
+            target
+        );
+    }
+
+    Ok(None)
+}
+
+pub fn resolve_run_target(ctx: &ExecutionContext, target: &str) -> Result<RunReceipt> {
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    resolve_run_target_in(&ctx.store, &worktrees, target)?
+        .ok_or_else(|| anyhow!("No run receipt found matching '{}'", target))
+}
+
+/// Resolve `target` to a `RunReceipt` or queued `QueuedTask` in precedence order:
+/// 1. Claimed `cep` short name (`saisonnier:<run_id>` or `saisonnier:resume:<run_id>`)
+/// 2. Branch name (`Running` first, then latest `run_id`)
+/// 3. `run_id` / `task_id` exact or prefix match
+pub fn resolve_target_in(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    target: &str,
+) -> Result<Option<ResolvedTarget>> {
+    if target.is_empty() {
+        return Ok(None);
+    }
+
+    let pool_wt = worktrees
+        .iter()
+        .find(|wt| !wt.is_main && wt.short_name == target);
+
+    if let Some(wt) = pool_wt {
+        if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
+            if let Ok(receipt) = store.read_receipt(run_id) {
+                return Ok(Some(ResolvedTarget::Run(Box::new(receipt))));
+            }
+        }
+    }
+
+    if let Some(receipt) = store.find_receipt_by_branch(target)? {
+        return Ok(Some(ResolvedTarget::Run(Box::new(receipt))));
+    }
+
+    if let Some(task) = store.find_task(target)? {
+        return Ok(Some(ResolvedTarget::Queued(task)));
+    }
+
+    if let Some(receipt) = store.find_receipt(target)? {
+        return Ok(Some(ResolvedTarget::Run(Box::new(receipt))));
+    }
+
+    if pool_wt.is_some() {
+        bail!(
+            "Worktree '{}' is not currently claimed by any saisonnier run.",
+            target
+        );
+    }
+
+    Ok(None)
+}
+
+pub fn resolve_target(ctx: &ExecutionContext, target: &str) -> Result<Option<ResolvedTarget>> {
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    resolve_target_in(&ctx.store, &worktrees, target)
+}
+
+pub fn resolve_default_resume_target_in(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    markers: &HashMap<String, String>,
+) -> Result<RunReceipt> {
+    let receipts = store.list_receipts()?;
+    let active_or_claimed: Vec<&RunReceipt> = receipts
+        .iter()
+        .filter(|r| {
+            r.status == RunStatus::Running
+                || worktrees
+                    .iter()
+                    .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &r.run_id))
+        })
+        .collect();
+
+    if active_or_claimed.is_empty() {
+        bail!(
+            "No active or claimed saisonnier runs found. Specify a target (<cep>, <branch>, or <run-id>)."
+        );
+    }
+
+    let prioritized: Vec<&RunReceipt> = active_or_claimed
+        .iter()
+        .copied()
+        .filter(|r| {
+            let marker = worktrees
+                .iter()
+                .find(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &r.run_id))
+                .and_then(|wt| markers.get(&wt.short_name))
+                .or_else(|| markers.get(&r.cep));
+            matches!(
+                marker.map(String::as_str),
+                Some(AGENT_QUESTION_SYMBOL | AGENT_WAITING_SYMBOL)
+            )
+        })
+        .collect();
+
+    match prioritized.as_slice() {
+        [only] => return Ok((*only).clone()),
+        [] => {}
+        many => {
+            let list = many
+                .iter()
+                .map(|r| format!("{} ({})", r.cep, r.run_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Multiple saisonnier runs are waiting for input ({}). Specify a target (<cep>, <branch>, or <run-id>).",
+                list
+            );
+        }
+    }
+
+    match active_or_claimed.as_slice() {
+        [only] => Ok((*only).clone()),
+        many => {
+            let list = many
+                .iter()
+                .map(|r| format!("{} ({})", r.cep, r.run_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Multiple active or claimed saisonnier runs found ({}). Specify a target (<cep>, <branch>, or <run-id>).",
+                list
+            );
+        }
+    }
+}
+
+pub fn resolve_default_resume_target(ctx: &ExecutionContext) -> Result<RunReceipt> {
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let markers = list_agent_markers(&ctx.git);
+    resolve_default_resume_target_in(&ctx.store, &worktrees, &markers)
 }
 
 pub(crate) fn reconcile_crashed_worktree(
@@ -191,5 +368,286 @@ fn is_pid_alive(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{generate_sortable_id, SCHEMA_VERSION};
+    use git_core::{WorktreeHead, WorktreeInfo};
+    use std::fs;
+    use std::path::Path;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("saisonnier-target-test-{}", generate_sortable_id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_receipt(
+        store: &VignobleStore,
+        run_id: &str,
+        cep: &str,
+        branch: &str,
+        status: RunStatus,
+        started_at: &str,
+    ) -> RunReceipt {
+        RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            task_id: format!("{}-task", run_id),
+            cep: cep.to_string(),
+            branch: branch.to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: store.prompt_path(run_id),
+            log_path: store.log_path(run_id),
+            session_path: store.session_path(run_id),
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            tmux_session: String::new(),
+            pid: None,
+            started_at: started_at.to_string(),
+            finished_at: None,
+            exit_code: None,
+            status,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+        }
+    }
+
+    fn make_wt(short_name: &str, is_main: bool, locked: Option<&str>) -> WorktreeInfo {
+        WorktreeInfo {
+            path: PathBuf::from(format!("/tmp/{}", short_name)),
+            short_name: short_name.to_string(),
+            head_sha: "1111111".to_string(),
+            head: WorktreeHead::Detached,
+            is_current: false,
+            is_main,
+            locked: locked.map(str::to_string),
+            prunable: None,
+        }
+    }
+
+    #[test]
+    fn test_extract_saisonnier_run_id() {
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:20261128-0001-a1b2c3 (feat/x)"),
+            Some("20261128-0001-a1b2c3")
+        );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:resume:20261128-0002-d4e5f6 (feat/y)"),
+            Some("20261128-0002-d4e5f6")
+        );
+        assert_eq!(extract_saisonnier_run_id("saisonnier:run-1"), Some("run-1"));
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:resume:run-2"),
+            Some("run-2")
+        );
+        assert_eq!(extract_saisonnier_run_id("saisonnier:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:resume:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:../evil"), None);
+        assert_eq!(extract_saisonnier_run_id("manual-lock"), None);
+    }
+
+    #[test]
+    fn test_resolve_target_precedence_cep_branch_run_id_and_unclaimed_cep_error() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let r1 = make_receipt(
+            &store,
+            "20261128-0001-aaa",
+            "syrah",
+            "feat/alpha",
+            RunStatus::Completed,
+            "2026-11-28T00:01:00Z",
+        );
+        let r2 = make_receipt(
+            &store,
+            "20261128-0002-bbb",
+            "syrah",
+            "feat/alpha",
+            RunStatus::NoChanges,
+            "2026-11-28T00:02:00Z",
+        );
+        let r3 = make_receipt(
+            &store,
+            "20261128-0003-ccc",
+            "grenache",
+            "syrah",
+            RunStatus::Dirty,
+            "2026-11-28T00:03:00Z",
+        );
+        store.write_receipt(&r1).unwrap();
+        store.write_receipt(&r2).unwrap();
+        store.write_receipt(&r3).unwrap();
+
+        let task = QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: "20261128-0004-queued".to_string(),
+            created_at: "2026-11-28T00:04:00Z".to_string(),
+            prompt: "Queued task".to_string(),
+            branch: Some("feat/queued".to_string()),
+            base: None,
+            profile: None,
+            model: None,
+            labels: Default::default(),
+            hold: false,
+        };
+        store.write_task(&task).unwrap();
+
+        let worktrees = vec![
+            make_wt("repo", true, None),
+            make_wt(
+                "syrah",
+                false,
+                Some("saisonnier:20261128-0001-aaa (feat/alpha)"),
+            ),
+            make_wt(
+                "grenache",
+                false,
+                Some("saisonnier:resume:20261128-0003-ccc (syrah)"),
+            ),
+            make_wt("merlot", false, None),
+        ];
+
+        // 1. Claimed cep short name ("syrah") beats branch with the same name ("syrah" on r3).
+        let by_cep = resolve_run_target_in(&store, &worktrees, "syrah")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_cep.run_id, "20261128-0001-aaa");
+
+        // 2. Resume-locked cep ("grenache") resolves to r3.
+        let by_resume_cep = resolve_run_target_in(&store, &worktrees, "grenache")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_resume_cep.run_id, "20261128-0003-ccc");
+
+        // 3. Branch name ("feat/alpha") resolves to the latest run for that branch (r2), even if released.
+        let by_branch = resolve_run_target_in(&store, &worktrees, "feat/alpha")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_branch.run_id, "20261128-0002-bbb");
+
+        // 4. Run ID prefix resolves to r1.
+        let by_prefix = resolve_run_target_in(&store, &worktrees, "20261128-0001")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_prefix.run_id, "20261128-0001-aaa");
+
+        // 5. Queued task ID resolves via resolve_target_in.
+        let by_task = resolve_target_in(&store, &worktrees, "20261128-0004")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_task, ResolvedTarget::Queued(task));
+
+        // 6. Unclaimed pool worktree ("merlot") returns the clear unclaimed-worktree error.
+        let err = resolve_run_target_in(&store, &worktrees, "merlot").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Worktree 'merlot' is not currently claimed by any saisonnier run."
+        );
+    }
+
+    #[test]
+    fn test_resolve_default_resume_target_prioritizes_question_and_waiting_markers() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let worktrees = vec![
+            make_wt("repo", true, None),
+            make_wt(
+                "syrah",
+                false,
+                Some("saisonnier:20261128-0001-aaa (feat/a)"),
+            ),
+            make_wt(
+                "merlot",
+                false,
+                Some("saisonnier:20261128-0002-bbb (feat/b)"),
+            ),
+        ];
+
+        // 0 candidates -> clear error.
+        let empty_markers = HashMap::new();
+        let err = resolve_default_resume_target_in(&store, &worktrees, &empty_markers).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("No active or claimed saisonnier runs found"));
+
+        // 1 claimed candidate -> selected even without ❓/💬 marker.
+        let r1 = make_receipt(
+            &store,
+            "20261128-0001-aaa",
+            "syrah",
+            "feat/a",
+            RunStatus::Dirty,
+            "2026-11-28T00:01:00Z",
+        );
+        store.write_receipt(&r1).unwrap();
+        let selected_single =
+            resolve_default_resume_target_in(&store, &worktrees, &empty_markers).unwrap();
+        assert_eq!(selected_single.run_id, "20261128-0001-aaa");
+
+        // 2 claimed candidates without ❓/💬 -> ambiguous error.
+        let r2 = make_receipt(
+            &store,
+            "20261128-0002-bbb",
+            "merlot",
+            "feat/b",
+            RunStatus::Running,
+            "2026-11-28T00:02:00Z",
+        );
+        store.write_receipt(&r2).unwrap();
+        let mut markers = HashMap::new();
+        markers.insert("syrah".to_string(), "⚠️".to_string());
+        markers.insert("merlot".to_string(), "🤖".to_string());
+        let ambig_err = resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap_err();
+        assert!(ambig_err
+            .to_string()
+            .contains("Multiple active or claimed saisonnier runs found"));
+
+        // 1 candidate has ❓ (`AGENT_QUESTION_SYMBOL`) -> prioritized over 🤖/⚠️.
+        markers.insert("merlot".to_string(), AGENT_QUESTION_SYMBOL.to_string());
+        let selected_question =
+            resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap();
+        assert_eq!(selected_question.run_id, "20261128-0002-bbb");
+
+        // 1 candidate has 💬 (`AGENT_WAITING_SYMBOL`) -> prioritized over 🤖/⚠️.
+        markers.insert("merlot".to_string(), "🤖".to_string());
+        markers.insert("syrah".to_string(), AGENT_WAITING_SYMBOL.to_string());
+        let selected_waiting =
+            resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap();
+        assert_eq!(selected_waiting.run_id, "20261128-0001-aaa");
+
+        // Both candidates have ❓ / 💬 -> ambiguous error.
+        markers.insert("merlot".to_string(), AGENT_QUESTION_SYMBOL.to_string());
+        let ambig_waiting =
+            resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap_err();
+        assert!(ambig_waiting
+            .to_string()
+            .contains("Multiple saisonnier runs are waiting for input"));
     }
 }

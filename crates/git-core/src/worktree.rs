@@ -335,6 +335,24 @@ pub fn clear_agent_marker(git: &GitRunner, worktree_name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn extract_saisonnier_run_id(lock_reason: &str) -> Option<&str> {
+    let rest = lock_reason
+        .strip_prefix("saisonnier:resume:")
+        .or_else(|| lock_reason.strip_prefix("saisonnier:"))?;
+    let run_id = match rest.split_once(' ') {
+        Some((id, _)) => id,
+        None => rest,
+    };
+    if run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(run_id)
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     if let Ok(canon) = path.canonicalize() {
         return canon;

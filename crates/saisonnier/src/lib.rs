@@ -79,7 +79,7 @@ fn grouped_commands_help() -> String {
          {}\n\
          \x20 {:<10} View or follow (-f) output logs for an active or past run\n\
          \x20 {:<10} Inspect a queued task or run receipt, prompt, and trailing log output\n\
-         \x20 {:<10} Resume a past run interactively in the current terminal on an available cep\n\
+         \x20 {:<10} Resume a past run or attach to an active run interactively [alias: attach]\n\
          \x20 {:<10} Claim available ceps for queued tasks and reconcile crashed sessions\n\
          \x20 {:<10} Print this message or the help of the given subcommand(s)",
         color_str("Task & Queue Management:", "bold"),
@@ -149,13 +149,14 @@ fn colored_after_help() -> String {
          \x20 {bin_name} run -b feat/token-tests --profile claude -m opus -f task.md\n\n\
          \x20 # Edit a queued task in $EDITOR or via flags\n\
          \x20 {bin_name} edit <task-id> -b feat/new-branch\n\n\
-         \x20 # Follow live logs or inspect a run's receipt, prompt, and log tail\n\
-         \x20 {bin_name} logs -f <run-id>\n\
-         \x20 {bin_name} inspect <run-id>\n\n\
-         \x20 # Resume a past run interactively in the current terminal\n\
-         \x20 {bin_name} resume <run-id>\n\n\
+         \x20 # Follow live logs or inspect a run by cep, branch, or run ID\n\
+         \x20 {bin_name} logs -f <cep|branch|run-id>\n\
+         \x20 {bin_name} inspect <cep|branch|run-id>\n\n\
+         \x20 # Resume a past run or attach to an active run (auto-selects when omitted)\n\
+         \x20 {bin_name} resume [<cep|branch|run-id>]\n\
+         \x20 {bin_name} attach [<cep|branch|run-id>]\n\n\
          \x20 # Cancel a queued task, stop a running worker, or clean finished runs\n\
-         \x20 {bin_name} cancel <task-or-run-id>\n\
+         \x20 {bin_name} cancel <cep|branch|task-or-run-id>\n\
          \x20 {bin_name} clean <run-id>\n\n\
          {}",
         status_format_and_symbols_help_section(),
@@ -229,7 +230,8 @@ pub enum Commands {
     /// Inspect a queued task or run receipt, prompt, and trailing log output
     Inspect(InspectArgs),
 
-    /// Resume a past run interactively in the current terminal on an available cep
+    /// Resume a past run or attach to an active run interactively on an available cep
+    #[command(visible_alias = "attach")]
     Resume(ResumeArgs),
 
     /// Claim available ceps for queued tasks and reconcile crashed sessions
@@ -476,5 +478,26 @@ mod tests {
             try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "--unknown", "r1"]))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_cli_resume_and_attach_alias_parse_optional_target() {
+        let resume_default = Cli::try_parse_from(["saisonnier", "resume"]).unwrap();
+        match resume_default.command {
+            Some(Commands::Resume(args)) => assert_eq!(args.run_id, None),
+            other => panic!("expected Resume, got {:?}", other),
+        }
+
+        let attach_default = Cli::try_parse_from(["saisonnier", "attach"]).unwrap();
+        match attach_default.command {
+            Some(Commands::Resume(args)) => assert_eq!(args.run_id, None),
+            other => panic!("expected Resume via attach alias, got {:?}", other),
+        }
+
+        let attach_target = Cli::try_parse_from(["saisonnier", "attach", "syrah"]).unwrap();
+        match attach_target.command {
+            Some(Commands::Resume(args)) => assert_eq!(args.run_id.as_deref(), Some("syrah")),
+            other => panic!("expected Resume via attach alias, got {:?}", other),
+        }
     }
 }
