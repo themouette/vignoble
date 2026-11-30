@@ -1,6 +1,12 @@
+pub mod commands;
+
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use cli_core::{config::discover_cascading_paths, parcelle::VIGNOBLE_APP_NAME, ui::color_str};
+use commands::{
+    plant::{self, PlantArgs},
+    uproot::{self, UprootArgs},
+};
 use git_core::GitRunner;
 use std::{env, ffi::OsString};
 
@@ -99,30 +105,22 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Register a repository in ~/.config/vignoble/parcelles.toml
-    Plant {
-        /// Path to the local Git repository to register (defaults to current directory '.')
-        #[arg(default_value = ".")]
-        target: String,
-
-        /// Custom parcelle name (defaults to '<repo>' or '<parent>/<repo>')
-        #[arg(long, short = 'n')]
-        name: Option<String>,
-    },
+    Plant(PlantArgs),
 
     /// Remove a registered parcelle from ~/.config/vignoble/parcelles.toml
     #[command(visible_alias = "rm")]
-    Uproot {
-        /// Name or short name of the parcelle to remove from parcelles.toml
-        parcelle: String,
-    },
+    Uproot(UprootArgs),
 }
 
 pub fn build_cli() -> clap::Command {
     Cli::command()
 }
 
-pub fn run(_cli: Cli) -> Result<()> {
-    Ok(())
+pub fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Plant(args) => plant::execute(&args, cli.debug),
+        Commands::Uproot(args) => uproot::execute(&args),
+    }
 }
 
 pub fn run_from<I, T>(args: I) -> Result<()>
@@ -160,5 +158,34 @@ mod tests {
     #[test]
     fn test_cli_debug_assert() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_cli_parses_plant_and_uproot_aliases() {
+        let plant_default = Cli::try_parse_from(["parcelle", "plant"]).unwrap();
+        match plant_default.command {
+            Commands::Plant(args) => {
+                assert_eq!(args.target, ".");
+                assert_eq!(args.name, None);
+            }
+            other => panic!("expected Plant, got {:?}", other),
+        }
+
+        let plant_named =
+            Cli::try_parse_from(["parcelle", "plant", "--name", "work/web-ui", "/tmp/web-ui"])
+                .unwrap();
+        match plant_named.command {
+            Commands::Plant(args) => {
+                assert_eq!(args.target, "/tmp/web-ui");
+                assert_eq!(args.name.as_deref(), Some("work/web-ui"));
+            }
+            other => panic!("expected Plant, got {:?}", other),
+        }
+
+        let uproot_rm = Cli::try_parse_from(["parcelle", "rm", "web-ui"]).unwrap();
+        match uproot_rm.command {
+            Commands::Uproot(args) => assert_eq!(args.parcelle, "web-ui"),
+            other => panic!("expected Uproot via rm alias, got {:?}", other),
+        }
     }
 }

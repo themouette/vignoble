@@ -194,11 +194,11 @@ pub fn render_skill_md(version: &str) -> String {
     format!(
         r#"---
 name: vignoble
-description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, or running autonomous tasks with saisonnier."
+description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, running autonomous tasks with saisonnier, or managing registered repositories with parcelle."
 version: {version}
 ---
 
-# Vignoble Git Workflow Suite (`cep`, `sarment`, and `saisonnier`)
+# Vignoble Git Workflow Suite (`cep`, `sarment`, `saisonnier`, and `parcelle`)
 
 ## Worktree Pool Management (`cep`)
 
@@ -237,6 +237,11 @@ version: {version}
 - **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-l <label-filter>]` (alias: `saisonnier stop`)
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [-l <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
+
+## Multi-Repository Registry (`parcelle`)
+
+- **Plant a local repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [<path>]` (resolves the canonical main repository root even when invoked inside a linked `cep` worktree and disambiguates duplicate basenames as `<parent>/<repo>`).
+- **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `parcelle uproot <parcelle>` (alias: `parcelle rm <parcelle>`; supports 4-step short-name resolution).
 "#,
         working = AGENT_WORKING_SYMBOL,
         blocked = AGENT_BLOCKED_SYMBOL,
