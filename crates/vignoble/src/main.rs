@@ -132,6 +132,9 @@ pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
     let mut saisonnier_cmd = saisonnier::build_cli();
     generate(clap_shell, &mut saisonnier_cmd, "saisonnier", &mut buf);
 
+    let mut parcelle_cmd = parcelle::build_cli();
+    generate(clap_shell, &mut parcelle_cmd, "parcelle", &mut buf);
+
     let completions = String::from_utf8_lossy(&buf);
     format!("{}\n\n{}", wrapper, completions.trim_end())
 }
@@ -140,7 +143,7 @@ pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
 #[command(
     name = "vignoble",
     version = VERSION,
-    about = "Manage the vignoble git workflow suite (vignoble, sarment, cep, saisonnier)"
+    about = "Manage the vignoble git workflow suite (vignoble, sarment, cep, saisonnier, parcelle)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -152,7 +155,7 @@ enum Commands {
     /// Update vignoble and refresh suite links and installed agent plugins
     Update(UpdateArgs),
 
-    /// Ensure suite CLI links (sarment, cep, saisonnier) exist and refresh installed agent plugins
+    /// Ensure suite CLI links (sarment, cep, saisonnier, parcelle) exist and refresh installed agent plugins
     Postinstall(PostinstallArgs),
 
     /// Output shell integration wrapper for cep and optional tab completions
@@ -161,7 +164,7 @@ enum Commands {
         #[arg(long, value_enum)]
         shell: Option<Shell>,
 
-        /// Include shell tab completions for vignoble, sarment, cep, and saisonnier
+        /// Include shell tab completions for vignoble, sarment, cep, saisonnier, and parcelle
         #[arg(long)]
         with_completion: bool,
     },
@@ -211,6 +214,7 @@ fn main() {
             Some("sarment") => sarment::main_from_args(args),
             Some("cep") => cep::main_from_args(args),
             Some("saisonnier") => saisonnier::main_from_args(args),
+            Some("parcelle") => parcelle::main_from_args(args),
             _ => {}
         }
     }
@@ -258,8 +262,9 @@ fn run(cli: Cli) -> Result<()> {
                 "sarment" => sarment::main_from_args(forwarded),
                 "cep" => cep::main_from_args(forwarded),
                 "saisonnier" => saisonnier::main_from_args(forwarded),
+                "parcelle" => parcelle::main_from_args(forwarded),
                 other => anyhow::bail!(
-                    "Unknown command '{}'. Available suite tools: sarment, cep, saisonnier",
+                    "Unknown command '{}'. Available suite tools: sarment, cep, saisonnier, parcelle",
                     other
                 ),
             }
@@ -329,6 +334,7 @@ mod tests {
             assert!(out.contains("sarment"));
             assert!(out.contains("cep"));
             assert!(out.contains("saisonnier"));
+            assert!(out.contains("parcelle"));
         }
     }
 
@@ -376,6 +382,18 @@ mod tests {
         assert_eq!(
             invoked_tool_name(Path::new("/Users/dev/.local/bin/saisonnier-debug")),
             Some("saisonnier")
+        );
+        assert_eq!(
+            invoked_tool_name(Path::new("/Users/dev/.local/bin/parcelle")),
+            Some("parcelle")
+        );
+        assert_eq!(
+            invoked_tool_name(Path::new("/Users/dev/.local/bin/parcelle-dev")),
+            Some("parcelle")
+        );
+        assert_eq!(
+            invoked_tool_name(Path::new("/Users/dev/.local/bin/parcelle-debug")),
+            Some("parcelle")
         );
     }
 }

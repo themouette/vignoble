@@ -25,7 +25,8 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .success()
         .stdout(predicate::str::contains("sarment"))
         .stdout(predicate::str::contains("cep"))
-        .stdout(predicate::str::contains("saisonnier"));
+        .stdout(predicate::str::contains("saisonnier"))
+        .stdout(predicate::str::contains("parcelle"));
 
     // Invoke `sarment --help` via the created link in `bin_dir`
     let sarment_link = bin_dir.join(format!("sarment{}", std::env::consts::EXE_SUFFIX));
@@ -84,6 +85,18 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
             "Detach from the current interactive saisonnier tmux session",
         ));
 
+    // Invoke `parcelle --help` via the created link in `bin_dir`
+    let parcelle_link = bin_dir.join(format!("parcelle{}", std::env::consts::EXE_SUFFIX));
+    Command::new(&parcelle_link)
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Manage local and remote repositories across your vignoble workspace",
+        ))
+        .stdout(predicate::str::contains("plant"))
+        .stdout(predicate::str::contains("uproot"));
+
     // Also verify `vignoble ui --help`
     Command::new(&vignoble_dst)
         .args(["ui", "--help"])
@@ -116,6 +129,14 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .success()
         .stdout(predicate::str::contains(
             "Run autonomous coding-agent tasks across a pool of cep worktrees",
+        ));
+
+    Command::new(&vignoble_dst)
+        .args(["parcelle", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Manage local and remote repositories across your vignoble workspace",
         ));
 }
 

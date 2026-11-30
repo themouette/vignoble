@@ -1,0 +1,164 @@
+use anyhow::Result;
+use clap::{CommandFactory, Parser, Subcommand};
+use cli_core::{config::discover_cascading_paths, parcelle::VIGNOBLE_APP_NAME, ui::color_str};
+use git_core::GitRunner;
+use std::{env, ffi::OsString};
+
+fn config_help_section() -> String {
+    let cwd = env::current_dir().unwrap_or_default();
+    let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
+    let active_paths = discover_cascading_paths(VIGNOBLE_APP_NAME, &cwd, main_repo_root.as_deref());
+
+    if active_paths.is_empty() {
+        format!(
+            "Configuration:\n\
+             \x20 No configuration file found (using built-in defaults).\n\
+             \x20 You can configure parcelle in:\n\
+             \x20   - {} or {} (global)\n\
+             \x20   - {} (dynamic parcelle registry)",
+            color_str("~/.config/vignoble/config.toml", "cyan"),
+            color_str("~/.config/vignoble.toml", "cyan"),
+            color_str("~/.config/vignoble/parcelles.toml", "cyan"),
+        )
+    } else {
+        let list = active_paths
+            .iter()
+            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Configuration files in use (lowest to highest precedence):\n{}",
+            list
+        )
+    }
+}
+
+fn grouped_commands_help() -> String {
+    format!(
+        "{}\n\
+         \x20 {:<10} Register a repository in ~/.config/vignoble/parcelles.toml\n\
+         \x20 {:<10} Remove a registered parcelle from ~/.config/vignoble/parcelles.toml [alias: rm]\n\
+         \x20 {:<10} Print this message or the help of the given subcommand(s)",
+        color_str("Parcelle Registry:", "bold"),
+        color_str("plant", "cyan"),
+        color_str("uproot", "cyan"),
+        color_str("help", "cyan"),
+    )
+}
+
+fn colored_after_help() -> String {
+    let bin_name = "parcelle";
+
+    format!(
+        "Parcelle name resolution precedence:\n\
+         \x20 1. Exact full-name match (e.g. 'web-ui' or 'devbox/web-ui')\n\
+         \x20 2. Unambiguous repository suffix match ('<host>/<query>')\n\
+         \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\n\
+         More usage examples:\n\n\
+         \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
+         \x20 {bin_name} plant .\n\n\
+         \x20 # Register a repository under a custom parcelle name\n\
+         \x20 {bin_name} plant --name work/web-ui ~/work/web-ui\n\n\
+         \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml\n\
+         \x20 {bin_name} uproot web-ui\n\n\
+         {}",
+        config_help_section(),
+        bin_name = bin_name,
+    )
+}
+
+fn top_level_help_template() -> String {
+    format!(
+        "{{about-with-newline}}\n\
+         {{usage-heading}} {{usage}}\n\n\
+         {}\n\n\
+         {}\n{{options}}\n\n\
+         {{after-help}}",
+        grouped_commands_help(),
+        color_str("Options:", "bold"),
+    )
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "parcelle",
+    version = env!("PARCELLE_VERSION"),
+    about = "Manage local and remote repositories across your vignoble workspace",
+    help_template = top_level_help_template(),
+    after_help = colored_after_help()
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+
+    /// Turn on debug output
+    #[arg(short = 'd', long = "debug", env = "PARCELLE_DEBUG", global = true)]
+    pub debug: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Register a repository in ~/.config/vignoble/parcelles.toml
+    Plant {
+        /// Path to the local Git repository to register (defaults to current directory '.')
+        #[arg(default_value = ".")]
+        target: String,
+
+        /// Custom parcelle name (defaults to '<repo>' or '<parent>/<repo>')
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+    },
+
+    /// Remove a registered parcelle from ~/.config/vignoble/parcelles.toml
+    #[command(visible_alias = "rm")]
+    Uproot {
+        /// Name or short name of the parcelle to remove from parcelles.toml
+        parcelle: String,
+    },
+}
+
+pub fn build_cli() -> clap::Command {
+    Cli::command()
+}
+
+pub fn run(_cli: Cli) -> Result<()> {
+    Ok(())
+}
+
+pub fn run_from<I, T>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
+    run(cli)
+}
+
+pub fn main_from_args<I, T>(args: I) -> !
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
+    let debug = cli.debug;
+
+    if let Err(err) = run(cli) {
+        if debug {
+            eprintln!("{:?}", err);
+        } else {
+            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
+        }
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_debug_assert() {
+        Cli::command().debug_assert();
+    }
+}

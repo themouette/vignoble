@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const SUITE_SUBTOOLS: &[&str] = &["sarment", "cep", "saisonnier"];
+pub const SUITE_SUBTOOLS: &[&str] = &["sarment", "cep", "saisonnier", "parcelle"];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BuildFlavor {
@@ -273,10 +273,11 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_suite_subtools_includes_saisonnier() {
+    fn test_suite_subtools_includes_saisonnier_and_parcelle() {
         assert!(SUITE_SUBTOOLS.contains(&"sarment"));
         assert!(SUITE_SUBTOOLS.contains(&"cep"));
         assert!(SUITE_SUBTOOLS.contains(&"saisonnier"));
+        assert!(SUITE_SUBTOOLS.contains(&"parcelle"));
     }
 
     #[test]

@@ -1,0 +1,17 @@
+[package]
+name = "parcelle"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Manage local and remote repositories across your vignoble workspace"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cli-core = { path = "../cli-core" }
+git-core = { path = "../git-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
