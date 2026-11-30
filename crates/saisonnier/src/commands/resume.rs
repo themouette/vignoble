@@ -18,6 +18,7 @@ use git_core::{
     },
     GitRunner, WorktreeInfo,
 };
+use std::ffi::OsStr;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -49,6 +50,10 @@ pub struct ResumeArgs {
     /// Run interactively in the current terminal instead of opening a tmux session
     #[arg(long = "inline")]
     pub inline: bool,
+
+    /// Spawn or reuse the detached tmux session without attaching the current terminal
+    #[arg(skip)]
+    pub no_attach: bool,
 
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
@@ -86,6 +91,15 @@ pub fn execute_with_options(
     args: &ResumeArgs,
     branch_opts: &ResumeBranchOptions,
 ) -> Result<()> {
+    execute_with_options_and_program(ctx, args, branch_opts, OsStr::new("tmux"))
+}
+
+pub fn execute_with_options_and_program(
+    ctx: &ExecutionContext,
+    args: &ResumeArgs,
+    branch_opts: &ResumeBranchOptions,
+    tmux_bin: &OsStr,
+) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["resume".to_string()];
         if let Some(ref run_id) = args.run_id {
@@ -115,7 +129,7 @@ pub fn execute_with_options(
     }
 
     let force_inline = args.inline || (!args.tmux && ExecutionContext::should_run_inline(false));
-    let use_tmux = !force_inline && tmux::is_tmux_available();
+    let use_tmux = !force_inline && tmux::is_tmux_program_available(tmux_bin);
     let (receipt, prev_receipt, cep, attach_session, was_already_owned) = {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
@@ -125,7 +139,10 @@ pub fn execute_with_options(
             None => resolve_default_resume_target(ctx)?,
         };
         if receipt.status == RunStatus::Running {
-            if !receipt.tmux_session.is_empty() && tmux::is_session_alive(&receipt.tmux_session) {
+            if !args.no_attach
+                && !receipt.tmux_session.is_empty()
+                && tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session)
+            {
                 if !receipt.seen {
                     receipt.seen = true;
                     ctx.store.write_receipt(&receipt)?;
@@ -193,7 +210,7 @@ pub fn execute_with_options(
             color_str(&receipt.cep, "green"),
             session
         );
-        tmux::configure_session(&session, &receipt.cep, &receipt.branch);
+        tmux::configure_session_with_program(tmux_bin, &session, &receipt.cep, &receipt.branch);
         return tmux::attach_and_print_detach_notice(&session, &receipt.cep);
     }
 
@@ -214,15 +231,20 @@ pub fn execute_with_options(
             &receipt.run_id,
             args.model.as_deref(),
         );
-        if let Err(err) =
-            tmux::spawn_or_reuse_detached_session(&receipt.tmux_session, &cep.path, &shell_cmd)
-        {
+        if let Err(err) = tmux::spawn_or_reuse_detached_session_with_program(
+            tmux_bin,
+            &receipt.tmux_session,
+            &cep.path,
+            &shell_cmd,
+        ) {
             if let Some(ref prev) = prev_receipt {
                 rollback_failed_resume_spawn(ctx, prev, &cep, was_already_owned);
             }
             return Err(err);
         }
-        tmux::attach_and_print_detach_notice(&receipt.tmux_session, &receipt.cep)?;
+        if !args.no_attach {
+            tmux::attach_and_print_detach_notice(&receipt.tmux_session, &receipt.cep)?;
+        }
         return Ok(());
     }
 

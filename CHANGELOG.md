@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `saisonnier`: Add interactive `saisonnier run [-d] [prompt]` (`[saisonnier.profiles.<name>].interactive`), `saisonnier send` (`prompt`) for injecting prompts into live workers, `saisonnier wait` (`--until blocked|waiting|finished`), unwrapped `tmux capture-pane -p -J` log capture, and attention-prioritized `saisonnier list` ordering.
 - `saisonnier` / `vignoble`: Enforce the same-`cep` session history constraint in `saisonnier resume` (removing `--any-cep`), distinguish missing or busy `cep` errors from Git branch errors, and support interactive and flag-based branch recovery (`--recreate-branch`, `--detach`, `-b <branch>`, and `vignoble ui` branch recovery controls) when a finished run's branch was deleted or is checked out in another worktree.
 
+### Changed
+- `vignoble` / `saisonnier`: Delegate `vignoble ui` task and run mutations (`POST /api/tasks/:id/hold`, `POST /api/tasks/:id/unhold`, `PUT`/`PATCH /api/tasks/:id`, `PATCH /api/tasks/:id/labels`, `PATCH /api/runs/:id/labels`, and `POST /api/runs/:id/resume`) directly to `saisonnier::commands::*` so UI mutations share CLI execution paths (including automatically triggering `tick` when unholding a task).
+
 ## [0.3.1] - 2026-11-30
 
 ### Added
