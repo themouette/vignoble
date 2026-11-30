@@ -13,6 +13,14 @@ This installs `vignoble`, `sarment`, `cep`, `saisonnier`, and `parcelle` to `~/.
 ## Usage
 
 ```bash
+# List ceps and worker status across the implicit current repo and all registered parcelles
+parcelle
+parcelle list --json
+
+# Filter inventory to a single parcelle (supports 4-step short-name resolution)
+parcelle list web-ui
+parcelle ls devbox --json
+
 # Register the current Git repository in ~/.config/vignoble/parcelles.toml
 # (resolves the canonical main repository root even when invoked inside a linked cep worktree)
 parcelle plant .
@@ -30,7 +38,7 @@ parcelle rm personal/web-ui
 
 ### Parcelle Name Resolution Precedence
 
-When resolving `<parcelle>` in `parcelle uproot` or `saisonnier -P <parcelle>`:
+When resolving `<parcelle>` in `parcelle list`, `parcelle uproot`, or `saisonnier -P <parcelle>`:
 
 1. **Exact full-name match** (e.g. `web-ui` or `devbox/web-ui`)
 2. **Unambiguous `<repo>` suffix match** (`<host>/<query>`)

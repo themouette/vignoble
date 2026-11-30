@@ -6,7 +6,7 @@ A fast, Git-native workflow suite for managing long-living worktree pools (**`ce
 - **`cep`**: Long-living, reusable worktrees named after French grape varieties (*cépages*) with claim/release exclusivity
 - **`sarment`**: Branch sync status and stage waterfall (`dev` → `staging` → `preprod` → `prod`) with safe cleanup
 - **`saisonnier`**: Self-draining autonomous task queue running configured coding agents across your `cep` pool
-- **`parcelle`**: Multi-repository registry (`plant`, `uproot`) managing `~/.config/vignoble/parcelles.toml`
+- **`parcelle`**: Multi-repository workspace manager (`list`, `plant`, `uproot`) across local and remote parcelles
 
 ## Install
 
@@ -71,9 +71,11 @@ saisonnier tick                               # Claim available ceps for queued 
 saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
 ```
 
-### `parcelle` — Multi-Repository Registry
+### `parcelle` — Multi-Repository Inventory & Registry
 
 ```bash
+parcelle                          # List ceps and worker status across current, local, and remote parcelles
+parcelle list web-ui --json       # Filter inventory to a single parcelle (by full or short name) as JSON
 parcelle plant .                  # Register the current Git repository in ~/.config/vignoble/parcelles.toml
 parcelle plant ~/personal/web-ui  # Register another repo (disambiguates duplicate basenames as '<parent>/<repo>')
 parcelle plant --name work/ui .   # Register with an explicit parcelle name
