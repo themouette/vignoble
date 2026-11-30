@@ -5766,7 +5766,7 @@ fi
 saisonnier label "$SAISONNIER_RUN_ID" triaged:on_failed
 case "$SAISONNIER_LABELS" in
   *step:crash-1*)
-    saisonnier unhold --no-tick -l depends-on:crash-1
+    saisonnier unhold --no-tick -f depends-on:crash-1
     ;;
 esac
 '''
@@ -5970,10 +5970,10 @@ printf 'on_failed:%s:%s:%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_STATUS" "$SAISON
 saisonnier label "$SAISONNIER_RUN_ID" reconciled:yes
 case "$SAISONNIER_LABELS" in
   *phase:list*)
-    saisonnier unhold --no-tick -l depends-on:list-crash
+    saisonnier unhold --no-tick -f depends-on:list-crash
     ;;
   *phase:clean*)
-    saisonnier unhold --no-tick -l depends-on:clean-crash
+    saisonnier unhold --no-tick -f depends-on:clean-crash
     ;;
 esac
 '''
