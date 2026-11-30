@@ -447,7 +447,7 @@ fn append_to_log_file(log_path: &Path, bytes: &[u8]) {
     }
 }
 
-fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut RunReceipt) {
+pub(crate) fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut RunReceipt) {
     if let Ok(latest) = ctx.store.read_receipt(&receipt.run_id) {
         receipt.title = latest.title;
         receipt.labels = latest.labels;
@@ -493,6 +493,29 @@ pub fn execute_hook(
     worktree_path: &Path,
     model: Option<&str>,
     inline: bool,
+) -> Result<i32> {
+    execute_hook_with_options(
+        ctx,
+        hook_name,
+        spec,
+        receipt,
+        worktree_path,
+        model,
+        inline,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_hook_with_options(
+    ctx: &ExecutionContext,
+    hook_name: &str,
+    spec: &CommandSpec,
+    receipt: &RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+    echo_stdout: bool,
 ) -> Result<i32> {
     let append_output_to_log = hook_name != "pre_run";
     let labels_env = format_labels_env(&receipt.labels);
@@ -566,15 +589,18 @@ pub fn execute_hook(
         cmd.env("SAISONNIER_RUNNER", "inline");
     }
 
-    let output = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let output = ctx
+        .store
+        .with_tick_lock_released(|| {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+        })
         .with_context(|| format!("Failed to spawn hook '{}'", hook_name))?;
 
     let code = output.status.code().unwrap_or(1);
-    if !output.stdout.is_empty() {
+    if echo_stdout && !output.stdout.is_empty() {
         let mut stdout = io::stdout();
         let _ = stdout.write_all(&output.stdout);
         let _ = stdout.flush();
@@ -601,7 +627,39 @@ pub fn run_warning_hook(
     model: Option<&str>,
     inline: bool,
 ) {
-    match execute_hook(ctx, hook_name, spec, receipt, worktree_path, model, inline) {
+    run_warning_hook_with_options(
+        ctx,
+        hook_name,
+        spec,
+        receipt,
+        worktree_path,
+        model,
+        inline,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_warning_hook_with_options(
+    ctx: &ExecutionContext,
+    hook_name: &str,
+    spec: &CommandSpec,
+    receipt: &RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+    echo_stdout: bool,
+) {
+    match execute_hook_with_options(
+        ctx,
+        hook_name,
+        spec,
+        receipt,
+        worktree_path,
+        model,
+        inline,
+        echo_stdout,
+    ) {
         Ok(0) => {}
         Ok(code) => {
             let msg = format!(
@@ -629,10 +687,21 @@ pub fn run_terminal_hooks(
     model: Option<&str>,
     inline: bool,
 ) {
+    run_terminal_hooks_with_options(ctx, receipt, worktree_path, model, inline, true);
+}
+
+pub fn run_terminal_hooks_with_options(
+    ctx: &ExecutionContext,
+    receipt: &mut RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+    echo_stdout: bool,
+) {
     match receipt.status {
         RunStatus::Completed => {
             if let Some(ref spec) = ctx.config.hooks.on_completed {
-                run_warning_hook(
+                run_warning_hook_with_options(
                     ctx,
                     "on_completed",
                     spec,
@@ -640,13 +709,14 @@ pub fn run_terminal_hooks(
                     worktree_path,
                     model,
                     inline,
+                    echo_stdout,
                 );
                 refresh_receipt_metadata(ctx, receipt);
             }
         }
         RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed => {
             if let Some(ref spec) = ctx.config.hooks.on_failed {
-                run_warning_hook(
+                run_warning_hook_with_options(
                     ctx,
                     "on_failed",
                     spec,
@@ -654,6 +724,7 @@ pub fn run_terminal_hooks(
                     worktree_path,
                     model,
                     inline,
+                    echo_stdout,
                 );
                 refresh_receipt_metadata(ctx, receipt);
             }
@@ -662,7 +733,16 @@ pub fn run_terminal_hooks(
     }
 
     if let Some(ref spec) = ctx.config.hooks.post_run {
-        run_warning_hook(ctx, "post_run", spec, receipt, worktree_path, model, inline);
+        run_warning_hook_with_options(
+            ctx,
+            "post_run",
+            spec,
+            receipt,
+            worktree_path,
+            model,
+            inline,
+            echo_stdout,
+        );
         refresh_receipt_metadata(ctx, receipt);
     }
 }

@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -409,15 +412,41 @@ pub fn format_labels_env(labels: &BTreeMap<String, String>) -> String {
         .join(",")
 }
 
+#[derive(Debug, Default)]
+struct TickLockState {
+    file: Option<File>,
+    depth: usize,
+}
+
+#[derive(Debug)]
+pub struct TickLock {
+    store: VignobleStore,
+}
+
+impl Drop for TickLock {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.store.lock_state.lock() {
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                if let Some(file) = state.file.take() {
+                    let _ = file.unlock();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VignobleStore {
     root: PathBuf,
+    lock_state: Arc<Mutex<TickLockState>>,
 }
 
 impl VignobleStore {
     pub fn from_git_common_dir(git_common_dir: &Path) -> Self {
         Self {
             root: git_common_dir.join("vignoble"),
+            lock_state: Arc::new(Mutex::new(TickLockState::default())),
         }
     }
 
@@ -460,20 +489,76 @@ impl VignobleStore {
     }
 
     /// Acquire an exclusive advisory lock on `tick.lock`.
-    /// The returned `File` holds the lock until dropped.
-    pub fn acquire_tick_lock(&self) -> Result<File> {
+    /// The returned `TickLock` holds the lock until dropped.
+    pub fn acquire_tick_lock(&self) -> Result<TickLock> {
         fs::create_dir_all(&self.root)?;
-        let lock_path = self.tick_lock_path();
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
-        file.lock()
-            .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
-        Ok(file)
+        let mut state = self
+            .lock_state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Failed to lock internal tick lock state"))?;
+        if state.depth == 0 {
+            let lock_path = self.tick_lock_path();
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
+            file.lock()
+                .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
+            state.file = Some(file);
+        }
+        state.depth += 1;
+        drop(state);
+        Ok(TickLock {
+            store: self.clone(),
+        })
+    }
+
+    /// Temporarily release `tick.lock` while invoking a child hook process so nested
+    /// `saisonnier` commands (such as `label` or `unhold`) do not deadlock on `tick.lock`.
+    pub fn with_tick_lock_released<T, F: FnOnce() -> T>(&self, f: F) -> T {
+        let unlocked = {
+            let Ok(state) = self.lock_state.lock() else {
+                return f();
+            };
+            if state.depth > 0 {
+                if let Some(ref file) = state.file {
+                    let _ = file.unlock();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+
+        struct RelockGuard<'a> {
+            store: &'a VignobleStore,
+            active: bool,
+        }
+
+        impl Drop for RelockGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(state) = self.store.lock_state.lock() {
+                        if state.depth > 0 {
+                            if let Some(ref file) = state.file {
+                                let _ = file.lock();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = RelockGuard {
+            store: self,
+            active: unlocked,
+        };
+        f()
     }
 
     pub fn write_task(&self, task: &QueuedTask) -> Result<PathBuf> {

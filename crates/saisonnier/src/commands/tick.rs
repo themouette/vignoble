@@ -1,5 +1,5 @@
 use crate::{
-    commands::{exec, reconcile_running_receipts, ExecutionContext},
+    commands::{exec, reconcile_running_receipts_with_inline, ExecutionContext},
     parcelle,
     store::{
         generate_sortable_id, generate_uuid_v4, normalize_title, now_iso8601_utc, QueuedTask,
@@ -52,7 +52,7 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
     loop {
         let claimed_runs = {
             let _lock = ctx.store.acquire_tick_lock()?;
-            reconcile_running_receipts(ctx)?;
+            reconcile_running_receipts_with_inline(ctx, inline)?;
 
             let tasks: Vec<QueuedTask> = ctx
                 .store

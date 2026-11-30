@@ -70,10 +70,10 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
-    {
+    let reconciled = {
         let _lock = ctx.store.acquire_tick_lock()?;
-        reconcile_running_receipts(ctx)?;
-    }
+        reconcile_running_receipts(ctx)?
+    };
 
     let targets = resolve_targets(ctx, args, &label_filters)?;
     if targets.is_empty() {
@@ -95,10 +95,16 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
                     "No matching finished runs to clean ({} queued task(s) match. Remove them with 'saisonnier cancel {}').",
                     matching_queued, label_args
                 );
+                if reconciled > 0 {
+                    let _ = tick::execute(ctx, &TickArgs::default());
+                }
                 return Ok(());
             }
         }
         println!("No matching finished runs to clean.");
+        if reconciled > 0 {
+            let _ = tick::execute(ctx, &TickArgs::default());
+        }
         return Ok(());
     }
 
@@ -116,7 +122,7 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         );
     }
 
-    if released_any_cep {
+    if released_any_cep || reconciled > 0 {
         let _ = tick::execute(ctx, &TickArgs::default());
     }
 

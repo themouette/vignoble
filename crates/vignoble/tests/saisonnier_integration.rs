@@ -5629,3 +5629,464 @@ run = "echo nothing changed"
         ]
     );
 }
+
+#[test]
+fn test_reconcile_crashed_worker_tick_fires_hooks_once_populates_end_sha_and_drains_unheld_tasks() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let hooks_log = env._tmp.path().join("crash-tick-hooks.log");
+    let crash_env_dump = env._tmp.path().join("crash-env-dump.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.hooks]
+pre_run = '''
+printf 'pre_run:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" >> "{hooks_log}"
+'''
+on_completed = '''
+printf 'on_completed:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" >> "{hooks_log}"
+'''
+on_failed = '''
+set -eu
+printf 'on_failed:%s:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" "{{status}}" >> "{hooks_log}"
+if [ "$SAISONNIER_STATUS" = "crashed" ] && [ ! -f "{crash_env_dump}" ]; then
+  printf 'VIGNOBLE_SAISONNIER=%s\n' "$VIGNOBLE_SAISONNIER" > "{crash_env_dump}"
+  printf 'HOOK=%s\n' "$SAISONNIER_HOOK" >> "{crash_env_dump}"
+  printf 'RUN_ID=%s|%s\n' "$SAISONNIER_RUN_ID" "{{run_id}}" >> "{crash_env_dump}"
+  printf 'TASK_ID=%s|%s\n' "$SAISONNIER_TASK_ID" "{{task_id}}" >> "{crash_env_dump}"
+  printf 'STATUS=%s|%s\n' "$SAISONNIER_STATUS" "{{status}}" >> "{crash_env_dump}"
+  printf 'CEP=%s|%s\n' "$SAISONNIER_CEP" "{{cep}}" >> "{crash_env_dump}"
+  printf 'PATH=%s|%s|%s\n' "$SAISONNIER_WORKTREE_PATH" "{{path}}" "$(pwd -P)" >> "{crash_env_dump}"
+  printf 'BRANCH=%s|%s\n' "$SAISONNIER_BRANCH" "{{branch}}" >> "{crash_env_dump}"
+  printf 'START_SHA=%s|%s\n' "$SAISONNIER_START_SHA" "{{start_sha}}" >> "{crash_env_dump}"
+  printf 'END_SHA=%s|%s\n' "$SAISONNIER_END_SHA" "{{end_sha}}" >> "{crash_env_dump}"
+  printf 'EXIT_CODE=%s|%s\n' "$SAISONNIER_EXIT_CODE" "{{exit_code}}" >> "{crash_env_dump}"
+  printf 'LABELS=%s|%s\n' "$SAISONNIER_LABELS" "{{labels}}" >> "{crash_env_dump}"
+  printf 'PROMPT_FILE=%s|%s\n' "$SAISONNIER_PROMPT_FILE" "{{prompt_file}}" >> "{crash_env_dump}"
+  printf 'SESSION_PATH=%s|%s\n' "$SAISONNIER_SESSION_PATH" "{{session_path}}" >> "{crash_env_dump}"
+  printf 'SESSION_ID=%s|%s\n' "$SAISONNIER_SESSION_ID" "{{session_id}}" >> "{crash_env_dump}"
+  printf 'LOG_PATH=%s|%s\n' "$SAISONNIER_LOG_PATH" "{{log_path}}" >> "{crash_env_dump}"
+fi
+saisonnier label "$SAISONNIER_RUN_ID" triaged:on_failed
+case "$SAISONNIER_LABELS" in
+  *step:crash-1*)
+    saisonnier unhold --no-tick -l depends-on:crash-1
+    ;;
+esac
+'''
+post_run = '''
+printf 'post_run:%s:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" "$SAISONNIER_LABELS" >> "{hooks_log}"
+'''
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "recovered work" > "recovered-$SAISONNIER_RUN_ID.txt"
+git add "recovered-$SAISONNIER_RUN_ID.txt"
+git commit -m "Recover $SAISONNIER_RUN_ID"
+'''
+"#,
+        hooks_log = hooks_log.display(),
+        crash_env_dump = crash_env_dump.display(),
+    ));
+
+    // Simulate a running worker on `syrah` that committed once and then crashed unexpectedly.
+    let crashed_run_id = "20261130-030001-crash1".to_string();
+    let syrah_path = env.cep_path("syrah");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    run_git(&syrah_path, &["checkout", "-b", "feat/crashed-step-1"]);
+    fs::write(syrah_path.join("partial.txt"), "partial progress\n").unwrap();
+    run_git(&syrah_path, &["add", "partial.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Partial work before crash"]);
+    let crash_head_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    assert_ne!(crash_head_sha, start_sha);
+
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/crashed-step-1)",
+            crashed_run_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut labels = std::collections::BTreeMap::new();
+    labels.insert("feature".to_string(), "reconcile-hooks".to_string());
+    labels.insert("step".to_string(), "crash-1".to_string());
+
+    let crashed_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: crashed_run_id.clone(),
+        task_id: "20261130-030000-task1".to_string(),
+        title: Some("Crashed step 1".to_string()),
+        cep: "syrah".to_string(),
+        branch: "feat/crashed-step-1".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: start_sha.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&crashed_run_id),
+        log_path: env.store().log_path(&crashed_run_id),
+        session_path: env.store().session_path(&crashed_run_id),
+        session_id: "00000000-0000-4000-8000-000000000111".to_string(),
+        tmux_session: "nonexistent-saisonnier-crash-tick-session".to_string(),
+        pid: None,
+        started_at: "2026-11-30T03:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels,
+        interactive: false,
+        continue_from: None,
+    };
+    env.store()
+        .write_prompt(&crashed_run_id, "Run step 1 before crash")
+        .unwrap();
+    env.store().write_receipt(&crashed_receipt).unwrap();
+
+    // Enqueue a held recovery task waiting on `depends-on:crash-1`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--hold",
+            "-b",
+            "feat/recovery-step-2",
+            "-l",
+            "feature:reconcile-hooks",
+            "-l",
+            "depends-on:crash-1",
+            "Run recovery step 2",
+        ])
+        .assert()
+        .success();
+
+    // `saisonnier tick --inline` reconciles `crashed_run_id` -> `Crashed`, populates `end_sha`,
+    // fires `on_failed` and `post_run` (which label the run and unhold `feat/recovery-step-2` without deadlocking),
+    // and immediately picks up and executes `feat/recovery-step-2` on `merlot`.
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "held task unheld by crash reconcile hook must be picked up in the same tick"
+    );
+
+    let reconciled = env.store().read_receipt(&crashed_run_id).unwrap();
+    assert_eq!(reconciled.status, RunStatus::Crashed);
+    assert_eq!(
+        reconciled.end_sha.as_deref(),
+        Some(crash_head_sha.as_str()),
+        "reconcile_running_receipts must populate end_sha from worktree HEAD"
+    );
+    assert_eq!(
+        reconciled.labels.get("triaged").map(String::as_str),
+        Some("on_failed")
+    );
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    let recovery_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/recovery-step-2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovery_receipt.status, RunStatus::Completed);
+    assert_eq!(recovery_receipt.cep, "merlot");
+
+    let dump = fs::read_to_string(&crash_env_dump).unwrap();
+    let syrah_canon = syrah_path.canonicalize().unwrap();
+    assert!(dump.contains("VIGNOBLE_SAISONNIER=1\n"));
+    assert!(dump.contains("HOOK=on_failed\n"));
+    assert!(dump.contains(&format!("RUN_ID={0}|{0}\n", crashed_run_id)));
+    assert!(dump.contains("TASK_ID=20261130-030000-task1|20261130-030000-task1\n"));
+    assert!(dump.contains("STATUS=crashed|crashed\n"));
+    assert!(dump.contains("CEP=syrah|syrah\n"));
+    assert!(dump.contains(&format!("PATH={0}|{0}|{0}\n", syrah_canon.display())));
+    assert!(dump.contains("BRANCH=feat/crashed-step-1|feat/crashed-step-1\n"));
+    assert!(dump.contains(&format!("START_SHA={0}|{0}\n", start_sha)));
+    assert!(dump.contains(&format!("END_SHA={0}|{0}\n", crash_head_sha)));
+    assert!(dump.contains("EXIT_CODE=|\n"));
+    assert!(dump.contains(
+        "LABELS=feature:reconcile-hooks,step:crash-1|feature:reconcile-hooks,step:crash-1\n"
+    ));
+    assert!(dump.contains(&format!(
+        "PROMPT_FILE={0}|{0}\n",
+        crashed_receipt.prompt_file.display()
+    )));
+    assert!(dump.contains(&format!(
+        "SESSION_PATH={0}|{0}\n",
+        crashed_receipt.session_path.display()
+    )));
+    assert!(dump.contains(&format!("SESSION_ID={0}|{0}\n", crashed_receipt.session_id)));
+    assert!(dump.contains(&format!(
+        "LOG_PATH={0}|{0}\n",
+        crashed_receipt.log_path.display()
+    )));
+
+    let expected_events = vec![
+        "on_failed:feat/crashed-step-1:crashed:crashed",
+        "post_run:feat/crashed-step-1:crashed:feature:reconcile-hooks,step:crash-1,triaged:on_failed",
+        "pre_run:feat/recovery-step-2:running",
+        "on_completed:feat/recovery-step-2:completed",
+        "post_run:feat/recovery-step-2:completed:depends-on:crash-1,feature:reconcile-hooks",
+    ];
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(events, expected_events);
+
+    // Subsequent `tick`, `list`, and `inspect` calls must NOT re-fire hooks for the already-crashed receipt.
+    env.cmd().args(["tick", "--inline"]).assert().success();
+    env.cmd().args(["list"]).assert().success();
+    env.cmd()
+        .args(["inspect", &crashed_run_id])
+        .assert()
+        .success();
+
+    let events_after: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(events_after, expected_events);
+}
+
+#[test]
+fn test_reconcile_crashed_worker_via_list_and_clean_fires_hooks_once_and_drains_queue() {
+    let env = TestEnv::setup(&["syrah"]);
+    let hooks_log = env._tmp.path().join("list-clean-crash-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.hooks]
+on_failed = '''
+set -eu
+printf 'on_failed:%s:%s:%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_STATUS" "$SAISONNIER_END_SHA" >> "{hooks_log}"
+saisonnier label "$SAISONNIER_RUN_ID" reconciled:yes
+case "$SAISONNIER_LABELS" in
+  *phase:list*)
+    saisonnier unhold --no-tick -l depends-on:list-crash
+    ;;
+  *phase:clean*)
+    saisonnier unhold --no-tick -l depends-on:clean-crash
+    ;;
+esac
+'''
+post_run = '''
+printf 'post_run:%s:%s:%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_STATUS" "$SAISONNIER_LABELS" >> "{hooks_log}"
+'''
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "done $SAISONNIER_BRANCH" > "out-$SAISONNIER_RUN_ID.txt"
+git add "out-$SAISONNIER_RUN_ID.txt"
+git commit -m "Complete $SAISONNIER_BRANCH"
+'''
+"#,
+        hooks_log = hooks_log.display(),
+    ));
+
+    // 1. `saisonnier list --json` reconciles a clean zero-commit crashed worker on `syrah`,
+    //    populates `end_sha`, auto-releases `syrah`, fires `on_failed` + `post_run` once without corrupting JSON stdout,
+    //    and unholds the dependent task.
+    let list_crash_id = "20261130-040001-listcrash".to_string();
+    let syrah_path = env.cep_path("syrah");
+    let syrah_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    run_git(&syrah_path, &["checkout", "-b", "feat/list-crash"]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/list-crash)", list_crash_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut list_labels = std::collections::BTreeMap::new();
+    list_labels.insert("phase".to_string(), "list".to_string());
+    let list_crash_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: list_crash_id.clone(),
+        task_id: "20261130-040000-listtask".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/list-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&list_crash_id),
+        log_path: env.store().log_path(&list_crash_id),
+        session_path: env.store().session_path(&list_crash_id),
+        session_id: "00000000-0000-4000-8000-000000000222".to_string(),
+        tmux_session: "nonexistent-saisonnier-list-crash".to_string(),
+        pid: None,
+        started_at: "2026-11-30T04:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: list_labels,
+        interactive: false,
+        continue_from: None,
+    };
+    env.store().write_receipt(&list_crash_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--hold",
+            "-b",
+            "feat/after-list-crash",
+            "-l",
+            "depends-on:list-crash",
+            "Run after list crash",
+        ])
+        .assert()
+        .success();
+
+    let list_out = env
+        .cmd()
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let list_json: Value = serde_json::from_slice(&list_out).unwrap();
+    assert_eq!(list_json["queued"][0]["hold"], false);
+    assert_eq!(list_json["recent"][0]["run_id"], list_crash_id);
+    assert_eq!(list_json["recent"][0]["status"], "crashed");
+    assert_eq!(list_json["recent"][0]["end_sha"], syrah_sha);
+    assert_eq!(list_json["recent"][0]["labels"]["reconciled"], "yes");
+
+    // Calling `saisonnier list` again does not re-trigger hooks, and `tick --inline` drains the unheld task.
+    env.cmd().args(["list"]).assert().success();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    let after_list_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/after-list-crash")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_list_receipt.status, RunStatus::Completed);
+
+    // 2. `saisonnier clean --all` reconciles a crashed worker, fires `on_failed` and `post_run` once,
+    //    removes finished receipts, and picks up the task unheld by the hook.
+    let clean_crash_id = "20261130-040010-cleancrash".to_string();
+    let syrah_sha_2 = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    run_git(&syrah_path, &["checkout", "-b", "feat/clean-crash"]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/clean-crash)", clean_crash_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut clean_labels = std::collections::BTreeMap::new();
+    clean_labels.insert("phase".to_string(), "clean".to_string());
+    let clean_crash_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: clean_crash_id.clone(),
+        task_id: "20261130-040010-cleantask".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/clean-crash".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha_2.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&clean_crash_id),
+        log_path: env.store().log_path(&clean_crash_id),
+        session_path: env.store().session_path(&clean_crash_id),
+        session_id: "00000000-0000-4000-8000-000000000333".to_string(),
+        tmux_session: "nonexistent-saisonnier-clean-crash".to_string(),
+        pid: None,
+        started_at: "2026-11-30T04:00:10Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: clean_labels,
+        interactive: false,
+        continue_from: None,
+    };
+    env.store().write_receipt(&clean_crash_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--hold",
+            "-b",
+            "feat/after-clean-crash",
+            "-l",
+            "depends-on:clean-crash",
+            "Run after clean crash",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["clean", "--all"])
+        .assert()
+        .success();
+
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "saisonnier clean must pick up the task unheld by the crash reconcile hook"
+    );
+    let after_clean_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/after-clean-crash")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_clean_receipt.status, RunStatus::Completed);
+
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            format!("on_failed:{}:crashed:{}", list_crash_id, syrah_sha),
+            format!(
+                "post_run:{}:crashed:phase:list,reconciled:yes",
+                list_crash_id
+            ),
+            format!(
+                "post_run:{}:completed:depends-on:list-crash",
+                after_list_receipt.run_id
+            ),
+            format!("on_failed:{}:crashed:{}", clean_crash_id, syrah_sha_2),
+            format!(
+                "post_run:{}:crashed:phase:clean,reconciled:yes",
+                clean_crash_id
+            ),
+            format!(
+                "post_run:{}:completed:depends-on:clean-crash",
+                after_clean_receipt.run_id
+            ),
+        ]
+    );
+}
