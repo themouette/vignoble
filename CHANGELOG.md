@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `saisonnier` / `vignoble`: Wrap `saisonnier resume` inside the `saisonnier exec` lifecycle so resumed sessions automatically update their receipt, release clean worktrees on exit, and drain the queue.
 - `saisonnier` / `cep`: Resolve targets across `resume` (`attach`), `inspect`, `logs`, and `cancel` by `cep` name, branch name, or `run_id`/`task_id` prefix, and support zero-argument `saisonnier attach` / `resume` smart target selection.
+- `saisonnier` / `vignoble`: Host worker PTYs on a dedicated `tmux -L vignoble` socket with `Ctrl-\` prefix-free detach, `saisonnier detach` (`/detach` and `/vignoble:detach` agent commands), and live `👀 attached` / `detached` tracking.
 
 ## [0.3.1] - 2026-11-30
 

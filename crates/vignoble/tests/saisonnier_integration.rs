@@ -11,13 +11,17 @@ use saisonnier::store::{RunReceipt, RunStatus, VignobleStore, SCHEMA_VERSION};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::{tempdir, TempDir};
+
+static NEXT_TMUX_SOCKET_ID: AtomicUsize = AtomicUsize::new(1);
 
 struct TestEnv {
     _tmp: TempDir,
     repo_dir: PathBuf,
     saisonnier_bin: PathBuf,
+    tmux_socket: String,
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> String {
@@ -88,10 +92,17 @@ impl TestEnv {
             fs::copy(vignoble_src, &cep_bin).unwrap();
         }
 
+        let tmux_socket = format!(
+            "vignoble-test-{}-{}",
+            std::process::id(),
+            NEXT_TMUX_SOCKET_ID.fetch_add(1, Ordering::Relaxed)
+        );
+
         Self {
             _tmp: tmp,
             repo_dir,
             saisonnier_bin,
+            tmux_socket,
         }
     }
 
@@ -106,7 +117,10 @@ impl TestEnv {
         cmd.env("HOME", self._tmp.path());
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        cmd.env_remove("VIGNOBLE_SAISONNIER")
+        cmd.env("VIGNOBLE_TMUX_SOCKET", &self.tmux_socket);
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
             .env_remove("SAISONNIER_RUNNER")
             .env_remove("SAISONNIER_MODEL");
@@ -127,11 +141,24 @@ impl TestEnv {
         cmd.env("HOME", self._tmp.path());
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-        cmd.env_remove("VIGNOBLE_SAISONNIER")
+        cmd.env("VIGNOBLE_TMUX_SOCKET", &self.tmux_socket);
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
             .env_remove("SAISONNIER_RUNNER")
             .env_remove("SAISONNIER_MODEL");
         cmd
+    }
+
+    fn kill_tmux_server(&self) {
+        let _ = StdCommand::new("tmux")
+            .env_remove("TMUX")
+            .args(["-L", &self.tmux_socket, "kill-server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 
     fn git(&self) -> GitRunner {
@@ -145,6 +172,12 @@ impl TestEnv {
 
     fn cep_path(&self, name: &str) -> PathBuf {
         self._tmp.path().join("my-repo-worktrees").join(name)
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        self.kill_tmux_server();
     }
 }
 
@@ -1827,7 +1860,7 @@ git commit -m "Finish pi task"
     fs::write(
         &fake_tmux,
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  attach-session|switch-client) exit 0 ;;\n  new-session|new-window)\n    printf '%s\\n' \"$*\" > '{}'\n    for last; do :; done\n    exec /bin/sh -c \"$last\"\n    ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 1 ;;\n  attach-session|switch-client|set-option|bind-key|list-sessions) exit 0 ;;\n  new-session|new-window)\n    printf '%s\\n' \"$*\" > '{}'\n    for last; do :; done\n    exec /bin/sh -c \"$last\"\n    ;;\nesac\nexit 0\n",
             tmux_invocations.display()
         ),
     )
@@ -1889,7 +1922,7 @@ git commit -m "Finish pi task"
     // 3. When `tmux new-session` fails to spawn, `saisonnier resume` rolls back the receipt and unlocks the newly claimed cep.
     fs::write(
         &fake_tmux,
-        "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  new-session) exit 1 ;;\nesac\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 1 ;;\n  new-session) exit 1 ;;\nesac\nexit 0\n",
     )
     .unwrap();
     let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
@@ -1919,7 +1952,7 @@ git commit -m "Finish pi task"
     //    `saisonnier resume` does not roll back the `Running` receipt over the live detached session.
     fs::write(
         &fake_tmux,
-        "#!/bin/sh\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 1 ;;\n  new-session) exit 0 ;;\n  attach-session|switch-client) exit 1 ;;\nesac\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 1 ;;\n  new-session) exit 0 ;;\n  attach-session|switch-client) exit 1 ;;\nesac\nexit 0\n",
     )
     .unwrap();
     let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
@@ -2843,7 +2876,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
     fs::write(
         &fake_tmux,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  -V) echo 'tmux 3.4'; exit 0 ;;\n  has-session) exit 0 ;;\n  attach-session|switch-client|kill-session) exit 0 ;;\nesac\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 0 ;;\n  attach-session|switch-client|kill-session|set-option|bind-key|list-sessions) exit 0 ;;\nesac\nexit 0\n",
             tmux_log.display()
         ),
     )
@@ -3071,4 +3104,302 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         env.store().read_receipt(&cancel_cep_run_id).unwrap().status,
         RunStatus::Cancelled
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_tmux_socket_isolation_status_bar_nested_attach_detach_and_attached_tracking() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_log = env._tmp.path().join("tmux-socket-calls.log");
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+printf 'TMUX=%s|PANE=%s|ARGS=%s\n' "${{TMUX:-}}" "${{TMUX_PANE:-}}" "$*" >> '{}'
+if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  has-session) exit 0 ;;
+  list-sessions)
+    printf 'saisonnier-20261130-030001-att\t1\nsaisonnier-20261130-030002-det\t0\n'
+    exit 0
+    ;;
+  attach-session|switch-client|detach-client|kill-session|set-option|bind-key) exit 0 ;;
+esac
+exit 0
+"#,
+            tmux_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    let sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    let r_att_id = "20261130-030001-att".to_string();
+    let r_det_id = "20261130-030002-det".to_string();
+
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (feat/attached-branch)", r_att_id)),
+    )
+    .unwrap();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("merlot"),
+        Some(&format!("saisonnier:{} (feat/detached-branch)", r_det_id)),
+    )
+    .unwrap();
+
+    for (run_id, cep, branch, session) in [
+        (
+            &r_att_id,
+            "syrah",
+            "feat/attached-branch",
+            "saisonnier-20261130-030001-att",
+        ),
+        (
+            &r_det_id,
+            "merlot",
+            "feat/detached-branch",
+            "saisonnier-20261130-030002-det",
+        ),
+    ] {
+        env.store()
+            .write_receipt(&RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.clone(),
+                task_id: format!("{}-task", run_id),
+                cep: cep.to_string(),
+                branch: branch.to_string(),
+                base: Some("origin/main".to_string()),
+                start_sha: sha.clone(),
+                end_sha: None,
+                profile: "pi".to_string(),
+                model: None,
+                prompt_file: env.store().prompt_path(run_id),
+                log_path: env.store().log_path(run_id),
+                session_path: env.store().session_path(run_id),
+                session_id: "00000000-0000-4000-8000-000000000090".to_string(),
+                tmux_session: session.to_string(),
+                pid: None,
+                started_at: "2026-11-30T03:00:00Z".to_string(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: Default::default(),
+            })
+            .unwrap();
+    }
+
+    // 1. `saisonnier list` and `saisonnier list --json` surface `👀 attached` vs `detached`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("👀 attached"))
+        .stdout(predicate::str::contains("detached"));
+
+    let json_bytes = env
+        .cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let json_report: Value = serde_json::from_slice(&json_bytes).unwrap();
+    let active_arr = json_report["active"].as_array().unwrap();
+    let att_entry = active_arr.iter().find(|e| e["run_id"] == r_att_id).unwrap();
+    let det_entry = active_arr.iter().find(|e| e["run_id"] == r_det_id).unwrap();
+    assert_eq!(att_entry["attached"], true);
+    assert_eq!(det_entry["attached"], false);
+
+    // 2. Nested `tmux` attach: when `$TMUX` points to an outer default `tmux` server,
+    //    `saisonnier attach syrah` clears `TMUX` on the child process, configures per-session
+    //    status bar + `C-\` binding on `-L <socket>`, and calls `attach-session` (NOT `switch-client`).
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("TMUX", "/private/tmp/tmux-502/default,69611,44")
+        .args(["attach", "syrah"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Detached from saisonnier on syrah (still running — reattach with 'saisonnier resume syrah')",
+        ));
+
+    let outer_log = fs::read_to_string(&tmux_log).unwrap();
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -t =saisonnier-20261130-030001-att: status-left 🍇 saisonnier: syrah (feat/attached-branch) │ /detach or Ctrl-\\ to detach (keep running) │ /exit to finish & release cep",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -t =saisonnier-20261130-030001-att: prefix None",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -t =saisonnier-20261130-030001-att: prefix2 None",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} bind-key -n C-\\ detach-client",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "TMUX=|PANE=|ARGS=-L {} attach-session -t =saisonnier-20261130-030001-att",
+        env.tmux_socket
+    )));
+
+    // When `$TMUX` points to the same `-L <socket>` server, `saisonnier attach syrah` uses `switch-client`.
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env(
+            "TMUX",
+            format!("/private/tmp/tmux-502/{},69611,0", env.tmux_socket),
+        )
+        .args(["attach", "syrah"])
+        .assert()
+        .success();
+    let inner_log = fs::read_to_string(&tmux_log).unwrap();
+    assert!(inner_log.contains(&format!(
+        "ARGS=-L {} switch-client -t =saisonnier-20261130-030001-att",
+        env.tmux_socket
+    )));
+
+    // 3. `saisonnier detach` fails outside a vignoble tmux session (or in outer default tmux),
+    //    and runs `tmux -L <socket> detach-client` when inside a vignoble tmux session.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["detach"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Not currently inside an attached saisonnier tmux session.",
+        ));
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("TMUX", "/private/tmp/tmux-502/default,69611,44")
+        .env("VIGNOBLE_SAISONNIER", "1")
+        .env("TMUX_PANE", "%44")
+        .args(["detach"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Not currently inside an attached saisonnier tmux session.",
+        ));
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("VIGNOBLE_SAISONNIER", "1")
+        .env("TMUX_PANE", "%3")
+        .args(["detach"])
+        .assert()
+        .success();
+    let detach_log = fs::read_to_string(&tmux_log).unwrap();
+    assert!(detach_log.contains(&format!(
+        "PANE=%3|ARGS=-L {} detach-client",
+        env.tmux_socket
+    )));
+
+    // 4. Real `tmux` verification on the isolated `env.tmux_socket` server (cleaned up by Drop).
+    if saisonnier::tmux::is_tmux_available() {
+        let real_run_id = "20261130-030003-realtmux".to_string();
+        let real_session = format!("saisonnier-{}", real_run_id);
+        StdCommand::new("tmux")
+            .env_remove("TMUX")
+            .args([
+                "-L",
+                &env.tmux_socket,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                &real_session,
+                "/bin/sleep 30",
+            ])
+            .status()
+            .unwrap();
+
+        env.store()
+            .write_receipt(&RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: real_run_id.clone(),
+                task_id: format!("{}-task", real_run_id),
+                cep: "syrah".to_string(),
+                branch: "feat/real-tmux".to_string(),
+                base: Some("origin/main".to_string()),
+                start_sha: sha,
+                end_sha: None,
+                profile: "pi".to_string(),
+                model: None,
+                prompt_file: env.store().prompt_path(&real_run_id),
+                log_path: env.store().log_path(&real_run_id),
+                session_path: env.store().session_path(&real_run_id),
+                session_id: "00000000-0000-4000-8000-000000000091".to_string(),
+                tmux_session: real_session.clone(),
+                pid: None,
+                started_at: "2026-11-30T03:00:03Z".to_string(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: Default::default(),
+            })
+            .unwrap();
+
+        let real_list_out = env
+            .cmd()
+            .args(["list", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let real_report: Value = serde_json::from_slice(&real_list_out).unwrap();
+        let real_active = real_report["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["run_id"] == real_run_id)
+            .expect("expected real tmux session to stay Running on env.tmux_socket");
+        assert_eq!(real_active["attached"], false);
+
+        env.cmd().args(["cancel", &real_run_id]).assert().success();
+        let after_kill = StdCommand::new("tmux")
+            .env_remove("TMUX")
+            .args([
+                "-L",
+                &env.tmux_socket,
+                "has-session",
+                "-t",
+                &format!("={}", real_session),
+            ])
+            .status()
+            .unwrap();
+        assert!(!after_kill.success());
+        env.kill_tmux_server();
+    }
 }

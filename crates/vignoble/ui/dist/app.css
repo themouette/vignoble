@@ -316,6 +316,13 @@ pre {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+
+.wt-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .wt-name {
@@ -777,6 +784,12 @@ pre {
   background: rgba(239, 68, 68, 0.16);
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.badge-grey {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.3);
 }
 
 .cep-tag {

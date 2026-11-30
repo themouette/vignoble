@@ -1,8 +1,16 @@
 use crate::template::shell_quote;
 use anyhow::{bail, Context, Result};
+pub use cli_core::{tmux_socket_name, tmux_socket_name_from, DEFAULT_TMUX_SOCKET};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+pub const DETACH_KEYBINDING: &str = r"C-\";
+
+pub fn socket_name() -> String {
+    cli_core::tmux_socket_name()
+}
 
 pub fn session_name(repo_name: &str, cep_name: &str) -> String {
     sanitize_tmux_session_name(&format!("{}/{}", repo_name, cep_name))
@@ -10,6 +18,13 @@ pub fn session_name(repo_name: &str, cep_name: &str) -> String {
 
 pub fn run_session_name(run_id: &str) -> String {
     sanitize_tmux_session_name(&format!("saisonnier-{}", run_id))
+}
+
+pub fn status_bar_text(cep: &str, branch: &str) -> String {
+    format!(
+        "🍇 saisonnier: {} ({}) │ /detach or Ctrl-\\ to detach (keep running) │ /exit to finish & release cep",
+        cep, branch
+    )
 }
 
 /// Replace `.` and `:` (which tmux parses as `session:window.pane` separators) with `_`.
@@ -45,9 +60,11 @@ pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
     if session.is_empty() {
         return false;
     }
+    let socket = socket_name();
     let exact = format!("={}", session);
     Command::new(program)
-        .args(["has-session", "-t", &exact])
+        .env_remove("TMUX")
+        .args(["-L", &socket, "has-session", "-t", &exact])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -56,10 +73,78 @@ pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn parse_session_attachment_output(output: &str) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, count_str)) = trimmed
+            .rsplit_once('\t')
+            .or_else(|| trimmed.rsplit_once(' '))
+        {
+            let session = name.trim();
+            if session.is_empty() {
+                continue;
+            }
+            let attached = count_str
+                .trim()
+                .parse::<u32>()
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            map.insert(session.to_string(), attached);
+        }
+    }
+    map
+}
+
+pub fn list_session_attachments() -> HashMap<String, bool> {
+    list_session_attachments_with_program(OsStr::new("tmux"))
+}
+
+pub fn list_session_attachments_with_program(program: &OsStr) -> HashMap<String, bool> {
+    let socket = socket_name();
+    let output = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "list-sessions",
+            "-F",
+            "#{session_name}\t#{session_attached}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            parse_session_attachment_output(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => HashMap::new(),
+    }
+}
+
+pub fn is_session_attached(session: &str) -> bool {
+    is_session_attached_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn is_session_attached_with_program(program: &OsStr, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    list_session_attachments_with_program(program)
+        .get(session)
+        .copied()
+        .unwrap_or(false)
+}
+
 pub fn kill_session(session: &str) -> Result<()> {
+    let socket = socket_name();
     let exact = format!("={}", session);
     let output = Command::new("tmux")
-        .args(["kill-session", "-t", &exact])
+        .env_remove("TMUX")
+        .args(["-L", &socket, "kill-session", "-t", &exact])
         .output()
         .context("Failed to execute tmux kill-session")?;
     if !output.status.success() {
@@ -69,17 +154,94 @@ pub fn kill_session(session: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn configure_session(session: &str, cep: &str, branch: &str) {
+    configure_session_with_program(OsStr::new("tmux"), session, cep, branch);
+}
+
+pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str, branch: &str) {
+    if session.is_empty() {
+        return;
+    }
+    let socket = socket_name();
+    // Append `:` so tmux's pane-target parser resolves `=<session>:` as an exact session target.
+    let target = format!("={}:", session);
+    let status_text = status_bar_text(cep, branch);
+
+    for (opt, val) in [
+        ("status", "on"),
+        ("status-left-length", "200"),
+        ("status-left", status_text.as_str()),
+        ("status-right", ""),
+        ("prefix", "None"),
+        ("prefix2", "None"),
+    ] {
+        let _ = Command::new(program)
+            .env_remove("TMUX")
+            .args(["-L", &socket, "set-option", "-t", &target, opt, val])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "bind-key",
+            "-n",
+            DETACH_KEYBINDING,
+            "detach-client",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn resolve_worktree_cep_and_branch(workdir: &Path) -> (String, String) {
+    let cep = workdir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cep")
+        .to_string();
+    let branch = Command::new("git")
+        .args([
+            "-C",
+            &workdir.to_string_lossy(),
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "HEAD",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+    (cep, branch)
+}
+
 pub fn spawn_detached_exec(
     session: &str,
     workdir: &Path,
     exe_path: &Path,
     run_id: &str,
 ) -> Result<()> {
+    let socket = socket_name();
     let exec_cmd = build_exec_shell_command(exe_path, run_id);
     let output = Command::new("tmux")
         .current_dir(workdir)
         .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
         .args([
+            "-L",
+            &socket,
             "new-session",
             "-d",
             "-s",
@@ -103,6 +265,9 @@ pub fn spawn_detached_exec(
             }
         );
     }
+
+    let (cep, branch) = resolve_worktree_cep_and_branch(workdir);
+    configure_session(session, &cep, &branch);
     Ok(())
 }
 
@@ -214,30 +379,132 @@ pub fn spawn_or_reuse_detached_session_with_program(
     workdir: &Path,
     shell_cmd: &str,
 ) -> Result<()> {
+    let socket = socket_name();
     let args = tmux_spawn_or_reuse_args(session, false, workdir, shell_cmd);
     let status = Command::new(program)
         .current_dir(workdir)
         .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .args(["-L", &socket])
         .args(&args)
         .status()
         .context("Failed to start detached tmux session")?;
     if !status.success() {
         bail!("tmux new-session '{}' failed with {}", session, status);
     }
+    let (cep, branch) = resolve_worktree_cep_and_branch(workdir);
+    configure_session_with_program(program, session, &cep, &branch);
+    Ok(())
+}
+
+pub fn is_inside_socket_tmux(tmux_env: Option<&str>, socket: &str) -> bool {
+    let Some(raw) = tmux_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let socket_path = raw.split(',').next().unwrap_or("").trim();
+    if socket_path.is_empty() {
+        return false;
+    }
+    Path::new(socket_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|name| name == socket)
+        .unwrap_or(false)
+}
+
+pub fn is_inside_vignoble_tmux() -> bool {
+    let socket = socket_name();
+    let tmux_env = std::env::var("TMUX").ok();
+    is_inside_socket_tmux(tmux_env.as_deref(), &socket)
+}
+
+pub fn can_attempt_detach_from_env(
+    tmux_env: Option<&str>,
+    saisonnier_env: Option<&str>,
+    tmux_pane_env: Option<&str>,
+    socket: &str,
+) -> bool {
+    if is_inside_socket_tmux(tmux_env, socket) {
+        return true;
+    }
+    let has_other_tmux = tmux_env.map(str::trim).filter(|s| !s.is_empty()).is_some();
+    if has_other_tmux {
+        return false;
+    }
+    let has_pane = tmux_pane_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    saisonnier_env.map(str::trim) == Some("1") && has_pane
+}
+
+pub fn detach_current_client() -> Result<()> {
+    detach_current_client_with_program(OsStr::new("tmux"))
+}
+
+pub fn detach_current_client_with_program(program: &OsStr) -> Result<()> {
+    let socket = socket_name();
+    let tmux_env = std::env::var("TMUX").ok();
+    let saisonnier_env = std::env::var("VIGNOBLE_SAISONNIER").ok();
+    let tmux_pane_env = std::env::var("TMUX_PANE").ok();
+
+    if !can_attempt_detach_from_env(
+        tmux_env.as_deref(),
+        saisonnier_env.as_deref(),
+        tmux_pane_env.as_deref(),
+        &socket,
+    ) {
+        bail!("Not currently inside an attached saisonnier tmux session.");
+    }
+
+    let mut cmd = Command::new(program);
+    if !is_inside_socket_tmux(tmux_env.as_deref(), &socket) {
+        cmd.env_remove("TMUX");
+    }
+    if let Some(pane) = tmux_pane_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("TMUX_PANE", pane);
+    }
+
+    let output = cmd
+        .args(["-L", &socket, "detach-client"])
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to execute tmux detach-client")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            bail!("Not currently inside an attached saisonnier tmux session.");
+        }
+        bail!(
+            "Not currently inside an attached saisonnier tmux session ({})",
+            stderr
+        );
+    }
     Ok(())
 }
 
 pub fn attach_or_switch_session(session: &str) -> Result<()> {
+    let socket = socket_name();
     let exact = format!("={}", session);
-    let inside_tmux = std::env::var_os("TMUX").is_some();
-    let args = if inside_tmux {
-        ["switch-client", "-t", exact.as_str()]
+    let tmux_env = std::env::var("TMUX").ok();
+    let inside_target_tmux = is_inside_socket_tmux(tmux_env.as_deref(), &socket);
+    let subcmd = if inside_target_tmux {
+        "switch-client"
     } else {
-        ["attach-session", "-t", exact.as_str()]
+        "attach-session"
     };
 
-    let status = Command::new("tmux")
-        .args(args)
+    let mut cmd = Command::new("tmux");
+    if !inside_target_tmux {
+        cmd.env_remove("TMUX");
+    }
+    let status = cmd
+        .args(["-L", &socket, subcmd, "-t", exact.as_str()])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -245,6 +512,19 @@ pub fn attach_or_switch_session(session: &str) -> Result<()> {
         .context("Failed to attach to tmux session")?;
     if !status.success() {
         bail!("tmux attach failed with {}", status);
+    }
+    Ok(())
+}
+
+pub fn attach_and_print_detach_notice(session: &str, cep_name: &str) -> Result<()> {
+    attach_or_switch_session(session)?;
+    if is_session_alive(session) {
+        eprintln!(
+            "{}Detached from saisonnier on {} (still running — reattach with 'saisonnier resume {}')",
+            cli_core::ui::color_str(cli_core::ui::GREEN_TICK_SYMBOL, "green"),
+            cep_name,
+            cep_name
+        );
     }
     Ok(())
 }
@@ -279,6 +559,76 @@ mod tests {
                 Some("opus:high")
             ),
             "'/usr/local/bin/saisonnier-dev' exec --resume --model 'opus:high' 'run-123'"
+        );
+    }
+
+    #[test]
+    fn test_is_inside_socket_tmux_and_can_attempt_detach_from_env() {
+        assert!(!is_inside_socket_tmux(None, "vignoble"));
+        assert!(!is_inside_socket_tmux(Some(""), "vignoble"));
+        assert!(!is_inside_socket_tmux(
+            Some("/private/tmp/tmux-502/default,69611,44"),
+            "vignoble"
+        ));
+        assert!(is_inside_socket_tmux(
+            Some("/private/tmp/tmux-502/vignoble,69611,0"),
+            "vignoble"
+        ));
+        assert!(is_inside_socket_tmux(
+            Some("/tmp/tmux-1000/custom-sock,123,1"),
+            "custom-sock"
+        ));
+
+        assert!(!can_attempt_detach_from_env(None, None, None, "vignoble"));
+        assert!(!can_attempt_detach_from_env(
+            Some("/tmp/tmux-502/default,123,0"),
+            None,
+            Some("%1"),
+            "vignoble"
+        ));
+        assert!(can_attempt_detach_from_env(
+            Some("/tmp/tmux-502/vignoble,123,0"),
+            None,
+            None,
+            "vignoble"
+        ));
+        assert!(!can_attempt_detach_from_env(
+            Some("/tmp/tmux-502/default,123,0"),
+            Some("1"),
+            Some("%0"),
+            "vignoble"
+        ));
+        assert!(!can_attempt_detach_from_env(
+            None,
+            None,
+            Some("%0"),
+            "vignoble"
+        ));
+        assert!(!can_attempt_detach_from_env(
+            None,
+            Some("1"),
+            None,
+            "vignoble"
+        ));
+        assert!(can_attempt_detach_from_env(
+            None,
+            Some("1"),
+            Some("%0"),
+            "vignoble"
+        ));
+    }
+
+    #[test]
+    fn test_parse_session_attachment_output_and_status_bar_text() {
+        let raw = "saisonnier-run1\t0\nmy-repo/syrah\t1\nmy-repo/merlot\t2\n\n";
+        let parsed = parse_session_attachment_output(raw);
+        assert_eq!(parsed.get("saisonnier-run1"), Some(&false));
+        assert_eq!(parsed.get("my-repo/syrah"), Some(&true));
+        assert_eq!(parsed.get("my-repo/merlot"), Some(&true));
+
+        assert_eq!(
+            status_bar_text("syrah", "feat/auth"),
+            "🍇 saisonnier: syrah (feat/auth) │ /detach or Ctrl-\\ to detach (keep running) │ /exit to finish & release cep"
         );
     }
 }

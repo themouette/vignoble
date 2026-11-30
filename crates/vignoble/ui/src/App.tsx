@@ -627,7 +627,10 @@ export function App(): React.ReactElement {
           <span className="status-badge badge-cyan">
             {run.marker ?? "🤖"} running
           </span>
-          <span className="cep-tag">🌿 {run.cep}</span>
+          <span className="cep-tag">
+            🌿 {run.cep}
+            {run.attached ? " 👀 attached" : " (detached)"}
+          </span>
           <span className="duration-tag">{run.duration_label}</span>
         </div>
         <div className="card-title">{run.prompt_preview || run.branch}</div>
@@ -887,13 +890,18 @@ export function App(): React.ReactElement {
                       {wt.marker ? `${wt.marker} ` : ""}
                       {wt.short_name}
                     </span>
-                    <span
-                      className={`badge ${
-                        wt.locked ? "badge-orange" : "badge-green"
-                      }`}
-                    >
-                      {wt.locked ? "🔒 claimed" : "available"}
-                    </span>
+                    <div className="wt-badges">
+                      {wt.attached && (
+                        <span className="badge badge-cyan">👀 attached</span>
+                      )}
+                      <span
+                        className={`badge ${
+                          wt.locked ? "badge-orange" : "badge-green"
+                        }`}
+                      >
+                        {wt.locked ? "🔒 claimed" : "available"}
+                      </span>
+                    </div>
                   </div>
                   <div className="wt-branch">
                     {wt.branch ? (
@@ -1983,14 +1991,12 @@ function ResumeResultBox({
           </div>
           <ul className="resume-tips">
             <li>
-              <strong>
-                Detach (keep session running in background):
-              </strong>{" "}
-              press <code>Ctrl-b</code> then <code>d</code> inside{" "}
-              <code>tmux</code>
+              <strong>Detach (keep session running in background):</strong> type{" "}
+              <code>/detach</code>, press <code>Ctrl-\</code>, or run{" "}
+              <code>saisonnier detach</code>
             </li>
             <li>
-              <strong>Exit agent &amp; close tmux session:</strong> press{" "}
+              <strong>Exit agent &amp; release cep worktree:</strong> press{" "}
               <code>Ctrl-d</code> (or <code>/exit</code> / <code>/quit</code>)
               inside the agent
             </li>
@@ -2244,6 +2250,15 @@ function RunInspector({
             <span className={`status-badge badge-${meta.tone}`}>
               {detail.marker ?? meta.badge} {meta.label}
             </span>
+            {isRunning && (
+              <span
+                className={`badge ${
+                  detail.attached ? "badge-cyan" : "badge-grey"
+                }`}
+              >
+                {detail.attached ? "👀 attached" : "detached"}
+              </span>
+            )}
             <span className="cep-tag">
               🌿 {receipt.cep}
               {detail.cep_held ? " (held 🔒)" : ""}
@@ -2743,9 +2758,10 @@ function RunInspector({
                   </button>
                 </div>
                 <span className="muted-text">
-                  In <code>tmux</code> mode: detach with <code>Ctrl-b d</code>,
-                  or exit cleanly with <code>/exit</code> to auto-release{" "}
-                  <code>{receipt.cep}</code> (or run{" "}
+                  In <code>tmux</code> mode: detach with{" "}
+                  <code>/detach</code> or <code>Ctrl-\</code>, or exit cleanly
+                  with <code>/exit</code> (or <code>Ctrl-d</code>) to
+                  auto-release <code>{receipt.cep}</code> (or run{" "}
                   <code>cep release {receipt.cep}</code> manually if needed).
                 </span>
               </div>

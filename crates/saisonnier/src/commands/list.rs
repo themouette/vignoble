@@ -5,6 +5,7 @@ use crate::{
         format_duration, format_labels_display, matches_label_filters, now_unix_secs,
         parse_iso8601_utc_secs, parse_label_filters, QueuedTask, RunReceipt, RunStatus,
     },
+    tmux,
 };
 use anyhow::Result;
 use clap::Args;
@@ -55,6 +56,7 @@ pub struct ActiveRunView {
     pub receipt: RunReceipt,
     pub marker: Option<String>,
     pub elapsed_secs: Option<u64>,
+    pub attached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +109,14 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     }
     let receipts = ctx.store.list_receipts()?;
     let markers = list_agent_markers(&ctx.git);
+    let session_attachments = if receipts
+        .iter()
+        .any(|r| r.status == RunStatus::Running && !r.tmux_session.is_empty())
+    {
+        tmux::list_session_attachments()
+    } else {
+        std::collections::HashMap::new()
+    };
     let now = now_unix_secs();
 
     let mut active = Vec::new();
@@ -119,10 +129,16 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             let marker = markers.get(&receipt.cep).cloned();
             let elapsed_secs =
                 parse_iso8601_utc_secs(&receipt.started_at).map(|start| now.saturating_sub(start));
+            let attached = !receipt.tmux_session.is_empty()
+                && session_attachments
+                    .get(&receipt.tmux_session)
+                    .copied()
+                    .unwrap_or(false);
             active.push(ActiveRunView {
                 receipt,
                 marker,
                 elapsed_secs,
+                attached,
             });
         } else {
             recent.push(receipt);
@@ -164,14 +180,20 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 None => r.profile.clone(),
             };
             let labels_suffix = format_labels_suffix(&r.labels);
+            let attachment_label = if item.attached {
+                color_str("👀 attached", "cyan")
+            } else {
+                color_str("detached", "grey")
+            };
             println!(
-                "  {} {}  {}  {}  [{}]{}  {}",
+                "  {} {}  {}  {}  [{}]{}  {}  {}",
                 marker,
                 color_str(&r.run_id, "cyan"),
                 color_str(&r.cep, "green"),
                 r.branch,
                 profile_label,
                 labels_suffix,
+                attachment_label,
                 color_str(&elapsed, "grey"),
             );
         }

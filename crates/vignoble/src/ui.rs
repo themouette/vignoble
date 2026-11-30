@@ -150,6 +150,7 @@ struct RunView {
     duration_label: String,
     prompt_preview: Option<String>,
     cep_held: bool,
+    attached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,6 +166,7 @@ struct WorktreeView {
     locked: Option<String>,
     marker: Option<String>,
     dirty: bool,
+    attached: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +203,7 @@ struct RunDetailResponse {
     diff: String,
     worktree_status: String,
     cep_held: bool,
+    attached: bool,
     can_resume: bool,
     resume_cli_command: String,
 }
@@ -728,7 +731,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 .get("mark_seen")
                 .map(|v| v != "false" && v != "0")
                 .unwrap_or(true);
-            let detail = collect_run_detail(&ctx, run_id, mark_seen)?;
+            let detail = collect_run_detail(&ctx, run_id, mark_seen, tmux_bin)?;
             Ok(serde_json::to_value(detail)?)
         }
         ("POST", ["runs", run_id, "seen"]) => {
@@ -900,6 +903,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
     let receipts = ctx.store.list_receipts()?;
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
     let markers = list_agent_markers(&ctx.git);
+    let session_attachments = tmux::list_session_attachments_with_program(tmux_bin);
     let now = now_unix_secs();
 
     let checked_out_branches: Vec<&str> =
@@ -973,6 +977,12 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
         let cep_held = worktrees
             .iter()
             .any(|w| is_worktree_owned_by_run(w, &receipt.run_id));
+        let attached = receipt.status == RunStatus::Running
+            && !receipt.tmux_session.is_empty()
+            && session_attachments
+                .get(&receipt.tmux_session)
+                .copied()
+                .unwrap_or(false);
 
         let view = RunView {
             receipt: receipt.clone(),
@@ -981,6 +991,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
             duration_label,
             prompt_preview,
             cep_held,
+            attached,
         };
 
         if receipt.status == RunStatus::Running {
@@ -1008,6 +1019,14 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
             let is_detached = matches!(wt.head, WorktreeHead::Detached);
             let marker = markers.get(&wt.short_name).cloned();
             let dirty = git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(false);
+            let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
+            let attached = active
+                .iter()
+                .any(|r| r.receipt.cep == wt.short_name && r.attached)
+                || session_attachments
+                    .get(&wt_session)
+                    .copied()
+                    .unwrap_or(false);
             WorktreeView {
                 short_name: wt.short_name,
                 path: wt.path.display().to_string(),
@@ -1020,6 +1039,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
                 locked: wt.locked,
                 marker,
                 dirty,
+                attached,
             }
         })
         .collect();
@@ -1040,6 +1060,7 @@ fn collect_run_detail(
     ctx: &SaisonnierContext,
     run_id: &str,
     mark_seen: bool,
+    tmux_bin: &OsStr,
 ) -> Result<RunDetailResponse> {
     let mut receipt = ctx
         .store
@@ -1076,6 +1097,9 @@ fn collect_run_detail(
         .iter()
         .find(|w| is_worktree_owned_by_run(w, &receipt.run_id));
     let cep_held = held_wt.is_some();
+    let attached = receipt.status == RunStatus::Running
+        && !receipt.tmux_session.is_empty()
+        && tmux::is_session_attached_with_program(tmux_bin, &receipt.tmux_session);
 
     let (commits, diff_stat, diff, worktree_status) =
         collect_git_review_info(ctx, &receipt, held_wt.map(|w| w.path.as_path()));
@@ -1106,6 +1130,7 @@ fn collect_run_detail(
         diff,
         worktree_status,
         cep_held,
+        attached,
         can_resume,
         resume_cli_command,
     })
@@ -1625,7 +1650,7 @@ fn handle_resume_run(
             "ok": true,
             "mode": "tmux",
             "tmux_session": session,
-            "attach_command": format!("tmux attach -t {}", session),
+            "attach_command": format!("saisonnier resume {}", cep.short_name),
             "cep": cep.short_name,
             "branch": receipt.branch,
             "message": format!("Resumed run {} in tmux session '{}' (worktree '{}')", receipt.run_id, session, cep.short_name),
@@ -1864,7 +1889,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             use std::os::unix::fs::PermissionsExt;
 
             let fake_tmux_script = format!(
-                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"has-session\" ]; then exit 1; fi\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+                "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 1 ;;\n  list-sessions|set-option|bind-key) exit 0 ;;\nesac\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
                 tmux_args_log.display()
             );
             fs::write(&fake_tmux, fake_tmux_script).unwrap();
@@ -2172,6 +2197,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             assert_eq!(tmux_res_code, 200, "tmux resume failed: {}", tmux_res_body);
             let tmux_res_json: Value = serde_json::from_str(&tmux_res_body).unwrap();
             assert_eq!(tmux_res_json["mode"], "tmux");
+            assert_eq!(tmux_res_json["attach_command"], "saisonnier resume syrah");
             assert_eq!(
                 tmux_res_json["tmux_session"],
                 format!("saisonnier-{}", run_id)

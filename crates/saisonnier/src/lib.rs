@@ -18,6 +18,7 @@ use cli_core::{
 use commands::{
     cancel::{self, CancelArgs},
     clean::{self, CleanArgs},
+    detach::{self, DetachArgs},
     edit::{self, EditArgs},
     enqueue::{self, EnqueueArgs},
     exec::{self, ExecArgs},
@@ -80,6 +81,7 @@ fn grouped_commands_help() -> String {
          \x20 {:<10} View or follow (-f) output logs for an active or past run\n\
          \x20 {:<10} Inspect a queued task or run receipt, prompt, and trailing log output\n\
          \x20 {:<10} Resume a past run or attach to an active run interactively [alias: attach]\n\
+         \x20 {:<10} Detach from the current interactive saisonnier tmux session\n\
          \x20 {:<10} Claim available ceps for queued tasks and reconcile crashed sessions\n\
          \x20 {:<10} Print this message or the help of the given subcommand(s)",
         color_str("Task & Queue Management:", "bold"),
@@ -95,6 +97,7 @@ fn grouped_commands_help() -> String {
         color_str("logs", "cyan"),
         color_str("inspect", "cyan"),
         color_str("resume", "cyan"),
+        color_str("detach", "cyan"),
         color_str("tick", "cyan"),
         color_str("help", "cyan"),
     )
@@ -154,7 +157,8 @@ fn colored_after_help() -> String {
          \x20 {bin_name} inspect <cep|branch|run-id>\n\n\
          \x20 # Resume a past run or attach to an active run (auto-selects when omitted)\n\
          \x20 {bin_name} resume [<cep|branch|run-id>]\n\
-         \x20 {bin_name} attach [<cep|branch|run-id>]\n\n\
+         \x20 {bin_name} attach [<cep|branch|run-id>]\n\
+         \x20 {bin_name} detach\n\n\
          \x20 # Cancel a queued task, stop a running worker, or clean finished runs\n\
          \x20 {bin_name} cancel <cep|branch|task-or-run-id>\n\
          \x20 {bin_name} clean <run-id>\n\n\
@@ -234,6 +238,9 @@ pub enum Commands {
     #[command(visible_alias = "attach")]
     Resume(ResumeArgs),
 
+    /// Detach from the current interactive saisonnier tmux session (leaves the worker running)
+    Detach(DetachArgs),
+
     /// Claim available ceps for queued tasks and reconcile crashed sessions
     Tick(TickArgs),
 }
@@ -252,6 +259,7 @@ impl Commands {
             Commands::Logs(a) => a.parcelle.is_some(),
             Commands::Inspect(a) => a.parcelle.is_some(),
             Commands::Resume(a) => a.parcelle.is_some(),
+            Commands::Detach(_) => false,
             Commands::Tick(a) => a.parcelle.is_some(),
         }
     }
@@ -338,11 +346,16 @@ fn build_local_context(debug: bool) -> Result<ExecutionContext> {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    let cwd = env::current_dir()?;
-    let git = GitRunner::new(&cwd, cli.debug);
     let command = cli
         .command
         .unwrap_or_else(|| Commands::List(ListArgs::default()));
+
+    if let Commands::Detach(args) = &command {
+        return detach::execute(args);
+    }
+
+    let cwd = env::current_dir()?;
+    let git = GitRunner::new(&cwd, cli.debug);
 
     let ctx = if command.has_parcelle() {
         let main_root = git.main_repo_root().ok();
@@ -373,6 +386,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Logs(args) => logs::execute(&ctx, &args),
         Commands::Inspect(args) => inspect::execute(&ctx, &args),
         Commands::Resume(args) => resume::execute(&ctx, &args),
+        Commands::Detach(args) => detach::execute(&args),
         Commands::Tick(args) => tick::execute(&ctx, &args),
     }
 }
@@ -499,5 +513,8 @@ mod tests {
             Some(Commands::Resume(args)) => assert_eq!(args.run_id.as_deref(), Some("syrah")),
             other => panic!("expected Resume via attach alias, got {:?}", other),
         }
+
+        let detach_cmd = Cli::try_parse_from(["saisonnier", "detach"]).unwrap();
+        assert!(matches!(detach_cmd.command, Some(Commands::Detach(_))));
     }
 }

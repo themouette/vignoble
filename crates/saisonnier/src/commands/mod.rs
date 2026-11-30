@@ -1,5 +1,6 @@
 pub mod cancel;
 pub mod clean;
+pub mod detach;
 pub mod edit;
 pub mod enqueue;
 pub mod exec;

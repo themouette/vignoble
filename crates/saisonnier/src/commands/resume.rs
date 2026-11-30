@@ -149,7 +149,8 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
             color_str(&receipt.cep, "green"),
             session
         );
-        return tmux::attach_or_switch_session(&session);
+        tmux::configure_session(&session, &receipt.cep, &receipt.branch);
+        return tmux::attach_and_print_detach_notice(&session, &receipt.cep);
     }
 
     let cep = cep.expect("cep must be selected when resuming a finished run");
@@ -177,7 +178,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
             }
             return Err(err);
         }
-        tmux::attach_or_switch_session(&receipt.tmux_session)?;
+        tmux::attach_and_print_detach_notice(&receipt.tmux_session, &receipt.cep)?;
         return Ok(());
     }
 
