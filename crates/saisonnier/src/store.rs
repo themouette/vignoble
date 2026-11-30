@@ -265,6 +265,19 @@ where
     Ok(())
 }
 
+pub fn validate_label_map(raw_map: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut validated = BTreeMap::new();
+    for (raw_k, raw_v) in raw_map {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        let spec = format!("{}:{}", k, v);
+        validate_label_key(k, &spec)?;
+        parse_label_spec(&spec)?;
+        validated.insert(k.to_string(), v.to_string());
+    }
+    Ok(validated)
+}
+
 pub fn parse_label_filter(raw: &str) -> Result<LabelFilter> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

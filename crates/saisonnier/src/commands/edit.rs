@@ -4,7 +4,9 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{apply_label_spec, apply_label_specs, format_labels_display, QueuedTask},
+    store::{
+        apply_label_spec, apply_label_specs, format_labels_display, validate_label_map, QueuedTask,
+    },
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -15,7 +17,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct EditArgs {
     /// Queued task ID (or prefix) to edit
     pub id: String,
@@ -43,6 +45,10 @@ pub struct EditArgs {
     /// Update model name (pass "" to reset to default model)
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
+
+    /// Replace the full label map before applying incremental `--label` specs
+    #[arg(skip)]
+    pub replace_labels: Option<BTreeMap<String, String>>,
 
     /// Add, overwrite, or remove key:value labels (e.g. -l key:val -l +a:b -l -old)
     #[arg(
@@ -137,6 +143,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         || args.base.is_some()
         || args.profile.is_some()
         || args.model.is_some()
+        || args.replace_labels.is_some()
         || !args.label.is_empty()
         || args.hold
         || args.unhold;
@@ -206,6 +213,9 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
             } else {
                 Some(trimmed.to_string())
             };
+        }
+        if let Some(ref map) = args.replace_labels {
+            task.labels = validate_label_map(map)?;
         }
         if !args.label.is_empty() {
             apply_label_specs(&mut task.labels, &args.label)?;

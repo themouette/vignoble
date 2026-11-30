@@ -10,17 +10,21 @@ use saisonnier::{
     commands::{
         cancel::{self, CancelArgs},
         clean::{self, CleanArgs},
+        edit::{self, EditArgs},
         enqueue::{self, EnqueueArgs},
-        is_worktree_owned_by_run, logs, reconcile_running_receipts,
+        hold::{self, HoldArgs, UnholdArgs},
+        is_worktree_owned_by_run,
+        label::{self, LabelArgs},
+        logs, reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
         ExecutionContext as SaisonnierContext,
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
-        apply_label_specs, format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4,
-        now_unix_secs, parse_iso8601_utc_secs, parse_label_spec, validate_label_key, QueuedTask,
-        RunReceipt, RunStatus, VignobleStore,
+        format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
+        parse_iso8601_utc_secs, parse_label_spec, validate_label_map, QueuedTask, RunReceipt,
+        RunStatus, VignobleStore,
     },
     tmux,
 };
@@ -247,7 +251,17 @@ struct UpdateTaskRequest {
     #[serde(default)]
     specs: Vec<String>,
     #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
     tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HoldTaskRequest {
+    #[serde(default)]
+    no_tick: bool,
     #[serde(default)]
     inline: bool,
 }
@@ -707,6 +721,45 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 serde_json::from_slice(&req.body).context("Invalid JSON body for task labels")?;
             let ctx = state.build_saisonnier_context()?;
             handle_update_task_labels(&ctx, task_id, body, tmux_bin)
+        }
+        ("POST", ["tasks", task_id, "hold"]) => {
+            let ctx = state.build_saisonnier_context()?;
+            hold::execute_hold(
+                &ctx,
+                &HoldArgs {
+                    targets: vec![(*task_id).to_string()],
+                    label: Vec::new(),
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Held task {}", task_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["tasks", task_id, "unhold"]) => {
+            let body: HoldTaskRequest = if req.body.is_empty() {
+                HoldTaskRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let ctx = state.build_saisonnier_context()?;
+            hold::execute_unhold(
+                &ctx,
+                &UnholdArgs {
+                    targets: vec![(*task_id).to_string()],
+                    label: Vec::new(),
+                    no_tick: body.no_tick,
+                    inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Unheld task {}", task_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
         }
         ("DELETE", ["tasks", task_id]) => {
             let ctx = state.build_saisonnier_context()?;
@@ -1320,63 +1373,26 @@ fn handle_edit_task(
         );
     }
 
-    {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        let Some(mut task) = ctx.store.find_task(task_id)? else {
-            if ctx.store.find_receipt(task_id)?.is_some() {
-                bail!(
-                    "Task '{}' has already started or finished; only queued tasks can be edited.",
-                    task_id
-                );
-            }
-            bail!("No queued task found matching '{}'", task_id);
-        };
-
-        if let Some(ref prompt) = body.prompt {
-            if prompt.trim().is_empty() {
-                bail!("Task prompt cannot be empty");
-            }
-            task.prompt = prompt.clone();
-        }
-        if let Some(branch) = branch {
-            task.branch = if branch.is_empty() {
-                None
-            } else {
-                Some(branch)
-            };
-        }
-        if let Some(base) = base {
-            task.base = if base.is_empty() { None } else { Some(base) };
-        }
-        if let Some(profile) = profile {
-            if profile.is_empty() {
-                task.profile = None;
-            } else {
-                if !ctx.config.profiles.contains_key(&profile) {
-                    bail!(
-                        "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
-                        profile,
-                        profile
-                    );
-                }
-                task.profile = Some(profile);
-            }
-        }
-        if let Some(model) = model {
-            task.model = if model.is_empty() { None } else { Some(model) };
-        }
-        if let Some(hold) = body.hold {
-            task.hold = hold;
-        }
-        if let Some(map) = validated_labels {
-            task.labels = map;
-        }
-        if !extra_specs.is_empty() {
-            apply_label_specs(&mut task.labels, &extra_specs)?;
-        }
-
-        ctx.store.write_task(&task)?;
-    }
+    let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
+    edit::execute(
+        ctx,
+        &EditArgs {
+            id: task_id.to_string(),
+            prompt: body.prompt,
+            file: None,
+            branch,
+            base,
+            profile,
+            model,
+            replace_labels: validated_labels,
+            label: extra_specs,
+            hold: body.hold == Some(true),
+            unhold: body.hold == Some(false),
+            no_tick: body.no_tick,
+            inline,
+            parcelle: None,
+        },
+    )?;
 
     if body.tick {
         tick::execute(
@@ -1384,7 +1400,7 @@ fn handle_edit_task(
             &TickArgs {
                 model: None,
                 parcelle: None,
-                inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                inline,
             },
         )?;
     }
@@ -1412,19 +1428,26 @@ fn handle_update_task_labels(
         bail!("Provide 'labels' or 'specs' to update task labels");
     }
 
-    let task = {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        let mut task = ctx
-            .store
-            .find_task(task_id)?
-            .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", task_id))?;
-        if let Some(map) = validated_labels {
-            task.labels = map;
-        }
-        apply_label_specs(&mut task.labels, &specs)?;
-        ctx.store.write_task(&task)?;
-        task
-    };
+    let target = ctx
+        .store
+        .find_task(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", task_id))?;
+
+    label::execute(
+        ctx,
+        &LabelArgs {
+            id: target.task_id.clone(),
+            replace_labels: validated_labels,
+            label: specs,
+            parcelle: None,
+            specs: Vec::new(),
+        },
+    )?;
+
+    let task = ctx
+        .store
+        .find_task(&target.task_id)?
+        .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", target.task_id))?;
 
     Ok(json!({
         "ok": true,
@@ -1450,19 +1473,26 @@ fn handle_update_run_labels(
         bail!("Provide 'labels' or 'specs' to update run labels");
     }
 
-    let receipt = {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        let mut receipt = ctx
-            .store
-            .find_receipt(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
-        if let Some(map) = validated_labels {
-            receipt.labels = map;
-        }
-        apply_label_specs(&mut receipt.labels, &specs)?;
-        ctx.store.write_receipt(&receipt)?;
-        receipt
-    };
+    let target = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+
+    label::execute(
+        ctx,
+        &LabelArgs {
+            id: target.run_id.clone(),
+            replace_labels: validated_labels,
+            label: specs,
+            parcelle: None,
+            specs: Vec::new(),
+        },
+    )?;
+
+    let receipt = ctx
+        .store
+        .find_receipt(&target.run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", target.run_id))?;
 
     Ok(json!({
         "ok": true,
@@ -1470,19 +1500,6 @@ fn handle_update_run_labels(
         "receipt": receipt,
         "state": collect_app_state(ctx, tmux_bin)?,
     }))
-}
-
-fn validate_label_map(raw_map: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
-    let mut validated = BTreeMap::new();
-    for (raw_k, raw_v) in raw_map {
-        let k = raw_k.trim();
-        let v = raw_v.trim();
-        let spec = format!("{}:{}", k, v);
-        validate_label_key(k, &spec)?;
-        parse_label_spec(&spec)?;
-        validated.insert(k.to_string(), v.to_string());
-    }
-    Ok(validated)
 }
 
 fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr) -> Result<Value> {
@@ -1608,20 +1625,6 @@ fn handle_resume_run(
         }));
     }
 
-    let profile = ctx.config.profiles.get(&receipt.profile).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Profile '{}' not found in configuration for run '{}'",
-            receipt.profile,
-            receipt.run_id
-        )
-    })?;
-    if profile.resume.is_none() {
-        bail!(
-            "Profile '{}' does not define a 'resume' command.",
-            receipt.profile
-        );
-    }
-
     let new_branch = validate_safe_token_opt("new_branch", body.new_branch)?;
     let branch_action = clean_opt(body.branch_action);
     let branch_opts = match branch_action.as_deref() {
@@ -1658,58 +1661,8 @@ fn handle_resume_run(
         }
     };
 
-    if tmux::is_tmux_program_available(tmux_bin) && mode != "inline" {
-        let (cep, session, prev_receipt, was_already_owned) = {
-            let _lock = ctx.store.acquire_tick_lock()?;
-            let worktrees = list_worktrees(&ctx.git)?;
-            let was_already_owned = worktrees
-                .iter()
-                .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
-            let prev_receipt = receipt.clone();
-            let cep = resume::select_or_claim_cep_for_resume(
-                ctx,
-                &worktrees,
-                &mut receipt,
-                &branch_opts,
-            )?;
-            let session = tmux::run_session_name(&receipt.run_id);
-            receipt.cep = cep.short_name.clone();
-            receipt.seen = true;
-            receipt.status = RunStatus::Running;
-            receipt.finished_at = None;
-            receipt.exit_code = None;
-            receipt.tmux_session = session.clone();
-            receipt.pid = None;
-            ctx.store.write_receipt(&receipt)?;
-            (cep, session, prev_receipt, was_already_owned)
-        };
-
-        let exe_path = env::current_exe()?;
-        let shell_cmd = tmux::build_resume_exec_shell_command(
-            &exe_path,
-            &receipt.run_id,
-            model_override.as_deref(),
-        );
-        if let Err(err) = tmux::spawn_or_reuse_detached_session_with_program(
-            tmux_bin, &session, &cep.path, &shell_cmd,
-        ) {
-            resume::rollback_failed_resume_spawn(ctx, &prev_receipt, &cep, was_already_owned);
-            return Err(err);
-        }
-
-        return Ok(json!({
-            "ok": true,
-            "mode": "tmux",
-            "tmux_session": session,
-            "attach_command": format!("saisonnier resume {}", cep.short_name),
-            "cep": cep.short_name,
-            "branch": receipt.branch,
-            "message": format!("Resumed run {} in tmux session '{}' (worktree '{}')", receipt.run_id, session, cep.short_name),
-            "state": collect_app_state(ctx, tmux_bin)?,
-        }));
-    }
-
-    resume::execute_with_options(
+    let use_tmux = tmux::is_tmux_program_available(tmux_bin) && mode != "inline";
+    resume::execute_with_options_and_program(
         ctx,
         &ResumeArgs {
             run_id: Some(receipt.run_id.clone()),
@@ -1717,14 +1670,37 @@ fn handle_resume_run(
             branch: branch_opts.branch.clone(),
             recreate_branch: branch_opts.recreate_branch,
             detach: branch_opts.detach,
-            tmux: false,
-            inline: true,
+            tmux: use_tmux,
+            inline: !use_tmux,
+            no_attach: true,
             parcelle: None,
         },
         &branch_opts,
+        tmux_bin,
     )?;
 
     let updated = ctx.store.read_receipt(&receipt.run_id)?;
+    if use_tmux {
+        let session = if updated.tmux_session.is_empty() {
+            tmux::run_session_name(&updated.run_id)
+        } else {
+            updated.tmux_session.clone()
+        };
+        return Ok(json!({
+            "ok": true,
+            "mode": "tmux",
+            "tmux_session": session,
+            "attach_command": format!("saisonnier resume {}", updated.cep),
+            "cep": updated.cep,
+            "branch": updated.branch,
+            "message": format!(
+                "Resumed run {} in tmux session '{}' (worktree '{}')",
+                updated.run_id, session, updated.cep
+            ),
+            "state": collect_app_state(ctx, tmux_bin)?,
+        }));
+    }
+
     Ok(json!({
         "ok": true,
         "mode": "inline",
@@ -2679,42 +2655,135 @@ git commit -m "Held worker commit"
             .unwrap()
             .to_string();
 
-        // 2. Toggle `hold` off and back on via PATCH /api/tasks/:id.
+        // 2. Toggle `hold` off with `no_tick: true` and back on via PATCH /api/tasks/:id and POST /api/tasks/:id/{hold,unhold}.
         let (unhold_code, unhold_body) = http_call(
             port,
             "PATCH",
             &format!("/api/tasks/{}", task_id),
             Some("hold-test-token"),
-            Some(&json!({ "hold": false })),
+            Some(&json!({ "hold": false, "no_tick": true })),
         );
         assert_eq!(unhold_code, 200);
         let unhold_json: Value = serde_json::from_str(&unhold_body).unwrap();
         assert_eq!(unhold_json["state"]["queued"][0]["hold"], false);
+        assert_eq!(unhold_json["state"]["recent"].as_array().unwrap().len(), 0);
 
         let (rehold_code, rehold_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/tasks/{}/hold", task_id),
+            Some("hold-test-token"),
+            None,
+        );
+        assert_eq!(rehold_code, 200);
+        let rehold_json: Value = serde_json::from_str(&rehold_body).unwrap();
+        assert_eq!(rehold_json["state"]["queued"][0]["hold"], true);
+
+        let (unhold_ep_code, unhold_ep_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/tasks/{}/unhold", task_id),
+            Some("hold-test-token"),
+            Some(&json!({ "no_tick": true })),
+        );
+        assert_eq!(unhold_ep_code, 200);
+        let unhold_ep_json: Value = serde_json::from_str(&unhold_ep_body).unwrap();
+        assert_eq!(unhold_ep_json["state"]["queued"][0]["hold"], false);
+        assert_eq!(
+            unhold_ep_json["state"]["recent"].as_array().unwrap().len(),
+            0
+        );
+
+        let (patch_rehold_code, patch_rehold_body) = http_call(
             port,
             "PATCH",
             &format!("/api/tasks/{}", task_id),
             Some("hold-test-token"),
             Some(&json!({ "hold": true })),
         );
-        assert_eq!(rehold_code, 200);
-        let rehold_json: Value = serde_json::from_str(&rehold_body).unwrap();
-        assert_eq!(rehold_json["state"]["queued"][0]["hold"], true);
+        assert_eq!(patch_rehold_code, 200);
+        let patch_rehold_json: Value = serde_json::from_str(&patch_rehold_body).unwrap();
+        assert_eq!(patch_rehold_json["state"]["queued"][0]["hold"], true);
 
-        // 3. Call `POST /api/tasks/:id/run` on the held task: it clears `hold` and runs immediately on `pinot`.
+        // 3. Enqueue a second held task, then unhold the first task without `no_tick`:
+        //    since `pinot` is free, unholding automatically runs tick and completes the first task.
+        let (enq2_code, enq2_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("hold-test-token"),
+            Some(&json!({
+                "prompt": "Second held UI task",
+                "branch": "feat/ui-held-2",
+                "hold": true
+            })),
+        );
+        assert_eq!(enq2_code, 200);
+        let enq2_json: Value = serde_json::from_str(&enq2_body).unwrap();
+        let task2_id = enq2_json["state"]["queued"][1]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (auto_unhold_code, auto_unhold_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/tasks/{}/unhold", task_id),
+            Some("hold-test-token"),
+            None,
+        );
+        assert_eq!(
+            auto_unhold_code, 200,
+            "unhold auto-tick failed: {}",
+            auto_unhold_body
+        );
+        let auto_unhold_json: Value = serde_json::from_str(&auto_unhold_body).unwrap();
+        assert_eq!(
+            auto_unhold_json["state"]["queued"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            auto_unhold_json["state"]["queued"][0]["task_id"],
+            json!(task2_id)
+        );
+        assert_eq!(
+            auto_unhold_json["state"]["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            auto_unhold_json["state"]["recent"][0]["branch"],
+            "feat/ui-held"
+        );
+        assert_eq!(
+            auto_unhold_json["state"]["recent"][0]["status"],
+            "completed"
+        );
+
+        // 4. Call `POST /api/tasks/:id/run` on the remaining held task: it clears `hold` and runs immediately on `pinot`.
         let (run_code, run_body) = http_call(
             port,
             "POST",
-            &format!("/api/tasks/{}/run", task_id),
+            &format!("/api/tasks/{}/run", task2_id),
             Some("hold-test-token"),
             None,
         );
         assert_eq!(run_code, 200, "run_task_now failed: {}", run_body);
         let run_json: Value = serde_json::from_str(&run_body).unwrap();
         assert_eq!(run_json["state"]["queued"].as_array().unwrap().len(), 0);
-        assert_eq!(run_json["state"]["recent"].as_array().unwrap().len(), 1);
-        assert_eq!(run_json["state"]["recent"][0]["branch"], "feat/ui-held");
-        assert_eq!(run_json["state"]["recent"][0]["status"], "completed");
+        assert_eq!(run_json["state"]["recent"].as_array().unwrap().len(), 2);
+        let branches: Vec<&str> = run_json["state"]["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["branch"].as_str().unwrap())
+            .collect();
+        assert!(branches.contains(&"feat/ui-held"));
+        assert!(branches.contains(&"feat/ui-held-2"));
     }
 }

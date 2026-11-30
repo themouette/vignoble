@@ -85,12 +85,31 @@ export async function editTask(
     hold?: boolean;
     labels?: Record<string, string>;
     label?: string[];
+    no_tick?: boolean;
     tick?: boolean;
   }
 ): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/tasks/${encodeURIComponent(taskId)}`, {
     method: "PUT",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function holdTask(
+  taskId: string
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/hold`, {
+    method: "POST",
+  });
+}
+
+export async function unholdTask(
+  taskId: string,
+  payload?: { no_tick?: boolean }
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/tasks/${encodeURIComponent(taskId)}/unhold`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
   });
 }
 

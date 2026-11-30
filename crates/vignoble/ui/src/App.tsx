@@ -14,11 +14,13 @@ import {
   enqueueTask,
   fetchAppState,
   fetchRunDetail,
+  holdTask,
   releaseWorktree,
   resumeRun,
   runTaskNow,
   setRunSeen,
   triggerTick,
+  unholdTask,
   updateRunLabels,
   updateTaskLabels,
 } from "./api";
@@ -1627,10 +1629,17 @@ function QueuedTaskInspector({
     const nextHold = !task.hold;
     setSaving(true);
     try {
-      const res = await editTask(task.task_id, {
-        hold: nextHold,
-      });
-      onStateUpdate(res.state);
+      const res = nextHold
+        ? await holdTask(task.task_id)
+        : await unholdTask(task.task_id);
+      if (
+        !nextHold &&
+        !res.state.queued.some((t) => t.task_id === task.task_id)
+      ) {
+        onRunStarted(res.state, task.task_id);
+      } else {
+        onStateUpdate(res.state);
+      }
       notify(
         nextHold
           ? `Held task ${task.task_id}`
@@ -1655,6 +1664,7 @@ function QueuedTaskInspector({
           profile,
           model,
           hold: false,
+          no_tick: true,
         });
       }
       const res = await runTaskNow(task.task_id);
