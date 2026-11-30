@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod parcelle;
+pub mod ssh;
 pub mod ui;
 pub mod update;
 pub mod version;

@@ -170,9 +170,7 @@ pub fn render_shell_command_string(
     }
 }
 
-pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+pub use cli_core::ssh::shell_quote;
 
 pub fn is_valid_env_var_name(name: &str) -> bool {
     let mut chars = name.chars();
