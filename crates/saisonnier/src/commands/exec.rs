@@ -271,16 +271,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         }
     }
 
-    let session_summary = session_raw.as_deref().and_then(|raw| {
-        let formatted = crate::agent::format_session_jsonl(raw);
-        extract_summary_from_str(&formatted)
-    });
-    let summary =
-        if crate::agent::profile_redirects_stdout_to_session(&ctx.config, &receipt.profile) {
-            session_summary.or_else(|| extract_log_summary(&receipt.log_path))
-        } else {
-            extract_log_summary(&receipt.log_path).or(session_summary)
-        }
+    let session_summary = session_raw
+        .as_deref()
+        .and_then(crate::agent::extract_summary_from_session_jsonl);
+    let summary = session_summary
+        .or_else(|| extract_log_summary(&receipt.log_path))
         .or_else(|| receipt.summary.take());
 
     receipt.finished_at = Some(now_iso8601_utc());
@@ -360,20 +355,117 @@ fn tee_stream<R: Read>(mut reader: R, log: Arc<Mutex<File>>, is_stderr: bool) {
     }
 }
 
+pub const MAX_SUMMARY_CHARS: usize = 4000;
+
 pub fn extract_log_summary(log_path: &Path) -> Option<String> {
     let content = fs::read_to_string(log_path).ok()?;
     extract_summary_from_str(&content)
 }
 
 pub fn extract_summary_from_str(content: &str) -> Option<String> {
-    let last_line = content
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let mut summary: String = last_line.chars().take(120).collect();
-    if last_line.chars().count() > 120 {
+    let lines: Vec<&str> = content.lines().collect();
+    if !lines.iter().any(|l| !l.trim().is_empty()) {
+        return None;
+    }
+
+    let last_tool_idx = lines.iter().rposition(|line| is_tool_call_line(line));
+    let candidate = match last_tool_idx {
+        Some(idx) => {
+            let after = &lines[idx + 1..];
+            if after.iter().any(|l| !l.trim().is_empty()) {
+                after
+            } else {
+                &lines[idx..=idx]
+            }
+        }
+        None => &lines[..],
+    };
+
+    let start = candidate.iter().position(|l| !l.trim().is_empty())?;
+    let end = candidate.iter().rposition(|l| !l.trim().is_empty())?;
+    let joined: String = candidate[start..=end]
+        .iter()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cleaned = joined.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    Some(truncate_summary(cleaned))
+}
+
+pub fn truncate_summary(cleaned: &str) -> String {
+    let mut summary: String = cleaned.chars().take(MAX_SUMMARY_CHARS).collect();
+    if cleaned.chars().count() > MAX_SUMMARY_CHARS {
         summary.push_str("...");
     }
-    Some(summary)
+    summary
+}
+
+fn is_tool_call_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some((name, after_bracket)) = rest.split_once(']') else {
+        return false;
+    };
+    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+    {
+        return false;
+    }
+    after_bracket.is_empty() || after_bracket.starts_with(' ')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_summary_from_str_extracts_multiline_block_after_last_tool_call() {
+        let log = concat!(
+            "Exploring repository...\n",
+            "[read] crates/saisonnier/src/agent.rs\n",
+            "[bash] cargo test --workspace\n",
+            "\n",
+            "## Summary\n",
+            "- Updated summary extraction to preserve multiple lines\n",
+            "  - Handled markdown links like [docs](https://example.com)\n",
+            "  - Handled task items like - [x] verified\n",
+            "\n",
+            "All checks passed.\n",
+        );
+
+        assert_eq!(
+            extract_summary_from_str(log).as_deref(),
+            Some(concat!(
+                "## Summary\n",
+                "- Updated summary extraction to preserve multiple lines\n",
+                "  - Handled markdown links like [docs](https://example.com)\n",
+                "  - Handled task items like - [x] verified\n",
+                "\n",
+                "All checks passed."
+            ))
+        );
+    }
+
+    #[test]
+    fn test_extract_summary_from_str_falls_back_to_last_tool_line_or_truncates_huge_output() {
+        let only_tools = "[read] foo.rs\n[bash] cargo build --release\n\n";
+        assert_eq!(
+            extract_summary_from_str(only_tools).as_deref(),
+            Some("[bash] cargo build --release")
+        );
+
+        assert_eq!(extract_summary_from_str("   \n  \n"), None);
+
+        let huge = "a".repeat(MAX_SUMMARY_CHARS + 50);
+        let truncated = extract_summary_from_str(&huge).unwrap();
+        assert_eq!(truncated.chars().count(), MAX_SUMMARY_CHARS + 3);
+        assert!(truncated.ends_with("..."));
+    }
 }

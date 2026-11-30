@@ -437,7 +437,7 @@ echo "hello" > out.txt
 git add out.txt
 git commit -q -m "add out"
 echo "line 1"
-echo "line 2"
+echo "[bash] git commit -m add out"
 echo "line 3"
 echo "line 4"
 '''
@@ -482,6 +482,9 @@ echo "line 4"
         .success()
         .stdout(predicate::str::contains(&run_id))
         .stdout(predicate::str::contains("Write output file"))
+        .stdout(predicate::str::contains(
+            "  Summary:     line 3\n               line 4",
+        ))
         .stdout(predicate::str::contains("line 3"))
         .stdout(predicate::str::contains("line 4"))
         .stdout(predicate::str::contains("line 1").not());
@@ -3743,7 +3746,7 @@ git commit -m "Resume print run"
     );
     assert_eq!(
         inter_receipt.summary.as_deref(),
-        Some("Unwrapped long line 2 from capture-pane")
+        Some("Interactive agent line 1\nUnwrapped long line 2 from capture-pane")
     );
 
     let tmux_calls = fs::read_to_string(&tmux_log).unwrap();

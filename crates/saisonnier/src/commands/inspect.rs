@@ -119,7 +119,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 println!("  Exit code:   {}", code);
             }
             if let Some(ref summary) = receipt.summary {
-                println!("  Summary:     {}", summary);
+                println!("{}", format_inspect_summary(summary));
             }
             println!("  Log:         {}", receipt.log_path.display());
             let display_session_path = logs::resolve_session_jsonl_path(&ctx.config, &receipt)
@@ -215,4 +215,38 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
 
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+fn format_inspect_summary(summary: &str) -> String {
+    let mut lines = summary.lines();
+    let Some(first) = lines.next() else {
+        return "  Summary:     ".to_string();
+    };
+    let mut out = format!("  Summary:     {}", first);
+    for line in lines {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("\n               ");
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_inspect_summary_indents_multiline_summary() {
+        assert_eq!(
+            format_inspect_summary("Single line"),
+            "  Summary:     Single line"
+        );
+        assert_eq!(
+            format_inspect_summary("Header:\n- Point 1\n\n- Point 2"),
+            "  Summary:     Header:\n               - Point 1\n\n               - Point 2"
+        );
+    }
 }

@@ -1913,7 +1913,8 @@ base = "main"
 run = '''
 echo "ran $SAISONNIER_PROMPT" >> README.md
 git add README.md
-git commit -m "Worker commit"
+git commit -q -m "Worker commit"
+printf 'Worker summary header:\n- Added README update\n- Committed on branch\n'
 '''
 resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION_PATH\" \"$SAISONNIER_SESSION_ID\" \"${{SAISONNIER_MODEL:-none}}\" > '{}'"
 "#,
@@ -1959,10 +1960,18 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             }
         });
 
-        // 1. Static HTML and JS bundle load without a token.
+        // 1. Static HTML, CSS, and JS bundle load without a token and include foldable summary card UI.
         let (code, html) = http_call(port, "GET", "/", None, None);
         assert_eq!(code, 200);
         assert!(html.contains("<div id=\"root\"></div>"));
+        let (js_code, js_bundle) = http_call(port, "GET", "/app.js", None, None);
+        assert_eq!(js_code, 200);
+        assert!(js_bundle.contains("summary-toggle"));
+        assert!(js_bundle.contains("summary-body"));
+        let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
+        assert_eq!(css_code, 200);
+        assert!(css_bundle.contains(".summary-toggle"));
+        assert!(css_bundle.contains("white-space: pre-wrap"));
 
         // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
         let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
@@ -2144,6 +2153,10 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(detail_code, 200);
         let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
         assert_eq!(detail_json["receipt"]["seen"], true);
+        assert_eq!(
+            detail_json["receipt"]["summary"],
+            "Worker summary header:\n- Added README update\n- Committed on branch"
+        );
         assert_eq!(detail_json["cep_held"], false);
         assert_eq!(detail_json["branch_exists"], true);
         assert!(detail_json["branch_checked_out_in"].is_null());
