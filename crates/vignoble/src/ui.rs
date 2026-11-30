@@ -2666,7 +2666,7 @@ git commit -m "Labeled worker commit"
             &format!("/api/runs/{}/labels", run_id),
             Some("label-test-token"),
             Some(&json!({
-                "specs": ["+stage:review", "-team:identity", "feature=oauth"]
+                "specs": ["+stage:review", "-team:identity", "-feature:auth", "feature=oauth"]
             })),
         );
         assert_eq!(

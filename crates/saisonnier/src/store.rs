@@ -142,13 +142,13 @@ impl LabelFilter {
     pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
         match self {
             Self::IncludeKey { key } => labels.contains_key(key),
-            Self::IncludeKeyValue { key, value } => {
-                labels.get(key).map(String::as_str) == Some(value.as_str())
-            }
+            Self::IncludeKeyValue { key, value } => labels
+                .get(key)
+                .is_some_and(|raw| raw.split(',').any(|v| v == value)),
             Self::ExcludeKey { key } => !labels.contains_key(key),
-            Self::ExcludeKeyValue { key, value } => {
-                labels.get(key).map(String::as_str) != Some(value.as_str())
-            }
+            Self::ExcludeKeyValue { key, value } => !labels
+                .get(key)
+                .is_some_and(|raw| raw.split(',').any(|v| v == value)),
         }
     }
 }
@@ -249,14 +249,33 @@ pub fn parse_label_spec(raw: &str) -> Result<LabelOp> {
 pub fn apply_label_op(labels: &mut BTreeMap<String, String>, op: LabelOp) {
     match op {
         LabelOp::Set { key, value } => {
-            labels.insert(key, value);
+            if let Some(existing) = labels.get_mut(&key) {
+                if !existing.split(',').any(|v| v == value) {
+                    if existing.is_empty() {
+                        *existing = value;
+                    } else {
+                        existing.push(',');
+                        existing.push_str(&value);
+                    }
+                }
+            } else {
+                labels.insert(key, value);
+            }
         }
         LabelOp::RemoveKey { key } => {
             labels.remove(&key);
         }
         LabelOp::RemoveKeyValue { key, value } => {
-            if labels.get(&key).map(String::as_str) == Some(value.as_str()) {
-                labels.remove(&key);
+            if let Some(existing) = labels.get(&key) {
+                let remaining: Vec<&str> = existing
+                    .split(',')
+                    .filter(|v| !v.is_empty() && *v != value)
+                    .collect();
+                if remaining.is_empty() {
+                    labels.remove(&key);
+                } else {
+                    labels.insert(key, remaining.join(","));
+                }
             }
         }
     }
@@ -283,11 +302,23 @@ pub fn validate_label_map(raw_map: &BTreeMap<String, String>) -> Result<BTreeMap
     let mut validated = BTreeMap::new();
     for (raw_k, raw_v) in raw_map {
         let k = raw_k.trim();
-        let v = raw_v.trim();
-        let spec = format!("{}:{}", k, v);
-        validate_label_key(k, &spec)?;
-        parse_label_spec(&spec)?;
-        validated.insert(k.to_string(), v.to_string());
+        let full_spec = format!("{}:{}", k, raw_v.trim());
+        validate_label_key(k, &full_spec)?;
+        let parts: Vec<&str> = raw_v.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            validate_label_value("", &full_spec)?;
+        }
+        for part in parts {
+            let spec = format!("{}:{}", k, part);
+            parse_label_spec(&spec)?;
+            apply_label_op(
+                &mut validated,
+                LabelOp::Set {
+                    key: k.to_string(),
+                    value: part.to_string(),
+                },
+            );
+        }
     }
     Ok(validated)
 }
@@ -355,7 +386,12 @@ pub fn matches_label_filters(labels: &BTreeMap<String, String>, filters: &[Label
 pub fn format_labels_display(labels: &BTreeMap<String, String>) -> String {
     labels
         .iter()
-        .map(|(k, v)| format!("{}:{}", k, v))
+        .flat_map(|(k, raw_v)| {
+            raw_v
+                .split(',')
+                .filter(|v| !v.is_empty())
+                .map(move |v| format!("{}:{}", k, v))
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -363,7 +399,12 @@ pub fn format_labels_display(labels: &BTreeMap<String, String>) -> String {
 pub fn format_labels_env(labels: &BTreeMap<String, String>) -> String {
     labels
         .iter()
-        .map(|(k, v)| format!("{}:{}", k, v))
+        .flat_map(|(k, raw_v)| {
+            raw_v
+                .split(',')
+                .filter(|v| !v.is_empty())
+                .map(move |v| format!("{}:{}", k, v))
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -975,6 +1016,20 @@ mod tests {
         apply_label_spec(&mut labels, "-feature").unwrap();
         assert!(!labels.contains_key("feature"));
 
+        // Repeating the same key accumulates distinct values and removes individual values.
+        apply_label_specs(
+            &mut labels,
+            ["depends-on:3", "depends-on:5", "depends-on:3"],
+        )
+        .unwrap();
+        assert_eq!(labels.get("depends-on").map(String::as_str), Some("3,5"));
+        assert!(format_labels_display(&labels).contains("depends-on:3, depends-on:5"));
+        assert!(format_labels_env(&labels).contains("depends-on:3,depends-on:5"));
+        apply_label_spec(&mut labels, "-depends-on:3").unwrap();
+        assert_eq!(labels.get("depends-on").map(String::as_str), Some("5"));
+        apply_label_spec(&mut labels, "-depends-on:5").unwrap();
+        assert!(!labels.contains_key("depends-on"));
+
         // Invalid specs are rejected.
         assert!(parse_label_spec("").is_err());
         assert!(parse_label_spec("missing_sep").is_err());
@@ -1008,6 +1063,12 @@ mod tests {
 
         let f4 = parse_label_filters(["missing"]).unwrap();
         assert!(!matches_label_filters(&labels, &f4));
+
+        apply_label_specs(&mut labels, ["depends-on:3", "depends-on:5"]).unwrap();
+        let f5 = parse_label_filters(["depends-on:3", "depends-on:5", "-depends-on:4"]).unwrap();
+        assert!(matches_label_filters(&labels, &f5));
+        let f6 = parse_label_filters(["-depends-on:5"]).unwrap();
+        assert!(!matches_label_filters(&labels, &f6));
     }
 
     #[test]
