@@ -210,6 +210,100 @@ pub fn derive_remote_parcelle_name(ssh_host: &str, remote_repo_path: &str) -> Re
     Ok(candidate)
 }
 
+/// Resolve a parcelle query across four steps: exact match, unique repository suffix match, unique host prefix match, or error.
+pub fn resolve_parcelle<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(CliError::Parcelle(
+            "Parcelle name cannot be empty.".to_string(),
+        ));
+    }
+
+    if let Some((name, cfg)) = parcelles.get_key_value(query) {
+        return Ok((name.as_str(), cfg));
+    }
+
+    let suffix_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+        .iter()
+        .filter(|(name, _)| {
+            name.rsplit_once('/')
+                .is_some_and(|(prefix, repo)| !prefix.is_empty() && repo == query)
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Ok(suffix_matches[0]);
+    }
+    if suffix_matches.len() > 1 {
+        let names: Vec<&str> = suffix_matches.iter().map(|(n, _)| *n).collect();
+        return Err(CliError::Parcelle(format!(
+            "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+            names.join(", ")
+        )));
+    }
+
+    let prefix_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+        .iter()
+        .filter(|(name, _)| {
+            name.split_once('/')
+                .is_some_and(|(host, suffix)| host == query && !suffix.is_empty())
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect();
+    if prefix_matches.len() == 1 {
+        return Ok(prefix_matches[0]);
+    }
+    if prefix_matches.len() > 1 {
+        let names: Vec<&str> = prefix_matches.iter().map(|(n, _)| *n).collect();
+        return Err(CliError::Parcelle(format!(
+            "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+            names.join(", ")
+        )));
+    }
+
+    if parcelles.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Unknown parcelle '{query}'. Configure [parcelle.{query}] with 'host' and 'path' in ~/.config/vignoble/config.toml."
+        )));
+    }
+
+    let names: Vec<&str> = parcelles.keys().map(String::as_str).collect();
+    Err(CliError::Parcelle(format!(
+        "Unknown parcelle '{query}'. Configured parcelles: {}",
+        names.join(", ")
+    )))
+}
+
+/// Alias for `resolve_parcelle`.
+pub fn resolve_parcelle_name<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    resolve_parcelle(parcelles, query)
+}
+
+/// Split a `<parcelle>[:<cep>]` target into the parcelle query and optional cep name.
+pub fn parse_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once(':') {
+        Some((parcelle, cep)) => {
+            let cep = cep.trim();
+            (
+                parcelle.trim(),
+                if cep.is_empty() { None } else { Some(cep) },
+            )
+        }
+        None => (target.trim(), None),
+    }
+}
+
+/// Alias for `parse_parcelle_cep_target`.
+pub fn split_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
+    parse_parcelle_cep_target(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +405,97 @@ mod tests {
         assert!(validate_parcelle_name("web-ui").is_ok());
         assert!(validate_parcelle_name("devbox/web-ui").is_ok());
         assert!(validate_parcelle_name("devbox.1/web-ui.next").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_parcelle_follows_four_step_precedence_and_reports_ambiguity() {
+        let empty = BTreeMap::new();
+        let empty_err = resolve_parcelle(&empty, "prod").unwrap_err();
+        assert_eq!(
+            empty_err.to_string(),
+            "Unknown parcelle 'prod'. Configure [parcelle.prod] with 'host' and 'path' in ~/.config/vignoble/config.toml."
+        );
+
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+        );
+
+        assert_eq!(
+            resolve_parcelle(&parcelles, "web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox").unwrap().0,
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox/web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+
+        parcelles.insert(
+            "web-ui".to_string(),
+            ParcelleConfig::local("/Users/dev/web-ui"),
+        );
+        assert_eq!(resolve_parcelle(&parcelles, "web-ui").unwrap().0, "web-ui");
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox/web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+
+        parcelles.remove("web-ui");
+        parcelles.insert(
+            "staging/web-ui".to_string(),
+            ParcelleConfig::remote("user@staging", "/home/user/web-ui"),
+        );
+        let ambig_repo = resolve_parcelle(&parcelles, "web-ui").unwrap_err();
+        assert!(
+            ambig_repo
+                .to_string()
+                .contains("Ambiguous parcelle 'web-ui'")
+                && ambig_repo
+                    .to_string()
+                    .contains("devbox/web-ui, staging/web-ui"),
+            "unexpected error: {ambig_repo}"
+        );
+
+        parcelles.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/home/user/api"),
+        );
+        let ambig_host = resolve_parcelle(&parcelles, "devbox").unwrap_err();
+        assert!(
+            ambig_host
+                .to_string()
+                .contains("Ambiguous parcelle 'devbox'")
+                && ambig_host.to_string().contains("devbox/api, devbox/web-ui"),
+            "unexpected error: {ambig_host}"
+        );
+
+        let unknown = resolve_parcelle(&parcelles, "nonexistent").unwrap_err();
+        assert_eq!(
+            unknown.to_string(),
+            "Unknown parcelle 'nonexistent'. Configured parcelles: devbox/api, devbox/web-ui, staging/web-ui"
+        );
+    }
+
+    #[test]
+    fn test_parse_parcelle_cep_target_splits_parcelle_and_optional_cep() {
+        assert_eq!(parse_parcelle_cep_target("web-ui"), ("web-ui", None));
+        assert_eq!(
+            parse_parcelle_cep_target("devbox/web-ui:syrah"),
+            ("devbox/web-ui", Some("syrah"))
+        );
+        assert_eq!(
+            parse_parcelle_cep_target("web-ui:grenache"),
+            ("web-ui", Some("grenache"))
+        );
+        assert_eq!(parse_parcelle_cep_target("web-ui:"), ("web-ui", None));
+        assert_eq!(
+            split_parcelle_cep_target("devbox:merlot"),
+            ("devbox", Some("merlot"))
+        );
     }
 }
