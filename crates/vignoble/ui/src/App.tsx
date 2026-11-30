@@ -79,7 +79,18 @@ function sortedLabelEntries(
   labels: Record<string, string> | undefined | null
 ): [string, string][] {
   if (!labels) return [];
-  return Object.entries(labels).sort(([a], [b]) => a.localeCompare(b));
+  const entries: [string, string][] = [];
+  for (const [k, rawVal] of Object.entries(labels).sort(([a], [b]) =>
+    a.localeCompare(b)
+  )) {
+    for (const v of rawVal
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)) {
+      entries.push([k, v]);
+    }
+  }
+  return entries;
 }
 
 function applyLabelSpecsClient(
@@ -138,13 +149,23 @@ function applyLabelSpecsClient(
           error: `Invalid label value '${value}' in '${raw}'`,
         };
       }
+      const existingValues = (next[key] ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
       if (isRemove) {
-        if (next[key] === value) {
+        const remaining = existingValues.filter((v) => v !== value);
+        if (remaining.length === 0) {
           delete next[key];
+        } else {
+          next[key] = remaining.join(",");
         }
         specs.push(`-${key}:${value}`);
       } else {
-        next[key] = value;
+        if (!existingValues.includes(value)) {
+          existingValues.push(value);
+        }
+        next[key] = existingValues.join(",");
         specs.push(`${key}:${value}`);
       }
     } else if (isRemove) {
@@ -1387,7 +1408,7 @@ function LabelChips({
         if (insideButton) {
           return (
             <span
-              key={k}
+              key={spec}
               role={onFilterLabel ? "button" : undefined}
               tabIndex={onFilterLabel ? 0 : undefined}
               className={cls}
@@ -1418,7 +1439,7 @@ function LabelChips({
 
         return (
           <button
-            key={k}
+            key={spec}
             type="button"
             className={cls}
             title={`Filter by ${spec}`}
@@ -1465,9 +1486,8 @@ function LabelEditor({
     onPendingInputChange("");
   };
 
-  const handleRemove = (key: string) => {
-    const next = { ...labels };
-    delete next[key];
+  const handleRemove = (key: string, value: string) => {
+    const { next } = applyLabelSpecsClient(labels, `-${key}:${value}`);
     onChange(next);
   };
 
@@ -1477,7 +1497,7 @@ function LabelEditor({
         <div className="label-chips-row">
           {entries.map(([k, v]) => (
             <span
-              key={k}
+              key={`${k}:${v}`}
               className={`label-chip label-chip-editable ${
                 k === "feature" ? "label-chip-feature" : ""
               }`}
@@ -1490,7 +1510,7 @@ function LabelEditor({
                 className="label-chip-remove"
                 disabled={disabled}
                 aria-label={`Remove label ${k}:${v}`}
-                onClick={() => handleRemove(k)}
+                onClick={() => handleRemove(k, v)}
               >
                 ×
               </button>
@@ -1605,12 +1625,12 @@ function QueuedTaskInspector({
     }
   };
 
-  const handleRemoveTaskLabel = async (key: string) => {
+  const handleRemoveTaskLabel = async (key: string, value: string) => {
     setSaving(true);
     try {
-      const res = await updateTaskLabels(task.task_id, [`-${key}`]);
+      const res = await updateTaskLabels(task.task_id, [`-${key}:${value}`]);
       onStateUpdate(res.state);
-      notify(`Removed label '${key}' from task ${task.task_id}`, "info");
+      notify(`Removed label '${key}:${value}' from task ${task.task_id}`, "info");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -1734,7 +1754,7 @@ function QueuedTaskInspector({
                     activeFilter === spec || activeFilter === `${k}=${v}`;
                   return (
                     <span
-                      key={k}
+                      key={spec}
                       className={`label-chip label-chip-editable ${
                         k === "feature" ? "label-chip-feature" : ""
                       } ${isActive ? "label-chip-active" : ""}`}
@@ -1755,7 +1775,7 @@ function QueuedTaskInspector({
                         disabled={saving}
                         aria-label={`Remove label ${spec}`}
                         title={`Remove label ${spec}`}
-                        onClick={() => void handleRemoveTaskLabel(k)}
+                        onClick={() => void handleRemoveTaskLabel(k, v)}
                       >
                         ×
                       </button>
@@ -2230,15 +2250,15 @@ function RunInspector({
     }
   };
 
-  const handleRemoveRunLabel = async (key: string) => {
+  const handleRemoveRunLabel = async (key: string, value: string) => {
     setBusy(true);
     try {
       const res = await updateRunLabels(receipt.run_id, {
-        specs: [`-${key}`],
+        specs: [`-${key}:${value}`],
       });
       onStateUpdate(res.state);
       onReceiptUpdated(res.receipt);
-      notify(`Removed label '${key}' from run ${receipt.run_id}`, "info");
+      notify(`Removed label '${key}:${value}' from run ${receipt.run_id}`, "info");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -2520,7 +2540,7 @@ function RunInspector({
                     activeFilter === spec || activeFilter === `${k}=${v}`;
                   return (
                     <span
-                      key={k}
+                      key={spec}
                       className={`label-chip label-chip-editable ${
                         k === "feature" ? "label-chip-feature" : ""
                       } ${isActive ? "label-chip-active" : ""}`}
@@ -2541,7 +2561,7 @@ function RunInspector({
                         disabled={busy}
                         aria-label={`Remove label ${spec}`}
                         title={`Remove label ${spec}`}
-                        onClick={() => void handleRemoveRunLabel(k)}
+                        onClick={() => void handleRemoveRunLabel(k, v)}
                       >
                         ×
                       </button>

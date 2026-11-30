@@ -2263,9 +2263,18 @@ git commit -m "Commit with labels"
     let log1 = fs::read_to_string(&run1.log_path).unwrap();
     assert!(log1.contains("labels=env:staging,feature:auth,team:core"));
 
-    // 5. Mutate labels on finished run receipt via `saisonnier label <run-id> +feature:ui -team`.
+    // 5. Mutate labels on finished run receipt via `saisonnier label <run-id> +feature:ui -team`
+    //    (accumulating both `feature:auth` and `feature:ui`), then remove `feature:auth`.
     env.cmd()
         .args(["label", &run1.run_id, "+feature:ui", "-team"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "[env:staging, feature:auth, feature:ui]",
+        ));
+
+    env.cmd()
+        .args(["label", &run1.run_id, "-feature:auth"])
         .assert()
         .success()
         .stdout(predicate::str::contains("[env:staging, feature:ui]"));
