@@ -178,8 +178,8 @@ fn colored_after_help() -> String {
          \x20 {bin_name} attach [<cep|branch|run-id>]\n\
          \x20 {bin_name} detach\n\n\
          \x20 # Cancel queued tasks, stop running workers, or clean finished runs\n\
-         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-l <filter>]\n\
-         \x20 {bin_name} clean [<run-id>...] [-a] [-l <filter>]\n\n\
+         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>]\n\
+         \x20 {bin_name} clean [<run-id>...] [-a] [-f <filter>]\n\n\
          {}",
         status_format_and_symbols_help_section(),
         config_help_section(),
@@ -672,44 +672,88 @@ mod tests {
             other => panic!("expected Wait, got {:?}", other),
         }
 
-        let rm_label_cmd = Cli::try_parse_from([
+        let rm_filter_cmd = Cli::try_parse_from([
             "saisonnier",
             "rm",
             "-a",
-            "-l",
+            "--force",
+            "-f",
             "feature:auth",
-            "-l",
+            "-f",
             "-env:prod",
         ])
         .unwrap();
-        match rm_label_cmd.command {
+        match rm_filter_cmd.command {
             Some(Commands::Clean(args)) => {
                 assert!(args.all);
+                assert!(args.force);
                 assert!(args.ids.is_empty());
-                assert_eq!(args.label, vec!["feature:auth", "-env:prod"]);
+                assert_eq!(args.filter, vec!["feature:auth", "-env:prod"]);
             }
             other => panic!("expected Clean via rm alias, got {:?}", other),
         }
 
-        let cancel_label_cmd = Cli::try_parse_from([
+        let cancel_filter_cmd = Cli::try_parse_from([
             "saisonnier",
             "stop",
             "syrah",
             "merlot",
-            "-l",
+            "-f",
             "feature:auth",
-            "-l",
+            "-f",
             "-env:prod",
             "--release",
         ])
         .unwrap();
-        match cancel_label_cmd.command {
+        match cancel_filter_cmd.command {
             Some(Commands::Cancel(args)) => {
                 assert_eq!(args.targets, vec!["syrah", "merlot"]);
-                assert_eq!(args.label, vec!["feature:auth", "-env:prod"]);
+                assert_eq!(args.filter, vec!["feature:auth", "-env:prod"]);
                 assert!(args.release);
             }
             other => panic!("expected Cancel via stop alias, got {:?}", other),
+        }
+
+        let edit_filter_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "edit",
+            "-f",
+            "feature:auth",
+            "-F",
+            "prompt.md",
+            "-l",
+            "+stage:ready",
+        ])
+        .unwrap();
+        match edit_filter_cmd.command {
+            Some(Commands::Edit(args)) => {
+                assert_eq!(args.id, None);
+                assert_eq!(args.filter, vec!["feature:auth"]);
+                assert_eq!(args.file.as_deref(), Some(Path::new("prompt.md")));
+                assert_eq!(args.label, vec!["+stage:ready"]);
+            }
+            other => panic!("expected Edit, got {:?}", other),
+        }
+
+        let label_filter_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "label",
+            "-f",
+            "feature:auth",
+            "-f",
+            "-env:prod",
+            "+stage:ready",
+            "-wip",
+        ])
+        .unwrap();
+        match label_filter_cmd.command {
+            Some(Commands::Label(args)) => {
+                let resolved = args.resolve_args().unwrap();
+                assert!(resolved.targets.is_empty());
+                assert_eq!(resolved.filters, vec!["feature:auth", "-env:prod"]);
+                assert_eq!(resolved.specs, vec!["+stage:ready", "-wip"]);
+            }
+            other => panic!("expected Label, got {:?}", other),
         }
     }
 

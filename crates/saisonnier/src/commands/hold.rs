@@ -1,10 +1,11 @@
 use crate::{
     commands::{
+        resolve_filtered_targets,
         tick::{self, TickArgs},
-        ExecutionContext,
+        ExecutionContext, TargetScope,
     },
     parcelle,
-    store::{matches_label_filters, parse_label_filters, QueuedTask},
+    store::parse_label_filters,
 };
 use anyhow::{bail, Result};
 use clap::Args;
@@ -18,12 +19,12 @@ pub struct HoldArgs {
 
     /// Match queued tasks by label filter (e.g. key:value, key, -key, -key:value)
     #[arg(
-        short = 'l',
-        long = "label",
+        short = 'f',
+        long = "filter",
         value_name = "FILTER",
         allow_hyphen_values = true
     )]
-    pub label: Vec<String>,
+    pub filter: Vec<String>,
 
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
     #[arg(short = 'P', long = "parcelle")]
@@ -38,12 +39,12 @@ pub struct UnholdArgs {
 
     /// Match queued tasks by label filter (e.g. key:value, key, -key, -key:value)
     #[arg(
-        short = 'l',
-        long = "label",
+        short = 'f',
+        long = "filter",
         value_name = "FILTER",
         allow_hyphen_values = true
     )]
-    pub label: Vec<String>,
+    pub filter: Vec<String>,
 
     /// Release hold without immediately running tick
     #[arg(long = "no-tick")]
@@ -59,17 +60,17 @@ pub struct UnholdArgs {
 }
 
 pub fn execute_hold(ctx: &ExecutionContext, args: &HoldArgs) -> Result<()> {
-    if args.targets.is_empty() && args.label.is_empty() {
+    if args.targets.is_empty() && args.filter.is_empty() {
         bail!(
-            "No target specified. Provide at least one queued task ID/branch or '--label <FILTER>'."
+            "No target specified. Provide at least one queued task ID/branch or '--filter <FILTER>'."
         );
     }
-    let label_filters = parse_label_filters(&args.label)?;
+    let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["hold".to_string()];
-        for filter in &args.label {
-            forwarded.push("--label".to_string());
+        for filter in &args.filter {
+            forwarded.push("--filter".to_string());
             forwarded.push(filter.clone());
         }
         if !args.targets.is_empty() {
@@ -80,9 +81,10 @@ pub fn execute_hold(ctx: &ExecutionContext, args: &HoldArgs) -> Result<()> {
     }
 
     let _lock = ctx.store.acquire_tick_lock()?;
-    let matched = resolve_matching_tasks(ctx, &args.targets, &label_filters)?;
+    let matched =
+        resolve_filtered_targets(ctx, TargetScope::QueuedOnly, &args.targets, &label_filters)?;
 
-    for mut task in matched {
+    for mut task in matched.tasks {
         task.hold = true;
         ctx.store.write_task(&task)?;
         let branch = task.branch.as_deref().unwrap_or("(auto)");
@@ -98,17 +100,17 @@ pub fn execute_hold(ctx: &ExecutionContext, args: &HoldArgs) -> Result<()> {
 }
 
 pub fn execute_unhold(ctx: &ExecutionContext, args: &UnholdArgs) -> Result<()> {
-    if args.targets.is_empty() && args.label.is_empty() {
+    if args.targets.is_empty() && args.filter.is_empty() {
         bail!(
-            "No target specified. Provide at least one queued task ID/branch or '--label <FILTER>'."
+            "No target specified. Provide at least one queued task ID/branch or '--filter <FILTER>'."
         );
     }
-    let label_filters = parse_label_filters(&args.label)?;
+    let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["unhold".to_string()];
-        for filter in &args.label {
-            forwarded.push("--label".to_string());
+        for filter in &args.filter {
+            forwarded.push("--filter".to_string());
             forwarded.push(filter.clone());
         }
         if args.no_tick {
@@ -126,9 +128,10 @@ pub fn execute_unhold(ctx: &ExecutionContext, args: &UnholdArgs) -> Result<()> {
 
     {
         let _lock = ctx.store.acquire_tick_lock()?;
-        let matched = resolve_matching_tasks(ctx, &args.targets, &label_filters)?;
+        let matched =
+            resolve_filtered_targets(ctx, TargetScope::QueuedOnly, &args.targets, &label_filters)?;
 
-        for mut task in matched {
+        for mut task in matched.tasks {
             task.hold = false;
             ctx.store.write_task(&task)?;
             let branch = task.branch.as_deref().unwrap_or("(auto)");
@@ -153,70 +156,4 @@ pub fn execute_unhold(ctx: &ExecutionContext, args: &UnholdArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn resolve_matching_tasks(
-    ctx: &ExecutionContext,
-    targets: &[String],
-    label_filters: &[crate::store::LabelFilter],
-) -> Result<Vec<QueuedTask>> {
-    let all_tasks = ctx.store.list_tasks()?;
-
-    if targets.is_empty() {
-        let matched: Vec<QueuedTask> = all_tasks
-            .into_iter()
-            .filter(|t| matches_label_filters(&t.labels, label_filters))
-            .collect();
-        if matched.is_empty() {
-            bail!("No queued tasks found matching label filter");
-        }
-        return Ok(matched);
-    }
-
-    let mut matched = Vec::new();
-    for target in targets {
-        let resolved = find_tasks_by_target(&all_tasks, target)?;
-        for task in resolved {
-            if !label_filters.is_empty() && !matches_label_filters(&task.labels, label_filters) {
-                continue;
-            }
-            if !matched
-                .iter()
-                .any(|existing: &QueuedTask| existing.task_id == task.task_id)
-            {
-                matched.push(task);
-            }
-        }
-    }
-
-    if matched.is_empty() {
-        bail!("No queued tasks found matching targets and label filter");
-    }
-
-    Ok(matched)
-}
-
-fn find_tasks_by_target(all_tasks: &[QueuedTask], target: &str) -> Result<Vec<QueuedTask>> {
-    if let Some(exact) = all_tasks.iter().find(|t| t.task_id == target) {
-        return Ok(vec![exact.clone()]);
-    }
-
-    let branch_matches: Vec<QueuedTask> = all_tasks
-        .iter()
-        .filter(|t| t.branch.as_deref() == Some(target))
-        .cloned()
-        .collect();
-    if !branch_matches.is_empty() {
-        return Ok(branch_matches);
-    }
-
-    let prefix_matches: Vec<&QueuedTask> = all_tasks
-        .iter()
-        .filter(|t| t.task_id.starts_with(target))
-        .collect();
-    match prefix_matches.as_slice() {
-        [only] => Ok(vec![(*only).clone()]),
-        [] => bail!("No queued task found matching '{}'", target),
-        _ => bail!("Task ID prefix '{}' is ambiguous", target),
-    }
 }

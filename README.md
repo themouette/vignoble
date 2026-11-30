@@ -53,12 +53,12 @@ saisonnier                                    # Show queued tasks, active worker
 saisonnier run ["Add token refresh tests"]    # Start an interactive worker in a cep and attach (-d to detach)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
-saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier -l feature:auth')
+saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth')
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
-saisonnier label <id> +env:staging -old       # Add or remove key:value labels on a queued task or run receipt
-saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m/-l/--hold/--unhold)
-saisonnier cancel [<cep|branch|id>...] [-l <filter>] # Remove queued tasks or stop active workers
-saisonnier clean [<run-id>...] [-a] [-l <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
+saisonnier label [<id>...] [-f <filter>] +env:staging -old # Add or remove key:value labels on tasks or runs
+saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
+saisonnier cancel [<cep|branch|id>...] [-f <filter>] # Remove queued tasks or stop active workers
+saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
 
 # Worker & Run Execution
 saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)
@@ -120,6 +120,6 @@ default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 
 [saisonnier.hooks]
-on_completed = 'saisonnier unhold --no-tick -l "depends-on:$SAISONNIER_RUN_ID" || true'
+on_completed = 'saisonnier unhold --no-tick -f "depends-on:$SAISONNIER_RUN_ID" || true'
 post_run = "echo Finished {run_id} ({status})"
 ```

@@ -10,9 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `saisonnier` / `vignoble`: Add `[saisonnier.hooks]` lifecycle hooks (`pre_run`, `on_completed`, `on_failed`, `post_run`) with cascading config merging, extended `{...}` template placeholders and `SAISONNIER_*` environment variables, and pre-tick `on_completed` / `post_run` execution so tasks unheld or enqueued by a hook are immediately drained.
 - `parcelle` / `vignoble`: Scaffold `crates/parcelle`, wire `parcelle` into the `vignoble` multicall binary (`SUITE_SUBTOOLS`, `postinstall`, `shell-init --with-completion`, and `install.sh`), and implement local `parcelle plant [--name <name>] [<path>]` and `parcelle uproot <parcelle>` (`rm`).
-- `saisonnier` / `vignoble`: Support multiple values per label key (for example `-l depends-on:3 -l depends-on:5`) across task/run storage, CLI formatting, label filters (`-l`), and `vignoble ui`.
-- `saisonnier`: Add `-l` / `--label <FILTER>` batch filtering to `saisonnier clean` (`rm`, `prune`) and support multiple targets plus `-l` / `--label <FILTER>` on `saisonnier cancel` (`stop`).
+- `saisonnier` / `vignoble`: Support multiple values per label key (for example `-l depends-on:3 -l depends-on:5`) across task/run storage, CLI formatting, label filters (`-f`), and `vignoble ui`.
+- `saisonnier`: Add `-f` / `--filter <FILTER>` batch filtering to `saisonnier clean` (`rm`, `prune`), `saisonnier label`, and `saisonnier edit`, and support multiple targets plus `-f` / `--filter <FILTER>` on `saisonnier cancel` (`stop`) and `saisonnier label`.
 - `cli-core` / `saisonnier`: Load `~/.config/vignoble/parcelles.toml` alongside global configuration, add `-P` (`--parcelle`) with 4-step short-name resolution across all `saisonnier` subcommands, execute local parcelles (`host = None`) in-process with isolated target repository configuration, and give `[repos."<parcelle-name>"]` and `repos/<parcelle-name>.toml` precedence over `[repos."<repo-basename>"]`.
+
+### Changed
+- `saisonnier`: Centralize target and label-filter resolution across `list`, `hold`, `unhold`, `cancel`, `clean`, `label`, and `edit`, unify CLI filtering around `-f` / `--filter <FILTER>` (with `-l` / `--label <SPEC>` reserved for label mutations), change `saisonnier edit --file` short flag from `-f` to `-F`, and use `--force` (without `-f`) on `saisonnier clean`.
 
 ## [0.4.0] - 2026-11-30
 

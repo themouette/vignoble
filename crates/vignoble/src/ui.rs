@@ -330,8 +330,8 @@ struct CleanRequest {
     all: bool,
     #[serde(default)]
     force: bool,
-    #[serde(default)]
-    label: Vec<String>,
+    #[serde(default, alias = "label")]
+    filter: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1191,7 +1191,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 &ctx,
                 &HoldArgs {
                     targets: vec![(*task_id).to_string()],
-                    label: Vec::new(),
+                    filter: Vec::new(),
                     parcelle: None,
                 },
             )?;
@@ -1212,7 +1212,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 &ctx,
                 &UnholdArgs {
                     targets: vec![(*task_id).to_string()],
-                    label: Vec::new(),
+                    filter: Vec::new(),
                     no_tick: body.no_tick,
                     inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
                     parcelle: None,
@@ -1230,7 +1230,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 &ctx,
                 &CancelArgs {
                     targets: vec![(*task_id).to_string()],
-                    label: Vec::new(),
+                    filter: Vec::new(),
                     release: false,
                     parcelle: None,
                 },
@@ -1303,7 +1303,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 &ctx,
                 &CancelArgs {
                     targets: vec![(*run_id).to_string()],
-                    label: Vec::new(),
+                    filter: Vec::new(),
                     release: body.release,
                     parcelle: None,
                 },
@@ -1337,7 +1337,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                     completed: body.ids.is_empty() && !body.all,
                     all: body.all,
                     force: body.force,
-                    label: body.label.clone(),
+                    filter: body.filter.clone(),
                     parcelle: None,
                 },
             )?;
@@ -1868,7 +1868,8 @@ fn handle_edit_task(
     edit::execute(
         ctx,
         &EditArgs {
-            id: task_id.to_string(),
+            id: Some(task_id.to_string()),
+            filter: Vec::new(),
             title: body.title,
             prompt: body.prompt,
             file: None,
@@ -1922,7 +1923,7 @@ fn handle_edit_run(
     edit::execute(
         ctx,
         &EditArgs {
-            id: target.run_id.clone(),
+            id: Some(target.run_id.clone()),
             title: body.title,
             ..Default::default()
         },
@@ -1965,7 +1966,8 @@ fn handle_update_task_labels(
     label::execute(
         ctx,
         &LabelArgs {
-            id: target.task_id.clone(),
+            targets: vec![target.task_id.clone()],
+            filter: Vec::new(),
             replace_labels: validated_labels,
             label: specs,
             parcelle: None,
@@ -2010,7 +2012,8 @@ fn handle_update_run_labels(
     label::execute(
         ctx,
         &LabelArgs {
-            id: target.run_id.clone(),
+            targets: vec![target.run_id.clone()],
+            filter: Vec::new(),
             replace_labels: validated_labels,
             label: specs,
             parcelle: None,

@@ -33,9 +33,9 @@ saisonnier enqueue --hold -b feat/staged-work "Prepare migration plan"
 
 # Put queued tasks on hold or release hold by task ID, branch, or label filter
 saisonnier hold <task-id-or-branch>
-saisonnier hold -l feature:auth
+saisonnier hold -f feature:auth
 saisonnier unhold <task-id-or-branch>
-saisonnier unhold -l feature:auth
+saisonnier unhold -f feature:auth
 
 # Send a follow-up prompt to a running session and wait for its turn to finish
 saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
@@ -43,16 +43,18 @@ saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
 # Wait for a target (or any active run) to enter blocked (❓), waiting (💬), or finished
 saisonnier wait [<cep|branch|run-id>] [--until blocked|waiting|finished] [--timeout <secs>]
 
-# Edit a queued task in $EDITOR or via flags
+# Edit a queued task in $EDITOR or via flags (or batch-edit by label filter with -f)
 saisonnier edit <task-id>
-saisonnier edit <task-id> -b feat/new-branch -m sonnet -l +priority:high -l -env:staging --hold
+saisonnier edit <task-id> -b feat/new-branch -m sonnet -l +priority:high -l -env:staging -F task.md --hold
+saisonnier edit -f feature:auth --base origin/develop
 saisonnier edit <task-id> --unhold
 
-# Add, update, or remove key:value labels on a queued task or run receipt
+# Add, update, or remove key:value labels on a queued task or run receipt (by target or -f filter)
 saisonnier label <cep|branch|task-or-run-id> +feature:ui -old
+saisonnier label -f feature:auth +stage:review -wip
 
 # Filter queued tasks, active workers, and recent runs by label or hold state
-saisonnier list -l feature:auth -l -env:prod
+saisonnier list -f feature:auth -f -env:prod
 saisonnier list --held
 saisonnier list --ready
 
@@ -73,13 +75,13 @@ saisonnier detach
 
 # Cancel queued tasks or stop running workers by target or label filter
 saisonnier cancel <cep|branch|task-or-run-id>...
-saisonnier cancel -l feature:auth
+saisonnier cancel -f feature:auth
 
 # Remove finished run receipts and release held ceps (optionally filtered by label)
 saisonnier clean
-saisonnier clean -l feature:auth
+saisonnier clean -f feature:auth
 saisonnier clean --all
-saisonnier rm -a -l feature:auth
+saisonnier rm -a -f feature:auth
 
 # Claim free ceps for queued tasks and reconcile crashed sessions
 saisonnier tick
@@ -104,7 +106,7 @@ base = "origin/main"
 
 [saisonnier.hooks]
 pre_run = "echo Starting {run_id} on {cep}"
-on_completed = 'saisonnier unhold --no-tick -l "depends-on:$SAISONNIER_RUN_ID" || true'
+on_completed = 'saisonnier unhold --no-tick -f "depends-on:$SAISONNIER_RUN_ID" || true'
 on_failed = ["notify-send", "Saisonnier failed", "{run_id} ({status})"]
 post_run = "echo Finished {run_id} ({status})"
 

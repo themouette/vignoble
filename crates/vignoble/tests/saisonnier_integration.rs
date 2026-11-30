@@ -2337,19 +2337,19 @@ git commit -m "Commit with labels"
         .assert()
         .success();
 
-    // Human `saisonnier list` displays label badges and filters with `-l`.
+    // Human `saisonnier list` displays label badges and filters with `-f`.
     env.cmd()
-        .args(["list", "-l", "feature:ui"])
+        .args(["list", "-f", "feature:ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains("[env:prod, feature:ui]"))
         .stdout(predicate::str::contains("[env:staging, feature:ui]"))
         .stdout(predicate::str::contains("feat/queued-backend").not());
 
-    // JSON `saisonnier list --json` with conjunction (`-l feature:ui -l -env:prod`).
+    // JSON `saisonnier list --json` with conjunction (`-f feature:ui -f -env:prod`).
     let filtered_out = env
         .cmd()
-        .args(["list", "--json", "-l", "feature:ui", "-l", "-env:prod"])
+        .args(["list", "--json", "-f", "feature:ui", "-f", "-env:prod"])
         .assert()
         .success()
         .get_output()
@@ -2361,10 +2361,10 @@ git commit -m "Commit with labels"
     assert_eq!(filtered_json["recent"][0]["run_id"], run1.run_id);
     assert_eq!(filtered_json["recent"][0]["labels"]["feature"], "ui");
 
-    // Key-presence filter (`-l feature`) and key-exclusion filter (`-l -env:staging`).
+    // Key-presence filter (`-f feature`) and key-exclusion filter (`-f -env:staging`).
     let prod_only_out = env
         .cmd()
-        .args(["list", "--json", "-l", "feature", "-l", "-env:staging"])
+        .args(["list", "--json", "-f", "feature", "-f", "-env:staging"])
         .assert()
         .success()
         .get_output()
@@ -2374,6 +2374,100 @@ git commit -m "Commit with labels"
     assert_eq!(prod_only_json["queued"].as_array().unwrap().len(), 1);
     assert_eq!(prod_only_json["queued"][0]["branch"], "feat/queued-ui");
     assert_eq!(prod_only_json["recent"].as_array().unwrap().len(), 0);
+
+    // Batch-label across both queued tasks and finished runs using `saisonnier label -f feature:ui +reviewed:yes`,
+    // and batch-edit across matching tasks/runs using `saisonnier edit -f reviewed:yes -t "Reviewed UI Work"`,
+    // plus task-only `saisonnier edit -f feature:ui -F <file> --base origin/develop` (applies to matching queued tasks).
+    env.cmd()
+        .args(["label", "-f", "feature:ui", "+reviewed:yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated labels on queued task"))
+        .stdout(predicate::str::contains("Updated labels on run"));
+
+    assert_eq!(
+        env.store()
+            .read_receipt(&run1.run_id)
+            .unwrap()
+            .labels
+            .get("reviewed")
+            .map(String::as_str),
+        Some("yes")
+    );
+    let ui_task_before = env
+        .store()
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.branch.as_deref() == Some("feat/queued-ui"))
+        .unwrap();
+    assert_eq!(
+        ui_task_before.labels.get("reviewed").map(String::as_str),
+        Some("yes")
+    );
+
+    env.cmd()
+        .args(["edit", "-f", "reviewed:yes", "-t", "Reviewed UI Work"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated queued task"))
+        .stdout(predicate::str::contains("Updated run"));
+
+    assert_eq!(
+        env.store()
+            .read_receipt(&run1.run_id)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Reviewed UI Work")
+    );
+    let ui_task_titled = env
+        .store()
+        .find_task(&ui_task_before.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ui_task_titled.title.as_deref(), Some("Reviewed UI Work"));
+
+    let new_prompt_file = env._tmp.path().join("updated-ui-prompt.md");
+    fs::write(&new_prompt_file, "Updated UI prompt from -F file\n").unwrap();
+    env.cmd()
+        .args([
+            "edit",
+            "-f",
+            "feature:ui",
+            "-F",
+            new_prompt_file.to_str().unwrap(),
+            "--base",
+            "origin/develop",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated queued task"));
+    let ui_task_after_file = env
+        .store()
+        .find_task(&ui_task_before.task_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ui_task_after_file.prompt,
+        "Updated UI prompt from -F file\n"
+    );
+    assert_eq!(ui_task_after_file.base.as_deref(), Some("origin/develop"));
+
+    // Task-only flag (`--base`) when only a finished run matches the filter fails clearly.
+    env.cmd()
+        .args([
+            "edit",
+            "-f",
+            "feature:ui",
+            "-f",
+            "-env:prod",
+            "--base",
+            "origin/main",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already started or finished"));
 
     // 7. Labels added to a RunReceipt while the worker is actively `Running` are preserved when `exec` finishes.
     env.write_config(&format!(
@@ -2527,7 +2621,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
 
     // Hold matching tasks by label filter.
     env.cmd()
-        .args(["hold", "-l", "feature:billing"])
+        .args(["hold", "-f", "feature:billing"])
         .assert()
         .success()
         .stdout(predicate::str::contains("⏸ Held task"))
@@ -2613,7 +2707,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .iter()
         .any(|r| r.branch == "feat/ready-third" && r.status == RunStatus::Completed));
 
-    // 6. Unhold by branch name (`saisonnier unhold feat/held-first`) and by label (`saisonnier unhold -l feature:billing`).
+    // 6. Unhold by branch name (`saisonnier unhold feat/held-first`) and by label (`saisonnier unhold -f feature:billing`).
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args(["unhold", "feat/held-first"])
@@ -2631,7 +2725,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
 
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
-        .args(["unhold", "-l", "feature:billing"])
+        .args(["unhold", "-f", "feature:billing"])
         .assert()
         .success()
         .stdout(predicate::str::contains("✔ Unheld task"))
@@ -4993,19 +5087,19 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .success();
 
     env.cmd()
-        .args(["rm", "-l", "feature:auth"])
+        .args(["rm", "-f", "feature:auth"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "No matching finished runs to clean",
         ))
         .stdout(predicate::str::contains(
-            "saisonnier cancel -l feature:auth",
+            "saisonnier cancel -f feature:auth",
         ));
 
-    // 3. `saisonnier cancel -l feature:auth -l -env:prod` removes only the matching queued task.
+    // 3. `saisonnier cancel -f feature:auth -f -env:prod` removes only the matching queued task.
     env.cmd()
-        .args(["cancel", "-l", "feature:auth", "-l", "-env:prod"])
+        .args(["cancel", "-f", "feature:auth", "-f", "-env:prod"])
         .assert()
         .success()
         .stdout(predicate::str::contains("✔ Removed queued task"));
@@ -5073,10 +5167,10 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
 
     assert_eq!(env.store().list_receipts().unwrap().len(), 3);
 
-    // 6. `saisonnier rm -l feature:auth` removes only the completed `feature:auth` run.
+    // 6. `saisonnier rm -f feature:auth` removes only the completed `feature:auth` run.
     //    It keeps the failed `feature:auth` run and the completed `feature:billing` run.
     env.cmd()
-        .args(["rm", "-l", "feature:auth"])
+        .args(["rm", "-f", "feature:auth"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Removed run"));
@@ -5090,10 +5184,10 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .iter()
         .any(|r| r.branch == "feat/run-billing-ok" && r.status == RunStatus::Completed));
 
-    // 7. `saisonnier rm -a -l feature:auth` removes the failed `feature:auth` run and releases its cep.
+    // 7. `saisonnier rm -a -f feature:auth` removes the failed `feature:auth` run and releases its cep.
     //    It leaves the `feature:billing` run intact.
     env.cmd()
-        .args(["rm", "-a", "-l", "feature:auth"])
+        .args(["rm", "-a", "-f", "feature:auth"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Released worktree"))
@@ -5103,7 +5197,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
     assert_eq!(receipts_after_rm_all.len(), 1);
     assert_eq!(receipts_after_rm_all[0].branch, "feat/run-billing-ok");
 
-    // 8. `saisonnier cancel -l <label> --release` cancels a matching active run and a matching queued task.
+    // 8. `saisonnier cancel -f <label> --release` cancels a matching active run and a matching queued task.
     let mut sleeper = StdCommand::new("sleep").arg("30").spawn().unwrap();
     let active_run_id = "20261130-030000-activelbl".to_string();
     lock_worktree(
@@ -5158,7 +5252,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .success();
 
     env.cmd()
-        .args(["cancel", "--release", "-l", "feature:auth"])
+        .args(["cancel", "--release", "-f", "feature:auth"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Removed queued task"))
@@ -5326,7 +5420,7 @@ if [ ! -f "{env_dump}" ]; then
 fi
 case "$SAISONNIER_LABELS" in
   *step:1*)
-    saisonnier unhold --no-tick -l depends-on:1
+    saisonnier unhold --no-tick -f depends-on:1
     ;;
 esac
 '''
