@@ -399,6 +399,8 @@ pub fn apply_partial_parcelles(
                         expand_ctx.expand_str(trimmed)
                     };
                 }
+            } else if !existing.is_remote() {
+                existing.path = expand_ctx.expand_str(&existing.path);
             }
             continue;
         }
@@ -449,9 +451,8 @@ pub fn load_registered_parcelles(
 ) -> Result<BTreeMap<String, ParcelleConfig>> {
     let mut parcelles = BTreeMap::new();
     for path in discover_global_config_paths(VIGNOBLE_APP_NAME, expand_ctx) {
-        if let Ok(parsed) = load_toml_file::<ParcelleFileSection>(&path) {
-            apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
-        }
+        let parsed: ParcelleFileSection = load_toml_file(&path)?;
+        apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
     }
     for path in discover_parcelles_toml_paths(expand_ctx) {
         let parsed: ParcelleFileSection = load_toml_file(&path)?;
