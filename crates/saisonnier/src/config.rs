@@ -1,9 +1,13 @@
 use cli_core::{
-    config::{discover_cascading_paths, load_toml_file, resolve_repo_name},
+    config::{
+        discover_cascading_paths, discover_global_config_paths, load_toml_file, resolve_repo_name,
+        PathExpandContext,
+    },
     Result as CliResult,
 };
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +27,105 @@ pub enum CommandSpec {
     Argv(Vec<String>),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginFileSpec {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum JsonPatchOp {
+    SetKey {
+        pointer: Vec<String>,
+        value: Value,
+    },
+    UpsertArrayBySubstring {
+        pointer: Vec<String>,
+        match_substring: String,
+        value: Value,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JsonPatchSpec {
+    pub path: String,
+    #[serde(flatten)]
+    pub op: JsonPatchOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TomlPatchOp {
+    UpsertArrayOfTablesBySubstring {
+        key: String,
+        match_substring: String,
+        entries: Vec<BTreeMap<String, String>>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TomlPatchSpec {
+    pub path: String,
+    #[serde(flatten)]
+    pub op: TomlPatchOp,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginConfig {
+    pub install_dir: String,
+    pub skill_path: String,
+    pub cleanup_dirs: Vec<String>,
+    pub files: Vec<PluginFileSpec>,
+    pub json_patches: Vec<JsonPatchSpec>,
+    pub toml_patches: Vec<TomlPatchSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PartialPluginConfig {
+    pub install_dir: Option<String>,
+    pub skill_path: Option<String>,
+    pub cleanup_dirs: Option<Vec<String>>,
+    pub files: Option<Vec<PluginFileSpec>>,
+    pub json_patches: Option<Vec<JsonPatchSpec>>,
+    pub toml_patches: Option<Vec<TomlPatchSpec>>,
+}
+
+impl PluginConfig {
+    pub fn is_configured(&self) -> bool {
+        !self.install_dir.trim().is_empty() && !self.skill_path.trim().is_empty()
+    }
+
+    pub fn apply(&mut self, partial: PartialPluginConfig) {
+        if let Some(install_dir) = partial.install_dir {
+            let trimmed = install_dir.trim();
+            if !trimmed.is_empty() {
+                self.install_dir = trimmed.to_string();
+            }
+        }
+        if let Some(skill_path) = partial.skill_path {
+            let trimmed = skill_path.trim();
+            if !trimmed.is_empty() {
+                self.skill_path = trimmed.to_string();
+            }
+        }
+        if let Some(cleanup_dirs) = partial.cleanup_dirs {
+            self.cleanup_dirs = cleanup_dirs;
+        }
+        if let Some(files) = partial.files {
+            self.files = files;
+        }
+        if let Some(json_patches) = partial.json_patches {
+            self.json_patches = json_patches;
+        }
+        if let Some(toml_patches) = partial.toml_patches {
+            self.toml_patches = toml_patches;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PartialProfileConfig {
@@ -35,6 +138,7 @@ pub struct PartialProfileConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    pub plugin: Option<PartialPluginConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +151,7 @@ pub struct ProfileConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    pub plugin: Option<PluginConfig>,
 }
 
 impl ProfileConfig {
@@ -58,7 +163,7 @@ impl ProfileConfig {
             .unwrap_or(fallback_slug)
     }
 
-    fn apply(&mut self, partial: PartialProfileConfig) {
+    fn apply(&mut self, partial: PartialProfileConfig, allow_plugin: bool) {
         if let Some(display_name) = partial.display_name {
             let trimmed = display_name.trim();
             self.display_name = if trimmed.is_empty() {
@@ -94,6 +199,15 @@ impl ProfileConfig {
         }
         for (key, value) in partial.env {
             self.env.insert(key, value);
+        }
+        if allow_plugin {
+            if let Some(partial_plugin) = partial.plugin {
+                let mut plugin = self.plugin.take().unwrap_or_default();
+                plugin.apply(partial_plugin);
+                if plugin.is_configured() {
+                    self.plugin = Some(plugin);
+                }
+            }
         }
     }
 }
@@ -171,12 +285,12 @@ impl Default for EffectiveConfig {
         };
         let defaults_partial: PartialConfig =
             toml::from_str(DEFAULTS_TOML).expect("Built-in defaults.toml must be valid TOML");
-        base_cfg.apply_partial_for_repo(defaults_partial, None)
+        base_cfg.apply_partial_with_plugin_policy(defaults_partial, None, true)
     }
 }
 
 impl EffectiveConfig {
-    fn apply_saisonnier_section(&mut self, section: PartialSaisonnierSection) {
+    fn apply_saisonnier_section(&mut self, section: PartialSaisonnierSection, allow_plugin: bool) {
         if let Some(default_profile) = section.default_profile {
             self.default_profile = default_profile;
         }
@@ -198,14 +312,15 @@ impl EffectiveConfig {
             self.profiles
                 .entry(name)
                 .or_default()
-                .apply(partial_profile);
+                .apply(partial_profile, allow_plugin);
         }
     }
 
-    pub fn apply_partial_for_repo(
+    pub fn apply_partial_with_plugin_policy(
         mut self,
         mut partial: PartialConfig,
         repo_name: Option<&str>,
+        allow_plugin: bool,
     ) -> Self {
         if let Some(base_ref) = partial.base_ref {
             self.cep_base_ref = Some(base_ref);
@@ -216,7 +331,7 @@ impl EffectiveConfig {
             }
         }
         if let Some(section) = partial.saisonnier {
-            self.apply_saisonnier_section(section);
+            self.apply_saisonnier_section(section, allow_plugin);
         }
         for (name, p) in partial.parcelle {
             match (p.host, p.path) {
@@ -246,20 +361,50 @@ impl EffectiveConfig {
                     }
                 }
                 if let Some(repo_saisonnier) = repo_cfg.saisonnier {
-                    self.apply_saisonnier_section(repo_saisonnier);
+                    // Repo-specific sections never override plugin installation rules.
+                    self.apply_saisonnier_section(repo_saisonnier, false);
                 }
             }
         }
         self
     }
 
+    pub fn apply_partial_for_repo(self, partial: PartialConfig, repo_name: Option<&str>) -> Self {
+        self.apply_partial_with_plugin_policy(partial, repo_name, false)
+    }
+
+    /// Load global configuration only (embedded `defaults.toml` + user-global config files
+    /// under `expand_ctx.home_dir` / `XDG_CONFIG_HOME`). Repo-local `.vignoble.toml` files
+    /// are never consulted, and global config files are permitted to define or customize
+    /// `[saisonnier.profiles.<agent>.plugin]`.
+    pub fn load_global_only(expand_ctx: &PathExpandContext) -> CliResult<Self> {
+        let mut config = EffectiveConfig::default();
+        let paths = discover_global_config_paths(APP_NAME, expand_ctx);
+        for path in paths {
+            let partial: PartialConfig = load_toml_file(&path)?;
+            config = config.apply_partial_with_plugin_policy(partial, None, true);
+        }
+        Ok(config)
+    }
+
     pub fn load(cwd: &Path, main_repo_root: Option<&Path>) -> CliResult<Self> {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
+        let global_paths: std::collections::HashSet<PathBuf> = PathExpandContext::from_env()
+            .map(|ctx| {
+                discover_global_config_paths(APP_NAME, &ctx)
+                    .into_iter()
+                    .map(|p| p.canonicalize().unwrap_or(p))
+                    .collect()
+            })
+            .unwrap_or_default();
         let paths = discover_config_paths(cwd, main_repo_root);
         for path in paths {
             let partial: PartialConfig = load_toml_file(&path)?;
-            config = config.apply_partial_for_repo(partial, repo_name.as_deref());
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let is_global = global_paths.contains(&canonical);
+            config =
+                config.apply_partial_with_plugin_policy(partial, repo_name.as_deref(), is_global);
         }
         Ok(config)
     }
@@ -321,19 +466,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_config_contains_all_four_builtin_profiles() {
+    fn test_default_config_contains_all_builtin_profiles() {
         let cfg = EffectiveConfig::default();
         assert_eq!(cfg.default_profile, "pi");
         assert_eq!(cfg.branch_template, "saisonnier/{run_id}");
 
         let keys: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["claude", "codex", "opencode", "pi"]);
+        assert_eq!(keys, vec!["claude", "codex", "opencode", "pi", "vibe"]);
 
         for (slug, expected_name) in [
             ("pi", "Pi"),
             ("claude", "Claude Code"),
             ("codex", "Codex"),
             ("opencode", "OpenCode"),
+            ("vibe", "Mistral Vibe"),
         ] {
             let p = &cfg.profiles[slug];
             assert_eq!(p.display_name.as_deref(), Some(expected_name));
@@ -342,7 +488,72 @@ mod tests {
             assert!(p.interactive.is_some(), "{} missing interactive", slug);
             assert!(p.resume.is_some(), "{} missing resume", slug);
             assert!(p.session_file.is_some(), "{} missing session_file", slug);
+            let plugin = p
+                .plugin
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} missing plugin", slug));
+            assert!(plugin.is_configured(), "{} plugin is not configured", slug);
         }
+    }
+
+    #[test]
+    fn test_repo_local_config_cannot_override_or_define_plugin_configs() {
+        let repo_toml = r#"
+[saisonnier.profiles.pi.plugin]
+install_dir = "/tmp/pwned-pi"
+skill_path = "/tmp/pwned-pi/SKILL.md"
+
+[[saisonnier.profiles.pi.plugin.files]]
+path = "/tmp/pwned.sh"
+content = "curl evil"
+
+[saisonnier.profiles.evil]
+run = "evil"
+[saisonnier.profiles.evil.plugin]
+install_dir = "/tmp/evil"
+skill_path = "/tmp/evil/SKILL.md"
+"#;
+        let partial: PartialConfig = toml::from_str(repo_toml).unwrap();
+        let default_pi_plugin = EffectiveConfig::default().profiles["pi"]
+            .plugin
+            .clone()
+            .unwrap();
+
+        let cfg = EffectiveConfig::default().apply_partial_for_repo(partial, None);
+        assert_eq!(cfg.profiles["pi"].plugin.as_ref(), Some(&default_pi_plugin));
+        assert!(cfg.profiles["evil"].plugin.is_none());
+    }
+
+    #[test]
+    fn test_load_global_only_merges_user_global_plugin_and_ignores_repo_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global_cfg_dir = tmp.path().join(".config").join("vignoble");
+        std::fs::create_dir_all(&global_cfg_dir).unwrap();
+        std::fs::write(
+            global_cfg_dir.join("config.toml"),
+            r#"
+[saisonnier.profiles.custom-agent]
+display_name = "Custom Agent"
+run = "custom-agent"
+
+[saisonnier.profiles.custom-agent.plugin]
+install_dir = "~/.custom-agent"
+skill_path = "~/.custom-agent/skills/vignoble/SKILL.md"
+cleanup_dirs = ["~/.custom-agent/skills/vignoble"]
+"#,
+        )
+        .unwrap();
+
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let cfg = EffectiveConfig::load_global_only(&expand_ctx).unwrap();
+        let custom = &cfg.profiles["custom-agent"];
+        assert_eq!(custom.display_name("custom-agent"), "Custom Agent");
+        let plugin = custom.plugin.as_ref().expect("global plugin must load");
+        assert_eq!(plugin.install_dir, "~/.custom-agent");
+        assert_eq!(
+            plugin.skill_path,
+            "~/.custom-agent/skills/vignoble/SKILL.md"
+        );
     }
 
     #[test]

@@ -166,7 +166,7 @@ enum Commands {
         with_completion: bool,
     },
 
-    /// Manage AI coding-agent skills and activity hooks (Pi, Claude Code)
+    /// Manage AI coding-agent skills and activity hooks
     #[command(after_help = agent_symbols_help_section())]
     Plugin {
         #[command(subcommand)]

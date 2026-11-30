@@ -1,93 +1,120 @@
 use anyhow::{bail, Context, Result};
-use clap::{Subcommand, ValueEnum};
-use cli_core::ui::{
-    color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL,
-    RED_CROSS_SYMBOL,
+use clap::Subcommand;
+use cli_core::{
+    config::{atomic_write_file, PathExpandContext},
+    ui::{
+        color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL,
+        GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL, RUN_UNREAD_SYMBOL,
+    },
 };
 use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect};
-pub use saisonnier::agent::BuiltInAgent as AgentSlug;
+use saisonnier::config::{
+    EffectiveConfig, JsonPatchOp, JsonPatchSpec, PluginConfig, ProfileConfig, TomlPatchOp,
+    TomlPatchSpec,
+};
 use serde_json::{json, Value};
 use std::{
-    env, fs,
+    collections::{BTreeMap, HashSet},
+    fs,
     io::IsTerminal,
     path::{Path, PathBuf},
 };
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum AgentTarget {
-    Pi,
-    Claude,
-    All,
-}
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value as TomlValue};
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum PluginCommand {
     /// Install vignoble skill and activity hooks for coding agents (interactive picker when omitted)
     Install {
-        /// Agent names: claude, pi, or all (omit for interactive picker)
+        /// Agent names (e.g. pi, claude, codex, opencode, vibe) or all (omit for interactive picker)
         agents: Vec<String>,
 
         /// Target coding agent
-        #[arg(long, value_enum)]
-        agent: Option<AgentTarget>,
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Upgrade already-installed agent plugins and skills to match the current version
     Upgrade,
     /// Remove vignoble skill and activity hooks from coding agents (interactive picker when omitted)
     Uninstall {
-        /// Agent names: claude, pi, or all (omit for interactive picker)
+        /// Agent names (e.g. pi, claude, codex, opencode, vibe) or all (omit for interactive picker)
         agents: Vec<String>,
 
         /// Target coding agent
-        #[arg(long, value_enum)]
-        agent: Option<AgentTarget>,
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Show installation status for each supported coding agent
     Status,
 }
 
+pub fn plugin_capable_profiles(
+    profiles: &BTreeMap<String, ProfileConfig>,
+) -> Vec<(&str, &ProfileConfig, &PluginConfig)> {
+    profiles
+        .iter()
+        .filter_map(|(slug, profile)| {
+            profile
+                .plugin
+                .as_ref()
+                .filter(|p| p.is_configured())
+                .map(|plugin| (slug.as_str(), profile, plugin))
+        })
+        .collect()
+}
+
 pub fn parse_agent_args(
     agents: &[String],
-    flag_agent: Option<AgentTarget>,
-) -> Result<Vec<AgentSlug>> {
-    let mut resolved = Vec::new();
-    let mut push_unique = |slug: AgentSlug| {
-        if !resolved.contains(&slug) {
-            resolved.push(slug);
+    flag_agent: Option<&str>,
+    profiles: &BTreeMap<String, ProfileConfig>,
+) -> Result<Vec<String>> {
+    let available: Vec<&str> = plugin_capable_profiles(profiles)
+        .into_iter()
+        .map(|(slug, _, _)| slug)
+        .collect();
+
+    let mut resolved: Vec<String> = Vec::new();
+    let mut push_unique = |slug: &str| {
+        if !resolved.iter().any(|s| s == slug) {
+            resolved.push(slug.to_string());
         }
     };
 
-    if let Some(target) = flag_agent {
-        match target {
-            AgentTarget::Claude => push_unique(AgentSlug::Claude),
-            AgentTarget::Pi => push_unique(AgentSlug::Pi),
-            AgentTarget::All => {
-                for &s in AgentSlug::ALL {
-                    push_unique(s);
-                }
-            }
+    let resolve_one = |raw: &str, push: &mut dyn FnMut(&str)| -> Result<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
         }
+        if trimmed.eq_ignore_ascii_case("all") {
+            for &slug in &available {
+                push(slug);
+            }
+            return Ok(());
+        }
+        if let Some(&matched) = available
+            .iter()
+            .find(|&&slug| slug.eq_ignore_ascii_case(trimmed))
+        {
+            push(matched);
+            return Ok(());
+        }
+        let valid: Vec<&str> = available
+            .iter()
+            .copied()
+            .chain(std::iter::once("all"))
+            .collect();
+        bail!(
+            "Unknown agent '{}'. Valid agents: {}",
+            trimmed,
+            valid.join(", ")
+        );
+    };
+
+    if let Some(target) = flag_agent {
+        resolve_one(target, &mut push_unique)?;
     }
 
     for arg in agents {
-        if arg.eq_ignore_ascii_case("all") {
-            for &s in AgentSlug::ALL {
-                push_unique(s);
-            }
-        } else if let Some(slug) = AgentSlug::from_slug(arg) {
-            push_unique(slug);
-        } else {
-            let valid: Vec<&str> = AgentSlug::ALL
-                .iter()
-                .map(|a| a.slug())
-                .chain(std::iter::once("all"))
-                .collect();
-            bail!(
-                "Unknown agent '{}'. Valid agents: {}",
-                arg,
-                valid.join(", ")
-            );
-        }
+        resolve_one(arg, &mut push_unique)?;
     }
 
     Ok(resolved)
@@ -95,12 +122,13 @@ pub fn parse_agent_args(
 
 fn resolve_agents_or_pick(
     agents: &[String],
-    flag_agent: Option<AgentTarget>,
-    paths: &PluginPaths,
+    flag_agent: Option<&str>,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
     prompt: &str,
     subcommand_usage: &str,
-) -> Result<Vec<AgentSlug>> {
-    let parsed = parse_agent_args(agents, flag_agent)?;
+) -> Result<Vec<String>> {
+    let parsed = parse_agent_args(agents, flag_agent, profiles)?;
     if !parsed.is_empty() {
         return Ok(parsed);
     }
@@ -112,26 +140,34 @@ fn resolve_agents_or_pick(
         );
     }
 
-    show_agent_picker(paths, prompt)
+    show_agent_picker(profiles, expand_ctx, prompt)
 }
 
-fn show_agent_picker(paths: &PluginPaths, prompt: &str) -> Result<Vec<AgentSlug>> {
-    let all = AgentSlug::ALL;
+fn show_agent_picker(
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+    prompt: &str,
+) -> Result<Vec<String>> {
+    let available = plugin_capable_profiles(profiles);
+    if available.is_empty() {
+        bail!("No plugin-capable agent profiles configured.");
+    }
 
-    let items: Vec<String> = all
+    let items: Vec<String> = available
         .iter()
-        .map(|&slug| {
-            if is_agent_installed(slug, paths) {
-                format!("{} (installed)", slug.display_name())
+        .map(|(slug, profile, _)| {
+            let name = profile.display_name(slug);
+            if is_agent_installed(slug, profiles, expand_ctx) {
+                format!("{} (installed)", name)
             } else {
-                slug.display_name().to_string()
+                name.to_string()
             }
         })
         .collect();
 
-    let defaults: Vec<bool> = all
+    let defaults: Vec<bool> = available
         .iter()
-        .map(|&slug| is_agent_installed(slug, paths))
+        .map(|(slug, _, _)| is_agent_installed(slug, profiles, expand_ctx))
         .collect();
 
     let selections = MultiSelect::with_theme(&ColorfulTheme::default())
@@ -142,63 +178,14 @@ fn show_agent_picker(paths: &PluginPaths, prompt: &str) -> Result<Vec<AgentSlug>
         .context("Failed to display agent selection menu")?;
 
     match selections {
-        Some(idxs) if !idxs.is_empty() => Ok(idxs.into_iter().map(|i| all[i]).collect()),
+        Some(idxs) if !idxs.is_empty() => Ok(idxs
+            .into_iter()
+            .map(|i| available[i].0.to_string())
+            .collect()),
         _ => {
             eprintln!("No agents selected.");
             Ok(Vec::new())
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PluginPaths {
-    pub pi_agent_dir: PathBuf,
-    pub claude_plugin_dir: PathBuf,
-    pub claude_settings_path: PathBuf,
-}
-
-impl PluginPaths {
-    pub fn from_env() -> Result<Self> {
-        let home = dirs::home_dir().context("Could not resolve home directory")?;
-        let pi_agent_dir = env::var("PI_CODING_AGENT_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        Ok(Self::from_home(&home, pi_agent_dir))
-    }
-
-    pub fn from_home(home: &Path, pi_agent_dir_override: Option<PathBuf>) -> Self {
-        let pi_agent_dir = pi_agent_dir_override.unwrap_or_else(|| home.join(".pi").join("agent"));
-        let claude_plugin_dir = home
-            .join(".local")
-            .join("share")
-            .join("vignoble")
-            .join("claude-plugin");
-        let claude_settings_path = home.join(".claude").join("settings.json");
-
-        Self {
-            pi_agent_dir,
-            claude_plugin_dir,
-            claude_settings_path,
-        }
-    }
-
-    pub fn pi_skill_path(&self) -> PathBuf {
-        self.pi_agent_dir
-            .join("skills")
-            .join("vignoble")
-            .join("SKILL.md")
-    }
-
-    pub fn pi_extension_path(&self) -> PathBuf {
-        self.pi_agent_dir.join("extensions").join("vignoble.ts")
-    }
-
-    pub fn claude_skill_path(&self) -> PathBuf {
-        self.claude_plugin_dir
-            .join("skills")
-            .join("vignoble")
-            .join("SKILL.md")
     }
 }
 
@@ -252,203 +239,84 @@ version: {version}
         working = AGENT_WORKING_SYMBOL,
         blocked = AGENT_BLOCKED_SYMBOL,
         waiting = AGENT_WAITING_SYMBOL,
-        unread = cli_core::ui::RUN_UNREAD_SYMBOL,
+        unread = RUN_UNREAD_SYMBOL,
     )
 }
 
-pub fn render_pi_extension() -> String {
-    format!(
-        r#"import type {{ ExtensionAPI }} from "@earendil-works/pi-coding-agent";
-
-export default function (pi: ExtensionAPI) {{
-  pi.on("agent_start", async (_event, ctx) => {{
-    try {{
-      await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
-    }} catch {{
-      // Ignore errors outside git repositories
-    }}
-  }});
-
-  pi.on("ui_prompt_start", async (_event, ctx) => {{
-    try {{
-      await pi.exec("vignoble", ["agent-state", "set", "{blocked}"], {{ cwd: ctx.cwd }});
-    }} catch {{
-      // Ignore errors outside git repositories
-    }}
-  }});
-
-  pi.on("ui_prompt_end", async (_event, ctx) => {{
-    try {{
-      await pi.exec("vignoble", ["agent-state", "set", "{working}"], {{ cwd: ctx.cwd }});
-    }} catch {{
-      // Ignore errors outside git repositories
-    }}
-  }});
-
-  pi.on("agent_settled", async (_event, ctx) => {{
-    try {{
-      await pi.exec("vignoble", ["agent-state", "set", "{waiting}"], {{ cwd: ctx.cwd }});
-    }} catch {{
-      // Ignore errors outside git repositories
-    }}
-  }});
-
-  pi.on("session_shutdown", async (_event, ctx) => {{
-    try {{
-      await pi.exec("vignoble", ["agent-state", "clear"], {{ cwd: ctx.cwd }});
-    }} catch {{
-      // Ignore errors outside git repositories
-    }}
-  }});
-
-  if (process.env.VIGNOBLE_SAISONNIER === "1") {{
-    pi.registerCommand("detach", {{
-      description: "Detach from the current saisonnier tmux session (keep worker running)",
-      handler: async (_args, ctx) => {{
-        try {{
-          await pi.exec("saisonnier", ["detach"], {{ cwd: ctx.cwd }});
-        }} catch {{
-          const socket = process.env.VIGNOBLE_TMUX_SOCKET?.trim() || "vignoble";
-          const tmuxSocket = process.env.TMUX?.split(",")[0]?.trim().split("/").pop();
-          if (!tmuxSocket || tmuxSocket === socket) {{
-            await pi.exec("tmux", ["-L", socket, "detach-client"], {{ cwd: ctx.cwd }});
-          }}
-        }}
-      }},
-    }});
-  }}
-}}
-"#,
-        working = AGENT_WORKING_SYMBOL,
-        blocked = AGENT_BLOCKED_SYMBOL,
-        waiting = AGENT_WAITING_SYMBOL,
-    )
+fn render_plugin_template(template: &str, version: &str, install_dir: &Path) -> String {
+    template
+        .replace("{{version}}", version)
+        .replace("{{working_symbol}}", AGENT_WORKING_SYMBOL)
+        .replace("{{blocked_symbol}}", AGENT_BLOCKED_SYMBOL)
+        .replace("{{waiting_symbol}}", AGENT_WAITING_SYMBOL)
+        .replace("{{unread_symbol}}", RUN_UNREAD_SYMBOL)
+        .replace("{{install_dir}}", &install_dir.to_string_lossy())
 }
 
-fn render_claude_marketplace_json(version: &str) -> String {
-    serde_json::to_string_pretty(&json!({
-        "name": "vignoble-local",
-        "version": version,
-        "description": "Local marketplace for vignoble git workflow suite",
-        "plugins": [
-            {
-                "name": "vignoble",
-                "source": ".",
-                "version": version,
-                "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
+fn render_json_value(value: &Value, version: &str, install_dir: &Path) -> Value {
+    match value {
+        Value::String(s) => Value::String(render_plugin_template(s, version, install_dir)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| render_json_value(item, version, install_dir))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    render_plugin_template(k, version, install_dir),
+                    render_json_value(v, version, install_dir),
+                );
             }
-        ]
-    }))
-    .unwrap()
-}
-
-fn render_claude_plugin_json(version: &str) -> String {
-    serde_json::to_string_pretty(&json!({
-        "name": "vignoble",
-        "version": version,
-        "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration"
-    }))
-    .unwrap()
-}
-
-fn render_claude_hooks_json() -> String {
-    let set_working = format!(
-        "vignoble agent-state set \"{}\" || true",
-        AGENT_WORKING_SYMBOL
-    );
-    let set_blocked = format!(
-        "vignoble agent-state set \"{}\" || true",
-        AGENT_BLOCKED_SYMBOL
-    );
-    let set_waiting = format!(
-        "vignoble agent-state set \"{}\" || true",
-        AGENT_WAITING_SYMBOL
-    );
-    serde_json::to_string_pretty(&json!({
-        "hooks": {
-            "UserPromptSubmit": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": set_working
-                        }
-                    ]
-                }
-            ],
-            "Notification": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": set_blocked
-                        }
-                    ]
-                }
-            ],
-            "PermissionRequest": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": set_blocked
-                        }
-                    ]
-                }
-            ],
-            "Stop": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": set_waiting
-                        }
-                    ]
-                }
-            ],
-            "SessionEnd": [
-                {
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": "vignoble agent-state clear || true"
-                        }
-                    ]
-                }
-            ]
+            Value::Object(out)
         }
-    }))
-    .unwrap()
+        other => other.clone(),
+    }
 }
 
 pub fn execute(cmd: &PluginCommand, version: &str) -> Result<()> {
-    let paths = PluginPaths::from_env()?;
-    execute_with_paths(cmd, &paths, version)
+    let expand_ctx = PathExpandContext::from_env()?;
+    let config = EffectiveConfig::load_global_only(&expand_ctx)?;
+    execute_with_profiles(cmd, &config.profiles, &expand_ctx, version)
 }
 
-pub fn execute_with_paths(cmd: &PluginCommand, paths: &PluginPaths, version: &str) -> Result<()> {
+pub fn execute_with_profiles(
+    cmd: &PluginCommand,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+    version: &str,
+) -> Result<()> {
     match cmd {
         PluginCommand::Install { agents, agent } => {
             let selected = resolve_agents_or_pick(
                 agents,
-                *agent,
-                paths,
+                agent.as_deref(),
+                profiles,
+                expand_ctx,
                 "Select agents to install (Space to toggle, Enter to confirm)",
                 "vignoble plugin install claude pi",
             )?;
             for slug in selected {
-                install_agent(slug, paths, version)?;
+                install_agent(&slug, profiles, expand_ctx, version)?;
+                let display_name = profiles
+                    .get(&slug)
+                    .map(|p| p.display_name(&slug))
+                    .unwrap_or(&slug);
+                let install_dir = agent_install_dir(&slug, profiles, expand_ctx)
+                    .unwrap_or_else(|| PathBuf::from("."));
                 println!(
                     "{}Installed vignoble plugin for {} ({})",
                     color_str(GREEN_TICK_SYMBOL, "green"),
-                    slug.display_name(),
-                    agent_install_dir(slug, paths).display()
+                    display_name,
+                    install_dir.display()
                 );
             }
             Ok(())
         }
         PluginCommand::Upgrade => {
-            let upgraded = upgrade_installed_with_paths(paths, version)?;
+            let upgraded = upgrade_installed_with_profiles(profiles, expand_ctx, version)?;
             if upgraded.is_empty() {
                 println!("No installed agent plugins found to upgrade.");
             } else {
@@ -466,88 +334,86 @@ pub fn execute_with_paths(cmd: &PluginCommand, paths: &PluginPaths, version: &st
         PluginCommand::Uninstall { agents, agent } => {
             let selected = resolve_agents_or_pick(
                 agents,
-                *agent,
-                paths,
+                agent.as_deref(),
+                profiles,
+                expand_ctx,
                 "Select agents to uninstall (Space to toggle, Enter to confirm)",
                 "vignoble plugin uninstall claude pi",
             )?;
             for slug in selected {
-                uninstall_agent(slug, paths)?;
+                uninstall_agent(&slug, profiles, expand_ctx)?;
+                let display_name = profiles
+                    .get(&slug)
+                    .map(|p| p.display_name(&slug))
+                    .unwrap_or(&slug);
                 println!(
                     "{}Removed vignoble plugin from {}",
                     color_str(GREEN_TICK_SYMBOL, "green"),
-                    slug.display_name()
+                    display_name
                 );
             }
             Ok(())
         }
         PluginCommand::Status => {
-            print_status(paths, version);
+            print_status(profiles, expand_ctx, version);
             Ok(())
         }
     }
 }
 
-pub fn upgrade_installed(version: &str) -> Result<Vec<&'static str>> {
-    let paths = PluginPaths::from_env()?;
-    upgrade_installed_with_paths(&paths, version)
+pub fn upgrade_installed(version: &str) -> Result<Vec<String>> {
+    let expand_ctx = PathExpandContext::from_env()?;
+    let config = EffectiveConfig::load_global_only(&expand_ctx)?;
+    upgrade_installed_with_profiles(&config.profiles, &expand_ctx, version)
 }
 
-pub fn upgrade_installed_with_paths(
-    paths: &PluginPaths,
+pub fn upgrade_installed_with_profiles(
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
     version: &str,
-) -> Result<Vec<&'static str>> {
+) -> Result<Vec<String>> {
     let mut upgraded = Vec::new();
-    for &slug in AgentSlug::ALL {
-        if is_agent_installed(slug, paths) {
-            install_agent(slug, paths, version)?;
-            upgraded.push(slug.display_name());
+    for (slug, profile, _) in plugin_capable_profiles(profiles) {
+        if is_agent_installed(slug, profiles, expand_ctx) {
+            install_agent(slug, profiles, expand_ctx, version)?;
+            upgraded.push(profile.display_name(slug).to_string());
         }
     }
     Ok(upgraded)
 }
 
-pub fn is_agent_installed(slug: AgentSlug, paths: &PluginPaths) -> bool {
-    match slug {
-        AgentSlug::Pi => is_pi_installed(paths),
-        AgentSlug::Claude => is_claude_installed(paths),
+pub fn agent_skill_path(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> Option<PathBuf> {
+    let plugin = profiles.get(slug)?.plugin.as_ref()?;
+    if !plugin.is_configured() {
+        return None;
     }
+    Some(expand_ctx.expand_path(&plugin.skill_path))
 }
 
-pub fn agent_skill_path(slug: AgentSlug, paths: &PluginPaths) -> PathBuf {
-    match slug {
-        AgentSlug::Pi => paths.pi_skill_path(),
-        AgentSlug::Claude => paths.claude_skill_path(),
+pub fn agent_install_dir(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> Option<PathBuf> {
+    let plugin = profiles.get(slug)?.plugin.as_ref()?;
+    if !plugin.is_configured() {
+        return None;
     }
+    Some(expand_ctx.expand_path(&plugin.install_dir))
 }
 
-pub fn agent_install_dir(slug: AgentSlug, paths: &PluginPaths) -> &Path {
-    match slug {
-        AgentSlug::Pi => &paths.pi_agent_dir,
-        AgentSlug::Claude => &paths.claude_plugin_dir,
-    }
-}
-
-fn install_agent(slug: AgentSlug, paths: &PluginPaths, version: &str) -> Result<()> {
-    match slug {
-        AgentSlug::Pi => install_pi(paths, version),
-        AgentSlug::Claude => install_claude(paths, version),
-    }
-}
-
-fn uninstall_agent(slug: AgentSlug, paths: &PluginPaths) -> Result<()> {
-    match slug {
-        AgentSlug::Pi => uninstall_pi(paths),
-        AgentSlug::Claude => uninstall_claude(paths),
-    }
-}
-
-pub fn is_pi_installed(paths: &PluginPaths) -> bool {
-    paths.pi_skill_path().is_file() || paths.pi_extension_path().is_file()
-}
-
-pub fn is_claude_installed(paths: &PluginPaths) -> bool {
-    paths.claude_skill_path().is_file()
+pub fn is_agent_installed(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> bool {
+    agent_skill_path(slug, profiles, expand_ctx)
+        .map(|p| p.is_file())
+        .unwrap_or(false)
 }
 
 pub fn installed_skill_version(skill_path: &Path) -> Option<String> {
@@ -560,133 +426,87 @@ pub fn installed_skill_version(skill_path: &Path) -> Option<String> {
     None
 }
 
-fn install_pi(paths: &PluginPaths, version: &str) -> Result<()> {
-    let skill_path = paths.pi_skill_path();
-    if let Some(parent) = skill_path.parent() {
-        fs::create_dir_all(parent)?;
+pub fn install_agent(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+    version: &str,
+) -> Result<()> {
+    let profile = profiles
+        .get(slug)
+        .with_context(|| format!("Unknown agent profile '{}'", slug))?;
+    let plugin = profile
+        .plugin
+        .as_ref()
+        .filter(|p| p.is_configured())
+        .with_context(|| format!("Agent profile '{}' has no plugin configuration", slug))?;
+
+    let install_dir = expand_ctx.expand_path(&plugin.install_dir);
+    let skill_path = expand_ctx.expand_path(&plugin.skill_path);
+    atomic_write_file(&skill_path, render_skill_md(version).as_bytes())
+        .with_context(|| format!("Failed to write {}", skill_path.display()))?;
+
+    for file_spec in &plugin.files {
+        let target_path = expand_ctx.expand_path(&file_spec.path);
+        let rendered = render_plugin_template(&file_spec.content, version, &install_dir);
+        atomic_write_file(&target_path, rendered.as_bytes())
+            .with_context(|| format!("Failed to write {}", target_path.display()))?;
     }
-    fs::write(&skill_path, render_skill_md(version))?;
 
-    let ext_path = paths.pi_extension_path();
-    if let Some(parent) = ext_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&ext_path, render_pi_extension())?;
-    Ok(())
-}
-
-fn uninstall_pi(paths: &PluginPaths) -> Result<()> {
-    let skill_dir = paths.pi_agent_dir.join("skills").join("vignoble");
-    if skill_dir.exists() {
-        fs::remove_dir_all(&skill_dir)?;
-    }
-    let ext_path = paths.pi_extension_path();
-    if ext_path.exists() {
-        fs::remove_file(&ext_path)?;
-    }
-    Ok(())
-}
-
-fn render_claude_detach_command_md() -> &'static str {
-    "---\ndescription: Detach from the current attached saisonnier tmux session while keeping the worker running\n---\n\nRun `!saisonnier detach` (or press `Ctrl-\\`) to detach from the current `saisonnier` `tmux` session without stopping the agent.\n"
-}
-
-fn install_claude(paths: &PluginPaths, version: &str) -> Result<()> {
-    let meta_dir = paths.claude_plugin_dir.join(".claude-plugin");
-    let skill_dir = paths.claude_plugin_dir.join("skills").join("vignoble");
-    let commands_dir = paths.claude_plugin_dir.join("commands");
-    let hooks_dir = paths.claude_plugin_dir.join("hooks");
-
-    fs::create_dir_all(&meta_dir)?;
-    fs::create_dir_all(&skill_dir)?;
-    fs::create_dir_all(&commands_dir)?;
-    fs::create_dir_all(&hooks_dir)?;
-
-    fs::write(
-        meta_dir.join("marketplace.json"),
-        render_claude_marketplace_json(version),
-    )?;
-    fs::write(
-        meta_dir.join("plugin.json"),
-        render_claude_plugin_json(version),
-    )?;
-    fs::write(skill_dir.join("SKILL.md"), render_skill_md(version))?;
-    fs::write(
-        commands_dir.join("detach.md"),
-        render_claude_detach_command_md(),
-    )?;
-    fs::write(hooks_dir.join("hooks.json"), render_claude_hooks_json())?;
-
-    let mut settings = read_claude_settings(&paths.claude_settings_path)?;
-    let obj = settings
-        .as_object_mut()
-        .context("~/.claude/settings.json root must be a JSON object")?;
-
-    let enabled = obj
-        .entry("enabledPlugins")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .context("enabledPlugins in ~/.claude/settings.json must be an object")?;
-    enabled.insert("vignoble@vignoble-local".to_string(), json!(true));
-
-    let marketplaces = obj
-        .entry("extraKnownMarketplaces")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .context("extraKnownMarketplaces in ~/.claude/settings.json must be an object")?;
-    marketplaces.insert(
-        "vignoble-local".to_string(),
-        json!({
-            "source": {
-                "source": "directory",
-                "path": paths.claude_plugin_dir.to_string_lossy()
-            }
-        }),
-    );
-
-    if let Some(parent) = paths.claude_settings_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(
-        &paths.claude_settings_path,
-        serde_json::to_string_pretty(&settings)?,
-    )?;
+    apply_json_patches(&plugin.json_patches, expand_ctx, version, &install_dir)?;
+    apply_toml_patches(&plugin.toml_patches, expand_ctx, version, &install_dir)?;
 
     Ok(())
 }
 
-fn uninstall_claude(paths: &PluginPaths) -> Result<()> {
-    if paths.claude_plugin_dir.exists() {
-        fs::remove_dir_all(&paths.claude_plugin_dir)?;
+pub fn uninstall_agent(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> Result<()> {
+    let profile = profiles
+        .get(slug)
+        .with_context(|| format!("Unknown agent profile '{}'", slug))?;
+    let plugin = profile
+        .plugin
+        .as_ref()
+        .filter(|p| p.is_configured())
+        .with_context(|| format!("Agent profile '{}' has no plugin configuration", slug))?;
+
+    let skill_path = expand_ctx.expand_path(&plugin.skill_path);
+    if skill_path.is_file() {
+        fs::remove_file(&skill_path)
+            .with_context(|| format!("Failed to remove {}", skill_path.display()))?;
     }
 
-    if paths.claude_settings_path.is_file() {
-        let mut settings = read_claude_settings(&paths.claude_settings_path)?;
-        if let Some(obj) = settings.as_object_mut() {
-            if let Some(enabled) = obj.get_mut("enabledPlugins").and_then(Value::as_object_mut) {
-                enabled.remove("vignoble@vignoble-local");
-            }
-            if let Some(marketplaces) = obj
-                .get_mut("extraKnownMarketplaces")
-                .and_then(Value::as_object_mut)
-            {
-                marketplaces.remove("vignoble-local");
-            }
+    for file_spec in &plugin.files {
+        let target_path = expand_ctx.expand_path(&file_spec.path);
+        if target_path.is_file() {
+            fs::remove_file(&target_path)
+                .with_context(|| format!("Failed to remove {}", target_path.display()))?;
         }
-        fs::write(
-            &paths.claude_settings_path,
-            serde_json::to_string_pretty(&settings)?,
-        )?;
     }
+
+    for dir_spec in &plugin.cleanup_dirs {
+        let dir_path = expand_ctx.expand_path(dir_spec);
+        if dir_path.exists() {
+            fs::remove_dir_all(&dir_path)
+                .with_context(|| format!("Failed to remove directory {}", dir_path.display()))?;
+        }
+    }
+
+    revert_json_patches(&plugin.json_patches, expand_ctx)?;
+    revert_toml_patches(&plugin.toml_patches, expand_ctx)?;
 
     Ok(())
 }
 
-fn read_claude_settings(path: &Path) -> Result<Value> {
+fn read_json_object_or_default(path: &Path) -> Result<Value> {
     if !path.is_file() {
         return Ok(json!({}));
     }
-    let raw = fs::read_to_string(path)?;
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read JSON file {}", path.display()))?;
     if raw.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -695,9 +515,308 @@ fn read_claude_settings(path: &Path) -> Result<Value> {
     Ok(parsed)
 }
 
-fn print_status(paths: &PluginPaths, current_version: &str) {
-    for &slug in AgentSlug::ALL {
-        let skill_path = agent_skill_path(slug, paths);
+fn ensure_parent_object<'a>(
+    root: &'a mut Value,
+    pointer: &[String],
+    file_path: &Path,
+) -> Result<(&'a mut serde_json::Map<String, Value>, String)> {
+    let Some((leaf, parents)) = pointer.split_last() else {
+        bail!(
+            "JSON patch pointer in {} must not be empty",
+            file_path.display()
+        );
+    };
+
+    let mut current = root;
+    for segment in parents {
+        let obj = current.as_object_mut().with_context(|| {
+            format!(
+                "Expected JSON object while traversing '{}' in {}",
+                segment,
+                file_path.display()
+            )
+        })?;
+        current = obj.entry(segment.clone()).or_insert_with(|| json!({}));
+    }
+
+    let parent_obj = current
+        .as_object_mut()
+        .with_context(|| format!("Expected JSON object in {}", file_path.display()))?;
+    Ok((parent_obj, leaf.clone()))
+}
+
+fn apply_json_patches(
+    patches: &[JsonPatchSpec],
+    expand_ctx: &PathExpandContext,
+    version: &str,
+    install_dir: &Path,
+) -> Result<()> {
+    let mut touched_paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for patch in patches {
+        let path = expand_ctx.expand_path(&patch.path);
+        if seen.insert(path.clone()) {
+            touched_paths.push(path);
+        }
+    }
+
+    for target_path in touched_paths {
+        let mut doc = read_json_object_or_default(&target_path)?;
+        for patch in patches {
+            if expand_ctx.expand_path(&patch.path) != target_path {
+                continue;
+            }
+            match &patch.op {
+                JsonPatchOp::SetKey { pointer, value } => {
+                    let rendered_val = render_json_value(value, version, install_dir);
+                    let (parent_obj, leaf_key) =
+                        ensure_parent_object(&mut doc, pointer, &target_path)?;
+                    parent_obj.insert(leaf_key, rendered_val);
+                }
+                JsonPatchOp::UpsertArrayBySubstring {
+                    pointer,
+                    match_substring,
+                    value,
+                } => {
+                    let rendered_val = render_json_value(value, version, install_dir);
+                    let rendered_match =
+                        render_plugin_template(match_substring, version, install_dir);
+                    let (parent_obj, leaf_key) =
+                        ensure_parent_object(&mut doc, pointer, &target_path)?;
+                    let arr_val = parent_obj
+                        .entry(leaf_key.clone())
+                        .or_insert_with(|| json!([]));
+                    let arr = arr_val.as_array_mut().with_context(|| {
+                        format!(
+                            "Expected JSON array at '{}' in {}",
+                            leaf_key,
+                            target_path.display()
+                        )
+                    })?;
+                    if let Some(existing_slot) = arr.iter_mut().find(|item| {
+                        serde_json::to_string(item)
+                            .map(|s| s.contains(&rendered_match))
+                            .unwrap_or(false)
+                    }) {
+                        *existing_slot = rendered_val;
+                    } else {
+                        arr.push(rendered_val);
+                    }
+                }
+            }
+        }
+        let serialized = serde_json::to_string_pretty(&doc)?;
+        atomic_write_file(&target_path, serialized.as_bytes())
+            .with_context(|| format!("Failed to write {}", target_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn revert_json_patches(patches: &[JsonPatchSpec], expand_ctx: &PathExpandContext) -> Result<()> {
+    let mut touched_paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for patch in patches {
+        let path = expand_ctx.expand_path(&patch.path);
+        if path.is_file() && seen.insert(path.clone()) {
+            touched_paths.push(path);
+        }
+    }
+
+    for target_path in touched_paths {
+        let mut doc = read_json_object_or_default(&target_path)?;
+        for patch in patches {
+            if expand_ctx.expand_path(&patch.path) != target_path {
+                continue;
+            }
+            match &patch.op {
+                JsonPatchOp::SetKey { pointer, .. } => {
+                    let Some((leaf, parents)) = pointer.split_last() else {
+                        continue;
+                    };
+                    let mut current = Some(&mut doc);
+                    for segment in parents {
+                        current = current
+                            .and_then(Value::as_object_mut)
+                            .and_then(|obj| obj.get_mut(segment));
+                    }
+                    if let Some(parent_obj) = current.and_then(Value::as_object_mut) {
+                        parent_obj.remove(leaf);
+                    }
+                }
+                JsonPatchOp::UpsertArrayBySubstring {
+                    pointer,
+                    match_substring,
+                    ..
+                } => {
+                    let Some((leaf, parents)) = pointer.split_last() else {
+                        continue;
+                    };
+                    let mut current = Some(&mut doc);
+                    for segment in parents {
+                        current = current
+                            .and_then(Value::as_object_mut)
+                            .and_then(|obj| obj.get_mut(segment));
+                    }
+                    if let Some(arr) = current
+                        .and_then(Value::as_object_mut)
+                        .and_then(|obj| obj.get_mut(leaf))
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.retain(|item| {
+                            !serde_json::to_string(item)
+                                .map(|s| s.contains(match_substring))
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+            }
+        }
+        let serialized = serde_json::to_string_pretty(&doc)?;
+        atomic_write_file(&target_path, serialized.as_bytes())
+            .with_context(|| format!("Failed to write {}", target_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn read_toml_doc_or_default(path: &Path) -> Result<DocumentMut> {
+    if !path.is_file() {
+        return Ok(DocumentMut::new());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read TOML file {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(DocumentMut::new());
+    }
+    raw.parse::<DocumentMut>()
+        .with_context(|| format!("Failed to parse TOML in {}", path.display()))
+}
+
+fn apply_toml_patches(
+    patches: &[TomlPatchSpec],
+    expand_ctx: &PathExpandContext,
+    version: &str,
+    install_dir: &Path,
+) -> Result<()> {
+    let mut touched_paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for patch in patches {
+        let path = expand_ctx.expand_path(&patch.path);
+        if seen.insert(path.clone()) {
+            touched_paths.push(path);
+        }
+    }
+
+    for target_path in touched_paths {
+        let mut doc = read_toml_doc_or_default(&target_path)?;
+        for patch in patches {
+            if expand_ctx.expand_path(&patch.path) != target_path {
+                continue;
+            }
+            match &patch.op {
+                TomlPatchOp::UpsertArrayOfTablesBySubstring {
+                    key,
+                    match_substring,
+                    entries,
+                } => {
+                    let rendered_match =
+                        render_plugin_template(match_substring, version, install_dir);
+                    if !matches!(doc.get(key), Some(Item::ArrayOfTables(_))) {
+                        doc.insert(key, Item::ArrayOfTables(ArrayOfTables::new()));
+                    }
+                    let arr = doc
+                        .get_mut(key)
+                        .and_then(Item::as_array_of_tables_mut)
+                        .with_context(|| {
+                            format!(
+                                "Expected TOML array of tables at '[[{}]]' in {}",
+                                key,
+                                target_path.display()
+                            )
+                        })?;
+
+                    let mut retained = ArrayOfTables::new();
+                    for existing in arr.iter() {
+                        if !existing.to_string().contains(&rendered_match) {
+                            retained.push(existing.clone());
+                        }
+                    }
+                    for entry in entries {
+                        let mut table = Table::new();
+                        for (field_k, field_v) in entry {
+                            let rendered_v = render_plugin_template(field_v, version, install_dir);
+                            table.insert(field_k, Item::Value(TomlValue::from(rendered_v)));
+                        }
+                        retained.push(table);
+                    }
+                    *arr = retained;
+                }
+            }
+        }
+        let serialized = doc.to_string();
+        atomic_write_file(&target_path, serialized.as_bytes())
+            .with_context(|| format!("Failed to write {}", target_path.display()))?;
+    }
+
+    Ok(())
+}
+
+fn revert_toml_patches(patches: &[TomlPatchSpec], expand_ctx: &PathExpandContext) -> Result<()> {
+    let mut touched_paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for patch in patches {
+        let path = expand_ctx.expand_path(&patch.path);
+        if path.is_file() && seen.insert(path.clone()) {
+            touched_paths.push(path);
+        }
+    }
+
+    for target_path in touched_paths {
+        let mut doc = read_toml_doc_or_default(&target_path)?;
+        for patch in patches {
+            if expand_ctx.expand_path(&patch.path) != target_path {
+                continue;
+            }
+            match &patch.op {
+                TomlPatchOp::UpsertArrayOfTablesBySubstring {
+                    key,
+                    match_substring,
+                    ..
+                } => {
+                    if let Some(arr) = doc.get_mut(key).and_then(Item::as_array_of_tables_mut) {
+                        let mut retained = ArrayOfTables::new();
+                        for existing in arr.iter() {
+                            if !existing.to_string().contains(match_substring) {
+                                retained.push(existing.clone());
+                            }
+                        }
+                        if retained.is_empty() {
+                            doc.remove(key);
+                        } else {
+                            *arr = retained;
+                        }
+                    }
+                }
+            }
+        }
+        let serialized = doc.to_string();
+        atomic_write_file(&target_path, serialized.as_bytes())
+            .with_context(|| format!("Failed to write {}", target_path.display()))?;
+    }
+
+    Ok(())
+}
+
+pub fn print_status(
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+    current_version: &str,
+) {
+    for (slug, profile, plugin) in plugin_capable_profiles(profiles) {
+        let display_name = profile.display_name(slug);
+        let skill_path = expand_ctx.expand_path(&plugin.skill_path);
+        let install_dir = expand_ctx.expand_path(&plugin.install_dir);
         if let Some(v) = installed_skill_version(&skill_path) {
             let state = if v == current_version {
                 color_str(&format!("installed (v{})", v), "green")
@@ -710,15 +829,15 @@ fn print_status(paths: &PluginPaths, current_version: &str) {
             println!(
                 "{}{}: {} ({})",
                 color_str(GREEN_TICK_SYMBOL, "green"),
-                slug.display_name(),
+                display_name,
                 state,
-                agent_install_dir(slug, paths).display()
+                install_dir.display()
             );
         } else {
             println!(
                 "{}{}: {}",
                 color_str(RED_CROSS_SYMBOL, "red"),
-                slug.display_name(),
+                display_name,
                 color_str("not installed", "grey")
             );
         }
@@ -731,105 +850,198 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_plugin_install_upgrade_and_uninstall_preserves_claude_settings() {
+    fn test_plugin_install_upgrade_and_uninstall_across_all_builtin_agents() {
         let tmp = tempdir().unwrap();
-        let paths = PluginPaths::from_home(tmp.path(), None);
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let profiles = EffectiveConfig::default().profiles;
 
-        // Pre-populate ~/.claude/settings.json with existing user config
-        fs::create_dir_all(paths.claude_settings_path.parent().unwrap()).unwrap();
+        // Pre-populate ~/.claude/settings.json and ~/.codex/hooks.json with existing user config
+        let claude_settings_path = tmp.path().join(".claude").join("settings.json");
+        fs::create_dir_all(claude_settings_path.parent().unwrap()).unwrap();
         fs::write(
-            &paths.claude_settings_path,
+            &claude_settings_path,
             r#"{"theme": "dark", "enabledPlugins": {"other@plugin": true}}"#,
         )
         .unwrap();
 
-        execute_with_paths(
+        let codex_hooks_path = tmp.path().join(".codex").join("hooks.json");
+        fs::create_dir_all(codex_hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codex_hooks_path,
+            r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo user-hook"}]}]}}"#,
+        )
+        .unwrap();
+
+        let vibe_hooks_path = tmp.path().join(".vibe").join("hooks.toml");
+        fs::create_dir_all(vibe_hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &vibe_hooks_path,
+            "user_setting = \"keep-me\"\n\n[[hooks]]\nevent = \"pre_agent\"\ncommand = \"echo custom-vibe-hook\"\n",
+        )
+        .unwrap();
+
+        execute_with_profiles(
             &PluginCommand::Install {
-                agents: vec!["claude".to_string(), "pi".to_string()],
+                agents: vec!["all".to_string()],
                 agent: None,
             },
-            &paths,
+            &profiles,
+            &expand_ctx,
             "0.1.0",
         )
         .unwrap();
 
-        assert!(paths.pi_skill_path().is_file());
-        assert!(paths.pi_extension_path().is_file());
-        assert!(paths.claude_skill_path().is_file());
-        assert!(paths.claude_plugin_dir.join("commands/detach.md").is_file());
-        let pi_ext = fs::read_to_string(paths.pi_extension_path()).unwrap();
+        for slug in ["claude", "codex", "opencode", "pi", "vibe"] {
+            assert!(
+                is_agent_installed(slug, &profiles, &expand_ctx),
+                "{} should be installed",
+                slug
+            );
+            let skill_path = agent_skill_path(slug, &profiles, &expand_ctx).unwrap();
+            assert!(skill_path.is_file(), "{} SKILL.md missing", slug);
+            assert_eq!(
+                installed_skill_version(&skill_path).as_deref(),
+                Some("0.1.0")
+            );
+            let skill_md = fs::read_to_string(&skill_path).unwrap();
+            assert!(skill_md.contains("saisonnier run"));
+            assert!(skill_md.contains("/detach"));
+            assert!(skill_md.contains("saisonnier detach"));
+        }
+
+        // Verify Pi extension content
+        let pi_ext_path = tmp.path().join(".pi/agent/extensions/vignoble.ts");
+        let pi_ext = fs::read_to_string(&pi_ext_path).unwrap();
         assert!(pi_ext.contains(r#"process.env.VIGNOBLE_SAISONNIER === "1""#));
         assert!(pi_ext.contains(r#"pi.registerCommand("detach""#));
         assert!(pi_ext.contains("VIGNOBLE_TMUX_SOCKET"));
-        let skill_md = fs::read_to_string(paths.claude_skill_path()).unwrap();
-        assert!(skill_md.contains("saisonnier run"));
-        assert!(skill_md.contains("saisonnier send"));
-        assert!(skill_md.contains("saisonnier wait"));
-        assert!(skill_md.contains("/detach"));
-        assert!(skill_md.contains("saisonnier detach"));
-        assert_eq!(
-            installed_skill_version(&paths.pi_skill_path()).as_deref(),
-            Some("0.1.0")
-        );
 
+        // Verify Claude settings & detach command
+        assert!(tmp
+            .path()
+            .join(".local/share/vignoble/claude-plugin/commands/detach.md")
+            .is_file());
         let settings: Value =
-            serde_json::from_str(&fs::read_to_string(&paths.claude_settings_path).unwrap())
-                .unwrap();
+            serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
         assert_eq!(settings["theme"], "dark");
         assert_eq!(settings["enabledPlugins"]["other@plugin"], true);
         assert_eq!(settings["enabledPlugins"]["vignoble@vignoble-local"], true);
 
-        // Upgrade installed plugins to 0.2.0
-        let upgraded = upgrade_installed_with_paths(&paths, "0.2.0").unwrap();
-        assert_eq!(upgraded, vec!["Pi", "Claude Code"]);
+        // Verify Codex hooks preserve user hook and add vignoble hooks
+        let codex_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
+        let prompt_hooks = codex_hooks["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(prompt_hooks.len(), 2);
+
+        // Verify OpenCode plugin
+        let opencode_plugin = tmp.path().join(".config/opencode/plugins/vignoble.mjs");
+        assert!(opencode_plugin.is_file());
+
+        // Verify Mistral Vibe hooks.toml preserves user settings/hooks and adds vignoble hooks
+        let vibe_hooks = fs::read_to_string(&vibe_hooks_path).unwrap();
+        assert!(vibe_hooks.contains(r#"user_setting = "keep-me""#));
+        assert!(vibe_hooks.contains(r#"command = "echo custom-vibe-hook""#));
+        assert!(vibe_hooks.contains(r#"event = "pre_agent""#));
+        assert!(vibe_hooks.contains(r#"event = "notification""#));
+        assert!(vibe_hooks.contains(r#"event = "post_agent""#));
+        assert!(vibe_hooks.contains(r#"event = "session_end""#));
+        assert!(vibe_hooks.contains(AGENT_WORKING_SYMBOL));
+        assert!(vibe_hooks.contains(AGENT_BLOCKED_SYMBOL));
+        assert!(vibe_hooks.contains(AGENT_WAITING_SYMBOL));
+
+        // Upgrade installed plugins to 0.2.0 and verify idempotency
+        let upgraded = upgrade_installed_with_profiles(&profiles, &expand_ctx, "0.2.0").unwrap();
         assert_eq!(
-            installed_skill_version(&paths.pi_skill_path()).as_deref(),
-            Some("0.2.0")
+            upgraded,
+            vec!["Claude Code", "Codex", "OpenCode", "Pi", "Mistral Vibe"]
         );
+        let codex_hooks_after_upgrade: Value =
+            serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
         assert_eq!(
-            installed_skill_version(&paths.claude_skill_path()).as_deref(),
-            Some("0.2.0")
+            codex_hooks_after_upgrade["hooks"]["UserPromptSubmit"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
         );
 
         // Uninstall all
-        execute_with_paths(
+        execute_with_profiles(
             &PluginCommand::Uninstall {
                 agents: vec!["all".to_string()],
                 agent: None,
             },
-            &paths,
+            &profiles,
+            &expand_ctx,
             "0.2.0",
         )
         .unwrap();
 
-        assert!(!paths.pi_skill_path().exists());
-        assert!(!paths.pi_extension_path().exists());
-        assert!(!paths.claude_plugin_dir.exists());
+        for slug in ["claude", "codex", "opencode", "pi", "vibe"] {
+            assert!(
+                !is_agent_installed(slug, &profiles, &expand_ctx),
+                "{} should be uninstalled",
+                slug
+            );
+        }
+        assert!(!pi_ext_path.exists());
+        assert!(!opencode_plugin.exists());
+        assert!(vibe_hooks_path.is_file());
+        let vibe_hooks_after_uninstall = fs::read_to_string(&vibe_hooks_path).unwrap();
+        assert!(vibe_hooks_after_uninstall.contains(r#"user_setting = "keep-me""#));
+        assert!(vibe_hooks_after_uninstall.contains(r#"command = "echo custom-vibe-hook""#));
+        assert!(!vibe_hooks_after_uninstall.contains("vignoble agent-state"));
 
         let settings_after: Value =
-            serde_json::from_str(&fs::read_to_string(&paths.claude_settings_path).unwrap())
-                .unwrap();
+            serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
         assert_eq!(settings_after["theme"], "dark");
         assert_eq!(settings_after["enabledPlugins"]["other@plugin"], true);
         assert!(settings_after["enabledPlugins"]
             .get("vignoble@vignoble-local")
             .is_none());
+
+        let codex_hooks_after_uninstall: Value =
+            serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
+        let remaining_prompt_hooks = codex_hooks_after_uninstall["hooks"]["UserPromptSubmit"]
+            .as_array()
+            .unwrap();
+        assert_eq!(remaining_prompt_hooks.len(), 1);
+        assert!(serde_json::to_string(&remaining_prompt_hooks[0])
+            .unwrap()
+            .contains("user-hook"));
     }
 
     #[test]
     fn test_parse_agent_args_validates_and_deduplicates() {
+        let profiles = EffectiveConfig::default().profiles;
         assert_eq!(
-            parse_agent_args(&["pi".to_string()], None).unwrap(),
-            vec![AgentSlug::Pi]
+            parse_agent_args(&["pi".to_string()], None, &profiles).unwrap(),
+            vec!["pi".to_string()]
         );
         assert_eq!(
-            parse_agent_args(&["claude".to_string(), "PI".to_string()], None).unwrap(),
-            vec![AgentSlug::Claude, AgentSlug::Pi]
+            parse_agent_args(
+                &["claude".to_string(), "PI".to_string(), "vibe".to_string()],
+                Some("codex"),
+                &profiles
+            )
+            .unwrap(),
+            vec![
+                "codex".to_string(),
+                "claude".to_string(),
+                "pi".to_string(),
+                "vibe".to_string()
+            ]
         );
         assert_eq!(
-            parse_agent_args(&["all".to_string()], None).unwrap(),
-            vec![AgentSlug::Pi, AgentSlug::Claude]
+            parse_agent_args(&["all".to_string()], None, &profiles).unwrap(),
+            vec![
+                "claude".to_string(),
+                "codex".to_string(),
+                "opencode".to_string(),
+                "pi".to_string(),
+                "vibe".to_string()
+            ]
         );
-        assert!(parse_agent_args(&["unknown".to_string()], None).is_err());
+        assert!(parse_agent_args(&["unknown".to_string()], None, &profiles).is_err());
     }
 }
