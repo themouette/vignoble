@@ -16,6 +16,8 @@ pub struct QueuedTask {
     pub schema_version: u32,
     pub task_id: String,
     pub created_at: String,
+    #[serde(default)]
+    pub title: Option<String>,
     pub prompt: String,
     pub branch: Option<String>,
     pub base: Option<String>,
@@ -83,6 +85,8 @@ pub struct RunReceipt {
     pub schema_version: u32,
     pub run_id: String,
     pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
     pub cep: String,
     pub branch: String,
     pub base: Option<String>,
@@ -111,6 +115,12 @@ pub struct RunReceipt {
     pub interactive: bool,
     #[serde(default)]
     pub continue_from: Option<String>,
+}
+
+pub fn normalize_title(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,7 +439,14 @@ impl VignobleStore {
         validate_store_id(&task.task_id)?;
         self.ensure_dirs()?;
         let path = self.task_path(&task.task_id);
-        write_json_atomic(&path, task)?;
+        let normalized_title = normalize_title(task.title.as_deref());
+        if normalized_title != task.title {
+            let mut normalized = task.clone();
+            normalized.title = normalized_title;
+            write_json_atomic(&path, &normalized)?;
+        } else {
+            write_json_atomic(&path, task)?;
+        }
         Ok(path)
     }
 
@@ -491,7 +508,14 @@ impl VignobleStore {
         validate_store_id(&receipt.run_id)?;
         self.ensure_dirs()?;
         let path = self.receipt_path(&receipt.run_id);
-        write_json_atomic(&path, receipt)?;
+        let normalized_title = normalize_title(receipt.title.as_deref());
+        if normalized_title != receipt.title {
+            let mut normalized = receipt.clone();
+            normalized.title = normalized_title;
+            write_json_atomic(&path, &normalized)?;
+        } else {
+            write_json_atomic(&path, receipt)?;
+        }
         Ok(path)
     }
 
@@ -883,6 +907,7 @@ mod tests {
             "profile": null
         }"#;
         let task: QueuedTask = serde_json::from_str(task_json).unwrap();
+        assert_eq!(task.title, None);
         assert!(task.labels.is_empty());
         assert!(!task.hold);
 
@@ -908,7 +933,15 @@ mod tests {
             "summary": null
         }"#;
         let receipt: RunReceipt = serde_json::from_str(receipt_json).unwrap();
+        assert_eq!(receipt.title, None);
         assert!(receipt.labels.is_empty());
+        assert_eq!(normalize_title(None), None);
+        assert_eq!(normalize_title(Some("")), None);
+        assert_eq!(normalize_title(Some("   \n\t  ")), None);
+        assert_eq!(
+            normalize_title(Some("  Custom title  ")),
+            Some("Custom title".to_string())
+        );
     }
 
     #[test]
@@ -983,6 +1016,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             run_id: run_id.to_string(),
             task_id: format!("{}-task", run_id),
+            title: None,
             cep: "syrah".to_string(),
             branch: branch.to_string(),
             base: Some("origin/main".to_string()),

@@ -1,16 +1,19 @@
 use crate::{
     commands::{
+        resolve_run_target_in,
         tick::{self, TickArgs},
         ExecutionContext,
     },
     parcelle,
     store::{
-        apply_label_spec, apply_label_specs, format_labels_display, validate_label_map, QueuedTask,
+        apply_label_spec, apply_label_specs, format_labels_display, normalize_title,
+        validate_label_map, QueuedTask,
     },
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use git_core::worktree::list_worktrees;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -19,8 +22,12 @@ use std::process::{Command, Stdio};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct EditArgs {
-    /// Queued task ID (or prefix) to edit
+    /// Queued task ID or run target (<cep>, <branch>, or <run-id>) to edit
     pub id: String,
+
+    /// Update task or run title (pass "" to reset to prompt fallback)
+    #[arg(short = 't', long = "title")]
+    pub title: Option<String>,
 
     /// Replace the task prompt text directly
     #[arg(short = 'p', long = "prompt")]
@@ -83,6 +90,10 @@ pub struct EditArgs {
 pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["edit".to_string(), args.id.clone()];
+        if let Some(ref title) = args.title {
+            forwarded.push("--title".to_string());
+            forwarded.push(title.clone());
+        }
         if let Some(ref prompt) = args.prompt {
             forwarded.push("--prompt".to_string());
             forwarded.push(prompt.clone());
@@ -125,7 +136,8 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         if args.inline {
             forwarded.push("--inline".to_string());
         }
-        let interactive = args.prompt.is_none()
+        let interactive = args.title.is_none()
+            && args.prompt.is_none()
             && args.file.is_none()
             && args.branch.is_none()
             && args.base.is_none()
@@ -137,7 +149,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, interactive);
     }
 
-    let has_flag_edits = args.prompt.is_some()
+    let has_non_title_edits = args.prompt.is_some()
         || args.file.is_some()
         || args.branch.is_some()
         || args.base.is_some()
@@ -147,19 +159,37 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         || !args.label.is_empty()
         || args.hold
         || args.unhold;
+    let has_flag_edits = args.title.is_some() || has_non_title_edits;
 
     let (task_id, was_held, is_held) = if has_flag_edits {
         let _lock = ctx.store.acquire_tick_lock()?;
         let Some(mut task) = ctx.store.find_task(&args.id)? else {
-            if ctx.store.find_receipt(&args.id)?.is_some() {
-                bail!(
-                    "Task '{}' has already started or finished; only queued tasks can be edited.",
-                    args.id
-                );
+            let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+            if let Some(mut receipt) = resolve_run_target_in(&ctx.store, &worktrees, &args.id)? {
+                if has_non_title_edits {
+                    bail!(
+                        "Task '{}' has already started or finished; only queued tasks can be edited (or pass '--title <title>' to update a run's title).",
+                        args.id
+                    );
+                }
+                if let Some(ref title) = args.title {
+                    receipt.title = normalize_title(Some(title));
+                    ctx.store.write_receipt(&receipt)?;
+                    println!(
+                        "{}Updated run {}",
+                        color_str(GREEN_TICK_SYMBOL, "green"),
+                        color_str(&receipt.run_id, "cyan")
+                    );
+                    return Ok(());
+                }
             }
             bail!("No queued task found matching '{}'", args.id);
         };
         let was_held = task.hold;
+
+        if let Some(ref title) = args.title {
+            task.title = normalize_title(Some(title));
+        }
 
         if let Some(ref file) = args.file {
             let content = fs::read_to_string(file)
@@ -230,9 +260,10 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
         (task.task_id, was_held, task.hold)
     } else {
         let Some(mut task) = ctx.store.find_task(&args.id)? else {
-            if ctx.store.find_receipt(&args.id)?.is_some() {
+            let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+            if resolve_run_target_in(&ctx.store, &worktrees, &args.id)?.is_some() {
                 bail!(
-                    "Task '{}' has already started or finished; only queued tasks can be edited.",
+                    "Task '{}' has already started or finished; only queued tasks can be edited (or pass '--title <title>' to update a run's title).",
                     args.id
                 );
             }
@@ -284,6 +315,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
 }
 
 pub fn render_editor_buffer(task: &QueuedTask) -> String {
+    let title = task.title.as_deref().unwrap_or("");
     let branch = task.branch.as_deref().unwrap_or("");
     let base = task.base.as_deref().unwrap_or("");
     let profile = task.profile.as_deref().unwrap_or("");
@@ -291,6 +323,7 @@ pub fn render_editor_buffer(task: &QueuedTask) -> String {
     let labels = format_labels_display(&task.labels);
     format!(
         "# Edit queued task {}\n\
+         # title: {}\n\
          # branch: {}\n\
          # base: {}\n\
          # profile: {}\n\
@@ -299,11 +332,12 @@ pub fn render_editor_buffer(task: &QueuedTask) -> String {
          # hold: {}\n\
          #\n\
          {}",
-        task.task_id, branch, base, profile, model, labels, task.hold, task.prompt
+        task.task_id, title, branch, base, profile, model, labels, task.hold, task.prompt
     )
 }
 
 pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
+    let mut title_opt: Option<String> = None;
     let mut branch_opt: Option<String> = None;
     let mut base_opt: Option<String> = None;
     let mut profile_opt: Option<String> = None;
@@ -319,7 +353,10 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
             true
         } else if let Some(comment) = trimmed.strip_prefix('#') {
             let directive = comment.trim_start();
-            if let Some(val) = directive.strip_prefix("branch:") {
+            if let Some(val) = directive.strip_prefix("title:") {
+                title_opt = Some(val.trim().to_string());
+                true
+            } else if let Some(val) = directive.strip_prefix("branch:") {
                 branch_opt = Some(val.trim().to_string());
                 true
             } else if let Some(val) = directive.strip_prefix("base:") {
@@ -365,6 +402,9 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
         );
     }
 
+    if let Some(title) = title_opt {
+        task.title = normalize_title(Some(&title));
+    }
     if let Some(branch) = branch_opt {
         task.branch = if branch.is_empty() {
             None
@@ -476,6 +516,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             task_id: "20261129-0001-abcdef".to_string(),
             created_at: "2026-11-29T00:00:00Z".to_string(),
+            title: Some("OAuth Login".to_string()),
             prompt: "Implement OAuth login\nWith refresh tokens\n".to_string(),
             branch: Some("feat/oauth".to_string()),
             base: Some("origin/main".to_string()),

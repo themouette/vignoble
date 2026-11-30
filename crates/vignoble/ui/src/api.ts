@@ -58,6 +58,7 @@ export async function fetchRunDetail(
 }
 
 export async function enqueueTask(payload: {
+  title?: string;
   prompt: string;
   branch?: string;
   base?: string;
@@ -77,6 +78,7 @@ export async function enqueueTask(payload: {
 export async function editTask(
   taskId: string,
   payload: {
+    title?: string;
     prompt?: string;
     branch?: string;
     base?: string;
@@ -157,6 +159,7 @@ export async function cancelRun(
 export async function resumeRun(
   runId: string,
   payload: {
+    title?: string;
     model?: string;
     follow_up_prompt?: string;
     mode?: string;
@@ -189,6 +192,21 @@ export async function setRunSeen(
       method: "POST",
     }
   );
+}
+
+export async function updateRunTitle(
+  runId: string,
+  title: string
+): Promise<{
+  ok: boolean;
+  message: string;
+  receipt: RunReceipt;
+  state: AppStateResponse;
+}> {
+  return request(`/api/runs/${encodeURIComponent(runId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ title }),
+  });
 }
 
 export async function updateRunLabels(

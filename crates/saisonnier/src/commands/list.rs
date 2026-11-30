@@ -238,7 +238,13 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 String::new()
             };
             let labels_suffix = format_labels_suffix(&task.labels);
-            let preview = prompt_preview(&task.prompt, 60);
+            let preview_source = task
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&task.prompt);
+            let preview = prompt_preview(preview_source, 60);
             println!(
                 "  {} {}  {}  [{}]{}{}  {}",
                 badge,
@@ -367,6 +373,7 @@ mod tests {
                 schema_version: SCHEMA_VERSION,
                 run_id: run_id.to_string(),
                 task_id: format!("{}-task", run_id),
+                title: None,
                 cep: cep.to_string(),
                 branch: format!("feat/{}", cep),
                 base: Some("origin/main".to_string()),

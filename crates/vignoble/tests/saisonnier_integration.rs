@@ -497,6 +497,7 @@ echo "line 4"
         schema_version: SCHEMA_VERSION,
         run_id: unowned_crashed_id.clone(),
         task_id: "20261127-000000-unowned".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/unowned-dead".to_string(),
         base: Some("origin/main".to_string()),
@@ -546,6 +547,7 @@ echo "line 4"
         schema_version: SCHEMA_VERSION,
         run_id: crashed_run_id.clone(),
         task_id: "20261127-000000-dead00".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/dead".to_string(),
         base: Some("origin/main".to_string()),
@@ -605,6 +607,7 @@ echo "line 4"
         schema_version: SCHEMA_VERSION,
         run_id: clean_crashed_id.clone(),
         task_id: "20261127-000001-dead02-task".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/clean-crash".to_string(),
         base: Some("origin/main".to_string()),
@@ -662,6 +665,7 @@ echo "line 4"
         schema_version: SCHEMA_VERSION,
         run_id: active_run_id.clone(),
         task_id: "20261127-000002-live00".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/live".to_string(),
         base: Some("origin/main".to_string()),
@@ -1215,6 +1219,7 @@ exit 0
         schema_version: SCHEMA_VERSION,
         run_id: missing_cep_run_id.clone(),
         task_id: "20261128-090000-missing".to_string(),
+        title: None,
         cep: "chardonnay".to_string(),
         branch: "feat/completed".to_string(),
         base: Some("origin/main".to_string()),
@@ -1359,6 +1364,7 @@ resume = "true"
         schema_version: SCHEMA_VERSION,
         run_id: active_run_id.clone(),
         task_id: "20261128-100000-task1".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/active-run".to_string(),
         base: Some("origin/main".to_string()),
@@ -1414,6 +1420,7 @@ resume = "true"
         schema_version: SCHEMA_VERSION,
         run_id: unowned_run_id.clone(),
         task_id: "20261128-100002-task2".to_string(),
+        title: None,
         cep: "merlot".to_string(),
         branch: "saisonnier/unowned".to_string(),
         base: Some("origin/main".to_string()),
@@ -1506,6 +1513,7 @@ resume = "true"
         schema_version: SCHEMA_VERSION,
         run_id: follow_run_id.clone(),
         task_id: "20261128-100003-task3".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/follow".to_string(),
         base: Some("origin/main".to_string()),
@@ -1582,6 +1590,7 @@ resume = "true"
         schema_version: SCHEMA_VERSION,
         run_id: session_run_id.clone(),
         task_id: "20261128-100004-task4".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/session-follow".to_string(),
         base: Some("origin/main".to_string()),
@@ -1690,6 +1699,7 @@ resume = "true"
         schema_version: SCHEMA_VERSION,
         run_id: claude_run_id.clone(),
         task_id: "20261128-100005-task5".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "saisonnier/claude-crash".to_string(),
         base: Some("origin/main".to_string()),
@@ -2762,6 +2772,7 @@ git commit -m "Commit from queued task after resume auto-release"
         schema_version: SCHEMA_VERSION,
         run_id: crashed_resume_id.clone(),
         task_id: "20261129-120000-task".to_string(),
+        title: None,
         cep: "syrah".to_string(),
         branch: "feat/resume-crash".to_string(),
         base: Some("origin/main".to_string()),
@@ -2985,6 +2996,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         schema_version: SCHEMA_VERSION,
         run_id: other_run_id.clone(),
         task_id: "20261130-010000-task".to_string(),
+        title: None,
         cep: other_cep.to_string(),
         branch: "feat/other-question".to_string(),
         base: Some("origin/main".to_string()),
@@ -3061,6 +3073,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         schema_version: SCHEMA_VERSION,
         run_id: inspect_crash_id.clone(),
         task_id: "20261130-015000-task".to_string(),
+        title: None,
         cep: other_cep.to_string(),
         branch: "feat/inspect-crash".to_string(),
         base: Some("origin/main".to_string()),
@@ -3100,6 +3113,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         schema_version: SCHEMA_VERSION,
         run_id: cancel_crash_id.clone(),
         task_id: "20261130-015500-task".to_string(),
+        title: None,
         cep: other_cep.to_string(),
         branch: "feat/cancel-crash".to_string(),
         base: Some("origin/main".to_string()),
@@ -3151,6 +3165,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         schema_version: SCHEMA_VERSION,
         run_id: cancel_cep_run_id.clone(),
         task_id: "20261130-020000-task".to_string(),
+        title: None,
         cep: other_cep.to_string(),
         branch: "feat/cancel-by-cep".to_string(),
         base: Some("origin/main".to_string()),
@@ -3265,6 +3280,7 @@ exit 0
                 schema_version: SCHEMA_VERSION,
                 run_id: run_id.clone(),
                 task_id: format!("{}-task", run_id),
+                title: None,
                 cep: cep.to_string(),
                 branch: branch.to_string(),
                 base: Some("origin/main".to_string()),
@@ -3431,6 +3447,7 @@ exit 0
                 schema_version: SCHEMA_VERSION,
                 run_id: real_run_id.clone(),
                 task_id: format!("{}-task", real_run_id),
+                title: None,
                 cep: "syrah".to_string(),
                 branch: "feat/real-tmux".to_string(),
                 base: Some("origin/main".to_string()),
@@ -3821,6 +3838,7 @@ git commit -m "Resume print run"
         schema_version: SCHEMA_VERSION,
         run_id: live_id.clone(),
         task_id: format!("{}-task", live_id),
+        title: None,
         cep: "syrah".to_string(),
         branch: "feat/live-inter".to_string(),
         base: Some("origin/main".to_string()),
@@ -3971,6 +3989,7 @@ git commit -m "Resume print run"
         schema_version: SCHEMA_VERSION,
         run_id: follow_id.clone(),
         task_id: format!("{}-task", follow_id),
+        title: None,
         cep: "syrah".to_string(),
         branch: "feat/follow-cap".to_string(),
         base: Some("origin/main".to_string()),
@@ -4150,6 +4169,7 @@ path = "/work/repo"
                 schema_version: SCHEMA_VERSION,
                 run_id: run_id.to_string(),
                 task_id: format!("{}-task", run_id),
+                title: None,
                 cep: cep.to_string(),
                 branch: format!("feat/{}", cep),
                 base: Some("origin/main".to_string()),
@@ -4679,4 +4699,159 @@ git commit -m "Step: $SAISONNIER_PROMPT"
             "Continued:   {}",
             parent_receipt.run_id
         )));
+}
+
+#[test]
+fn test_custom_title_on_tasks_and_runs_cli_lifecycle() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+branch_template = "feat/{slug}"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "ran $SAISONNIER_PROMPT" >> title_log.txt
+git add title_log.txt
+git commit -m "Commit for $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    // 1. Enqueue a task with `-t` (`--title`) and no explicit branch.
+    //    `saisonnier list` displays the custom title instead of the first line of the prompt,
+    //    and `saisonnier inspect` shows `Title: <title>` and includes `title` in `--json`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-t",
+            "  Short Custom Title  ",
+            "Very long multi-line prompt line 1\nPrompt line 2",
+        ])
+        .assert()
+        .success();
+
+    let tasks = env.store().list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task_id = tasks[0].task_id.clone();
+    assert_eq!(tasks[0].title.as_deref(), Some("Short Custom Title"));
+
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Short Custom Title"))
+        .stdout(predicate::str::contains("Very long multi-line prompt").not());
+
+    env.cmd()
+        .args(["inspect", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Title:       Short Custom Title"));
+
+    let inspect_task_json: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["inspect", "--json", &task_id])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(inspect_task_json["task"]["title"], "Short Custom Title");
+
+    // 2. Edit the queued task title via `saisonnier edit <task_id> --title`, clear it with `""`,
+    //    and set a new title before running `tick`.
+    env.cmd()
+        .args(["edit", &task_id, "--title", "   "])
+        .assert()
+        .success();
+    assert_eq!(
+        env.store().find_task(&task_id).unwrap().unwrap().title,
+        None
+    );
+
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Very long multi-line prompt line 1",
+        ));
+
+    env.cmd()
+        .args(["edit", &task_id, "-t", "Auth Token Refresh"])
+        .assert()
+        .success();
+    assert_eq!(
+        env.store()
+            .find_task(&task_id)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Auth Token Refresh")
+    );
+
+    // 3. Drain queue via `tick`: the run receipt inherits `title` and uses `title` for the `{slug}` branch template.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["tick"])
+        .assert()
+        .success();
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let run_id = receipts[0].run_id.clone();
+    assert_eq!(receipts[0].title.as_deref(), Some("Auth Token Refresh"));
+    assert_eq!(receipts[0].branch, "feat/auth-token-refresh");
+
+    env.cmd()
+        .args(["inspect", &run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Title:       Auth Token Refresh"));
+
+    // 4. Edit the finished run's title via `saisonnier edit <target> --title`, and verify non-title flags on a run fail.
+    env.cmd()
+        .args(["edit", &run_id, "--prompt", "Cannot edit run prompt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already started or finished"));
+
+    env.cmd()
+        .args(["edit", "feat/auth-token-refresh", "-t", "Renamed Run Title"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated run"));
+
+    assert_eq!(
+        env.store().read_receipt(&run_id).unwrap().title.as_deref(),
+        Some("Renamed Run Title")
+    );
+
+    // 5. Enqueue with `--continue-from` inherits the parent run's `title` when `--title` is omitted.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--continue-from",
+            &run_id,
+            "Follow-up prompt text",
+        ])
+        .assert()
+        .success();
+
+    let followup_task = env.store().list_tasks().unwrap()[0].clone();
+    assert_eq!(followup_task.title.as_deref(), Some("Renamed Run Title"));
+
+    // Clearing the run's title with `--title ""` resets `receipt.title` to `None`.
+    env.cmd()
+        .args(["edit", &run_id, "--title", ""])
+        .assert()
+        .success();
+    assert_eq!(env.store().read_receipt(&run_id).unwrap().title, None);
 }

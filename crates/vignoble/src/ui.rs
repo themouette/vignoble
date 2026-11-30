@@ -217,6 +217,7 @@ struct RunDetailResponse {
 
 #[derive(Debug, Deserialize)]
 struct EnqueueRequest {
+    title: Option<String>,
     prompt: String,
     branch: Option<String>,
     base: Option<String>,
@@ -238,6 +239,7 @@ struct EnqueueRequest {
 
 #[derive(Debug, Deserialize)]
 struct UpdateTaskRequest {
+    title: Option<String>,
     prompt: Option<String>,
     branch: Option<String>,
     base: Option<String>,
@@ -256,6 +258,11 @@ struct UpdateTaskRequest {
     tick: bool,
     #[serde(default)]
     inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateRunRequest {
+    title: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -301,6 +308,7 @@ struct TickRequest {
 
 #[derive(Debug, Deserialize, Default)]
 struct ResumeRequest {
+    title: Option<String>,
     model: Option<String>,
     follow_up_prompt: Option<String>,
     mode: Option<String>,
@@ -809,6 +817,16 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                 "receipt": receipt,
                 "state": collect_app_state(&ctx, tmux_bin)?,
             }))
+        }
+        ("PATCH", ["runs", run_id])
+        | ("PUT", ["runs", run_id])
+        | ("POST", ["runs", run_id, "title"])
+        | ("PATCH", ["runs", run_id, "title"])
+        | ("PUT", ["runs", run_id, "title"]) => {
+            let body: UpdateRunRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run edit")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_edit_run(&ctx, run_id, body, tmux_bin)
         }
         ("POST", ["runs", run_id, "labels"])
         | ("PATCH", ["runs", run_id, "labels"])
@@ -1332,6 +1350,7 @@ fn handle_enqueue(
             prompt_arg: None,
             prompt: Some(body.prompt),
             file: None,
+            title: body.title,
             branch,
             base,
             profile,
@@ -1370,7 +1389,8 @@ fn handle_edit_task(
         extra_specs.push(spec.clone());
     }
 
-    let has_field_edits = body.prompt.is_some()
+    let has_field_edits = body.title.is_some()
+        || body.prompt.is_some()
         || branch.is_some()
         || base.is_some()
         || profile.is_some()
@@ -1390,6 +1410,7 @@ fn handle_edit_task(
         ctx,
         &EditArgs {
             id: task_id.to_string(),
+            title: body.title,
             prompt: body.prompt,
             file: None,
             branch,
@@ -1420,6 +1441,43 @@ fn handle_edit_task(
     Ok(json!({
         "ok": true,
         "message": format!("Updated task {}", task_id),
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_edit_run(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    body: UpdateRunRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    if body.title.is_none() {
+        bail!("Provide 'title' to update run '{}'", run_id);
+    }
+
+    let target = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+
+    edit::execute(
+        ctx,
+        &EditArgs {
+            id: target.run_id.clone(),
+            title: body.title,
+            ..Default::default()
+        },
+    )?;
+
+    let receipt = ctx
+        .store
+        .find_receipt(&target.run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", target.run_id))?;
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated title on run {}", receipt.run_id),
+        "receipt": receipt,
         "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
@@ -1613,6 +1671,7 @@ fn handle_resume_run(
                 prompt_arg: None,
                 prompt: Some(follow_up_prompt),
                 file: None,
+                title: body.title.or_else(|| receipt.title.clone()),
                 branch: Some(receipt.branch.clone()),
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
@@ -1970,9 +2029,12 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(js_code, 200);
         assert!(js_bundle.contains("summary-toggle"));
         assert!(js_bundle.contains("summary-body"));
+        assert!(js_bundle.contains("detail-title-edit-form"));
+        assert!(js_bundle.contains("Optional short title (defaults to first line of prompt)"));
         let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
         assert_eq!(css_code, 200);
         assert!(css_bundle.contains(".summary-toggle"));
+        assert!(css_bundle.contains(".detail-title-edit-form"));
         assert!(css_bundle.contains("white-space: pre-wrap"));
 
         // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
@@ -2470,13 +2532,14 @@ git commit -m "Labeled worker commit"
         );
         assert_eq!(wt_code, 200);
 
-        // 1. Enqueue a task with initial labels map and spec list.
+        // 1. Enqueue a task with initial title, labels map, and spec list.
         let (enq_code, enq_body) = http_call(
             port,
             "POST",
             "/api/tasks",
             Some("label-test-token"),
             Some(&json!({
+                "title": "  Auth Feature v1  ",
                 "prompt": "Build auth feature",
                 "branch": "feat/auth",
                 "labels": {
@@ -2491,6 +2554,7 @@ git commit -m "Labeled worker commit"
         let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
         let queued = &enq_json["state"]["queued"][0];
         let task_id = queued["task_id"].as_str().unwrap().to_string();
+        assert_eq!(queued["title"], "Auth Feature v1");
         assert_eq!(
             queued["labels"],
             json!({
@@ -2514,13 +2578,14 @@ git commit -m "Labeled worker commit"
         );
         assert_eq!(bad_enq_code, 400);
 
-        // 2. Edit queued task labels via PATCH /api/tasks/:id (label-only update without prompt).
+        // 2. Edit queued task title and labels via PATCH /api/tasks/:id (without prompt).
         let (patch_code, patch_body) = http_call(
             port,
             "PATCH",
             &format!("/api/tasks/{}", task_id),
             Some("label-test-token"),
             Some(&json!({
+                "title": "Auth Feature v2",
                 "labels": {
                     "feature": "auth",
                     "team": "identity"
@@ -2529,6 +2594,7 @@ git commit -m "Labeled worker commit"
         );
         assert_eq!(patch_code, 200, "patch task failed: {}", patch_body);
         let patch_json: Value = serde_json::from_str(&patch_body).unwrap();
+        assert_eq!(patch_json["state"]["queued"][0]["title"], "Auth Feature v2");
         assert_eq!(
             patch_json["state"]["queued"][0]["labels"],
             json!({
@@ -2537,7 +2603,7 @@ git commit -m "Labeled worker commit"
             })
         );
 
-        // 3. Execute tick inline so the task becomes a finished run with inherited labels.
+        // 3. Execute tick inline so the task becomes a finished run with inherited title and labels.
         let (tick_code, tick_body) = http_call(
             port,
             "POST",
@@ -2549,6 +2615,7 @@ git commit -m "Labeled worker commit"
         let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
         let run_summary = &tick_json["state"]["recent"][0];
         let run_id = run_summary["run_id"].as_str().unwrap().to_string();
+        assert_eq!(run_summary["title"], "Auth Feature v2");
         assert_eq!(
             run_summary["labels"],
             json!({
@@ -2557,7 +2624,37 @@ git commit -m "Labeled worker commit"
             })
         );
 
-        // 4. Update RunReceipt labels via PATCH /api/runs/:id/labels using specs (+key:val, -key).
+        // 4. Update RunReceipt title via PATCH /api/runs/:id (and verify clearing with "" then setting again)
+        //    and update RunReceipt labels via PATCH /api/runs/:id/labels using specs (+key:val, -key).
+        let (clear_title_code, clear_title_body) = http_call(
+            port,
+            "PATCH",
+            &format!("/api/runs/{}", run_id),
+            Some("label-test-token"),
+            Some(&json!({ "title": "   " })),
+        );
+        assert_eq!(
+            clear_title_code, 200,
+            "clear title failed: {}",
+            clear_title_body
+        );
+        let clear_title_json: Value = serde_json::from_str(&clear_title_body).unwrap();
+        assert!(clear_title_json["receipt"]["title"].is_null());
+
+        let (set_title_code, set_title_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/title", run_id),
+            Some("label-test-token"),
+            Some(&json!({ "title": "OAuth PKCE Flow" })),
+        );
+        assert_eq!(set_title_code, 200, "set title failed: {}", set_title_body);
+        let set_title_json: Value = serde_json::from_str(&set_title_body).unwrap();
+        assert_eq!(set_title_json["receipt"]["title"], "OAuth PKCE Flow");
+        assert_eq!(
+            set_title_json["state"]["recent"][0]["title"],
+            "OAuth PKCE Flow"
+        );
         let (run_lbl_code, run_lbl_body) = http_call(
             port,
             "PATCH",
@@ -2604,6 +2701,7 @@ git commit -m "Labeled worker commit"
         let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
         let followup_task = &fu_json["state"]["queued"][0];
         assert_eq!(followup_task["branch"], "feat/auth");
+        assert_eq!(followup_task["title"], "OAuth PKCE Flow");
         assert_eq!(followup_task["continue_from"], json!(run_id));
         assert_eq!(
             followup_task["labels"],

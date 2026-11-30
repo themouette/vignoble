@@ -5,8 +5,8 @@ use crate::{
     },
     parcelle,
     store::{
-        apply_label_specs, generate_sortable_id, now_iso8601_utc, QueuedTask, RunStatus,
-        SCHEMA_VERSION,
+        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc, QueuedTask,
+        RunStatus, SCHEMA_VERSION,
     },
     tmux,
 };
@@ -31,6 +31,10 @@ pub struct RunArgs {
     /// Read initial prompt text from a file (use '-' for stdin)
     #[arg(short = 'f', long = "file")]
     pub file: Option<PathBuf>,
+
+    /// Optional short title for the run/task (defaults to the first line of the prompt)
+    #[arg(short = 't', long = "title")]
+    pub title: Option<String>,
 
     /// Start or queue the interactive session in the background without attaching
     #[arg(short = 'd', long = "detach")]
@@ -128,6 +132,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
                 prompt_arg: args.prompt_arg.clone(),
                 prompt: args.prompt.clone(),
                 file: args.file.clone(),
+                title: args.title.clone(),
                 branch: args.branch.clone(),
                 base: args.base.clone(),
                 profile: args.profile.clone(),
@@ -164,6 +169,10 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
         };
         if args.detach {
             forwarded.push("--detach".to_string());
+        }
+        if let Some(ref title) = args.title {
+            forwarded.push("--title".to_string());
+            forwarded.push(title.clone());
         }
         if let Some(ref branch) = args.branch {
             forwarded.push("--branch".to_string());
@@ -236,6 +245,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
         schema_version: SCHEMA_VERSION,
         task_id: generate_sortable_id(),
         created_at: now_iso8601_utc(),
+        title: normalize_title(args.title.as_deref()),
         prompt,
         branch: args.branch.clone(),
         base: args.base.clone(),

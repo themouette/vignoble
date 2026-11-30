@@ -929,6 +929,40 @@ pre {
   font-weight: 700;
 }
 
+.detail-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 6px;
+  min-width: 0;
+}
+
+.detail-title-row .detail-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.detail-title-edit-btn {
+  flex-shrink: 0;
+}
+
+.detail-title-edit-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 680px;
+}
+
+.detail-title-input {
+  flex: 1;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 5px 10px;
+}
+
 .detail-submeta {
   display: flex;
   align-items: center;

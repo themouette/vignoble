@@ -304,6 +304,7 @@ mod tests {
             schema_version: SCHEMA_VERSION,
             run_id: "20261130-0001-a1b2c3".to_string(),
             task_id: "20261130-0001-task".to_string(),
+            title: None,
             cep: "syrah".to_string(),
             branch: "feat/wait-test".to_string(),
             base: Some("origin/main".to_string()),
