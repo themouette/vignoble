@@ -3,6 +3,7 @@ use anyhow::{bail, Context, Result};
 pub use cli_core::{tmux_socket_name, tmux_socket_name_from, DEFAULT_TMUX_SOCKET};
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -172,6 +173,7 @@ pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str,
         ("status-left-length", "200"),
         ("status-left", status_text.as_str()),
         ("status-right", ""),
+        ("alternate-screen", "off"),
         ("prefix", "None"),
         ("prefix2", "None"),
     ] {
@@ -233,8 +235,23 @@ pub fn spawn_detached_exec(
     exe_path: &Path,
     run_id: &str,
 ) -> Result<()> {
-    let socket = socket_name();
     let exec_cmd = build_exec_shell_command(exe_path, run_id);
+    spawn_detached_exec_command(session, workdir, &exec_cmd)
+}
+
+pub fn spawn_detached_interactive_exec(
+    session: &str,
+    workdir: &Path,
+    exe_path: &Path,
+    run_id: &str,
+    model: Option<&str>,
+) -> Result<()> {
+    let exec_cmd = build_interactive_exec_shell_command(exe_path, run_id, model);
+    spawn_detached_exec_command(session, workdir, &exec_cmd)
+}
+
+fn spawn_detached_exec_command(session: &str, workdir: &Path, exec_cmd: &str) -> Result<()> {
+    let socket = socket_name();
     let output = Command::new("tmux")
         .current_dir(workdir)
         .env_remove("TMUX")
@@ -248,7 +265,7 @@ pub fn spawn_detached_exec(
             session,
             "-c",
             &workdir.to_string_lossy(),
-            &exec_cmd,
+            exec_cmd,
         ])
         .output()
         .context("Failed to execute tmux new-session")?;
@@ -272,7 +289,15 @@ pub fn spawn_detached_exec(
 }
 
 pub fn build_exec_shell_command(exe_path: &Path, run_id: &str) -> String {
-    build_exec_shell_command_with_options(exe_path, run_id, false, None)
+    build_exec_shell_command_with_options(exe_path, run_id, false, false, None)
+}
+
+pub fn build_interactive_exec_shell_command(
+    exe_path: &Path,
+    run_id: &str,
+    model: Option<&str>,
+) -> String {
+    build_exec_shell_command_with_options(exe_path, run_id, false, true, model)
 }
 
 pub fn build_resume_exec_shell_command(
@@ -280,13 +305,14 @@ pub fn build_resume_exec_shell_command(
     run_id: &str,
     model: Option<&str>,
 ) -> String {
-    build_exec_shell_command_with_options(exe_path, run_id, true, model)
+    build_exec_shell_command_with_options(exe_path, run_id, true, false, model)
 }
 
 fn build_exec_shell_command_with_options(
     exe_path: &Path,
     run_id: &str,
     resume: bool,
+    interactive: bool,
     model: Option<&str>,
 ) -> String {
     let resolved_exe = resolve_cli_exe_path(exe_path);
@@ -310,6 +336,9 @@ fn build_exec_shell_command_with_options(
         format!("{} saisonnier exec", shell_quote(&exe_str))
     };
 
+    if interactive {
+        cmd.push_str(" --interactive");
+    }
     if resume {
         cmd.push_str(" --resume");
     }
@@ -320,6 +349,157 @@ fn build_exec_shell_command_with_options(
     cmd.push(' ');
     cmd.push_str(&shell_quote(run_id));
     cmd
+}
+
+pub fn capture_pane_scrollback(session: &str) -> Option<String> {
+    capture_pane_scrollback_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn capture_pane_scrollback_with_program(program: &OsStr, session: &str) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+    let socket = socket_name();
+    let target = format!("={}:", session);
+    let output = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-",
+            "-t",
+            &target,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let trimmed = raw.trim_end();
+    if trimmed.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("{}\n", trimmed))
+    }
+}
+
+pub fn send_prompt_to_session(session: &str, prompt: &str) -> Result<()> {
+    send_prompt_to_session_with_program(OsStr::new("tmux"), session, prompt)
+}
+
+pub fn send_prompt_to_session_with_program(
+    program: &OsStr,
+    session: &str,
+    prompt: &str,
+) -> Result<()> {
+    if session.is_empty() {
+        bail!("tmux session name cannot be empty");
+    }
+    let socket = socket_name();
+    let target = format!("={}:", session);
+    let clean_prompt = prompt
+        .strip_suffix("\r\n")
+        .or_else(|| prompt.strip_suffix('\n'))
+        .unwrap_or(prompt);
+    let buf_name = format!(
+        "saisonnier-{}-{}",
+        sanitize_tmux_session_name(session),
+        std::process::id()
+    );
+
+    let mut load_child = Command::new(program)
+        .env_remove("TMUX")
+        .args(["-L", &socket, "load-buffer", "-b", &buf_name, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to execute tmux load-buffer")?;
+    if let Some(mut stdin) = load_child.stdin.take() {
+        stdin
+            .write_all(clean_prompt.as_bytes())
+            .context("Failed to write prompt to tmux load-buffer stdin")?;
+    }
+    let load_out = load_child
+        .wait_with_output()
+        .context("Failed waiting for tmux load-buffer")?;
+    if !load_out.status.success() {
+        let stderr = String::from_utf8_lossy(&load_out.stderr).trim().to_string();
+        bail!(
+            "tmux load-buffer failed: {}",
+            if stderr.is_empty() {
+                format!("exit status {}", load_out.status)
+            } else {
+                stderr
+            }
+        );
+    }
+
+    let paste_out = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "paste-buffer",
+            "-d",
+            "-p",
+            "-b",
+            &buf_name,
+            "-t",
+            &target,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to execute tmux paste-buffer")?;
+    if !paste_out.status.success() {
+        let _ = Command::new(program)
+            .env_remove("TMUX")
+            .args(["-L", &socket, "delete-buffer", "-b", &buf_name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let stderr = String::from_utf8_lossy(&paste_out.stderr)
+            .trim()
+            .to_string();
+        bail!(
+            "tmux paste-buffer '{}' failed: {}",
+            session,
+            if stderr.is_empty() {
+                format!("exit status {}", paste_out.status)
+            } else {
+                stderr
+            }
+        );
+    }
+
+    let keys_out = Command::new(program)
+        .env_remove("TMUX")
+        .args(["-L", &socket, "send-keys", "-t", &target, "Enter"])
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to execute tmux send-keys")?;
+    if !keys_out.status.success() {
+        let stderr = String::from_utf8_lossy(&keys_out.stderr).trim().to_string();
+        bail!(
+            "tmux send-keys '{}' failed: {}",
+            session,
+            if stderr.is_empty() {
+                format!("exit status {}", keys_out.status)
+            } else {
+                stderr
+            }
+        );
+    }
+
+    Ok(())
 }
 
 pub fn resolve_cli_exe_path(exe_path: &Path) -> PathBuf {
@@ -547,6 +727,22 @@ mod tests {
         assert_eq!(
             build_exec_shell_command(Path::new("/usr/local/bin/saisonnier-dev"), "run-123"),
             "'/usr/local/bin/saisonnier-dev' exec 'run-123'"
+        );
+        assert_eq!(
+            build_interactive_exec_shell_command(
+                Path::new("/usr/local/bin/vignoble"),
+                "run-123",
+                None
+            ),
+            "'/usr/local/bin/vignoble' saisonnier exec --interactive 'run-123'"
+        );
+        assert_eq!(
+            build_interactive_exec_shell_command(
+                Path::new("/usr/local/bin/saisonnier-dev"),
+                "run-123",
+                Some("opus:high")
+            ),
+            "'/usr/local/bin/saisonnier-dev' exec --interactive --model 'opus:high' 'run-123'"
         );
         assert_eq!(
             build_resume_exec_shell_command(Path::new("/usr/local/bin/vignoble"), "run-123", None),

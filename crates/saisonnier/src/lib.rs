@@ -28,7 +28,10 @@ use commands::{
     list::{self, ListArgs},
     logs::{self, LogsArgs},
     resume::{self, ResumeArgs},
+    run::{self, RunArgs},
+    send::{self, SendArgs},
     tick::{self, TickArgs},
+    wait::{self, WaitArgs},
     ExecutionContext,
 };
 use config::{discover_config_paths, EffectiveConfig};
@@ -70,7 +73,8 @@ fn grouped_commands_help() -> String {
     format!(
         "{}\n\
          \x20 {:<10} Show queued tasks, active saisonniers, and recent runs (default) [aliases: status, ls]\n\
-         \x20 {:<10} Enqueue an autonomous task and trigger the worker queue [aliases: run, add]\n\
+         \x20 {:<10} Start an interactive session in tmux (or one-shot with --print)\n\
+         \x20 {:<10} Enqueue an autonomous task and trigger the worker queue [alias: add]\n\
          \x20 {:<10} Edit a queued task's prompt or options ($EDITOR or flags)\n\
          \x20 {:<10} Put one or more queued tasks on hold so workers skip them\n\
          \x20 {:<10} Release hold on queued tasks and trigger the worker queue\n\
@@ -82,10 +86,13 @@ fn grouped_commands_help() -> String {
          \x20 {:<10} Inspect a queued task or run receipt, prompt, and trailing log output\n\
          \x20 {:<10} Resume a past run or attach to an active run interactively [alias: attach]\n\
          \x20 {:<10} Detach from the current interactive saisonnier tmux session\n\
+         \x20 {:<10} Send a prompt to a running interactive saisonnier session [alias: prompt]\n\
+         \x20 {:<10} Wait for a running saisonnier to finish or request input\n\
          \x20 {:<10} Claim available ceps for queued tasks and reconcile crashed sessions\n\
          \x20 {:<10} Print this message or the help of the given subcommand(s)",
         color_str("Task & Queue Management:", "bold"),
         color_str("list", "cyan"),
+        color_str("run", "cyan"),
         color_str("enqueue", "cyan"),
         color_str("edit", "cyan"),
         color_str("hold", "cyan"),
@@ -98,6 +105,8 @@ fn grouped_commands_help() -> String {
         color_str("inspect", "cyan"),
         color_str("resume", "cyan"),
         color_str("detach", "cyan"),
+        color_str("send", "cyan"),
+        color_str("wait", "cyan"),
         color_str("tick", "cyan"),
         color_str("help", "cyan"),
     )
@@ -106,13 +115,14 @@ fn grouped_commands_help() -> String {
 fn status_format_and_symbols_help_section() -> String {
     format!(
         "Output format (`saisonnier list`):\n\
-         \x20 Active:  <marker> {}  {}  <branch>  [<profile>[:<model>]]  {}\n\
+         \x20 Active:  <marker> {}  {}  <branch>  [<profile>[:<model>]]  <attachment>  {}\n\
          \x20 Queued:  • {}  {}  [<profile>[:<model>]]  {}\n\
          \x20 Recent:  [<unread>] <badge> {}  <status>  {}  <branch>  (<commits>)  {}\n\n\
          Meaning of the symbols:\n\
          \x20 * {} : worker is actively running\n\
          \x20 * {} : worker is blocked on a question or permission prompt\n\
          \x20 * {} : worker is waiting for user input, or finished with no commits (`no_changes`)\n\
+         \x20 * 👀 : terminal client is currently attached to the worker's tmux session\n\
          \x20 * •  : task is queued waiting for a free cep\n\
          \x20 * ⏸  : task is queued on hold (skipped by tick until unheld)\n\
          \x20 * {} : finished run is unread (clears after `inspect`, `logs`, or `resume`)\n\
@@ -146,10 +156,14 @@ fn colored_after_help() -> String {
          More usage examples:\n\n\
          \x20 # Show queued tasks, active saisonniers, and recent runs\n\
          \x20 {bin_name}\n\n\
-         \x20 # Enqueue a new autonomous task and drain the queue\n\
+         \x20 # Start an interactive session (or detached in background with -d)\n\
+         \x20 {bin_name} run \"Add unit tests for auth token refresh\"\n\
+         \x20 {bin_name} run -d -b feat/token-tests --profile claude -m opus -f task.md\n\n\
+         \x20 # Enqueue a one-shot autonomous task and drain the queue\n\
          \x20 {bin_name} enqueue \"Add unit tests for auth token refresh\"\n\n\
-         \x20 # Enqueue with an explicit branch, agent profile, and model\n\
-         \x20 {bin_name} run -b feat/token-tests --profile claude -m opus -f task.md\n\n\
+         \x20 # Send a follow-up prompt and wait for the worker to respond or finish\n\
+         \x20 {bin_name} send <cep|branch|run-id> \"Now update the integration tests\" --wait\n\
+         \x20 {bin_name} wait [<cep|branch|run-id>]\n\n\
          \x20 # Edit a queued task in $EDITOR or via flags\n\
          \x20 {bin_name} edit <task-id> -b feat/new-branch\n\n\
          \x20 # Follow live logs or inspect a run by cep, branch, or run ID\n\
@@ -194,7 +208,7 @@ pub struct Cli {
     pub command: Option<Commands>,
 
     /// Turn on debug output
-    #[arg(short = 'd', long = "debug", env = "SAISONNIER_DEBUG", global = true)]
+    #[arg(long = "debug", env = "SAISONNIER_DEBUG", global = true)]
     pub debug: bool,
 }
 
@@ -204,8 +218,11 @@ pub enum Commands {
     #[command(visible_alias = "status", visible_alias = "ls")]
     List(ListArgs),
 
+    /// Start an interactive saisonnier session in tmux (or one-shot with --print)
+    Run(RunArgs),
+
     /// Enqueue an autonomous task and trigger the worker queue
-    #[command(visible_alias = "run", visible_alias = "add")]
+    #[command(visible_alias = "add")]
     Enqueue(EnqueueArgs),
 
     /// Edit a queued task's prompt or options ($EDITOR or flags)
@@ -241,6 +258,13 @@ pub enum Commands {
     /// Detach from the current interactive saisonnier tmux session (leaves the worker running)
     Detach(DetachArgs),
 
+    /// Send a prompt to a running interactive saisonnier session
+    #[command(visible_alias = "prompt")]
+    Send(SendArgs),
+
+    /// Wait for a running saisonnier to finish or request input
+    Wait(WaitArgs),
+
     /// Claim available ceps for queued tasks and reconcile crashed sessions
     Tick(TickArgs),
 }
@@ -249,6 +273,7 @@ impl Commands {
     fn has_parcelle(&self) -> bool {
         match self {
             Commands::List(a) => a.parcelle.is_some(),
+            Commands::Run(a) => a.parcelle.is_some(),
             Commands::Enqueue(a) => a.parcelle.is_some(),
             Commands::Edit(a) => a.parcelle.is_some(),
             Commands::Hold(a) => a.parcelle.is_some(),
@@ -260,6 +285,8 @@ impl Commands {
             Commands::Inspect(a) => a.parcelle.is_some(),
             Commands::Resume(a) => a.parcelle.is_some(),
             Commands::Detach(_) => false,
+            Commands::Send(a) => a.parcelle.is_some(),
+            Commands::Wait(a) => a.parcelle.is_some(),
             Commands::Tick(a) => a.parcelle.is_some(),
         }
     }
@@ -287,6 +314,7 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
     idx += 1;
     let mut inline = false;
     let mut resume = false;
+    let mut interactive = false;
     let mut model: Option<String> = None;
     let mut run_id: Option<String> = None;
     while idx < args.len() {
@@ -294,6 +322,7 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
             "-d" | "--debug" => debug = true,
             "--inline" => inline = true,
             "--resume" => resume = true,
+            "--interactive" => interactive = true,
             "-m" | "--model" => {
                 idx += 1;
                 let val = args.get(idx)?.to_str()?;
@@ -322,6 +351,7 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
             run_id: run_id?,
             inline,
             resume,
+            interactive,
             model,
         },
     ))
@@ -376,6 +406,7 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match command {
         Commands::List(args) => list::execute(&ctx, &args),
+        Commands::Run(args) => run::execute(&ctx, &args),
         Commands::Enqueue(args) => enqueue::execute(&ctx, &args),
         Commands::Edit(args) => edit::execute(&ctx, &args),
         Commands::Hold(args) => hold::execute_hold(&ctx, &args),
@@ -387,6 +418,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Inspect(args) => inspect::execute(&ctx, &args),
         Commands::Resume(args) => resume::execute(&ctx, &args),
         Commands::Detach(args) => detach::execute(&args),
+        Commands::Send(args) => send::execute(&ctx, &args),
+        Commands::Wait(args) => wait::execute(&ctx, &args),
         Commands::Tick(args) => tick::execute(&ctx, &args),
     }
 }
@@ -433,12 +466,18 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_debug_assert() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
     fn test_try_parse_internal_exec() {
         let (debug, parsed) =
             try_parse_internal_exec(&to_os_args(&["saisonnier", "exec", "20261128-0001-a1b2c3"]))
                 .unwrap();
         assert!(!debug);
         assert!(!parsed.inline);
+        assert!(!parsed.interactive);
         assert_eq!(parsed.run_id, "20261128-0001-a1b2c3");
 
         let (debug, parsed) = try_parse_internal_exec(&to_os_args(&[
@@ -452,8 +491,24 @@ mod tests {
         assert!(debug);
         assert!(parsed.inline);
         assert!(!parsed.resume);
+        assert!(!parsed.interactive);
         assert_eq!(parsed.model, None);
         assert_eq!(parsed.run_id, "20261128-0002-d4e5f6");
+
+        let (debug, parsed) = try_parse_internal_exec(&to_os_args(&[
+            "saisonnier",
+            "exec",
+            "--interactive",
+            "--model",
+            "opus:high",
+            "20261128-0005-a1b2c3",
+        ]))
+        .unwrap();
+        assert!(!debug);
+        assert!(parsed.interactive);
+        assert!(!parsed.resume);
+        assert_eq!(parsed.model.as_deref(), Some("opus:high"));
+        assert_eq!(parsed.run_id, "20261128-0005-a1b2c3");
 
         let (debug, parsed) = try_parse_internal_exec(&to_os_args(&[
             "saisonnier",
@@ -516,5 +571,63 @@ mod tests {
 
         let detach_cmd = Cli::try_parse_from(["saisonnier", "detach"]).unwrap();
         assert!(matches!(detach_cmd.command, Some(Commands::Detach(_))));
+
+        let run_detach = Cli::try_parse_from(["saisonnier", "run", "-d", "Fix login"]).unwrap();
+        match run_detach.command {
+            Some(Commands::Run(args)) => {
+                assert!(args.detach);
+                assert!(!args.print);
+                assert_eq!(args.prompt_arg.as_deref(), Some("Fix login"));
+            }
+            other => panic!("expected Run, got {:?}", other),
+        }
+
+        let run_empty_prompt = Cli::try_parse_from(["saisonnier", "run"]).unwrap();
+        match run_empty_prompt.command {
+            Some(Commands::Run(args)) => {
+                assert!(!args.detach);
+                assert_eq!(args.prompt_arg, None);
+            }
+            other => panic!("expected Run, got {:?}", other),
+        }
+
+        let send_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "prompt",
+            "syrah",
+            "Add tests",
+            "--wait",
+            "--until",
+            "waiting",
+        ])
+        .unwrap();
+        match send_cmd.command {
+            Some(Commands::Send(args)) => {
+                assert_eq!(args.target, "syrah");
+                assert_eq!(args.prompt_arg.as_deref(), Some("Add tests"));
+                assert!(args.wait);
+                assert_eq!(args.until, vec![wait::WaitUntil::Waiting]);
+            }
+            other => panic!("expected Send via prompt alias, got {:?}", other),
+        }
+
+        let wait_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "wait",
+            "syrah",
+            "--until",
+            "blocked",
+            "--timeout",
+            "15",
+        ])
+        .unwrap();
+        match wait_cmd.command {
+            Some(Commands::Wait(args)) => {
+                assert_eq!(args.target.as_deref(), Some("syrah"));
+                assert_eq!(args.until, vec![wait::WaitUntil::Blocked]);
+                assert_eq!(args.timeout, Some(15));
+            }
+            other => panic!("expected Wait, got {:?}", other),
+        }
     }
 }

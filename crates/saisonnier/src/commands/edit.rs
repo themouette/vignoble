@@ -473,6 +473,7 @@ mod tests {
             model: Some("opus".to_string()),
             labels,
             hold: false,
+            interactive: false,
         }
     }
 

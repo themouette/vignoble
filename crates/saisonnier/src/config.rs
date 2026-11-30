@@ -27,6 +27,7 @@ pub enum CommandSpec {
 #[serde(default)]
 pub struct PartialProfileConfig {
     pub run: Option<CommandSpec>,
+    pub interactive: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
     #[serde(alias = "default_model")]
     pub model: Option<String>,
@@ -37,6 +38,7 @@ pub struct PartialProfileConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileConfig {
     pub run: Option<CommandSpec>,
+    pub interactive: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
     pub model: Option<String>,
     #[serde(default)]
@@ -47,6 +49,9 @@ impl ProfileConfig {
     fn apply(&mut self, partial: PartialProfileConfig) {
         if let Some(run) = partial.run {
             self.run = Some(run);
+        }
+        if let Some(interactive) = partial.interactive {
+            self.interactive = Some(interactive);
         }
         if let Some(resume) = partial.resume {
             self.resume = Some(resume);
@@ -297,8 +302,10 @@ mod tests {
         assert!(cfg.profiles.contains_key("pi"));
         assert!(cfg.profiles.contains_key("claude"));
         assert!(cfg.profiles["pi"].run.is_some());
+        assert!(cfg.profiles["pi"].interactive.is_some());
         assert!(cfg.profiles["pi"].resume.is_some());
         assert!(cfg.profiles["claude"].run.is_some());
+        assert!(cfg.profiles["claude"].interactive.is_some());
         assert!(cfg.profiles["claude"].resume.is_some());
     }
 
@@ -330,7 +337,7 @@ path = "src/my-repo"
         assert_eq!(cfg.branch_template, "{user}/auto/{slug}-{run_id}");
         assert_eq!(cfg.cep_base_ref.as_deref(), Some("origin/main"));
 
-        // Overriding only `run` preserves built-in `resume` for `pi`.
+        // Overriding only `run` preserves built-in `interactive` and `resume` for `pi`.
         assert_eq!(
             cfg.profiles["pi"].run,
             Some(CommandSpec::Argv(vec![
@@ -341,6 +348,7 @@ path = "src/my-repo"
                 "go".into(),
             ]))
         );
+        assert!(cfg.profiles["pi"].interactive.is_some());
         assert!(cfg.profiles["pi"].resume.is_some());
 
         assert_eq!(

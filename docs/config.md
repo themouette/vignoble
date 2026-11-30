@@ -258,6 +258,7 @@ base = "origin/main"
 [saisonnier.profiles.pi]
 model = "opus"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
+interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
 [saisonnier.profiles.pi.env]
@@ -265,6 +266,7 @@ PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true}'
 
 [saisonnier.profiles.claude]
 run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
+interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
 
 [parcelle.devbox]
@@ -280,10 +282,11 @@ path = "projects/my-repo"
 | `default_model` *(alias `model`)* | `string` (optional) | — | Default model name or pattern when neither `--model` nor `profiles.<name>.model` is set. When omitted, the agent CLI uses its own default model. |
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
-| `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
-| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous execution command template. Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, and `$SAISONNIER_MODEL` environment variables. |
-| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume [-m <model>] [--tmux] <run-id>` (executed directly in the current terminal by default, or in `tmux` when `--tmux` is passed). |
-| `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to both `run` and `resume` (including `saisonnier resume --tmux`). Values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
+| `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier run -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
+| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous one-shot command template (`saisonnier enqueue` or `saisonnier run --print`). Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, `$SAISONNIER_MODEL`, and `$SAISONNIER_LABELS` environment variables. |
+| `profiles.<name>.interactive` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive session command template used by `saisonnier run [prompt]` (falls back to `resume` or `run` when omitted). Runs on the dedicated `tmux -L vignoble` socket with `alternate-screen off` and `Ctrl-\` detach so `saisonnier logs`, `saisonnier inspect`, `saisonnier send`, and `saisonnier wait` can interact with and capture unwrapped scrollback. |
+| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume [-m <model>] [--inline] [<target>]` (alias `saisonnier attach`). Wrapped in the `saisonnier exec` lifecycle inside `tmux` by default (or directly in the current terminal when `--inline` is passed) so resumed runs update their receipt, auto-release clean ceps on exit, and drain the queue. |
+| `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to `run`, `interactive`, and `resume`. Values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `interactive`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
 
 #### Example: Scoping `PI_AUTOMODE_SETTINGS_JSON` to `saisonnier` Workers
 
@@ -302,11 +305,11 @@ PI_AUTOMODE_SETTINGS_JSON = '''
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 
-- `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` and editable via `saisonnier edit <task-id>` or removable via `saisonnier cancel <task-id>`.
-- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <run-id>` and removed via `saisonnier clean [<run-id>...]`.
-- `runs/<run-id>.log` — Combined stdout/stderr captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <run-id>`.
+- `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` or `saisonnier run`, editable via `saisonnier edit <task-id>`, holdable via `saisonnier hold` / `unhold`, or removable via `saisonnier cancel <cep|branch|task-id>`.
+- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <cep|branch|run-id>` and removed via `saisonnier clean [<run-id>...]`.
+- `runs/<run-id>.log` — Combined stdout/stderr or unwrapped `tmux capture-pane -p -J` pane output captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`.
 - `runs/<run-id>.prompt.md` — Task prompt snapshot passed to the worker via `{prompt_file}` and `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE`.
-- `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume <run-id>`.
+- `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume [<cep|branch|run-id>]`.
 
 ### `[parcelle.<name>]` Entries
 

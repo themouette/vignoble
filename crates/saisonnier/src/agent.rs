@@ -44,6 +44,9 @@ impl BuiltInAgent {
                 run: Some(CommandSpec::Shell(
                     r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT""#.to_string(),
                 )),
+                interactive: Some(CommandSpec::Shell(
+                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}"#.to_string(),
+                )),
                 resume: Some(CommandSpec::Shell(
                     r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#.to_string(),
                 )),
@@ -53,6 +56,9 @@ impl BuiltInAgent {
             Self::Claude => ProfileConfig {
                 run: Some(CommandSpec::Shell(
                     r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT""#.to_string(),
+                )),
+                interactive: Some(CommandSpec::Shell(
+                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}"#.to_string(),
                 )),
                 resume: Some(CommandSpec::Shell(
                     r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID""#.to_string(),
@@ -359,6 +365,7 @@ mod tests {
             assert!(!agent.display_name().is_empty());
             let profile = agent.default_profile();
             assert!(profile.run.is_some());
+            assert!(profile.interactive.is_some());
             assert!(profile.resume.is_some());
         }
     }

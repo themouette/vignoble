@@ -188,6 +188,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
             run_id: receipt.run_id,
             inline: false,
             resume: true,
+            interactive: false,
             model: args.model.clone(),
         },
     )

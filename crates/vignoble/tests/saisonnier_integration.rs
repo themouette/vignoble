@@ -504,6 +504,7 @@ echo "line 4"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&unowned_crashed_receipt).unwrap();
     env.cmd().args(["list"]).assert().success();
@@ -551,6 +552,7 @@ echo "line 4"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -608,6 +610,7 @@ echo "line 4"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -663,6 +666,7 @@ echo "line 4"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1321,6 +1325,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1374,6 +1379,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1464,6 +1470,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1538,6 +1545,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1643,6 +1651,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -2710,6 +2719,7 @@ git commit -m "Commit from queued task after resume auto-release"
         summary: None,
         seen: true,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&crashed_resume_receipt).unwrap();
 
@@ -2931,6 +2941,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&other_receipt).unwrap();
 
@@ -3005,6 +3016,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&inspect_crash_receipt).unwrap();
 
@@ -3042,6 +3054,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&cancel_crash_receipt).unwrap();
 
@@ -3091,6 +3104,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         summary: None,
         seen: false,
         labels: Default::default(),
+        interactive: false,
     };
     env.store().write_receipt(&cancel_cep_receipt).unwrap();
 
@@ -3203,6 +3217,7 @@ exit 0
                 summary: None,
                 seen: false,
                 labels: Default::default(),
+                interactive: false,
             })
             .unwrap();
     }
@@ -3367,6 +3382,7 @@ exit 0
                 summary: None,
                 seen: false,
                 labels: Default::default(),
+                interactive: false,
             })
             .unwrap();
 
@@ -3402,4 +3418,708 @@ exit 0
         assert!(!after_kill.success());
         env.kill_tmux_server();
     }
+}
+
+#[test]
+fn test_interactive_run_detach_queue_fallback_and_print_flag() {
+    let env = TestEnv::setup(&["syrah"]);
+    let mode_log = env._tmp.path().join("mode-log.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "dual"
+
+[saisonnier.profiles.dual]
+run = "printf 'print|%s|%s\n' \"$SAISONNIER_BRANCH\" \"$SAISONNIER_PROMPT\" >> '{}'"
+interactive = "printf 'interactive|%s|%s\n' \"$SAISONNIER_BRANCH\" \"$SAISONNIER_PROMPT\" >> '{}'"
+
+[saisonnier.profiles.fallback_resume]
+run = "printf 'run-only\n' >> '{}'"
+resume = "printf 'resume-fallback|%s\n' \"$SAISONNIER_PROMPT\" >> '{}'"
+"#,
+        mode_log.display(),
+        mode_log.display(),
+        mode_log.display(),
+        mode_log.display(),
+    ));
+
+    // 1. `saisonnier run --print` delegates to one-shot `enqueue` (`interactive = false`, uses `profile.run`).
+    env.cmd()
+        .args([
+            "run",
+            "--print",
+            "--inline",
+            "-b",
+            "feat/one-shot",
+            "One-shot prompt",
+        ])
+        .assert()
+        .success();
+
+    let print_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/one-shot")
+        .unwrap()
+        .unwrap();
+    assert!(!print_receipt.interactive);
+    assert_eq!(print_receipt.status, RunStatus::NoChanges);
+
+    // 2. `saisonnier run` without a prompt runs `profile.interactive` with empty `$SAISONNIER_PROMPT`
+    //    and sets the initial marker to `💬` (whereas a promptful run sets the initial marker to `🤖`).
+    let marker_log = env._tmp.path().join("marker-log.txt");
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "dual"
+
+[saisonnier.profiles.dual]
+run = "printf 'print|%s|%s\n' \"$SAISONNIER_BRANCH\" \"$SAISONNIER_PROMPT\" >> '{mode_log}'"
+interactive = '''
+printf 'interactive|%s|%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_PROMPT" >> '{mode_log}'
+printf '%s=%s\n' "$SAISONNIER_BRANCH" "$(git config --get "cep.state.$SAISONNIER_CEP.marker")" >> '{marker_log}'
+'''
+
+[saisonnier.profiles.fallback_resume]
+run = "printf 'run-only\n' >> '{mode_log}'"
+resume = "printf 'resume-fallback|%s\n' \"$SAISONNIER_PROMPT\" >> '{mode_log}'"
+"#,
+        mode_log = mode_log.display(),
+        marker_log = marker_log.display(),
+    ));
+
+    env.cmd()
+        .args(["run", "--inline", "-b", "feat/inter-empty"])
+        .assert()
+        .success();
+
+    let inter_empty = env
+        .store()
+        .find_receipt_by_branch("feat/inter-empty")
+        .unwrap()
+        .unwrap();
+    assert!(inter_empty.interactive);
+    assert!(inter_empty.seen);
+
+    env.cmd()
+        .args([
+            "run",
+            "--inline",
+            "-b",
+            "feat/inter-with-prompt",
+            "Initial interactive prompt",
+        ])
+        .assert()
+        .success();
+
+    let marker_entries = fs::read_to_string(&marker_log).unwrap();
+    assert!(marker_entries.contains("feat/inter-empty=💬\n"));
+    assert!(marker_entries.contains("feat/inter-with-prompt=🤖\n"));
+
+    // 3. When a profile omits `interactive`, `saisonnier run` falls back to `profile.resume`.
+    env.cmd()
+        .args([
+            "run",
+            "--inline",
+            "--profile",
+            "fallback_resume",
+            "-b",
+            "feat/inter-fallback",
+            "Fallback prompt",
+        ])
+        .assert()
+        .success();
+
+    let log_lines = fs::read_to_string(&mode_log).unwrap();
+    assert_eq!(
+        log_lines,
+        concat!(
+            "print|feat/one-shot|One-shot prompt\n",
+            "interactive|feat/inter-empty|\n",
+            "interactive|feat/inter-with-prompt|Initial interactive prompt\n",
+            "resume-fallback|Fallback prompt\n",
+        )
+    );
+
+    // 4. Lock `syrah` so no `cep` is free:
+    //    - `saisonnier run` without `-d` fails with guidance to pass `-d` or `cep release`.
+    //    - `saisonnier run -d` queues a `QueuedTask` with `interactive = true`.
+    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("manual-hold")).unwrap();
+
+    env.cmd()
+        .args(["run", "Blocked interactive session"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("No free cep available"))
+        .stderr(predicate::str::contains("-d"));
+
+    env.cmd()
+        .args([
+            "run",
+            "-d",
+            "-b",
+            "feat/queued-inter",
+            "Queued interactive prompt",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Enqueued interactive task"));
+
+    let queued = env.store().list_tasks().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].interactive);
+    assert_eq!(queued[0].branch.as_deref(), Some("feat/queued-inter"));
+    assert_eq!(queued[0].prompt, "Queued interactive prompt");
+
+    // Release `syrah` and run `saisonnier tick --inline`: the queued interactive task runs via `profile.interactive`.
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path("syrah")).unwrap();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let drained_inter = env
+        .store()
+        .find_receipt_by_branch("feat/queued-inter")
+        .unwrap()
+        .unwrap();
+    assert!(drained_inter.interactive);
+    let final_log = fs::read_to_string(&mode_log).unwrap();
+    assert!(final_log.contains("interactive|feat/queued-inter|Queued interactive prompt\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_interactive_tmux_scrollback_capture_send_and_wait() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah"]);
+
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_log = env._tmp.path().join("tmux-inter.log");
+    let buffer_file = env._tmp.path().join("tmux-buffer.txt");
+    let pane_scrollback = env._tmp.path().join("pane-scrollback.txt");
+    fs::write(
+        &pane_scrollback,
+        "Interactive agent line 1\nUnwrapped long line 2 from capture-pane\n\n\n",
+    )
+    .unwrap();
+
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+printf 'ARGS=%s\n' "$*" >> '{log}'
+if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  has-session) exit 0 ;;
+  capture-pane)
+    cat '{scrollback}'
+    exit 0
+    ;;
+  load-buffer)
+    cat > '{buf}'
+    exit 0
+    ;;
+  paste-buffer|send-keys|attach-session|switch-client|set-option|bind-key|list-sessions|kill-session)
+    exit 0
+    ;;
+  new-session|new-window)
+    for last; do :; done
+    exec /bin/sh -c "$last"
+    ;;
+esac
+exit 0
+"#,
+            log = tmux_log.display(),
+            scrollback = pane_scrollback.display(),
+            buf = buffer_file.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "inter"
+
+[saisonnier.profiles.inter]
+interactive = '''
+echo "done" > inter.txt
+git add inter.txt
+git commit -m "Interactive commit"
+'''
+run = '''
+echo "from print run"
+echo "dirty" > dirty-print.txt
+'''
+resume = '''
+git add dirty-print.txt
+git commit -m "Resume print run"
+'''
+"#,
+    );
+
+    // 1. `saisonnier run -d` spawns `exec --interactive` in tmux, sets `alternate-screen off`,
+    //    and before exit captures unwrapped pane scrollback via `capture-pane -p -J -S -` into `.log`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["run", "-d", "-b", "feat/inter-scroll", "Build feature"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Started detached interactive session",
+        ));
+
+    let inter_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/inter-scroll")
+        .unwrap()
+        .unwrap();
+    assert!(inter_receipt.interactive);
+    assert_eq!(inter_receipt.status, RunStatus::Completed);
+    assert_eq!(
+        fs::read_to_string(&inter_receipt.log_path).unwrap(),
+        "Interactive agent line 1\nUnwrapped long line 2 from capture-pane\n"
+    );
+    assert_eq!(
+        inter_receipt.summary.as_deref(),
+        Some("Unwrapped long line 2 from capture-pane")
+    );
+
+    let tmux_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(tmux_calls.contains(&format!(
+        "ARGS=-L {} set-option -t ={}: alternate-screen off",
+        env.tmux_socket, inter_receipt.tmux_session
+    )));
+    assert!(tmux_calls.contains(&format!(
+        "ARGS=-L {} capture-pane -p -J -S - -t ={}:",
+        env.tmux_socket, inter_receipt.tmux_session
+    )));
+
+    // 2. Resuming a `-p` run that already has a non-empty `.log` file does NOT overwrite `.log` with `capture-pane`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/print-preserve", "Leave dirty print"])
+        .assert()
+        .success();
+    let print_run = env
+        .store()
+        .find_receipt_by_branch("feat/print-preserve")
+        .unwrap()
+        .unwrap();
+    assert!(!print_run.interactive);
+    assert_eq!(
+        fs::read_to_string(&print_run.log_path).unwrap().trim(),
+        "from print run"
+    );
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["resume", "--tmux", &print_run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&print_run.log_path).unwrap().trim(),
+        "from print run"
+    );
+
+    // 3. While an interactive run is `Running` with no `.log` file and no `.session.jsonl` events,
+    //    `saisonnier logs` and `saisonnier inspect` read live unwrapped scrollback via `capture-pane`,
+    //    and `saisonnier send` (alias `prompt`) injects stdin via `load-buffer` + `paste-buffer -d -p` + `send-keys Enter`.
+    let live_id = "20261130-050000-liveinter".to_string();
+    let live_session = format!("saisonnier-{}", live_id);
+    let syrah_sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (feat/live-inter)", live_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "💬").unwrap();
+
+    let live_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: live_id.clone(),
+        task_id: format!("{}-task", live_id),
+        cep: "syrah".to_string(),
+        branch: "feat/live-inter".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: syrah_sha,
+        end_sha: None,
+        profile: "inter".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&live_id),
+        log_path: env.store().log_path(&live_id),
+        session_path: env.store().session_path(&live_id),
+        session_id: "00000000-0000-4000-8000-000000000095".to_string(),
+        tmux_session: live_session.clone(),
+        pid: None,
+        started_at: "2026-11-30T05:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: true,
+    };
+    env.store().write_receipt(&live_receipt).unwrap();
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["logs", "--raw", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Interactive agent line 1\nUnwrapped long line 2 from capture-pane\n",
+        ));
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["inspect", "syrah", "-n", "1"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Unwrapped long line 2 from capture-pane",
+        ));
+
+    // Send a prompt starting with `-t` and containing a trailing newline via `saisonnier prompt` alias + `--wait`.
+    // `saisonnier prompt` transitions the marker from `💬` to `🤖` before injecting the prompt,
+    // strips the single trailing newline, and uses a session+PID-scoped named tmux buffer (`-b saisonnier-...`).
+    fs::write(&tmux_log, "").unwrap();
+    let git_for_thread = env.git();
+    let marker_changer = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            if get_agent_marker(&git_for_thread, "syrah").as_deref() == Some("🤖") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            get_agent_marker(&git_for_thread, "syrah").as_deref(),
+            Some("🤖"),
+            "expected saisonnier prompt to set marker to 🤖 before waiting"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        set_agent_marker(&git_for_thread, "syrah", "❓").unwrap();
+    });
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args([
+            "prompt",
+            "--wait",
+            "syrah",
+            "--",
+            "-t tricky flag\nsecond line\n",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&live_id))
+        .stdout(predicate::str::contains("blocked"));
+
+    marker_changer.join().unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&buffer_file).unwrap(),
+        "-t tricky flag\nsecond line"
+    );
+    let send_tmux_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(send_tmux_calls.contains(&format!(
+        "ARGS=-L {} load-buffer -b saisonnier-{}-",
+        env.tmux_socket, live_session
+    )));
+    assert!(send_tmux_calls.contains(&format!(
+        "ARGS=-L {} paste-buffer -d -p -b saisonnier-{}-",
+        env.tmux_socket, live_session
+    )));
+    assert!(send_tmux_calls.contains(&format!(
+        "ARGS=-L {} send-keys -t ={}: Enter",
+        env.tmux_socket, live_session
+    )));
+
+    // 4. `saisonnier wait` (with omitted target) waits for transition from `🤖` to `💬` (`waiting`) or `finished`,
+    //    and respects `--until` and `--timeout`.
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["wait", "syrah", "--timeout", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Timed out after 0s"));
+
+    let git_for_wait = env.git();
+    let store_for_wait = env.store();
+    let live_id_for_wait = live_id.clone();
+    let transition_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        set_agent_marker(&git_for_wait, "syrah", "💬").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut r = store_for_wait.read_receipt(&live_id_for_wait).unwrap();
+        r.status = RunStatus::Completed;
+        r.finished_at = Some("2026-11-30T05:01:00Z".to_string());
+        store_for_wait.write_receipt(&r).unwrap();
+    });
+
+    // Default `saisonnier wait` (no target) returns as soon as `syrah` enters `💬` (`waiting`).
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["wait"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&live_id))
+        .stdout(predicate::str::contains("waiting"));
+
+    // `saisonnier wait syrah --until finished` ignores `💬` and waits until `status` is `Completed`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["wait", "syrah", "--until", "finished"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&live_id))
+        .stdout(predicate::str::contains("completed"));
+
+    transition_thread.join().unwrap();
+
+    // 5. `saisonnier logs -f` polls `capture-pane` scrollback during an interactive run and deduplicates `.log` on exit.
+    let follow_id = "20261130-050200-followcap".to_string();
+    let follow_session = format!("saisonnier-{}", follow_id);
+    fs::write(&pane_scrollback, "Line 1 from capture\n").unwrap();
+    let follow_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: follow_id.clone(),
+        task_id: format!("{}-task", follow_id),
+        cep: "syrah".to_string(),
+        branch: "feat/follow-cap".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap(),
+        end_sha: None,
+        profile: "inter".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&follow_id),
+        log_path: env.store().log_path(&follow_id),
+        session_path: env.store().session_path(&follow_id),
+        session_id: "00000000-0000-4000-8000-000000000096".to_string(),
+        tmux_session: follow_session,
+        pid: None,
+        started_at: "2026-11-30T05:02:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: true,
+    };
+    env.store().write_receipt(&follow_receipt).unwrap();
+
+    let scrollback_for_thread = pane_scrollback.clone();
+    let store_for_follow = env.store();
+    let follow_id_for_thread = follow_id.clone();
+    let log_path_for_thread = follow_receipt.log_path.clone();
+    let follow_updater = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            if store_for_follow
+                .read_receipt(&follow_id_for_thread)
+                .map(|r| r.seen)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        fs::write(
+            &scrollback_for_thread,
+            "Line 1 from capture\nLine 2 streamed mid-run\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        fs::write(
+            &log_path_for_thread,
+            "Line 1 from capture\nLine 2 streamed mid-run\nLine 3 flushed on exit\n",
+        )
+        .unwrap();
+        let mut r = store_for_follow
+            .read_receipt(&follow_id_for_thread)
+            .unwrap();
+        r.status = RunStatus::Completed;
+        r.finished_at = Some("2026-11-30T05:02:05Z".to_string());
+        store_for_follow.write_receipt(&r).unwrap();
+    });
+
+    let follow_out = env
+        .cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["logs", "-f", "--raw", &follow_id])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    follow_updater.join().unwrap();
+    assert_eq!(
+        String::from_utf8(follow_out).unwrap(),
+        "Line 1 from capture\nLine 2 streamed mid-run\nLine 3 flushed on exit\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_interactive_run_parcelle_tty_and_list_attention_order() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah", "merlot", "pinot"]);
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let ssh_log = env._tmp.path().join("ssh-calls.log");
+    let fake_ssh = fake_bin_dir.join("ssh");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nstdin_data=$(cat || true)\nprintf 'ARGS=%s|STDIN=%s\\n' \"$*\" \"$stdin_data\" >> '{}'\n",
+            ssh_log.display()
+        ),
+    )
+    .unwrap();
+    let mut ssh_perms = fs::metadata(&fake_ssh).unwrap().permissions();
+    ssh_perms.set_mode(0o755);
+    fs::set_permissions(&fake_ssh, ssh_perms).unwrap();
+
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    tmux_perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+    env.write_config(
+        r#"
+[parcelle.remote]
+host = "devbox"
+path = "/work/repo"
+"#,
+    );
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    // 1. Interactive `saisonnier run --parcelle remote "<prompt>"` preserves `ssh -t` and forwards `--prompt`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["run", "--parcelle", "remote", "Hello interactive parcelle"])
+        .assert()
+        .success();
+
+    // 2. Detached `saisonnier run -d --parcelle remote "<prompt>"` pipes the prompt via `--file -` without `-t`.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args([
+            "run",
+            "-d",
+            "--parcelle",
+            "remote",
+            "Hello detached parcelle",
+        ])
+        .assert()
+        .success();
+
+    let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
+    let lines: Vec<&str> = ssh_calls.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("ARGS=-t devbox ")
+            && lines[0].contains("'--prompt' 'Hello interactive parcelle'")
+            && lines[0].ends_with("|STDIN="),
+        "expected interactive run --parcelle to allocate ssh -t and pass --prompt, got: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("ARGS=devbox ")
+            && lines[1].contains("'--file' '-' '--detach'")
+            && lines[1].ends_with("|STDIN=Hello detached parcelle"),
+        "expected detached run -d --parcelle to omit -t and pass prompt via stdin, got: {}",
+        lines[1]
+    );
+
+    // 3. `saisonnier list` orders active runs by attention priority: `❓` > `💬` > `🤖`.
+    let sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    for (run_id, cep, marker) in [
+        ("20261130-060001-work", "syrah", "🤖"),
+        ("20261130-060002-wait", "merlot", "💬"),
+        ("20261130-060003-block", "pinot", "❓"),
+    ] {
+        lock_worktree(
+            &env.git(),
+            &env.cep_path(cep),
+            Some(&format!("saisonnier:{} (feat/{})", run_id, cep)),
+        )
+        .unwrap();
+        set_agent_marker(&env.git(), cep, marker).unwrap();
+        env.store()
+            .write_receipt(&RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.to_string(),
+                task_id: format!("{}-task", run_id),
+                cep: cep.to_string(),
+                branch: format!("feat/{}", cep),
+                base: Some("origin/main".to_string()),
+                start_sha: sha.clone(),
+                end_sha: None,
+                profile: "pi".to_string(),
+                model: None,
+                prompt_file: env.store().prompt_path(run_id),
+                log_path: env.store().log_path(run_id),
+                session_path: env.store().session_path(run_id),
+                session_id: "00000000-0000-4000-8000-000000000097".to_string(),
+                tmux_session: format!("saisonnier-{}", run_id),
+                pid: None,
+                started_at: "2026-11-30T06:00:00Z".to_string(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: Default::default(),
+                interactive: true,
+            })
+            .unwrap();
+    }
+
+    let list_out = String::from_utf8(
+        env.cmd()
+            .env("PATH", &path_with_fakes)
+            .args(["list"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    let pos_block = list_out.find("20261130-060003-block").unwrap();
+    let pos_wait = list_out.find("20261130-060002-wait").unwrap();
+    let pos_work = list_out.find("20261130-060001-work").unwrap();
+    assert!(
+        pos_block < pos_wait && pos_wait < pos_work,
+        "expected list output to order ❓ before 💬 before 🤖, got:\n{}",
+        list_out
+    );
 }
