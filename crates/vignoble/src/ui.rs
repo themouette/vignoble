@@ -1942,9 +1942,25 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
         }
     }
 
+    let dirty_flags: Vec<bool> = thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|wt| {
+                let git = &ctx.git;
+                let path = &wt.path;
+                s.spawn(move || git_core::worktree::is_worktree_dirty(git, path).unwrap_or(false))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    });
+
     let worktree_views: Vec<WorktreeView> = worktrees
         .into_iter()
-        .map(|wt| {
+        .zip(dirty_flags)
+        .map(|(wt, dirty)| {
             let branch = wt.branch_name().map(String::from);
             let sync_status = branch
                 .as_deref()
@@ -1959,7 +1975,6 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
                 });
             let is_detached = matches!(wt.head, WorktreeHead::Detached);
             let marker = markers.get(&wt.short_name).cloned();
-            let dirty = git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(false);
             let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
             let attached = active
                 .iter()
