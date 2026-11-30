@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
 ### Added
 - `saisonnier` / `vignoble`: Replace hardcoded agent enums with declarative TOML agent definitions (`defaults.toml`), add built-in support for Codex (`codex`), OpenCode (`opencode`), and Mistral Vibe (`vibe`) alongside Pi (`pi`) and Claude Code (`claude`), enforce strict schema and multi-agent parity tests, and prompt on first interactive run to choose and persist `default_profile` in `~/.config/vignoble/config.toml`.
 - `saisonnier` / `vignoble`: Preserve multi-line worker summaries from session transcripts and final logs across `saisonnier inspect` and `vignoble ui`, with a foldable summary card in the review tab.
@@ -75,7 +77,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/themouette/vignoble/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/themouette/vignoble/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/themouette/vignoble/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/themouette/vignoble/compare/v0.3.0...v0.3.1
