@@ -938,13 +938,16 @@ export function App(): React.ReactElement {
           <span className="brand-logo" aria-hidden="true">
             🍇
           </span>
-          <div>
+          <div className="brand-content">
             <div className="brand-title-row">
               <h1 className="brand-title">vignoble ui</h1>
+              <span className="version-badge">
+                v{state?.version ?? serverVersion}
+              </span>
               {parcelles.length > 0 ? (
                 <div className="parcelle-selector-group">
                   <select
-                    className="input parcelle-select"
+                    className="parcelle-select"
                     aria-label="Select parcelle"
                     value={selectedParcelleId ?? ""}
                     onChange={(e) => handleSelectParcelle(e.target.value)}
@@ -955,13 +958,7 @@ export function App(): React.ReactElement {
                         : p.is_remote
                         ? "🌐 "
                         : "🌿 ";
-                      const suffix = p.is_current
-                        ? p.planted
-                          ? " (current)"
-                          : " (current • unplanted)"
-                        : p.host
-                        ? ` (${p.host})`
-                        : "";
+                      const suffix = p.host ? ` (${p.host})` : "";
                       return (
                         <option key={p.id} value={p.id}>
                           {prefix}
@@ -971,34 +968,18 @@ export function App(): React.ReactElement {
                       );
                     })}
                   </select>
-                  <span className="repo-badge">
-                    {state?.repo_name ?? activeParcelle?.name ?? "repo"}
-                  </span>
-                  {activeParcelle?.is_remote && activeParcelle.host && (
-                    <span
-                      className="badge badge-cyan parcelle-host-badge"
-                      title={`Remote SSH host ${activeParcelle.host}`}
-                    >
-                      🌐 {activeParcelle.host}
-                    </span>
-                  )}
                   {activeParcelle?.is_current && !activeParcelle.planted && (
-                    <>
-                      <span className="badge badge-yellow parcelle-unplanted-badge">
-                        unplanted
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-secondary plant-parcelle-btn"
-                        disabled={busyAction === "plant-parcelle"}
-                        onClick={() => void handlePlantCurrentParcelle()}
-                        title="Register this repository in ~/.config/vignoble/parcelles.toml"
-                      >
-                        {busyAction === "plant-parcelle"
-                          ? "Planting…"
-                          : "🌱 Plant"}
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-secondary plant-parcelle-btn"
+                      disabled={busyAction === "plant-parcelle"}
+                      onClick={() => void handlePlantCurrentParcelle()}
+                      title="Register this repository in ~/.config/vignoble/parcelles.toml"
+                    >
+                      {busyAction === "plant-parcelle"
+                        ? "Planting…"
+                        : "🌱 Plant"}
+                    </button>
                   )}
                   {versionDriftBadge && (
                     <span
@@ -1018,9 +999,6 @@ export function App(): React.ReactElement {
                   {state?.repo_name ?? "no-parcelle"}
                 </span>
               )}
-              <span className="version-badge">
-                v{state?.version ?? serverVersion}
-              </span>
             </div>
             <p className="brand-subtitle">
               {activeParcelle?.is_remote && activeParcelle.host

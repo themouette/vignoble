@@ -92,17 +92,24 @@ pre {
   display: flex;
   align-items: center;
   gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .brand-logo {
   font-size: 26px;
+  flex-shrink: 0;
+}
+
+.brand-content {
+  min-width: 0;
 }
 
 .brand-title-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .brand-title {
@@ -110,35 +117,48 @@ pre {
   font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 
 .parcelle-selector-group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .parcelle-select {
   width: auto;
-  min-width: 170px;
-  max-width: 320px;
-  padding: 3px 10px;
+  max-width: 240px;
+  padding: 2px 8px;
   font-size: 12px;
   font-weight: 600;
   font-family: var(--font-mono);
   border-radius: 6px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
+  background: rgba(139, 92, 246, 0.2);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.4);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.parcelle-select:hover {
+  background: rgba(139, 92, 246, 0.28);
+  border-color: rgba(139, 92, 246, 0.6);
+}
+
+.parcelle-select:focus {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.25);
+}
+
+.parcelle-select option {
+  background: var(--bg-surface);
   color: var(--text-primary);
 }
 
-.parcelle-host-badge,
-.parcelle-unplanted-badge,
-.version-drift-badge {
-  white-space: nowrap;
-}
-
+.version-drift-badge,
 .plant-parcelle-btn {
   white-space: nowrap;
 }
@@ -152,12 +172,14 @@ pre {
   font-size: 12px;
   font-weight: 600;
   font-family: var(--font-mono);
+  white-space: nowrap;
 }
 
 .version-badge {
   color: var(--text-muted);
   font-size: 11px;
   font-family: var(--font-mono);
+  white-space: nowrap;
 }
 
 .brand-subtitle {
@@ -165,12 +187,16 @@ pre {
   color: var(--text-muted);
   font-size: 11px;
   font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .topbar-stats {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .stat-pill {
@@ -182,12 +208,14 @@ pre {
   border-radius: 999px;
   padding: 5px 12px;
   font-size: 12px;
+  white-space: nowrap;
 }
 
 .stat-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .dot-cyan {
@@ -214,6 +242,7 @@ pre {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 /* Buttons */
@@ -230,6 +259,7 @@ pre {
   border: 1px solid transparent;
   transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 
 .btn:disabled {
