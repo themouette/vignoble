@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `saisonnier` / `cep`: Resolve targets across `resume` (`attach`), `inspect`, `logs`, and `cancel` by `cep` name, branch name, or `run_id`/`task_id` prefix, and support zero-argument `saisonnier attach` / `resume` smart target selection.
 - `saisonnier` / `vignoble`: Host worker PTYs on a dedicated `tmux -L vignoble` socket with `Ctrl-\` prefix-free detach, `saisonnier detach` (`/detach` and `/vignoble:detach` agent commands), and live `👀 attached` / `detached` tracking.
 - `saisonnier`: Add interactive `saisonnier run [-d] [prompt]` (`[saisonnier.profiles.<name>].interactive`), `saisonnier send` (`prompt`) for injecting prompts into live workers, `saisonnier wait` (`--until blocked|waiting|finished`), unwrapped `tmux capture-pane -p -J` log capture, and attention-prioritized `saisonnier list` ordering.
+- `saisonnier` / `vignoble`: Enforce the same-`cep` session history constraint in `saisonnier resume` (removing `--any-cep`), distinguish missing or busy `cep` errors from Git branch errors, and support interactive and flag-based branch recovery (`--recreate-branch`, `--detach`, `-b <branch>`, and `vignoble ui` branch recovery controls) when a finished run's branch was deleted or is checked out in another worktree.
 
 ## [0.3.1] - 2026-11-30
 

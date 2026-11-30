@@ -4,18 +4,24 @@ use crate::{
         resolve_run_target, ExecutionContext,
     },
     parcelle,
-    store::RunStatus,
+    store::{RunReceipt, RunStatus},
     tmux,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use dialoguer::{console::Term, theme::ColorfulTheme, Input, Select};
 use git_core::{
-    worktree::{checkout_branch_in_worktree, list_worktrees, lock_worktree, unlock_worktree},
-    WorktreeHead, WorktreeInfo,
+    worktree::{
+        checkout_branch_in_worktree, checkout_detached_in_worktree, detach_worktree_head,
+        is_worktree_dirty, list_worktrees, lock_worktree, unlock_worktree,
+    },
+    GitRunner, WorktreeInfo,
 };
+use std::io::IsTerminal;
+use std::path::PathBuf;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct ResumeArgs {
     /// Target cep, branch, or run ID to resume or attach to (auto-selects when omitted)
     pub run_id: Option<String>,
@@ -23,6 +29,18 @@ pub struct ResumeArgs {
     /// Override model when resuming the session
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
+
+    /// Resume on a new or existing branch name (updates the run receipt branch)
+    #[arg(short = 'b', long = "branch")]
+    pub branch: Option<String>,
+
+    /// Recreate the run's original branch at its commit if the branch was deleted locally
+    #[arg(long = "recreate-branch")]
+    pub recreate_branch: bool,
+
+    /// Resume on detached HEAD in the run's original worktree
+    #[arg(long = "detach")]
+    pub detach: bool,
 
     /// Open or attach to a tmux session (default when tmux is available)
     #[arg(long = "tmux")]
@@ -32,16 +50,42 @@ pub struct ResumeArgs {
     #[arg(long = "inline")]
     pub inline: bool,
 
-    /// Allow claiming another free cep if the run's original cep is unavailable
-    #[arg(long = "any-cep")]
-    pub any_cep: bool,
-
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumeBranchOptions {
+    pub branch: Option<String>,
+    pub recreate_branch: bool,
+    pub detach: bool,
+    pub detach_holder: bool,
+    pub allow_interactive: bool,
+}
+
+impl ResumeBranchOptions {
+    pub fn from_cli(args: &ResumeArgs) -> Self {
+        Self {
+            branch: args.branch.clone(),
+            recreate_branch: args.recreate_branch,
+            detach: args.detach,
+            detach_holder: false,
+            allow_interactive: true,
+        }
+    }
+}
+
 pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
+    let branch_opts = ResumeBranchOptions::from_cli(args);
+    execute_with_options(ctx, args, &branch_opts)
+}
+
+pub fn execute_with_options(
+    ctx: &ExecutionContext,
+    args: &ResumeArgs,
+    branch_opts: &ResumeBranchOptions,
+) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["resume".to_string()];
         if let Some(ref run_id) = args.run_id {
@@ -51,14 +95,21 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
             forwarded.push("--model".to_string());
             forwarded.push(model.clone());
         }
+        if let Some(ref branch) = args.branch {
+            forwarded.push("--branch".to_string());
+            forwarded.push(branch.clone());
+        }
+        if args.recreate_branch {
+            forwarded.push("--recreate-branch".to_string());
+        }
+        if args.detach {
+            forwarded.push("--detach".to_string());
+        }
         if args.tmux {
             forwarded.push("--tmux".to_string());
         }
         if args.inline {
             forwarded.push("--inline".to_string());
-        }
-        if args.any_cep {
-            forwarded.push("--any-cep".to_string());
         }
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, true);
     }
@@ -108,16 +159,9 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
             let was_already_owned = worktrees
                 .iter()
                 .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
-            let cep = select_or_claim_cep_for_resume(
-                ctx,
-                &worktrees,
-                &receipt.run_id,
-                &receipt.cep,
-                &receipt.branch,
-                args.any_cep,
-            )?;
-
             let prev_receipt = receipt.clone();
+            let cep = select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
+
             receipt.cep = cep.short_name.clone();
             receipt.seen = true;
             receipt.status = RunStatus::Running;
@@ -196,7 +240,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ResumeArgs) -> Result<()> {
 
 pub fn rollback_failed_resume_spawn(
     ctx: &ExecutionContext,
-    prev_receipt: &crate::store::RunReceipt,
+    prev_receipt: &RunReceipt,
     cep: &WorktreeInfo,
     was_already_owned: bool,
 ) {
@@ -206,110 +250,377 @@ pub fn rollback_failed_resume_spawn(
         }
     }
     if !was_already_owned {
-        if matches!(cep.head, WorktreeHead::Detached) {
-            let _ = git_core::worktree::detach_worktree_head(&ctx.git, &cep.path);
-        }
+        let _ = detach_worktree_head(&ctx.git, &cep.path);
         let _ = unlock_worktree(&ctx.git, &cep.path);
     }
+}
+
+fn is_valid_commit(git: &GitRunner, spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let commit_spec = format!("{}^{{commit}}", trimmed);
+    git.git(&["rev-parse", "--verify", "--quiet", &commit_spec])
+        .is_ok()
+}
+
+pub fn resolve_resume_commit_ref(git: &GitRunner, receipt: &RunReceipt) -> String {
+    if let Some(ref end_sha) = receipt.end_sha {
+        if is_valid_commit(git, end_sha) {
+            return end_sha.clone();
+        }
+    }
+    let origin_branch = format!("origin/{}", receipt.branch);
+    if is_valid_commit(git, &origin_branch) {
+        return origin_branch;
+    }
+    if is_valid_commit(git, &receipt.start_sha) {
+        return receipt.start_sha.clone();
+    }
+    if let Some(ref base) = receipt.base {
+        if is_valid_commit(git, base) {
+            return base.clone();
+        }
+    }
+    "HEAD".to_string()
+}
+
+pub fn short_sha_for_ref(git: &GitRunner, target_ref: &str) -> String {
+    git.git(&["rev-parse", "--short=7", target_ref])
+        .unwrap_or_else(|_| target_ref.chars().take(7).collect())
+}
+
+fn is_interactive_terminal(allow_interactive: bool) -> bool {
+    allow_interactive && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn prompt_new_branch_name() -> Result<String> {
+    let raw: String = Input::with_theme(&ColorfulTheme::default())
+        .with_prompt("New branch name")
+        .interact_text_on(&Term::stderr())
+        .context("Failed to read new branch name")?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("New branch name cannot be empty.");
+    }
+    Ok(trimmed)
+}
+
+enum CheckoutPlan {
+    KeepCurrent,
+    CheckoutExistingBranch {
+        branch: String,
+        detach_holder: Option<PathBuf>,
+    },
+    CreateBranch {
+        branch: String,
+        start_point: String,
+    },
+    CheckoutDetached {
+        target_ref: String,
+    },
+}
+
+fn build_new_branch_plan(
+    git: &GitRunner,
+    worktrees: &[WorktreeInfo],
+    orig: &WorktreeInfo,
+    run_id: &str,
+    new_branch: &str,
+    start_point: &str,
+) -> Result<(String, CheckoutPlan)> {
+    let trimmed = new_branch.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("Branch name cannot be empty.");
+    }
+    if orig.branch_name() == Some(trimmed.as_str()) {
+        return Ok((trimmed, CheckoutPlan::KeepCurrent));
+    }
+    if git.branch_exists(&trimmed, None) {
+        if let Some(holder) = worktrees.iter().find(|wt| {
+            wt.short_name != orig.short_name && wt.branch_name() == Some(trimmed.as_str())
+        }) {
+            bail!(
+                "Cannot resume '{}': branch '{}' is currently checked out in worktree '{}'.",
+                run_id,
+                trimmed,
+                holder.short_name
+            );
+        }
+        return Ok((
+            trimmed.clone(),
+            CheckoutPlan::CheckoutExistingBranch {
+                branch: trimmed,
+                detach_holder: None,
+            },
+        ));
+    }
+    Ok((
+        trimmed.clone(),
+        CheckoutPlan::CreateBranch {
+            branch: trimmed,
+            start_point: start_point.to_string(),
+        },
+    ))
 }
 
 pub fn select_or_claim_cep_for_resume(
     ctx: &ExecutionContext,
     worktrees: &[WorktreeInfo],
-    run_id: &str,
-    original_cep: &str,
-    branch: &str,
-    any_cep: bool,
+    receipt: &mut RunReceipt,
+    opts: &ResumeBranchOptions,
 ) -> Result<WorktreeInfo> {
-    if let Some(orig) = worktrees
+    let orig = worktrees
         .iter()
-        .find(|wt| !wt.is_main && wt.short_name == original_cep)
-    {
-        if is_worktree_owned_by_run(orig, run_id) {
-            if orig.branch_name() != Some(branch) {
-                checkout_branch_in_worktree(&ctx.git, &orig.path, branch, false, None)?;
-            }
-            return Ok(orig.clone());
-        }
-
-        if orig.locked.is_none() {
-            let reason = format!("saisonnier:resume:{} ({})", run_id, branch);
-            lock_worktree(&ctx.git, &orig.path, Some(&reason))?;
-            if orig.branch_name() != Some(branch) {
-                if let Err(err) =
-                    checkout_branch_in_worktree(&ctx.git, &orig.path, branch, false, None)
-                {
-                    let _ = unlock_worktree(&ctx.git, &orig.path);
-                    return Err(err.into());
-                }
-            }
-            return Ok(orig.clone());
-        }
-
-        if !any_cep {
-            let lock_reason = orig.locked.as_deref().unwrap_or("locked");
-            bail!(
-                "Worktree '{}' for run '{}' is currently claimed ({}). Wait for it to finish, release it with 'cep release {}', or pass '--any-cep' to resume in another worktree.",
-                original_cep,
-                run_id,
-                lock_reason,
-                original_cep
-            );
-        }
-    } else if !any_cep {
-        bail!(
-            "Worktree '{}' for run '{}' no longer exists. Recreate it with 'cep create {}' or pass '--any-cep' to resume in another worktree.",
-            original_cep,
-            run_id,
-            original_cep
-        );
-    }
-
-    if let Some(holder) = worktrees.iter().find(|wt| wt.branch_name() == Some(branch)) {
-        if holder.is_main {
-            bail!(
-                "Branch '{}' is currently checked out in the main repository worktree.",
-                branch
-            );
-        }
-        if is_worktree_owned_by_run(holder, run_id) {
-            return Ok(holder.clone());
-        }
-        if holder.locked.is_some() {
-            bail!(
-                "Branch '{}' is already checked out in claimed worktree '{}'.",
-                branch,
-                holder.short_name
-            );
-        }
-        let reason = format!("saisonnier:resume:{} ({})", run_id, branch);
-        lock_worktree(&ctx.git, &holder.path, Some(&reason))?;
-        return Ok(holder.clone());
-    }
-
-    let candidate = worktrees
-        .iter()
-        .filter(|wt| !wt.is_main && wt.locked.is_none())
-        .find(|wt| matches!(wt.head, WorktreeHead::Detached))
-        .or_else(|| {
-            worktrees
-                .iter()
-                .find(|wt| !wt.is_main && wt.locked.is_none())
-        })
+        .find(|wt| !wt.is_main && wt.short_name == receipt.cep)
         .ok_or_else(|| {
             anyhow!(
-                "No unclaimed worktree available in the pool to resume run '{}'. Release a cep or run 'cep create'.",
-                run_id
+                "Cannot resume '{}': worktree '{}' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create {}'.",
+                receipt.run_id,
+                receipt.cep,
+                receipt.cep
             )
         })?;
 
-    let reason = format!("saisonnier:resume:{} ({})", run_id, branch);
-    lock_worktree(&ctx.git, &candidate.path, Some(&reason))?;
-
-    if let Err(err) = checkout_branch_in_worktree(&ctx.git, &candidate.path, branch, false, None) {
-        let _ = unlock_worktree(&ctx.git, &candidate.path);
-        return Err(err.into());
+    let was_already_owned = is_worktree_owned_by_run(orig, &receipt.run_id);
+    if !was_already_owned && orig.locked.is_some() {
+        let lock_reason = orig.locked.as_deref().unwrap_or("locked");
+        bail!(
+            "Cannot resume '{}': worktree '{}' is required for this session's history, but it is currently claimed ({}). Wait for it to finish or release it with 'cep release {}'.",
+            receipt.run_id,
+            receipt.cep,
+            lock_reason,
+            receipt.cep
+        );
     }
 
-    Ok(candidate.clone())
+    let branch_exists_locally = ctx.git.branch_exists(&receipt.branch, None);
+    let default_start_ref = if branch_exists_locally {
+        receipt.branch.clone()
+    } else {
+        resolve_resume_commit_ref(&ctx.git, receipt)
+    };
+
+    let (effective_branch, plan) = if let Some(ref explicit_branch) = opts.branch {
+        // Case A: Explicit `-b <new_branch>`
+        build_new_branch_plan(
+            &ctx.git,
+            worktrees,
+            orig,
+            &receipt.run_id,
+            explicit_branch,
+            &default_start_ref,
+        )?
+    } else if opts.detach {
+        // Case B: Explicit `--detach`
+        (
+            receipt.branch.clone(),
+            CheckoutPlan::CheckoutDetached {
+                target_ref: default_start_ref,
+            },
+        )
+    } else if let Some(holder) = worktrees.iter().find(|wt| {
+        wt.short_name != orig.short_name && wt.branch_name() == Some(receipt.branch.as_str())
+    }) {
+        // Case C: `receipt.branch` is currently checked out in another worktree `<holder>`
+        let holder_can_detach =
+            holder.locked.is_none() && !is_worktree_dirty(&ctx.git, &holder.path).unwrap_or(true);
+
+        if opts.detach_holder {
+            if holder.locked.is_some() {
+                bail!(
+                    "Cannot resume '{}': worktree '{}' holding branch '{}' is locked.",
+                    receipt.run_id,
+                    holder.short_name,
+                    receipt.branch
+                );
+            }
+            if is_worktree_dirty(&ctx.git, &holder.path).unwrap_or(true) {
+                bail!(
+                    "Cannot resume '{}': worktree '{}' holding branch '{}' has uncommitted changes.",
+                    receipt.run_id,
+                    holder.short_name,
+                    receipt.branch
+                );
+            }
+            (
+                receipt.branch.clone(),
+                CheckoutPlan::CheckoutExistingBranch {
+                    branch: receipt.branch.clone(),
+                    detach_holder: Some(holder.path.clone()),
+                },
+            )
+        } else if is_interactive_terminal(opts.allow_interactive) {
+            let mut items = vec![format!("Resume on detached HEAD at '{}'", receipt.branch)];
+            if holder_can_detach {
+                items.push(format!(
+                    "Detach '{}' and check out '{}' in '{}'",
+                    holder.short_name, receipt.branch, orig.short_name
+                ));
+            }
+            items.push(format!("Create a new branch from '{}'...", receipt.branch));
+
+            let prompt = format!(
+                "Branch '{}' is currently checked out in worktree '{}'. How would you like to resume?",
+                receipt.branch, holder.short_name
+            );
+            let choice = Select::with_theme(&ColorfulTheme::default())
+                .with_prompt(prompt)
+                .items(&items)
+                .default(0)
+                .interact_on(&Term::stderr())
+                .context("Failed to display branch recovery menu")?;
+
+            if choice == 0 {
+                (
+                    receipt.branch.clone(),
+                    CheckoutPlan::CheckoutDetached {
+                        target_ref: receipt.branch.clone(),
+                    },
+                )
+            } else if holder_can_detach && choice == 1 {
+                (
+                    receipt.branch.clone(),
+                    CheckoutPlan::CheckoutExistingBranch {
+                        branch: receipt.branch.clone(),
+                        detach_holder: Some(holder.path.clone()),
+                    },
+                )
+            } else {
+                let new_branch = prompt_new_branch_name()?;
+                build_new_branch_plan(
+                    &ctx.git,
+                    worktrees,
+                    orig,
+                    &receipt.run_id,
+                    &new_branch,
+                    &receipt.branch,
+                )?
+            }
+        } else {
+            bail!(
+                "Cannot resume '{}': branch '{}' is currently checked out in worktree '{}'. Pass '--detach' to resume on detached HEAD or '-b <new-branch>' to create a new branch.",
+                receipt.run_id,
+                receipt.branch,
+                holder.short_name
+            );
+        }
+    } else if !branch_exists_locally {
+        // Case D: `receipt.branch` no longer exists locally
+        let target_ref = resolve_resume_commit_ref(&ctx.git, receipt);
+        let short_sha = short_sha_for_ref(&ctx.git, &target_ref);
+
+        if opts.recreate_branch {
+            (
+                receipt.branch.clone(),
+                CheckoutPlan::CreateBranch {
+                    branch: receipt.branch.clone(),
+                    start_point: target_ref,
+                },
+            )
+        } else if is_interactive_terminal(opts.allow_interactive) {
+            let items = vec![
+                format!("Recreate branch '{}' at {}", receipt.branch, short_sha),
+                format!("Resume on detached HEAD at {}", short_sha),
+                format!("Create a new branch at {}...", short_sha),
+            ];
+            let prompt = format!(
+                "Branch '{}' for run '{}' no longer exists locally. How would you like to resume?",
+                receipt.branch, receipt.run_id
+            );
+            let choice = Select::with_theme(&ColorfulTheme::default())
+                .with_prompt(prompt)
+                .items(&items)
+                .default(0)
+                .interact_on(&Term::stderr())
+                .context("Failed to display branch recovery menu")?;
+
+            match choice {
+                0 => (
+                    receipt.branch.clone(),
+                    CheckoutPlan::CreateBranch {
+                        branch: receipt.branch.clone(),
+                        start_point: target_ref,
+                    },
+                ),
+                1 => (
+                    receipt.branch.clone(),
+                    CheckoutPlan::CheckoutDetached { target_ref },
+                ),
+                _ => {
+                    let new_branch = prompt_new_branch_name()?;
+                    build_new_branch_plan(
+                        &ctx.git,
+                        worktrees,
+                        orig,
+                        &receipt.run_id,
+                        &new_branch,
+                        &target_ref,
+                    )?
+                }
+            }
+        } else {
+            bail!(
+                "Cannot resume '{}': branch '{}' for run '{}' no longer exists locally. Pass '--recreate-branch' to recreate it at {}, '--detach' to resume on detached HEAD, or '-b <new-branch>' to create a new branch.",
+                receipt.run_id,
+                receipt.branch,
+                receipt.run_id,
+                short_sha
+            );
+        }
+    } else if orig.branch_name() == Some(receipt.branch.as_str()) {
+        (receipt.branch.clone(), CheckoutPlan::KeepCurrent)
+    } else {
+        (
+            receipt.branch.clone(),
+            CheckoutPlan::CheckoutExistingBranch {
+                branch: receipt.branch.clone(),
+                detach_holder: None,
+            },
+        )
+    };
+
+    if !was_already_owned {
+        let reason = format!(
+            "saisonnier:resume:{} ({})",
+            receipt.run_id, effective_branch
+        );
+        lock_worktree(&ctx.git, &orig.path, Some(&reason))?;
+    }
+
+    let checkout_res: Result<()> = (|| {
+        match plan {
+            CheckoutPlan::KeepCurrent => {}
+            CheckoutPlan::CheckoutExistingBranch {
+                ref branch,
+                ref detach_holder,
+            } => {
+                if let Some(holder_path) = detach_holder {
+                    detach_worktree_head(&ctx.git, holder_path)?;
+                }
+                checkout_branch_in_worktree(&ctx.git, &orig.path, branch, false, None)?;
+            }
+            CheckoutPlan::CreateBranch {
+                ref branch,
+                ref start_point,
+            } => {
+                checkout_branch_in_worktree(&ctx.git, &orig.path, branch, true, Some(start_point))?;
+            }
+            CheckoutPlan::CheckoutDetached { ref target_ref } => {
+                checkout_detached_in_worktree(&ctx.git, &orig.path, target_ref)?;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = checkout_res {
+        if !was_already_owned {
+            let _ = unlock_worktree(&ctx.git, &orig.path);
+        }
+        return Err(err);
+    }
+
+    receipt.branch = effective_branch;
+    Ok(orig.clone())
 }

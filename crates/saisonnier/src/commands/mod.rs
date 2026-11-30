@@ -335,6 +335,11 @@ fn reconcile_released_receipt_branch(
     };
 
     let mut changed = false;
+    if let Some(ref current_end) = receipt.end_sha {
+        if current_end == &branch_sha || ctx.git.is_ancestor(&branch_sha, current_end) {
+            return Ok(false);
+        }
+    }
     if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
         receipt.end_sha = Some(branch_sha.clone());
         changed = true;

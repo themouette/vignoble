@@ -1315,6 +1315,43 @@ pre {
   flex: 1;
 }
 
+.branch-warning-inline {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #fdba74;
+}
+
+.branch-recovery-box {
+  background: rgba(249, 115, 22, 0.1);
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.branch-recovery-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #fdba74;
+}
+
+.branch-recovery-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.radio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
 .cli-hint {
   display: flex;
   flex-direction: column;

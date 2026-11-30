@@ -25,6 +25,7 @@ import {
 import type {
   AppStateResponse,
   QueuedTask,
+  ResumeBranchAction,
   RunDetailResponse,
   RunReceipt,
   RunStatus,
@@ -2064,6 +2065,8 @@ function RunInspector({
   const [busy, setBusy] = useState<boolean>(false);
   const [followUpPrompt, setFollowUpPrompt] = useState<string>("");
   const [resumeModel, setResumeModel] = useState<string>("");
+  const [branchAction, setBranchAction] = useState<ResumeBranchAction | "">("");
+  const [newBranchName, setNewBranchName] = useState<string>("");
   const [labelInput, setLabelInput] = useState<string>("");
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
@@ -2072,11 +2075,25 @@ function RunInspector({
     setLastResumeResult(null);
     setFollowUpPrompt("");
     setLabelInput("");
+    setNewBranchName("");
     setResumeModel(detail?.receipt.model ?? "");
+    if (detail && !detail.branch_exists) {
+      setBranchAction("recreate");
+    } else if (detail && detail.branch_checked_out_in) {
+      setBranchAction("detach");
+    } else {
+      setBranchAction("");
+    }
     if (detail?.receipt.status === "running") {
       setActiveTab((prev) => (prev === "resume" ? "review" : prev));
     }
-  }, [runId, detail?.receipt.model, detail?.receipt.status]);
+  }, [
+    runId,
+    detail?.receipt.model,
+    detail?.receipt.status,
+    detail?.branch_exists,
+    detail?.branch_checked_out_in,
+  ]);
 
   if (loading && !detail) {
     return (
@@ -2191,12 +2208,48 @@ function RunInspector({
     }
   };
 
+  const effectiveBranchAction: ResumeBranchAction | undefined = branchAction
+    ? branchAction
+    : !detail.branch_exists
+    ? "recreate"
+    : detail.branch_checked_out_in
+    ? "detach"
+    : undefined;
+
+  let cliBranchFlags = "";
+  if (effectiveBranchAction === "recreate") {
+    cliBranchFlags = " --recreate-branch";
+  } else if (effectiveBranchAction === "detach") {
+    cliBranchFlags = " --detach";
+  } else if (effectiveBranchAction === "new_branch") {
+    cliBranchFlags = ` -b ${newBranchName.trim() || "<new-branch>"}`;
+  }
+  const cliModelFlag =
+    resumeModel.trim() && resumeModel !== receipt.model
+      ? ` -m ${resumeModel.trim()}`
+      : "";
+  const effectiveCliCommand = `${detail.resume_cli_command}${cliBranchFlags}${cliModelFlag}`;
+
   const handleTriggerResume = async (mode: "auto" | "followup") => {
+    if (
+      mode === "auto" &&
+      effectiveBranchAction === "new_branch" &&
+      !newBranchName.trim()
+    ) {
+      setActiveTab("resume");
+      notify("Enter a new branch name to resume", "error");
+      return;
+    }
     setBusy(true);
     try {
       const res = await resumeRun(receipt.run_id, {
         mode,
         model: resumeModel.trim() || undefined,
+        branch_action: mode === "auto" ? effectiveBranchAction : undefined,
+        new_branch:
+          mode === "auto" && effectiveBranchAction === "new_branch"
+            ? newBranchName.trim()
+            : undefined,
         follow_up_prompt:
           mode === "followup" ? followUpPrompt.trim() : undefined,
       });
@@ -2480,9 +2533,38 @@ function RunInspector({
                   <strong>Want to iterate on this finished task?</strong>
                   <p className="muted-text">
                     Resume the saved session ({receipt.session_id.slice(0, 8)}…)
-                    on branch <code>{receipt.branch}</code> or queue a follow-up
-                    prompt.
+                    in worktree <code>{receipt.cep}</code> on branch{" "}
+                    <code>{receipt.branch}</code> or queue a follow-up prompt.
                   </p>
+                  {!detail.branch_exists && (
+                    <p className="branch-warning-inline">
+                      ⚠️ Branch <code>{receipt.branch}</code> was deleted
+                      locally (will{" "}
+                      {effectiveBranchAction === "detach"
+                        ? `resume on detached HEAD at ${shortSha(
+                            receipt.end_sha ?? receipt.start_sha
+                          )}`
+                        : effectiveBranchAction === "new_branch"
+                        ? `create branch '${newBranchName.trim() || "…"}'`
+                        : `recreate '${receipt.branch}' at ${shortSha(
+                            receipt.end_sha ?? receipt.start_sha
+                          )}`}
+                      ).
+                    </p>
+                  )}
+                  {detail.branch_exists && detail.branch_checked_out_in && (
+                    <p className="branch-warning-inline">
+                      ⚠️ Branch <code>{receipt.branch}</code> is checked out in
+                      worktree <code>{detail.branch_checked_out_in}</code>{" "}
+                      (will{" "}
+                      {effectiveBranchAction === "detach_holder"
+                        ? `detach '${detail.branch_checked_out_in}' and check out '${receipt.branch}'`
+                        : effectiveBranchAction === "new_branch"
+                        ? `create branch '${newBranchName.trim() || "…"}'`
+                        : "resume on detached HEAD"}
+                      ).
+                    </p>
+                  )}
                 </div>
                 <div className="resume-banner-actions">
                   <button
@@ -2696,13 +2778,145 @@ function RunInspector({
                 <h3>1. Trigger Interactive Session Resume</h3>
               </div>
               <p className="muted-text">
-                Claims an available cep worktree (or reuses{" "}
-                <code>{receipt.cep}</code>), checks out{" "}
+                Claims or reuses original worktree <code>{receipt.cep}</code>{" "}
+                (required for session history), prepares branch{" "}
                 <code>{receipt.branch}</code>, and launches the configured{" "}
                 <code>{receipt.profile}</code> resume command (in a{" "}
                 {state?.config.tmux_available ? "tmux session" : "process"}{" "}
                 attached to session <code>{receipt.session_id}</code>).
               </p>
+
+              {!detail.branch_exists && (
+                <div className="branch-recovery-box">
+                  <div className="branch-recovery-title">
+                    ⚠️ Branch <code>{receipt.branch}</code> no longer exists
+                    locally. How would you like to resume in{" "}
+                    <code>{receipt.cep}</code>?
+                  </div>
+                  <div className="branch-recovery-options">
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "recreate"}
+                        onChange={() => setBranchAction("recreate")}
+                      />
+                      <span>
+                        Recreate branch <code>{receipt.branch}</code> at{" "}
+                        <code>
+                          {shortSha(receipt.end_sha ?? receipt.start_sha)}
+                        </code>{" "}
+                        (<code>--recreate-branch</code>)
+                      </span>
+                    </label>
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "detach"}
+                        onChange={() => setBranchAction("detach")}
+                      />
+                      <span>
+                        Resume on detached HEAD at{" "}
+                        <code>
+                          {shortSha(receipt.end_sha ?? receipt.start_sha)}
+                        </code>{" "}
+                        (<code>--detach</code>)
+                      </span>
+                    </label>
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "new_branch"}
+                        onChange={() => setBranchAction("new_branch")}
+                      />
+                      <span>
+                        Create a new branch at{" "}
+                        <code>
+                          {shortSha(receipt.end_sha ?? receipt.start_sha)}
+                        </code>{" "}
+                        (<code>-b &lt;new-branch&gt;</code>)
+                      </span>
+                    </label>
+                  </div>
+                  {effectiveBranchAction === "new_branch" && (
+                    <label className="form-field">
+                      <span>New Branch Name</span>
+                      <input
+                        type="text"
+                        className="input"
+                        placeholder={`e.g. ${receipt.branch}-v2`}
+                        value={newBranchName}
+                        onChange={(e) => setNewBranchName(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {detail.branch_exists && detail.branch_checked_out_in && (
+                <div className="branch-recovery-box">
+                  <div className="branch-recovery-title">
+                    ⚠️ Branch <code>{receipt.branch}</code> is currently checked
+                    out in worktree <code>{detail.branch_checked_out_in}</code>.
+                    How would you like to resume in <code>{receipt.cep}</code>?
+                  </div>
+                  <div className="branch-recovery-options">
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "detach"}
+                        onChange={() => setBranchAction("detach")}
+                      />
+                      <span>
+                        Resume on detached HEAD at{" "}
+                        <code>{receipt.branch}</code> (<code>--detach</code>)
+                      </span>
+                    </label>
+                    {detail.branch_holder_can_detach !== false && (
+                      <label className="radio-row">
+                        <input
+                          type="radio"
+                          name="branch-recovery"
+                          checked={effectiveBranchAction === "detach_holder"}
+                          onChange={() => setBranchAction("detach_holder")}
+                        />
+                        <span>
+                          Detach <code>{detail.branch_checked_out_in}</code> and
+                          check out <code>{receipt.branch}</code> in{" "}
+                          <code>{receipt.cep}</code>
+                        </span>
+                      </label>
+                    )}
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "new_branch"}
+                        onChange={() => setBranchAction("new_branch")}
+                      />
+                      <span>
+                        Create a new branch from <code>{receipt.branch}</code> (
+                        <code>-b &lt;new-branch&gt;</code>)
+                      </span>
+                    </label>
+                  </div>
+                  {effectiveBranchAction === "new_branch" && (
+                    <label className="form-field">
+                      <span>New Branch Name</span>
+                      <input
+                        type="text"
+                        className="input"
+                        placeholder={`e.g. ${receipt.branch}-followup`}
+                        value={newBranchName}
+                        onChange={(e) => setNewBranchName(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </div>
+              )}
 
               <div className="resume-controls">
                 <label className="form-field">
@@ -2734,24 +2948,12 @@ function RunInspector({
                   Or run directly in your terminal:
                 </span>
                 <div className="cli-copy-row">
-                  <code>
-                    {detail.resume_cli_command}
-                    {resumeModel.trim() && resumeModel !== receipt.model
-                      ? ` -m ${resumeModel.trim()}`
-                      : ""}
-                  </code>
+                  <code>{effectiveCliCommand}</code>
                   <button
                     type="button"
                     className="btn btn-xs btn-secondary"
                     onClick={() =>
-                      copyText(
-                        `${detail.resume_cli_command}${
-                          resumeModel.trim() && resumeModel !== receipt.model
-                            ? ` -m ${resumeModel.trim()}`
-                            : ""
-                        }`,
-                        "resume command"
-                      )
+                      copyText(effectiveCliCommand, "resume command")
                     }
                   >
                     Copy CLI Command

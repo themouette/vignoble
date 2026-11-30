@@ -205,6 +205,9 @@ struct RunDetailResponse {
     cep_held: bool,
     attached: bool,
     can_resume: bool,
+    branch_exists: bool,
+    branch_checked_out_in: Option<String>,
+    branch_holder_can_detach: bool,
     resume_cli_command: String,
 }
 
@@ -287,7 +290,8 @@ struct ResumeRequest {
     model: Option<String>,
     follow_up_prompt: Option<String>,
     mode: Option<String>,
-    any_cep: Option<bool>,
+    branch_action: Option<String>,
+    new_branch: Option<String>,
     #[serde(default)]
     no_tick: bool,
     #[serde(default)]
@@ -1112,6 +1116,18 @@ fn collect_run_detail(
             .and_then(|p| p.resume.as_ref())
             .is_some();
 
+    let branch_exists = ctx.git.branch_exists(&receipt.branch, None);
+    let holder_wt = worktrees
+        .iter()
+        .find(|w| w.short_name != receipt.cep && w.branch_name() == Some(receipt.branch.as_str()));
+    let branch_checked_out_in = holder_wt.map(|w| w.short_name.clone());
+    let branch_holder_can_detach = holder_wt
+        .map(|w| {
+            w.locked.is_none()
+                && !git_core::worktree::is_worktree_dirty(&ctx.git, &w.path).unwrap_or(true)
+        })
+        .unwrap_or(false);
+
     let resume_cli_command = if receipt.status == RunStatus::Running || cep_held {
         format!("saisonnier resume {}", receipt.cep)
     } else {
@@ -1132,6 +1148,9 @@ fn collect_run_detail(
         cep_held,
         attached,
         can_resume,
+        branch_exists,
+        branch_checked_out_in,
+        branch_holder_can_detach,
         resume_cli_command,
     })
 }
@@ -1603,7 +1622,41 @@ fn handle_resume_run(
         );
     }
 
-    let any_cep = body.any_cep.unwrap_or(false);
+    let new_branch = validate_safe_token_opt("new_branch", body.new_branch)?;
+    let branch_action = clean_opt(body.branch_action);
+    let branch_opts = match branch_action.as_deref() {
+        Some("recreate") => resume::ResumeBranchOptions {
+            recreate_branch: true,
+            ..Default::default()
+        },
+        Some("detach") => resume::ResumeBranchOptions {
+            detach: true,
+            ..Default::default()
+        },
+        Some("detach_holder") => resume::ResumeBranchOptions {
+            detach_holder: true,
+            ..Default::default()
+        },
+        Some("new_branch") => {
+            let target = new_branch.ok_or_else(|| {
+                anyhow::anyhow!("Provide 'new_branch' when branch_action is 'new_branch'")
+            })?;
+            resume::ResumeBranchOptions {
+                branch: Some(target),
+                ..Default::default()
+            }
+        }
+        None => resume::ResumeBranchOptions {
+            branch: new_branch,
+            ..Default::default()
+        },
+        Some(other) => {
+            bail!(
+                "Invalid branch_action '{}': expected 'recreate', 'detach', 'detach_holder', or 'new_branch'",
+                other
+            );
+        }
+    };
 
     if tmux::is_tmux_program_available(tmux_bin) && mode != "inline" {
         let (cep, session, prev_receipt, was_already_owned) = {
@@ -1612,16 +1665,14 @@ fn handle_resume_run(
             let was_already_owned = worktrees
                 .iter()
                 .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
+            let prev_receipt = receipt.clone();
             let cep = resume::select_or_claim_cep_for_resume(
                 ctx,
                 &worktrees,
-                &receipt.run_id,
-                &receipt.cep,
-                &receipt.branch,
-                any_cep,
+                &mut receipt,
+                &branch_opts,
             )?;
             let session = tmux::run_session_name(&receipt.run_id);
-            let prev_receipt = receipt.clone();
             receipt.cep = cep.short_name.clone();
             receipt.seen = true;
             receipt.status = RunStatus::Running;
@@ -1658,16 +1709,19 @@ fn handle_resume_run(
         }));
     }
 
-    resume::execute(
+    resume::execute_with_options(
         ctx,
         &ResumeArgs {
             run_id: Some(receipt.run_id.clone()),
             model: model_override,
+            branch: branch_opts.branch.clone(),
+            recreate_branch: branch_opts.recreate_branch,
+            detach: branch_opts.detach,
             tmux: false,
             inline: true,
-            any_cep,
             parcelle: None,
         },
+        &branch_opts,
     )?;
 
     let updated = ctx.store.read_receipt(&receipt.run_id)?;
@@ -2104,6 +2158,8 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
         assert_eq!(detail_json["receipt"]["seen"], true);
         assert_eq!(detail_json["cep_held"], false);
+        assert_eq!(detail_json["branch_exists"], true);
+        assert!(detail_json["branch_checked_out_in"].is_null());
         assert_eq!(
             detail_json["resume_cli_command"],
             "saisonnier resume feat/ui-edited"
@@ -2182,7 +2238,91 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             )
         );
 
-        // 7b. Trigger resume in tmux mode using the server's configured fake tmux binary.
+        // 7b. Verify branch recovery in UI: deleted branch (`branch_exists: false`, `branch_action: "recreate"`)
+        //     and branch checked out in main worktree (`branch_checked_out_in: "my-repo"`, `branch_action: "detach_holder"`).
+        run_git(&repo_dir, &["branch", "-D", "feat/ui-edited"]);
+        let (_, deleted_detail_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/runs/{}", run_id),
+            Some("test-secret-token"),
+            None,
+        );
+        let deleted_detail_json: Value = serde_json::from_str(&deleted_detail_body).unwrap();
+        assert_eq!(deleted_detail_json["branch_exists"], false);
+
+        let (no_action_code, _) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({ "mode": "inline" })),
+        );
+        assert_eq!(no_action_code, 400);
+
+        let (recreate_code, recreate_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({ "mode": "inline", "branch_action": "recreate" })),
+        );
+        assert_eq!(
+            recreate_code, 200,
+            "recreate resume failed: {}",
+            recreate_body
+        );
+        assert!(git.branch_exists("feat/ui-edited", None));
+
+        run_git(&repo_dir, &["checkout", "feat/ui-edited"]);
+        let (_, holder_detail_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/runs/{}", run_id),
+            Some("test-secret-token"),
+            None,
+        );
+        let holder_detail_json: Value = serde_json::from_str(&holder_detail_body).unwrap();
+        assert_eq!(holder_detail_json["branch_exists"], true);
+        assert_eq!(holder_detail_json["branch_checked_out_in"], "my-repo");
+        // Because `.vignoble.toml` is untracked in `my-repo`, `branch_holder_can_detach` is false until excluded/cleaned.
+        assert_eq!(holder_detail_json["branch_holder_can_detach"], false);
+
+        let (detach_code, detach_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({ "mode": "inline", "branch_action": "detach" })),
+        );
+        assert_eq!(detach_code, 200, "detach resume failed: {}", detach_body);
+
+        fs::write(repo_dir.join(".git/info/exclude"), ".vignoble.toml\n").unwrap();
+        let (_, clean_holder_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/runs/{}", run_id),
+            Some("test-secret-token"),
+            None,
+        );
+        let clean_holder_json: Value = serde_json::from_str(&clean_holder_body).unwrap();
+        assert_eq!(clean_holder_json["branch_holder_can_detach"], true);
+
+        let (detach_holder_code, detach_holder_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({ "mode": "inline", "branch_action": "detach_holder" })),
+        );
+        assert_eq!(
+            detach_holder_code, 200,
+            "detach_holder resume failed: {}",
+            detach_holder_body
+        );
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        // 7c. Trigger resume in tmux mode using the server's configured fake tmux binary.
         #[cfg(unix)]
         {
             fs::write(&resume_marker, "").unwrap();
