@@ -808,6 +808,35 @@ fn revert_toml_patches(patches: &[TomlPatchSpec], expand_ctx: &PathExpandContext
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentPluginState {
+    NotInstalled,
+    Installed {
+        version: String,
+    },
+    Outdated {
+        installed_version: String,
+        current_version: String,
+    },
+}
+
+pub fn agent_plugin_state(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+    current_version: &str,
+) -> Option<AgentPluginState> {
+    let skill_path = agent_skill_path(slug, profiles, expand_ctx)?;
+    match installed_skill_version(&skill_path) {
+        Some(v) if v == current_version => Some(AgentPluginState::Installed { version: v }),
+        Some(v) => Some(AgentPluginState::Outdated {
+            installed_version: v,
+            current_version: current_version.to_string(),
+        }),
+        None => Some(AgentPluginState::NotInstalled),
+    }
+}
+
 pub fn print_status(
     profiles: &BTreeMap<String, ProfileConfig>,
     expand_ctx: &PathExpandContext,
@@ -815,31 +844,43 @@ pub fn print_status(
 ) {
     for (slug, profile, plugin) in plugin_capable_profiles(profiles) {
         let display_name = profile.display_name(slug);
-        let skill_path = expand_ctx.expand_path(&plugin.skill_path);
         let install_dir = expand_ctx.expand_path(&plugin.install_dir);
-        if let Some(v) = installed_skill_version(&skill_path) {
-            let state = if v == current_version {
-                color_str(&format!("installed (v{})", v), "green")
-            } else {
-                color_str(
-                    &format!("outdated (v{}, current: v{})", v, current_version),
-                    "orange",
-                )
-            };
-            println!(
-                "{}{}: {} ({})",
-                color_str(GREEN_TICK_SYMBOL, "green"),
-                display_name,
-                state,
-                install_dir.display()
-            );
-        } else {
-            println!(
-                "{}{}: {}",
-                color_str(RED_CROSS_SYMBOL, "red"),
-                display_name,
-                color_str("not installed", "grey")
-            );
+        match agent_plugin_state(slug, profiles, expand_ctx, current_version) {
+            Some(AgentPluginState::Installed { version }) => {
+                println!(
+                    "{}{}: {} ({})",
+                    color_str(GREEN_TICK_SYMBOL, "green"),
+                    display_name,
+                    color_str(&format!("installed (v{})", version), "green"),
+                    install_dir.display()
+                );
+            }
+            Some(AgentPluginState::Outdated {
+                installed_version,
+                current_version,
+            }) => {
+                println!(
+                    "{}{}: {} ({})",
+                    color_str(GREEN_TICK_SYMBOL, "green"),
+                    display_name,
+                    color_str(
+                        &format!(
+                            "outdated (v{}, current: v{})",
+                            installed_version, current_version
+                        ),
+                        "orange"
+                    ),
+                    install_dir.display()
+                );
+            }
+            _ => {
+                println!(
+                    "{}{}: {}",
+                    color_str(RED_CROSS_SYMBOL, "red"),
+                    display_name,
+                    color_str("not installed", "grey")
+                );
+            }
         }
     }
 }
@@ -1043,5 +1084,318 @@ mod tests {
             ]
         );
         assert!(parse_agent_args(&["unknown".to_string()], None, &profiles).is_err());
+    }
+
+    #[test]
+    fn test_builtin_agents_plugin_lifecycle_and_state_transition_parity() {
+        use saisonnier::config::BUILTIN_PROFILE_SLUGS;
+
+        let profiles = EffectiveConfig::default().profiles;
+        let capable = plugin_capable_profiles(&profiles);
+        let capable_slugs: Vec<&str> = capable.iter().map(|(slug, _, _)| *slug).collect();
+        assert_eq!(capable_slugs, BUILTIN_PROFILE_SLUGS);
+
+        for (slug, _profile, plugin) in capable {
+            let tmp = tempdir().unwrap();
+            let expand_ctx = PathExpandContext::for_home(tmp.path());
+
+            // Pre-populate any JSON files targeted by `json_patches` with user config and hooks
+            // to verify non-destructive install, idempotent upgrade, and clean uninstall.
+            for patch in &plugin.json_patches {
+                let target_path = expand_ctx.expand_path(&patch.path);
+                let mut doc = read_json_object_or_default(&target_path).unwrap();
+                doc.as_object_mut()
+                    .unwrap()
+                    .insert("userSetting".to_string(), json!("preserve-me"));
+                match &patch.op {
+                    JsonPatchOp::SetKey { pointer, .. } => {
+                        let (parent, _) =
+                            ensure_parent_object(&mut doc, pointer, &target_path).unwrap();
+                        parent.insert("userEntry".to_string(), json!(true));
+                    }
+                    JsonPatchOp::UpsertArrayBySubstring { pointer, .. } => {
+                        let (parent, leaf) =
+                            ensure_parent_object(&mut doc, pointer, &target_path).unwrap();
+                        parent.insert(
+                            leaf,
+                            json!([{
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "echo custom-user-hook"
+                                }]
+                            }]),
+                        );
+                    }
+                }
+                atomic_write_file(
+                    &target_path,
+                    serde_json::to_string_pretty(&doc).unwrap().as_bytes(),
+                )
+                .unwrap();
+            }
+            for patch in &plugin.toml_patches {
+                let target_path = expand_ctx.expand_path(&patch.path);
+                match &patch.op {
+                    TomlPatchOp::UpsertArrayOfTablesBySubstring { key, .. } => {
+                        let initial = format!(
+                            "user_setting = \"preserve-me\"\n\n[[{}]]\nevent = \"pre_agent\"\ncommand = \"echo custom-user-hook\"\n",
+                            key
+                        );
+                        atomic_write_file(&target_path, initial.as_bytes()).unwrap();
+                    }
+                }
+            }
+
+            // 1. Initial status is NotInstalled
+            assert_eq!(
+                agent_plugin_state(slug, &profiles, &expand_ctx, "0.1.0"),
+                Some(AgentPluginState::NotInstalled),
+                "{} should start not installed",
+                slug
+            );
+
+            // 2. Install v0.1.0 -> verify status, SKILL.md, and all 4 lifecycle state transitions
+            execute_with_profiles(
+                &PluginCommand::Install {
+                    agents: vec![slug.to_string()],
+                    agent: None,
+                },
+                &profiles,
+                &expand_ctx,
+                "0.1.0",
+            )
+            .unwrap();
+
+            assert_eq!(
+                agent_plugin_state(slug, &profiles, &expand_ctx, "0.1.0"),
+                Some(AgentPluginState::Installed {
+                    version: "0.1.0".to_string()
+                }),
+                "{} should report installed (v0.1.0)",
+                slug
+            );
+            assert_eq!(
+                agent_plugin_state(slug, &profiles, &expand_ctx, "0.2.0"),
+                Some(AgentPluginState::Outdated {
+                    installed_version: "0.1.0".to_string(),
+                    current_version: "0.2.0".to_string(),
+                }),
+                "{} should report outdated against v0.2.0",
+                slug
+            );
+
+            let skill_path = agent_skill_path(slug, &profiles, &expand_ctx).unwrap();
+            let skill_md = fs::read_to_string(&skill_path).unwrap();
+            assert!(
+                skill_md.contains("version: 0.1.0"),
+                "{} SKILL.md version",
+                slug
+            );
+            assert!(skill_md.contains(AGENT_WORKING_SYMBOL));
+            assert!(skill_md.contains(AGENT_BLOCKED_SYMBOL));
+            assert!(skill_md.contains(AGENT_WAITING_SYMBOL));
+            assert!(skill_md.contains(RUN_UNREAD_SYMBOL));
+
+            let mut combined_hook_artifacts = String::new();
+            for file_spec in &plugin.files {
+                let path = expand_ctx.expand_path(&file_spec.path);
+                assert!(
+                    path.is_file(),
+                    "{} missing plugin file {}",
+                    slug,
+                    path.display()
+                );
+                let content = fs::read_to_string(&path).unwrap();
+                combined_hook_artifacts.push_str(&content);
+                combined_hook_artifacts.push('\n');
+            }
+            for patch in &plugin.json_patches {
+                let path = expand_ctx.expand_path(&patch.path);
+                assert!(
+                    path.is_file(),
+                    "{} missing json_patch target {}",
+                    slug,
+                    path.display()
+                );
+                let content = fs::read_to_string(&path).unwrap();
+                combined_hook_artifacts.push_str(&content);
+                combined_hook_artifacts.push('\n');
+            }
+            for patch in &plugin.toml_patches {
+                let path = expand_ctx.expand_path(&patch.path);
+                assert!(
+                    path.is_file(),
+                    "{} missing toml_patch target {}",
+                    slug,
+                    path.display()
+                );
+                let content = fs::read_to_string(&path).unwrap();
+                combined_hook_artifacts.push_str(&content);
+                combined_hook_artifacts.push('\n');
+            }
+
+            // Every built-in agent's rendered plugin artifacts must wire working (🤖),
+            // blocked (❓), waiting (💬), and clear transitions via `vignoble agent-state`.
+            for required_token in [
+                "agent-state",
+                AGENT_WORKING_SYMBOL,
+                AGENT_BLOCKED_SYMBOL,
+                AGENT_WAITING_SYMBOL,
+                "clear",
+            ] {
+                assert!(
+                    combined_hook_artifacts.contains(required_token),
+                    "Built-in agent '{}' plugin artifacts missing lifecycle token '{}'",
+                    slug,
+                    required_token
+                );
+            }
+            for unexpanded in [
+                "{{version}}",
+                "{{working_symbol}}",
+                "{{blocked_symbol}}",
+                "{{waiting_symbol}}",
+                "{{unread_symbol}}",
+                "{{install_dir}}",
+            ] {
+                assert!(
+                    !combined_hook_artifacts.contains(unexpanded),
+                    "Built-in agent '{}' has unexpanded placeholder '{}'",
+                    slug,
+                    unexpanded
+                );
+            }
+
+            // 3. Upgrade to v0.2.0 twice and assert byte-for-byte idempotency
+            execute_with_profiles(&PluginCommand::Upgrade, &profiles, &expand_ctx, "0.2.0")
+                .unwrap();
+            assert_eq!(
+                agent_plugin_state(slug, &profiles, &expand_ctx, "0.2.0"),
+                Some(AgentPluginState::Installed {
+                    version: "0.2.0".to_string()
+                }),
+                "{} should report installed (v0.2.0) after upgrade",
+                slug
+            );
+
+            let snapshot_after_first_upgrade: BTreeMap<PathBuf, String> = plugin
+                .files
+                .iter()
+                .map(|f| expand_ctx.expand_path(&f.path))
+                .chain(
+                    plugin
+                        .json_patches
+                        .iter()
+                        .map(|p| expand_ctx.expand_path(&p.path)),
+                )
+                .chain(
+                    plugin
+                        .toml_patches
+                        .iter()
+                        .map(|p| expand_ctx.expand_path(&p.path)),
+                )
+                .chain(std::iter::once(skill_path.clone()))
+                .map(|p| (p.clone(), fs::read_to_string(&p).unwrap()))
+                .collect();
+
+            execute_with_profiles(&PluginCommand::Upgrade, &profiles, &expand_ctx, "0.2.0")
+                .unwrap();
+
+            for (path, expected_content) in &snapshot_after_first_upgrade {
+                let actual_content = fs::read_to_string(path).unwrap();
+                assert_eq!(
+                    &actual_content,
+                    expected_content,
+                    "{} upgrade is not idempotent for {}",
+                    slug,
+                    path.display()
+                );
+            }
+
+            // 4. Uninstall -> assert clean removal of SKILL.md, files, cleanup_dirs, and patched keys
+            execute_with_profiles(
+                &PluginCommand::Uninstall {
+                    agents: vec![slug.to_string()],
+                    agent: None,
+                },
+                &profiles,
+                &expand_ctx,
+                "0.2.0",
+            )
+            .unwrap();
+
+            assert_eq!(
+                agent_plugin_state(slug, &profiles, &expand_ctx, "0.2.0"),
+                Some(AgentPluginState::NotInstalled),
+                "{} should be NotInstalled after uninstall",
+                slug
+            );
+            assert!(!skill_path.exists(), "{} SKILL.md still exists", slug);
+            for file_spec in &plugin.files {
+                let path = expand_ctx.expand_path(&file_spec.path);
+                assert!(
+                    !path.exists(),
+                    "{} plugin file still exists after uninstall: {}",
+                    slug,
+                    path.display()
+                );
+            }
+            for dir_spec in &plugin.cleanup_dirs {
+                let dir_path = expand_ctx.expand_path(dir_spec);
+                assert!(
+                    !dir_path.exists(),
+                    "{} cleanup_dir still exists after uninstall: {}",
+                    slug,
+                    dir_path.display()
+                );
+            }
+            for patch in &plugin.json_patches {
+                let target_path = expand_ctx.expand_path(&patch.path);
+                let raw = fs::read_to_string(&target_path).unwrap();
+                assert!(
+                    !raw.contains("vignoble"),
+                    "{} left vignoble entries in {}: {}",
+                    slug,
+                    target_path.display(),
+                    raw
+                );
+                let doc: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(doc["userSetting"], "preserve-me");
+                match &patch.op {
+                    JsonPatchOp::SetKey { pointer, .. } => {
+                        let (_, parents) = pointer.split_last().unwrap();
+                        let mut cur = &doc;
+                        for seg in parents {
+                            cur = &cur[seg];
+                        }
+                        assert_eq!(cur["userEntry"], true);
+                    }
+                    JsonPatchOp::UpsertArrayBySubstring { pointer, .. } => {
+                        let mut cur = &doc;
+                        for seg in pointer {
+                            cur = &cur[seg];
+                        }
+                        let arr = cur.as_array().unwrap();
+                        assert_eq!(arr.len(), 1);
+                        assert!(serde_json::to_string(&arr[0])
+                            .unwrap()
+                            .contains("custom-user-hook"));
+                    }
+                }
+            }
+            for patch in &plugin.toml_patches {
+                let target_path = expand_ctx.expand_path(&patch.path);
+                let raw = fs::read_to_string(&target_path).unwrap();
+                assert!(
+                    !raw.contains("vignoble"),
+                    "{} left vignoble entries in {}: {}",
+                    slug,
+                    target_path.display(),
+                    raw
+                );
+                assert!(raw.contains(r#"user_setting = "preserve-me""#));
+                assert!(raw.contains("custom-user-hook"));
+            }
+        }
     }
 }
