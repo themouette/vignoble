@@ -102,6 +102,7 @@ pre {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .brand-title {
@@ -109,6 +110,37 @@ pre {
   font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.01em;
+}
+
+.parcelle-selector-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.parcelle-select {
+  width: auto;
+  min-width: 170px;
+  max-width: 320px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.parcelle-host-badge,
+.parcelle-unplanted-badge,
+.version-drift-badge {
+  white-space: nowrap;
+}
+
+.plant-parcelle-btn {
+  white-space: nowrap;
 }
 
 .repo-badge {
@@ -1515,6 +1547,18 @@ pre {
   text-align: center;
 }
 
+.version-drift-banner {
+  background: rgba(234, 179, 8, 0.14);
+  border-bottom: 1px solid rgba(234, 179, 8, 0.4);
+  color: #fde047;
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
 .error-banner {
   background: rgba(239, 68, 68, 0.16);
   border-bottom: 1px solid rgba(239, 68, 68, 0.4);
@@ -1523,6 +1567,26 @@ pre {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+
+.ssh-auth-banner {
+  background: rgba(249, 115, 22, 0.16);
+  border-bottom-color: rgba(249, 115, 22, 0.45);
+  color: #fdba74;
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.empty-parcelles-state .cli-copy-row {
+  margin-top: 10px;
+  width: 100%;
+  max-width: 360px;
 }
 
 .toast {

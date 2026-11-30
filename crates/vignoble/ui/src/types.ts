@@ -92,10 +92,32 @@ export interface WorktreeView {
   attached: boolean;
 }
 
+export interface ParcelleEntry {
+  id: string;
+  name: string;
+  host: string | null;
+  path: string;
+  is_current: boolean;
+  planted: boolean;
+  is_remote: boolean;
+  version: string | null;
+  api_version: number | null;
+  version_drift: string | null;
+}
+
+export interface ParcellesResponse {
+  parcelles: ParcelleEntry[];
+  default_parcelle: string | null;
+  version: string;
+  api_version: number;
+}
+
 export interface AppStateResponse {
   repo_name: string;
   main_repo_root: string;
   version: string;
+  api_version?: number;
+  version_drift?: string | null;
   config: ConfigView;
   queued: QueuedTask[];
   active: RunView[];

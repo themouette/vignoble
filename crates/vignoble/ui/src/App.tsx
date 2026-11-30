@@ -13,11 +13,14 @@ import {
   editTask,
   enqueueTask,
   fetchAppState,
+  fetchParcelles,
   fetchRunDetail,
   holdTask,
+  plantCurrentParcelle,
   releaseWorktree,
   resumeRun,
   runTaskNow,
+  setActiveParcelleId,
   setRunSeen,
   triggerTick,
   unholdTask,
@@ -27,6 +30,7 @@ import {
 } from "./api";
 import type {
   AppStateResponse,
+  ParcelleEntry,
   QueuedTask,
   ResumeBranchAction,
   RunDetailResponse,
@@ -73,6 +77,20 @@ function firstLine(text: string, maxLen = 85): string {
       .find((l) => l.length > 0) ?? "";
   if (line.length <= maxLen) return line;
   return line.slice(0, maxLen) + "…";
+}
+
+function formatParcelleCliCommand(
+  command: string,
+  activeParcelle: ParcelleEntry | null
+): string {
+  if (!activeParcelle || activeParcelle.is_current) {
+    return command;
+  }
+  const flag = `-P ${activeParcelle.id}`;
+  if (command.includes(flag)) {
+    return command;
+  }
+  return `${command} ${flag}`;
 }
 
 function sortedLabelEntries(
@@ -248,6 +266,18 @@ function matchesSearchAndLabels(
 }
 
 export function App(): React.ReactElement {
+  const [parcelles, setParcelles] = useState<ParcelleEntry[]>([]);
+  const [parcellesLoaded, setParcellesLoaded] = useState<boolean>(false);
+  const [serverVersion, setServerVersion] = useState<string>("");
+  const [selectedParcelleId, setSelectedParcelleId] = useState<string | null>(
+    () => {
+      const raw = new URLSearchParams(window.location.search).get("parcelle");
+      return raw ? raw.trim() || null : null;
+    }
+  );
+  const selectedParcelleIdRef = useRef<string | null>(selectedParcelleId);
+  selectedParcelleIdRef.current = selectedParcelleId;
+
   const [state, setState] = useState<AppStateResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -290,7 +320,37 @@ export function App(): React.ReactElement {
 
   const loadState = useCallback(async () => {
     try {
+      const parcellesResp = await fetchParcelles();
+      setParcelles(parcellesResp.parcelles);
+      setServerVersion(parcellesResp.version);
+      setParcellesLoaded(true);
+
+      let targetId = selectedParcelleIdRef.current;
+      if (
+        !targetId ||
+        !parcellesResp.parcelles.some((p) => p.id === targetId)
+      ) {
+        const currentEntry = parcellesResp.parcelles.find((p) => p.is_current);
+        targetId =
+          currentEntry?.id ??
+          parcellesResp.default_parcelle ??
+          parcellesResp.parcelles[0]?.id ??
+          null;
+        selectedParcelleIdRef.current = targetId;
+        setSelectedParcelleId(targetId);
+      }
+      setActiveParcelleId(targetId);
+
+      if (!targetId) {
+        setState(null);
+        setError(null);
+        return;
+      }
+
       const next = await fetchAppState();
+      if (selectedParcelleIdRef.current !== targetId) {
+        return;
+      }
       setState(next);
       setError(null);
     } catch (err) {
@@ -386,6 +446,70 @@ export function App(): React.ReactElement {
     }, 1500);
     return () => window.clearInterval(timer);
   }, [selection, state, runDetail?.receipt.status, refreshRunDetail]);
+
+  const activeParcelle: ParcelleEntry | null = useMemo(
+    () => parcelles.find((p) => p.id === selectedParcelleId) ?? null,
+    [parcelles, selectedParcelleId]
+  );
+
+  const versionDriftBadge =
+    state?.version_drift ?? activeParcelle?.version_drift ?? null;
+
+  const handleSelectParcelle = useCallback(
+    (nextId: string) => {
+      if (!nextId || nextId === selectedParcelleIdRef.current) return;
+      selectedParcelleIdRef.current = nextId;
+      setSelectedParcelleId(nextId);
+      setActiveParcelleId(nextId);
+      setSelection(null);
+      setRunDetail(null);
+      setState(null);
+      setError(null);
+      setLoading(true);
+
+      const params = new URLSearchParams(window.location.search);
+      const nextEntry = parcelles.find((p) => p.id === nextId);
+      if (nextEntry?.is_current) {
+        params.delete("parcelle");
+      } else {
+        params.set("parcelle", nextId);
+      }
+      params.delete("run");
+      params.delete("task");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${
+        nextSearch ? `?${nextSearch}` : ""
+      }${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+
+      void loadState();
+    },
+    [parcelles, loadState]
+  );
+
+  const handlePlantCurrentParcelle = async () => {
+    setBusyAction("plant-parcelle");
+    try {
+      const res = await plantCurrentParcelle();
+      setParcelles(res.parcelles);
+      const plantedId = res.parcelle.id;
+      selectedParcelleIdRef.current = plantedId;
+      setSelectedParcelleId(plantedId);
+      setActiveParcelleId(plantedId);
+      const params = new URLSearchParams(window.location.search);
+      params.delete("parcelle");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${
+        nextSearch ? `?${nextSearch}` : ""
+      }${window.location.hash}`;
+      window.history.replaceState(null, "", nextUrl);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const selectedTask: QueuedTask | null = useMemo(() => {
     if (!state || !selection || selection.kind !== "task") return null;
@@ -797,7 +921,7 @@ export function App(): React.ReactElement {
     </div>
   );
 
-  if (loading && !state) {
+  if (loading && !state && !parcellesLoaded) {
     return (
       <div className="app-loading">
         <div className="spinner" />
@@ -817,10 +941,96 @@ export function App(): React.ReactElement {
           <div>
             <div className="brand-title-row">
               <h1 className="brand-title">vignoble ui</h1>
-              <span className="repo-badge">{state?.repo_name ?? "repo"}</span>
-              <span className="version-badge">v{state?.version}</span>
+              {parcelles.length > 0 ? (
+                <div className="parcelle-selector-group">
+                  <select
+                    className="input parcelle-select"
+                    aria-label="Select parcelle"
+                    value={selectedParcelleId ?? ""}
+                    onChange={(e) => handleSelectParcelle(e.target.value)}
+                  >
+                    {parcelles.map((p) => {
+                      const prefix = p.is_current
+                        ? "📍 "
+                        : p.is_remote
+                        ? "🌐 "
+                        : "🌿 ";
+                      const suffix = p.is_current
+                        ? p.planted
+                          ? " (current)"
+                          : " (current • unplanted)"
+                        : p.host
+                        ? ` (${p.host})`
+                        : "";
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {prefix}
+                          {p.name}
+                          {suffix}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  <span className="repo-badge">
+                    {state?.repo_name ?? activeParcelle?.name ?? "repo"}
+                  </span>
+                  {activeParcelle?.is_remote && activeParcelle.host && (
+                    <span
+                      className="badge badge-cyan parcelle-host-badge"
+                      title={`Remote SSH host ${activeParcelle.host}`}
+                    >
+                      🌐 {activeParcelle.host}
+                    </span>
+                  )}
+                  {activeParcelle?.is_current && !activeParcelle.planted && (
+                    <>
+                      <span className="badge badge-yellow parcelle-unplanted-badge">
+                        unplanted
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary plant-parcelle-btn"
+                        disabled={busyAction === "plant-parcelle"}
+                        onClick={() => void handlePlantCurrentParcelle()}
+                        title="Register this repository in ~/.config/vignoble/parcelles.toml"
+                      >
+                        {busyAction === "plant-parcelle"
+                          ? "Planting…"
+                          : "🌱 Plant"}
+                      </button>
+                    </>
+                  )}
+                  {versionDriftBadge && (
+                    <span
+                      className="badge badge-yellow version-drift-badge"
+                      title={
+                        activeParcelle
+                          ? `Run 'vignoble update --parcelle ${activeParcelle.id}'`
+                          : "Remote vignoble version drift detected"
+                      }
+                    >
+                      ⚠️ {versionDriftBadge}
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <span className="repo-badge">
+                  {state?.repo_name ?? "no-parcelle"}
+                </span>
+              )}
+              <span className="version-badge">
+                v{state?.version ?? serverVersion}
+              </span>
             </div>
-            <p className="brand-subtitle">{state?.main_repo_root}</p>
+            <p className="brand-subtitle">
+              {activeParcelle?.is_remote && activeParcelle.host
+                ? `${activeParcelle.host}:${
+                    state?.main_repo_root ?? activeParcelle.path
+                  }`
+                : state?.main_repo_root ??
+                  activeParcelle?.path ??
+                  "Launched outside a Git repository"}
+            </p>
           </div>
         </div>
 
@@ -848,6 +1058,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-secondary"
+            disabled={!state}
             aria-expanded={showWorktreeDrawer}
             onClick={() => setShowWorktreeDrawer((v) => !v)}
           >
@@ -856,7 +1067,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busyAction === "tick"}
+            disabled={!state || busyAction === "tick"}
             onClick={handleTick}
             title="Claim available ceps for queued tasks and reconcile crashed sessions"
           >
@@ -865,7 +1076,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busyAction === "clean"}
+            disabled={!state || busyAction === "clean"}
             onClick={() => void handleCleanCompleted(false)}
             title="Remove completed & no_changes run receipts and release held ceps"
           >
@@ -874,6 +1085,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-primary"
+            disabled={!state}
             onClick={() => openEnqueueWithLabels({})}
           >
             + Enqueue Task
@@ -986,20 +1198,106 @@ export function App(): React.ReactElement {
         </section>
       )}
 
-      {error && (
-        <div className="error-banner">
-          <span>Connection error: {error}</span>
+      {versionDriftBadge && activeParcelle && (
+        <div className="version-drift-banner">
+          <span>
+            ⚠️ Remote <code>vignoble</code> on{" "}
+            <strong>{activeParcelle.name}</strong> is behind local (
+            <code>{versionDriftBadge}</code>). Run{" "}
+            <code>vignoble update --parcelle {activeParcelle.id}</code> to
+            upgrade.
+          </span>
           <button
             type="button"
-            className="btn btn-sm btn-secondary"
-            onClick={() => void loadState()}
+            className="btn btn-xs btn-secondary"
+            onClick={() => {
+              void navigator.clipboard.writeText(
+                `vignoble update --parcelle ${activeParcelle.id}`
+              );
+              notify("Copied update command to clipboard", "info");
+            }}
           >
-            Retry
+            Copy Update Command
           </button>
         </div>
       )}
 
-      {/* Main Split Workspace */}
+      {error && (
+        <div
+          className={`error-banner ${
+            error.includes("SSH auth required") ? "ssh-auth-banner" : ""
+          }`}
+        >
+          <span>
+            {error.includes("SSH auth required")
+              ? error
+              : `Connection error: ${error}`}
+          </span>
+          <div className="banner-actions">
+            {error.includes("SSH auth required") && activeParcelle && (
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => {
+                  void navigator.clipboard.writeText(
+                    `parcelle visit ${activeParcelle.id}`
+                  );
+                  notify("Copied parcelle visit command to clipboard", "info");
+                }}
+              >
+                Copy `parcelle visit {activeParcelle.id}`
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={() => void loadState()}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
+
+      {parcellesLoaded && parcelles.length === 0 && !state ? (
+        <main className="inspector empty-parcelles-state">
+          <div className="empty-inspector">
+            <div className="empty-icon">🌱</div>
+            <h2>No parcelles planted yet</h2>
+            <p className="muted-text">
+              <code>vignoble ui</code> was started outside a Git repository and
+              no parcelles are registered in{" "}
+              <code>~/.config/vignoble/parcelles.toml</code>. Plant a local or
+              remote repository from your terminal to manage it here:
+            </p>
+            <div className="cli-copy-row">
+              <code>parcelle plant ~/path/to/repo</code>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() => {
+                  void navigator.clipboard.writeText(
+                    "parcelle plant ~/path/to/repo"
+                  );
+                  notify("Copied parcelle plant command to clipboard", "info");
+                }}
+              >
+                Copy
+              </button>
+            </div>
+            <div className="empty-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void loadState()}
+              >
+                ↻ Refresh Parcelles
+              </button>
+            </div>
+          </div>
+        </main>
+      ) : (
+      /* Main Split Workspace */
       <div className="workspace">
         {/* Left Sidebar: Queue, Active Workers & Run History */}
         <aside className="sidebar">
@@ -1281,6 +1579,7 @@ export function App(): React.ReactElement {
               }
               loading={detailLoading}
               state={state}
+              activeParcelle={activeParcelle}
               activeFilter={searchQuery.trim()}
               onFilterLabel={handleFilterByLabel}
               onStateUpdate={(next) => setState(next)}
@@ -1327,6 +1626,7 @@ export function App(): React.ReactElement {
           )}
         </main>
       </div>
+      )}
 
       {/* Enqueue Modal */}
       {showEnqueueModal && state && (
@@ -2003,6 +2303,7 @@ interface RunInspectorProps {
   detail: RunDetailResponse | null;
   loading: boolean;
   state: AppStateResponse | null;
+  activeParcelle: ParcelleEntry | null;
   activeFilter: string;
   onFilterLabel: (spec: string) => void;
   onStateUpdate: (state: AppStateResponse) => void;
@@ -2022,34 +2323,39 @@ interface ResumeResultData {
 
 function ResumeResultBox({
   result,
+  activeParcelle,
   busy,
   onCopy,
   onReleaseWorktree,
 }: {
   result: ResumeResultData;
+  activeParcelle: ParcelleEntry | null;
   busy: boolean;
   onCopy: (text: string, label: string) => void;
   onReleaseWorktree: (cepName: string) => void;
 }): React.ReactElement {
+  const formattedAttachCommand = result.attach_command
+    ? formatParcelleCliCommand(result.attach_command, activeParcelle)
+    : undefined;
   return (
     <div className="resume-result-box">
       <div className="resume-result-header">
         <strong>✔ {result.message}</strong>
         {result.cep && <span className="cep-tag">🌿 {result.cep}</span>}
       </div>
-      {result.attach_command && (
+      {formattedAttachCommand && (
         <>
           <div className="resume-step">
             <span className="resume-step-label">
               <strong>1. Attach in terminal:</strong>
             </span>
             <div className="cli-copy-row">
-              <code>{result.attach_command}</code>
+              <code>{formattedAttachCommand}</code>
               <button
                 type="button"
                 className="btn btn-xs btn-secondary"
                 onClick={() =>
-                  onCopy(result.attach_command!, "tmux attach command")
+                  onCopy(formattedAttachCommand, "tmux attach command")
                 }
               >
                 Copy
@@ -2112,6 +2418,7 @@ function RunInspector({
   detail,
   loading,
   state,
+  activeParcelle,
   activeFilter,
   onFilterLabel,
   onStateUpdate,
@@ -2332,7 +2639,14 @@ function RunInspector({
     resumeModel.trim() && resumeModel !== receipt.model
       ? ` -m ${resumeModel.trim()}`
       : "";
-  const effectiveCliCommand = `${detail.resume_cli_command}${cliBranchFlags}${cliModelFlag}`;
+  const effectiveCliCommand = formatParcelleCliCommand(
+    `${detail.resume_cli_command}${cliBranchFlags}${cliModelFlag}`,
+    activeParcelle
+  );
+  const logsCliCommand = formatParcelleCliCommand(
+    `saisonnier logs ${isRunning ? "-f " : ""}${receipt.cep}`,
+    activeParcelle
+  );
 
   const handleTriggerResume = async (mode: "auto" | "followup") => {
     if (
@@ -2793,6 +3107,7 @@ function RunInspector({
             {lastResumeResult && (
               <ResumeResultBox
                 result={lastResumeResult}
+                activeParcelle={activeParcelle}
                 busy={busy}
                 onCopy={copyText}
                 onReleaseWorktree={(cepName) =>
@@ -2866,8 +3181,17 @@ function RunInspector({
         {activeTab === "logs" && (
           <div className="logs-tab">
             <div className="logs-toolbar">
-              <span className="muted-text">{receipt.log_path}</span>
+              <span className="muted-text">
+                {receipt.log_path} • <code>{logsCliCommand}</code>
+              </span>
               <div className="logs-toolbar-actions">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-secondary"
+                  onClick={() => copyText(logsCliCommand, "logs CLI command")}
+                >
+                  Copy CLI Command
+                </button>
                 <button
                   type="button"
                   className="btn btn-xs btn-secondary"
@@ -2973,6 +3297,7 @@ function RunInspector({
             {lastResumeResult && (
               <ResumeResultBox
                 result={lastResumeResult}
+                activeParcelle={activeParcelle}
                 busy={busy}
                 onCopy={copyText}
                 onReleaseWorktree={(cepName) =>
