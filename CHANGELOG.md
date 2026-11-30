@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-11-30
+
 ### Added
 - `saisonnier` / `vignoble`: Wrap `saisonnier resume` inside the `saisonnier exec` lifecycle so resumed sessions automatically update their receipt, release clean worktrees on exit, and drain the queue.
 - `saisonnier` / `cep`: Resolve targets across `resume` (`attach`), `inspect`, `logs`, and `cancel` by `cep` name, branch name, or `run_id`/`task_id` prefix, and support zero-argument `saisonnier attach` / `resume` smart target selection.
@@ -62,7 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/themouette/vignoble/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/themouette/vignoble/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/themouette/vignoble/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/themouette/vignoble/compare/v0.1.3...v0.2.0
