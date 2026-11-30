@@ -254,6 +254,13 @@ const IGNORED_FALLBACK_KEYS: &[&str] = &[
     "limit",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionChunk {
+    Boundary,
+    ToolCall(String),
+    AssistantText(String),
+}
+
 pub fn format_session_jsonl(content: &str) -> String {
     let mut out = String::new();
     let mut seen_codex_items = HashSet::new();
@@ -268,6 +275,68 @@ pub fn format_session_jsonl(content: &str) -> String {
 
 pub fn format_session_jsonl_line(line: &str) -> String {
     format_session_jsonl_line_dedup(line, None)
+}
+
+fn collect_session_jsonl_chunks(content: &str) -> Vec<SessionChunk> {
+    let mut chunks = Vec::new();
+    let mut seen_codex_items = HashSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        collect_session_event_chunks(&val, Some(&mut seen_codex_items), &mut chunks);
+    }
+    chunks
+}
+
+fn extract_trailing_assistant_summary_from_chunks(chunks: &[SessionChunk]) -> Option<String> {
+    let last_non_text_idx = chunks
+        .iter()
+        .rposition(|c| matches!(c, SessionChunk::Boundary | SessionChunk::ToolCall(_)));
+    let trailing_slice = match last_non_text_idx {
+        Some(idx) => &chunks[idx + 1..],
+        None => chunks,
+    };
+
+    let trailing_texts: Vec<&str> = trailing_slice
+        .iter()
+        .filter_map(|c| match c {
+            SessionChunk::AssistantText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    if trailing_texts.is_empty() {
+        return None;
+    }
+
+    let joined = trailing_texts.join("\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| crate::commands::exec::truncate_summary(trimmed))
+}
+
+pub fn extract_trailing_assistant_summary_from_session_jsonl(content: &str) -> Option<String> {
+    let chunks = collect_session_jsonl_chunks(content);
+    extract_trailing_assistant_summary_from_chunks(&chunks)
+}
+
+pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
+    let chunks = collect_session_jsonl_chunks(content);
+    if let Some(summary) = extract_trailing_assistant_summary_from_chunks(&chunks) {
+        return Some(summary);
+    }
+
+    chunks.iter().rev().find_map(|c| match c {
+        SessionChunk::AssistantText(text) | SessionChunk::ToolCall(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| crate::commands::exec::truncate_summary(trimmed))
+        }
+        SessionChunk::Boundary => None,
+    })
 }
 
 fn format_session_jsonl_line_dedup(
@@ -288,13 +357,37 @@ fn format_session_event_value(
     val: &Value,
     seen_codex_items: Option<&mut HashSet<String>>,
 ) -> String {
+    let mut chunks = Vec::new();
+    collect_session_event_chunks(val, seen_codex_items, &mut chunks);
+    let mut out = String::new();
+    for chunk in chunks {
+        match chunk {
+            SessionChunk::ToolCall(line) | SessionChunk::AssistantText(line) => {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            SessionChunk::Boundary => {}
+        }
+    }
+    out
+}
+
+fn collect_session_event_chunks(
+    val: &Value,
+    seen_codex_items: Option<&mut HashSet<String>>,
+    out: &mut Vec<SessionChunk>,
+) {
     let event_type = val.get("type").and_then(Value::as_str);
+
+    if matches!(event_type, Some("turn.started" | "step_start")) {
+        out.push(SessionChunk::Boundary);
+        return;
+    }
 
     // Codex JSONL events: `{"type":"item.completed"|"item.started","item":{...}}`
     if matches!(event_type, Some("item.completed" | "item.started")) {
         if let Some(item) = val.get("item") {
-            let formatted = format_codex_item(item);
-            if !formatted.is_empty() {
+            if let Some(chunk) = parse_codex_item_chunk(item) {
                 if let Some(seen) = seen_codex_items {
                     if let Some(id) = item
                         .get("id")
@@ -305,14 +398,14 @@ fn format_session_event_value(
                         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                         let key = format!("{}:{}", item_type, id);
                         if !seen.insert(key) {
-                            return String::new();
+                            return;
                         }
                     }
                 }
-                return formatted;
+                out.push(chunk);
             }
         }
-        return String::new();
+        return;
     }
 
     // OpenCode JSONL events with `part` or top-level `type == "text"`
@@ -324,11 +417,9 @@ fn format_session_event_value(
                 .or_else(|| val.get("text"))
                 .and_then(Value::as_str)
             {
-                let mut out = String::new();
-                append_assistant_text(&mut out, text);
-                return out;
+                push_assistant_text_chunk(out, text);
             }
-            return String::new();
+            return;
         }
         if matches!(
             event_type,
@@ -340,17 +431,15 @@ fn format_session_event_value(
             if let Some(formatted) =
                 format_tool_call_block(part).or_else(|| format_tool_call_block(val))
             {
-                return format!("{}\n", formatted);
+                out.push(SessionChunk::ToolCall(formatted));
             }
-            return String::new();
+            return;
         }
     } else if event_type == Some("text") && val.get("message").is_none() {
         if let Some(text) = val.get("text").and_then(Value::as_str) {
-            let mut out = String::new();
-            append_assistant_text(&mut out, text);
-            return out;
+            push_assistant_text_chunk(out, text);
         }
-        return String::new();
+        return;
     }
 
     if matches!(
@@ -358,34 +447,36 @@ fn format_session_event_value(
         Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call")
     ) {
         if let Some(formatted) = format_tool_call_block(val) {
-            return format!("{}\n", formatted);
+            out.push(SessionChunk::ToolCall(formatted));
         }
-        return String::new();
+        return;
     }
 
     let msg = val.get("message").unwrap_or(val);
     let role = msg.get("role").and_then(Value::as_str).or(event_type);
+    if role == Some("user") {
+        out.push(SessionChunk::Boundary);
+        return;
+    }
     if role != Some("assistant") {
-        return String::new();
+        return;
     }
 
-    let mut out = String::new();
     match msg.get("content") {
         Some(Value::String(text)) => {
-            append_assistant_text(&mut out, text);
+            push_assistant_text_chunk(out, text);
         }
         Some(Value::Array(items)) => {
             for item in items {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
-                            append_assistant_text(&mut out, text);
+                            push_assistant_text_chunk(out, text);
                         }
                     }
                     Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call") => {
                         if let Some(formatted) = format_tool_call_block(item) {
-                            out.push_str(&formatted);
-                            out.push('\n');
+                            out.push(SessionChunk::ToolCall(formatted));
                         }
                     }
                     _ => {}
@@ -399,23 +490,18 @@ fn format_session_event_value(
         for tc in tool_calls {
             let target = tc.get("function").unwrap_or(tc);
             if let Some(formatted) = format_tool_call_block(target) {
-                out.push_str(&formatted);
-                out.push('\n');
+                out.push(SessionChunk::ToolCall(formatted));
             }
         }
     }
-
-    out
 }
 
-fn format_codex_item(item: &Value) -> String {
+fn parse_codex_item_chunk(item: &Value) -> Option<SessionChunk> {
     match item.get("type").and_then(Value::as_str) {
         Some("agent_message") => {
-            let mut out = String::new();
-            if let Some(text) = item.get("text").and_then(Value::as_str) {
-                append_assistant_text(&mut out, text);
-            }
-            out
+            let text = item.get("text").and_then(Value::as_str)?;
+            let cleaned = clean_assistant_text(text)?;
+            Some(SessionChunk::AssistantText(cleaned))
         }
         Some("command_execution") => {
             let cmd_summary = match item.get("command") {
@@ -430,27 +516,27 @@ fn format_codex_item(item: &Value) -> String {
                 }
                 _ => None,
             };
-            match cmd_summary {
-                Some(cmd) if !cmd.is_empty() => format!("[bash] {}\n", cmd),
-                _ => "[bash]\n".to_string(),
-            }
+            let line = match cmd_summary {
+                Some(cmd) if !cmd.is_empty() => format!("[bash] {}", cmd),
+                _ => "[bash]".to_string(),
+            };
+            Some(SessionChunk::ToolCall(line))
         }
         Some("mcp_tool_call" | "tool_call" | "tool_use" | "function_call") => {
-            if let Some(formatted) = format_tool_call_block(item) {
-                format!("{}\n", formatted)
-            } else {
-                String::new()
-            }
+            format_tool_call_block(item).map(SessionChunk::ToolCall)
         }
-        _ => String::new(),
+        _ => None,
     }
 }
 
-fn append_assistant_text(out: &mut String, text: &str) {
+fn clean_assistant_text(text: &str) -> Option<String> {
     let cleaned = text.trim_matches('\n').trim_end();
-    if !cleaned.trim().is_empty() {
-        out.push_str(cleaned);
-        out.push('\n');
+    (!cleaned.trim().is_empty()).then(|| cleaned.to_string())
+}
+
+fn push_assistant_text_chunk(out: &mut Vec<SessionChunk>, text: &str) {
+    if let Some(cleaned) = clean_assistant_text(text) {
+        out.push(SessionChunk::AssistantText(cleaned));
     }
 }
 
@@ -621,6 +707,7 @@ mod tests {
             slug: &'a str,
             sample_jsonl: &'a str,
             expected_formatted: &'a str,
+            expected_summary: &'a str,
             expected_extracted_session_id: Option<&'a str>,
         }
 
@@ -635,6 +722,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nClaude Code finished parity check.\n",
+                expected_summary: "Claude Code finished parity check.",
                 expected_extracted_session_id: None,
             },
             AgentSessionParityCase {
@@ -650,6 +738,7 @@ mod tests {
                     "\n",
                 ),
                 expected_formatted: "[bash] cargo test --workspace\nCodex finished parity check.\n",
+                expected_summary: "Codex finished parity check.",
                 expected_extracted_session_id: Some("019c0000-0000-7000-8000-000000000099"),
             },
             AgentSessionParityCase {
@@ -664,6 +753,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nOpenCode finished parity check.\n",
+                expected_summary: "OpenCode finished parity check.",
                 expected_extracted_session_id: Some("ses_parity_0001"),
             },
             AgentSessionParityCase {
@@ -675,6 +765,7 @@ mod tests {
                     "\n",
                 ),
                 expected_formatted: "[bash] cargo test --workspace\nPi finished parity check.\n",
+                expected_summary: "Pi finished parity check.",
                 expected_extracted_session_id: None,
             },
             AgentSessionParityCase {
@@ -689,6 +780,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nMistral Vibe finished parity check.\n",
+                expected_summary: "Mistral Vibe finished parity check.",
                 expected_extracted_session_id: None,
             },
         ];
@@ -736,6 +828,7 @@ mod tests {
                 seen: false,
                 labels: BTreeMap::new(),
                 interactive: false,
+                continue_from: None,
             };
 
             assert!(
@@ -773,11 +866,95 @@ mod tests {
                 case.slug
             );
             assert_eq!(
+                extract_summary_from_session_jsonl(&raw_transcript).as_deref(),
+                Some(case.expected_summary),
+                "{} extracted summary mismatch",
+                case.slug
+            );
+            assert_eq!(
                 extract_session_id_from_jsonl(&raw_transcript).as_deref(),
                 case.expected_extracted_session_id,
                 "{} extracted session_id mismatch",
                 case.slug
             );
         }
+    }
+
+    #[test]
+    fn test_extract_summary_from_session_jsonl_preserves_multiline_final_assistant_message() {
+        let pi_jsonl = concat!(
+            r#"{"type":"session","id":"00000000-0000-4000-8000-000000000001"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Initial plan:\n1. Inspect\n2. Edit"},{"type":"toolCall","name":"bash","arguments":{"command":"cargo test"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Completed work:\n- Added foldable summary card\n- Preserved multi-line worker summary\n\nAll tests pass."}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(pi_jsonl).as_deref(),
+            Some(
+                "Completed work:\n- Added foldable summary card\n- Preserved multi-line worker summary\n\nAll tests pass."
+            )
+        );
+
+        let multi_chunk_jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_1"}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"read","state":{"input":{"path":"README.md"}}}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Summary paragraph 1"}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"- Bullet A\n- Bullet B"}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(multi_chunk_jsonl).as_deref(),
+            Some("Summary paragraph 1\n- Bullet A\n- Bullet B")
+        );
+
+        let multi_turn_jsonl = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"First prompt"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"First turn summary"}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Second prompt"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Second turn line 1\nSecond turn line 2"}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(multi_turn_jsonl).as_deref(),
+            Some("Second turn line 1\nSecond turn line 2")
+        );
+
+        let tool_only_jsonl = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Run cargo check"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"command":"cargo check"}}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(tool_only_jsonl),
+            None
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(tool_only_jsonl).as_deref(),
+            Some("[bash] cargo check")
+        );
+
+        let trailing_boundary_jsonl = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Earlier assistant message"}]}}"#,
+            "\n",
+            r#"{"type":"turn.started"}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(trailing_boundary_jsonl),
+            None
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(trailing_boundary_jsonl).as_deref(),
+            Some("Earlier assistant message")
+        );
     }
 }

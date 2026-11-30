@@ -481,6 +481,7 @@ mod tests {
             base: Some("origin/main".to_string()),
             profile: Some("pi".to_string()),
             model: Some("opus".to_string()),
+            continue_from: None,
             labels,
             hold: false,
             interactive: false,

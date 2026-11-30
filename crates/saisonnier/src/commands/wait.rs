@@ -325,6 +325,7 @@ mod tests {
             seen: false,
             labels: Default::default(),
             interactive: true,
+            continue_from: None,
         }
     }
 

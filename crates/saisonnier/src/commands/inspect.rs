@@ -38,7 +38,7 @@ enum InspectOutput {
         log_tail: Option<String>,
     },
     Queued {
-        task: QueuedTask,
+        task: Box<QueuedTask>,
     },
 }
 
@@ -94,6 +94,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 unread_suffix
             );
             println!("  Task ID:     {}", receipt.task_id);
+            if let Some(ref parent_id) = receipt.continue_from {
+                println!("  Continued:   {}", parent_id);
+            }
             println!("  Cep:         {}", color_str(&receipt.cep, "cyan"));
             println!("  Branch:      {}", receipt.branch);
             if let Some(ref base) = receipt.base {
@@ -119,7 +122,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 println!("  Exit code:   {}", code);
             }
             if let Some(ref summary) = receipt.summary {
-                println!("  Summary:     {}", summary);
+                println!("{}", format_inspect_summary(summary));
             }
             println!("  Log:         {}", receipt.log_path.display());
             let display_session_path = logs::resolve_session_jsonl_path(&ctx.config, &receipt)
@@ -175,6 +178,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             println!("  Status:      {}", status_label);
             println!("  Hold:        {}", task.hold);
             println!("  Created:     {}", task.created_at);
+            if let Some(ref parent_id) = task.continue_from {
+                println!("  Continued:   {}", parent_id);
+            }
             println!(
                 "  Branch:      {}",
                 task.branch.as_deref().unwrap_or("(auto)")
@@ -215,4 +221,39 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
 
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+fn format_inspect_summary(summary: &str) -> String {
+    let mut lines = summary.lines();
+    let Some(first) = lines.next() else {
+        return "  Summary:     ".to_string();
+    };
+    let mut out = format!("  Summary:     {}", first);
+    for line in lines {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("\n               ");
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_inspect_summary_indents_multiline_summary() {
+        assert_eq!(format_inspect_summary(""), "  Summary:     ");
+        assert_eq!(
+            format_inspect_summary("Single line"),
+            "  Summary:     Single line"
+        );
+        assert_eq!(
+            format_inspect_summary("Header:\n- Point 1\n\n- Point 2"),
+            "  Summary:     Header:\n               - Point 1\n\n               - Point 2"
+        );
+    }
 }

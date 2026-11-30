@@ -39,7 +39,7 @@ pub const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
     Run(Box<RunReceipt>),
-    Queued(QueuedTask),
+    Queued(Box<QueuedTask>),
 }
 
 pub struct ExecutionContext {
@@ -182,6 +182,10 @@ pub fn resolve_run_target(ctx: &ExecutionContext, target: &str) -> Result<RunRec
         .ok_or_else(|| anyhow!("No run receipt found matching '{}'", target))
 }
 
+pub fn resolve_run_receipt(ctx: &ExecutionContext, target: &str) -> Result<RunReceipt> {
+    resolve_run_target(ctx, target)
+}
+
 /// Resolve `target` to a `RunReceipt` or queued `QueuedTask` in precedence order:
 /// 1. Claimed `cep` short name (`saisonnier:<run_id>` or `saisonnier:resume:<run_id>`)
 /// 2. Branch name (`Running` first, then latest `run_id`)
@@ -212,7 +216,7 @@ pub fn resolve_target_in(
     }
 
     if let Some(task) = store.find_task(target)? {
-        return Ok(Some(ResolvedTarget::Queued(task)));
+        return Ok(Some(ResolvedTarget::Queued(Box::new(task))));
     }
 
     if let Some(receipt) = store.find_receipt(target)? {
@@ -461,6 +465,7 @@ mod tests {
             seen: false,
             labels: Default::default(),
             interactive: false,
+            continue_from: None,
         }
     }
 
@@ -541,6 +546,7 @@ mod tests {
             base: None,
             profile: None,
             model: None,
+            continue_from: None,
             labels: Default::default(),
             hold: false,
             interactive: false,
@@ -590,7 +596,7 @@ mod tests {
         let by_task = resolve_target_in(&store, &worktrees, "20261128-0004")
             .unwrap()
             .unwrap();
-        assert_eq!(by_task, ResolvedTarget::Queued(task));
+        assert_eq!(by_task, ResolvedTarget::Queued(Box::new(task)));
 
         // 6. Unclaimed pool worktree ("merlot") returns the clear unclaimed-worktree error.
         let err = resolve_run_target_in(&store, &worktrees, "merlot").unwrap_err();

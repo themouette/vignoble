@@ -1336,6 +1336,7 @@ fn handle_enqueue(
             base,
             profile,
             model,
+            continue_from: None,
             label: label_specs,
             hold: body.hold,
             parcelle: None,
@@ -1616,6 +1617,7 @@ fn handle_resume_run(
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
                 model: model_override.or_else(|| receipt.model.clone()),
+                continue_from: Some(receipt.run_id.clone()),
                 label: receipt
                     .labels
                     .iter()
@@ -1913,7 +1915,8 @@ base = "main"
 run = '''
 echo "ran $SAISONNIER_PROMPT" >> README.md
 git add README.md
-git commit -m "Worker commit"
+git commit -q -m "Worker commit"
+printf 'Worker summary header:\n- Added README update\n- Committed on branch\n'
 '''
 resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION_PATH\" \"$SAISONNIER_SESSION_ID\" \"${{SAISONNIER_MODEL:-none}}\" > '{}'"
 "#,
@@ -1959,10 +1962,18 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
             }
         });
 
-        // 1. Static HTML and JS bundle load without a token.
+        // 1. Static HTML, CSS, and JS bundle load without a token and include foldable summary card UI.
         let (code, html) = http_call(port, "GET", "/", None, None);
         assert_eq!(code, 200);
         assert!(html.contains("<div id=\"root\"></div>"));
+        let (js_code, js_bundle) = http_call(port, "GET", "/app.js", None, None);
+        assert_eq!(js_code, 200);
+        assert!(js_bundle.contains("summary-toggle"));
+        assert!(js_bundle.contains("summary-body"));
+        let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
+        assert_eq!(css_code, 200);
+        assert!(css_bundle.contains(".summary-toggle"));
+        assert!(css_bundle.contains("white-space: pre-wrap"));
 
         // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
         let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
@@ -2144,6 +2155,10 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         assert_eq!(detail_code, 200);
         let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
         assert_eq!(detail_json["receipt"]["seen"], true);
+        assert_eq!(
+            detail_json["receipt"]["summary"],
+            "Worker summary header:\n- Added README update\n- Committed on branch"
+        );
         assert_eq!(detail_json["cep_held"], false);
         assert_eq!(detail_json["branch_exists"], true);
         assert!(detail_json["branch_checked_out_in"].is_null());
@@ -2420,6 +2435,10 @@ base = "main"
 
 [saisonnier.profiles.worker]
 run = '''
+if [ ! -f "$SAISONNIER_SESSION_PATH" ]; then
+  printf '{"type":"session","id":"00000000-0000-4000-8000-000000000555"}\n' > "$SAISONNIER_SESSION_PATH"
+fi
+printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Handled: %s"}]}}\n' "$SAISONNIER_PROMPT" >> "$SAISONNIER_SESSION_PATH"
 echo "labels=$SAISONNIER_LABELS" >> README.md
 git add README.md
 git commit -m "Labeled worker commit"
@@ -2585,6 +2604,7 @@ git commit -m "Labeled worker commit"
         let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
         let followup_task = &fu_json["state"]["queued"][0];
         assert_eq!(followup_task["branch"], "feat/auth");
+        assert_eq!(followup_task["continue_from"], json!(run_id));
         assert_eq!(
             followup_task["labels"],
             json!({
@@ -2592,6 +2612,40 @@ git commit -m "Labeled worker commit"
                 "stage": "review"
             })
         );
+
+        // 6. Execute tick inline for the follow-up task and verify its session file continues the parent session.
+        let (fu_tick_code, fu_tick_body) = http_call(
+            port,
+            "POST",
+            "/api/tick",
+            Some("label-test-token"),
+            Some(&json!({ "inline": true })),
+        );
+        assert_eq!(fu_tick_code, 200, "followup tick failed: {}", fu_tick_body);
+        let fu_tick_json: Value = serde_json::from_str(&fu_tick_body).unwrap();
+        let recent_runs = fu_tick_json["state"]["recent"].as_array().unwrap();
+        assert_eq!(recent_runs.len(), 2);
+        let child_run = recent_runs
+            .iter()
+            .find(|r| r["run_id"].as_str() != Some(run_id.as_str()))
+            .unwrap();
+        let parent_run = recent_runs
+            .iter()
+            .find(|r| r["run_id"].as_str() == Some(run_id.as_str()))
+            .unwrap();
+        assert_eq!(child_run["continue_from"], json!(run_id));
+        assert_eq!(child_run["session_id"], parent_run["session_id"]);
+
+        let parent_session_path = PathBuf::from(parent_run["session_path"].as_str().unwrap());
+        let child_session_path = PathBuf::from(child_run["session_path"].as_str().unwrap());
+        let parent_session = fs::read_to_string(&parent_session_path).unwrap();
+        let child_session = fs::read_to_string(&child_session_path).unwrap();
+        assert_eq!(parent_session.lines().count(), 2);
+        assert!(parent_session.contains("Handled: Build auth feature"));
+        assert!(!parent_session.contains("Handled: Add OAuth PKCE test coverage"));
+        assert_eq!(child_session.lines().count(), 3);
+        assert!(child_session.starts_with(&parent_session));
+        assert!(child_session.contains("Handled: Add OAuth PKCE test coverage"));
     }
 
     #[test]

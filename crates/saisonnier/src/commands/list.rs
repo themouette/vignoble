@@ -388,6 +388,7 @@ mod tests {
                 seen: false,
                 labels: Default::default(),
                 interactive: true,
+                continue_from: None,
             },
             marker: marker.map(str::to_string),
             elapsed_secs: Some(10),

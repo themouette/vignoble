@@ -8,7 +8,7 @@ use crate::{
     template::{current_user, render_branch_template},
     tmux,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args;
 use git_core::{
     worktree::{
@@ -17,7 +17,7 @@ use git_core::{
     },
     WorktreeHead, WorktreeInfo,
 };
-use std::env;
+use std::{env, fs};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TickArgs {
@@ -64,7 +64,7 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 break;
             }
 
-            let free_ceps = find_free_ceps(ctx)?;
+            let mut free_ceps = find_free_ceps(ctx)?;
             if free_ceps.is_empty() {
                 break;
             }
@@ -76,7 +76,14 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
             };
 
             let mut started = Vec::with_capacity(limit);
-            for (task, cep) in tasks.into_iter().zip(free_ceps).take(limit) {
+            for task in tasks.into_iter().take(limit) {
+                let cep_idx = task
+                    .continue_from
+                    .as_deref()
+                    .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok())
+                    .and_then(|parent| free_ceps.iter().position(|wt| wt.short_name == parent.cep))
+                    .unwrap_or(0);
+                let cep = free_ceps.remove(cep_idx);
                 let receipt = claim_and_prepare(ctx, &task, &cep, inline, args.model.as_deref())?;
                 if !inline {
                     let exe_path = env::current_exe()?;
@@ -184,11 +191,18 @@ pub(crate) fn claim_and_prepare(
         );
     }
 
+    let parent_receipt = task
+        .continue_from
+        .as_deref()
+        .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok());
     let model = ctx
         .config
         .resolve_model(&profile_name, task.model.as_deref(), cli_model);
     let run_id = generate_sortable_id();
-    let session_id = generate_uuid_v4();
+    let session_id = match parent_receipt.as_ref() {
+        Some(parent) if !parent.session_id.trim().is_empty() => parent.session_id.clone(),
+        _ => generate_uuid_v4(),
+    };
     let base = ctx.config.resolve_base_ref(&ctx.git, task.base.as_deref());
     let branch = match task.branch.as_deref().filter(|b| !b.is_empty()) {
         Some(explicit) => explicit.to_string(),
@@ -222,6 +236,17 @@ pub(crate) fn claim_and_prepare(
     let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
     let log_path = ctx.store.log_path(&run_id);
     let session_path = ctx.store.session_path(&run_id);
+    if let Some(ref parent) = parent_receipt {
+        if parent.session_path.is_file() {
+            fs::copy(&parent.session_path, &session_path).with_context(|| {
+                format!(
+                    "Failed to copy parent session {} to {}",
+                    parent.session_path.display(),
+                    session_path.display()
+                )
+            })?;
+        }
+    }
     let tmux_session = if inline {
         String::new()
     } else {
@@ -258,6 +283,7 @@ pub(crate) fn claim_and_prepare(
         seen: false,
         labels: task.labels.clone(),
         interactive: task.interactive,
+        continue_from: task.continue_from.clone(),
     };
 
     ctx.store.write_receipt(&receipt)?;

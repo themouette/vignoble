@@ -132,6 +132,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
                 base: args.base.clone(),
                 profile: args.profile.clone(),
                 model: args.model.clone(),
+                continue_from: None,
                 label: args.label.clone(),
                 hold: args.hold,
                 parcelle: args.parcelle.clone(),
@@ -245,6 +246,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from),
+        continue_from: None,
         labels,
         hold: args.hold,
         interactive: true,

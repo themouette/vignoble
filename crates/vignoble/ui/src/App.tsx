@@ -715,7 +715,9 @@ export function App(): React.ReactElement {
           <span className="duration-tag">{run.duration_label}</span>
         </div>
         <div className="card-title">
-          {run.prompt_preview || run.summary || run.branch}
+          {run.prompt_preview ||
+            (run.summary ? firstLine(run.summary) : "") ||
+            run.branch}
         </div>
         <LabelChips
           labels={run.labels}
@@ -2080,8 +2082,13 @@ function RunInspector({
   const [branchAction, setBranchAction] = useState<ResumeBranchAction | "">("");
   const [newBranchName, setNewBranchName] = useState<string>("");
   const [labelInput, setLabelInput] = useState<string>("");
+  const [summaryExpanded, setSummaryExpanded] = useState<boolean>(true);
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
+
+  useEffect(() => {
+    setSummaryExpanded(true);
+  }, [runId]);
 
   useEffect(() => {
     setLastResumeResult(null);
@@ -2532,9 +2539,30 @@ function RunInspector({
         {activeTab === "review" && (
           <div className="review-tab">
             {receipt.summary && (
-              <div className="summary-card">
-                <span className="summary-label">Worker Summary</span>
-                <p>{receipt.summary}</p>
+              <div
+                className={`summary-card ${
+                  summaryExpanded ? "summary-expanded" : "summary-collapsed"
+                }`}
+              >
+                <button
+                  type="button"
+                  className="summary-toggle"
+                  aria-expanded={summaryExpanded}
+                  onClick={() => setSummaryExpanded((prev) => !prev)}
+                >
+                  <span className="summary-chevron" aria-hidden="true">
+                    {summaryExpanded ? "▾" : "▸"}
+                  </span>
+                  <span className="summary-label">Worker Summary</span>
+                  {!summaryExpanded && (
+                    <span className="summary-preview">
+                      {firstLine(receipt.summary, 90)}
+                    </span>
+                  )}
+                </button>
+                {summaryExpanded && (
+                  <p className="summary-body">{receipt.summary}</p>
+                )}
               </div>
             )}
 

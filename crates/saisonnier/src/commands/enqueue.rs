@@ -43,6 +43,10 @@ pub struct EnqueueArgs {
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 
+    /// Continue conversation session and inherit defaults from a previous run (<cep>, <branch>, or <run-id>)
+    #[arg(long = "continue-from", value_name = "TARGET")]
+    pub continue_from: Option<String>,
+
     /// Attach or remove key:value labels (repeatable, e.g. -l feature:auth -l env=staging)
     #[arg(
         short = 'l',
@@ -114,10 +118,10 @@ fn resolve_prompt(args: &EnqueueArgs) -> Result<String> {
 
 pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
     let prompt = resolve_prompt(args)?;
-    let mut labels = BTreeMap::new();
-    apply_label_specs(&mut labels, &args.label)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
+        let mut labels = BTreeMap::new();
+        apply_label_specs(&mut labels, &args.label)?;
         let mut forwarded = vec!["enqueue".to_string(), "--file".to_string(), "-".to_string()];
         if let Some(ref branch) = args.branch {
             forwarded.push("--branch".to_string());
@@ -134,6 +138,10 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         if let Some(ref model) = args.model {
             forwarded.push("--model".to_string());
             forwarded.push(model.clone());
+        }
+        if let Some(ref continue_from) = args.continue_from {
+            forwarded.push("--continue-from".to_string());
+            forwarded.push(continue_from.clone());
         }
         for spec in &args.label {
             forwarded.push("--label".to_string());
@@ -157,12 +165,51 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         );
     }
 
+    let parent_receipt = match args.continue_from.as_deref() {
+        Some(target) => Some(crate::commands::resolve_run_receipt(ctx, target.trim())?),
+        None => None,
+    };
+
+    if let Some(ref parent) = parent_receipt {
+        if parent.status != crate::store::RunStatus::Running
+            && !crate::commands::is_receipt_process_alive(parent)
+        {
+            if let Ok(worktrees) = git_core::worktree::list_worktrees(&ctx.git) {
+                if let Some(wt) = worktrees
+                    .iter()
+                    .find(|w| crate::commands::is_worktree_owned_by_run(w, &parent.run_id))
+                {
+                    let dirty =
+                        git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
+                    if !dirty {
+                        let _ = git_core::worktree::detach_worktree_head(&ctx.git, &wt.path);
+                        let _ = git_core::worktree::unlock_worktree(&ctx.git, &wt.path);
+                        let _ = git_core::worktree::clear_agent_marker(&ctx.git, &wt.short_name);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut labels = parent_receipt
+        .as_ref()
+        .map(|p| p.labels.clone())
+        .unwrap_or_default();
+    apply_label_specs(&mut labels, &args.label)?;
+
     let explicit_profile = args
         .profile
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            parent_receipt
+                .as_ref()
+                .map(|p| p.profile.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
     match explicit_profile.as_deref() {
         Some(profile_name) => {
             if !ctx.config.profiles.contains_key(profile_name) {
@@ -186,20 +233,39 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         }
     }
 
+    let branch = args
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| parent_receipt.as_ref().map(|p| p.branch.clone()));
+    let base = args
+        .base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| parent_receipt.as_ref().and_then(|p| p.base.clone()));
+    let model = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| parent_receipt.as_ref().and_then(|p| p.model.clone()));
+    let continue_from = parent_receipt.as_ref().map(|p| p.run_id.clone());
+
     let task = QueuedTask {
         schema_version: SCHEMA_VERSION,
         task_id: generate_sortable_id(),
         created_at: now_iso8601_utc(),
         prompt,
-        branch: args.branch.clone(),
-        base: args.base.clone(),
+        branch,
+        base,
         profile: explicit_profile,
-        model: args
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from),
+        model,
+        continue_from,
         labels,
         hold: args.hold,
         interactive: false,

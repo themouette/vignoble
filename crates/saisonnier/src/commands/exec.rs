@@ -173,6 +173,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         cmd.env_remove("SAISONNIER_MODEL");
     }
 
+    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        .and_then(|p| fs::read_to_string(p).ok());
+
     let exit_code = if args.resume || is_interactive {
         if !receipt.tmux_session.is_empty() {
             tmux::configure_session(&receipt.tmux_session, &receipt.cep, &receipt.branch);
@@ -271,17 +274,28 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         }
     }
 
-    let session_summary = session_raw.as_deref().and_then(|raw| {
-        let formatted = crate::agent::format_session_jsonl(raw);
-        extract_summary_from_str(&formatted)
-    });
-    let summary =
-        if crate::agent::profile_redirects_stdout_to_session(&ctx.config, &receipt.profile) {
-            session_summary.or_else(|| extract_log_summary(&receipt.log_path))
-        } else {
-            extract_log_summary(&receipt.log_path).or(session_summary)
-        }
-        .or_else(|| receipt.summary.take());
+    let session_updated = session_raw != pre_run_session_raw;
+    let trailing_session_summary = session_raw
+        .as_deref()
+        .filter(|_| session_updated)
+        .and_then(crate::agent::extract_trailing_assistant_summary_from_session_jsonl);
+    let fallback_session_summary = session_raw
+        .as_deref()
+        .filter(|_| session_updated)
+        .and_then(crate::agent::extract_summary_from_session_jsonl);
+    let log_summary = extract_log_summary(&receipt.log_path);
+
+    let summary = if exit_code != 0 || !session_updated {
+        log_summary
+            .or(trailing_session_summary)
+            .or(fallback_session_summary)
+            .or_else(|| receipt.summary.take())
+    } else {
+        trailing_session_summary
+            .or(log_summary)
+            .or(fallback_session_summary)
+            .or_else(|| receipt.summary.take())
+    };
 
     receipt.finished_at = Some(now_iso8601_utc());
     receipt.exit_code = Some(exit_code);
@@ -360,20 +374,180 @@ fn tee_stream<R: Read>(mut reader: R, log: Arc<Mutex<File>>, is_stderr: bool) {
     }
 }
 
+pub const MAX_SUMMARY_CHARS: usize = 4000;
+
 pub fn extract_log_summary(log_path: &Path) -> Option<String> {
     let content = fs::read_to_string(log_path).ok()?;
     extract_summary_from_str(&content)
 }
 
 pub fn extract_summary_from_str(content: &str) -> Option<String> {
-    let last_line = content
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let mut summary: String = last_line.chars().take(120).collect();
-    if last_line.chars().count() > 120 {
+    let lines: Vec<&str> = content.lines().collect();
+    if !lines.iter().any(|l| !l.trim().is_empty()) {
+        return None;
+    }
+
+    let last_tool_idx = lines.iter().rposition(|line| is_tool_call_line(line));
+    let candidate = match last_tool_idx {
+        Some(idx) => {
+            let after = &lines[idx + 1..];
+            if after.iter().any(|l| !l.trim().is_empty()) {
+                after
+            } else {
+                &lines[idx..=idx]
+            }
+        }
+        None => &lines[..],
+    };
+
+    let start = candidate.iter().position(|l| !l.trim().is_empty())?;
+    let end = candidate.iter().rposition(|l| !l.trim().is_empty())?;
+    let trimmed_lines: Vec<&str> = candidate[start..=end]
+        .iter()
+        .map(|l| l.trim_end())
+        .collect();
+    let joined = trimmed_lines.join("\n");
+    let cleaned = joined.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    if last_tool_idx.is_none()
+        && trimmed_lines.len() > 1
+        && cleaned.chars().count() > MAX_SUMMARY_CHARS
+    {
+        let mut tail_start = trimmed_lines.len() - 1;
+        let mut total_chars = trimmed_lines[tail_start].chars().count();
+        while tail_start > 0 {
+            let prev_len = trimmed_lines[tail_start - 1].chars().count() + 1;
+            if total_chars + prev_len > MAX_SUMMARY_CHARS {
+                break;
+            }
+            total_chars += prev_len;
+            tail_start -= 1;
+        }
+        let tail_joined = trimmed_lines[tail_start..].join("\n");
+        let tail_cleaned = tail_joined.trim();
+        if !tail_cleaned.is_empty() {
+            return Some(truncate_summary(tail_cleaned));
+        }
+    }
+
+    Some(truncate_summary(cleaned))
+}
+
+pub fn truncate_summary(cleaned: &str) -> String {
+    let mut summary: String = cleaned.chars().take(MAX_SUMMARY_CHARS).collect();
+    if cleaned.chars().count() > MAX_SUMMARY_CHARS {
         summary.push_str("...");
     }
-    Some(summary)
+    summary
+}
+
+fn is_tool_call_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
+    };
+    let Some((name, after_bracket)) = rest.split_once(']') else {
+        return false;
+    };
+    if !name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !name.bytes().any(|b| b.is_ascii_lowercase())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+    {
+        return false;
+    }
+    if name
+        .strip_prefix('v')
+        .or_else(|| name.strip_prefix('V'))
+        .is_some_and(|s| s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "info"
+            | "warn"
+            | "warning"
+            | "error"
+            | "debug"
+            | "trace"
+            | "note"
+            | "tip"
+            | "important"
+            | "caution"
+            | "wip"
+            | "todo"
+            | "fixme"
+    ) {
+        return false;
+    }
+    after_bracket.is_empty() || after_bracket.starts_with(' ')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_summary_from_str_extracts_multiline_block_after_last_tool_call() {
+        let log = concat!(
+            "Exploring repository...\n",
+            "[read] crates/saisonnier/src/agent.rs\n",
+            "[bash] cargo test --workspace\n",
+            "\n",
+            "## Summary\n",
+            "- Updated summary extraction to preserve multiple lines\n",
+            "  - Handled markdown links like [docs](https://example.com)\n",
+            "  - Handled task items like - [x] verified\n",
+            "[INFO] Build finished cleanly\n",
+            "[NOTE] Follow-up items documented\n",
+            "[v0.3.1] Release notes updated\n",
+            "\n",
+            "All checks passed.\n",
+        );
+
+        assert_eq!(
+            extract_summary_from_str(log).as_deref(),
+            Some(concat!(
+                "## Summary\n",
+                "- Updated summary extraction to preserve multiple lines\n",
+                "  - Handled markdown links like [docs](https://example.com)\n",
+                "  - Handled task items like - [x] verified\n",
+                "[INFO] Build finished cleanly\n",
+                "[NOTE] Follow-up items documented\n",
+                "[v0.3.1] Release notes updated\n",
+                "\n",
+                "All checks passed."
+            ))
+        );
+    }
+
+    #[test]
+    fn test_extract_summary_from_str_falls_back_to_last_tool_line_or_truncates_huge_output() {
+        let only_tools = "[read] foo.rs\n[bash] cargo build --release\n\n";
+        assert_eq!(
+            extract_summary_from_str(only_tools).as_deref(),
+            Some("[bash] cargo build --release")
+        );
+
+        assert_eq!(extract_summary_from_str("   \n  \n"), None);
+
+        let huge = "a".repeat(MAX_SUMMARY_CHARS + 50);
+        let truncated = extract_summary_from_str(&huge).unwrap();
+        assert_eq!(truncated.chars().count(), MAX_SUMMARY_CHARS + 3);
+        assert!(truncated.ends_with("..."));
+
+        let mut multiline_log = String::new();
+        for idx in 0..200 {
+            multiline_log.push_str(&format!("Compiling dependency_{:03} v0.1.0\n", idx));
+        }
+        multiline_log.push_str("error: build failed on final step\n");
+        let tail_summary = extract_summary_from_str(&multiline_log).unwrap();
+        assert!(tail_summary.chars().count() <= MAX_SUMMARY_CHARS);
+        assert!(tail_summary.ends_with("error: build failed on final step"));
+        assert!(!tail_summary.contains("Compiling dependency_000"));
+    }
 }
