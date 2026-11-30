@@ -266,6 +266,12 @@ default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
 
+[saisonnier.hooks]
+pre_run = "echo Starting {run_id} on {cep}"
+on_completed = 'saisonnier unhold --no-tick -l "depends-on:$SAISONNIER_RUN_ID" || true'
+on_failed = ["notify-send", "Saisonnier failed", "{run_id} ({status})"]
+post_run = "echo Finished {run_id} with status {status}"
+
 [saisonnier.profiles.pi]
 model = "opus"
 
@@ -293,14 +299,39 @@ path = "projects/my-repo"
 | `default_model` *(alias `model`)* | `string` (optional) | — | Default model name or pattern when neither `--model` nor `profiles.<name>.model` is set. When omitted, the agent CLI uses its own default model. |
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
+| `hooks.pre_run` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed in the worktree right before spawning the agent. If `pre_run` exits non-zero, the run fails cleanly (`status = "failed"`) without running the agent. |
+| `hooks.on_completed` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed after a `completed` run writes its receipt and releases its `cep`, and **before** the post-run `saisonnier tick` drains the queue. Non-zero exit logs a warning without changing the receipt status. |
+| `hooks.on_failed` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed after a `dirty` or `failed` run writes its receipt. Non-zero exit logs a warning without changing the receipt status. |
+| `hooks.post_run` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed after any terminal run status (`completed`, `no_changes`, `dirty`, `failed`), after `on_completed` or `on_failed` and before the post-run `saisonnier tick`. Non-zero exit logs a warning without changing the receipt status. |
 | `profiles.<name>.display_name` | `string` (optional) | Built-in display name or `<name>` | Human-readable agent name displayed in `vignoble plugin` and interactive pickers. |
 | `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier run -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
-| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Autonomous one-shot command template (`saisonnier enqueue` or `saisonnier run --print`). Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, `$SAISONNIER_MODEL`, and `$SAISONNIER_LABELS` environment variables. |
+| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Autonomous one-shot command template (`saisonnier enqueue` or `saisonnier run --print`). Supports `{run_id}`, `{task_id}`, `{status}`, `{prompt_file}`, `{log_path}`, `{branch}`, `{cep}`, `{path}`, `{start_sha}`, `{end_sha}`, `{exit_code}`, `{session_path}`, `{session_id}`, `{model}`, and `{labels}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_TASK_ID`, `$SAISONNIER_STATUS`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_LOG_PATH`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_WORKTREE_PATH`, `$SAISONNIER_BRANCH`, `$SAISONNIER_START_SHA`, `$SAISONNIER_END_SHA`, `$SAISONNIER_EXIT_CODE`, `$SAISONNIER_MODEL`, and `$SAISONNIER_LABELS` environment variables. |
 | `profiles.<name>.interactive` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Interactive session command template used by `saisonnier run [prompt]` (falls back to `resume` or `run` when omitted). Runs on the dedicated `tmux -L vignoble` socket with `alternate-screen off` and `Ctrl-\` detach so `saisonnier logs`, `saisonnier inspect`, `saisonnier send`, and `saisonnier wait` can interact with and capture unwrapped scrollback. |
 | `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Interactive resume command template used by `saisonnier resume [-m <model>] [--inline] [<target>]` (alias `saisonnier attach`). Wrapped in the `saisonnier exec` lifecycle inside `tmux` by default (or directly in the current terminal when `--inline` is passed) so resumed runs update their receipt, auto-release clean ceps on exit, and drain the queue. |
 | `profiles.<name>.session_file` | `string` (optional) | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Session JSONL path or single-segment `*` glob pattern supporting `{session_path}`, `{session_id}`, `~`, and `${VAR:-default}` for live transcript formatting and agent-minted session ID discovery. |
-| `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to `run`, `interactive`, and `resume`. Values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `interactive`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
+| `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to `run`, `interactive`, `resume`, and lifecycle hooks. Values support `{run_id}`, `{task_id}`, `{status}`, `{prompt_file}`, `{log_path}`, `{branch}`, `{cep}`, `{path}`, `{start_sha}`, `{end_sha}`, `{exit_code}`, `{session_path}`, `{session_id}`, `{model}`, and `{labels}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `interactive`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
 | `profiles.<name>.plugin` | `table` (global config only) | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Declarative `vignoble plugin` specification (`install_dir`, `skill_path`, `cleanup_dirs`, `files`, `json_patches`, and `toml_patches`). Loaded exclusively from embedded `defaults.toml` and user-global `~/.config/vignoble/config.toml` (ignored in repo-local `.vignoble.toml`). |
+
+#### Lifecycle Hooks (`[saisonnier.hooks]`)
+
+`[saisonnier.hooks]` cascades across global, repository, parcelle, and local `.vignoble.toml` files (higher-precedence files override individual hook fields `pre_run`, `on_completed`, `on_failed`, and `post_run` when set). Hooks execute with `current_dir` set to the worktree path (or the main repository root if the worktree path no longer exists) and receive both `{...}` template placeholders and environment variables:
+
+- `VIGNOBLE_SAISONNIER=1`
+- `SAISONNIER_HOOK` (`pre_run`, `on_completed`, `on_failed`, `post_run`)
+- `SAISONNIER_RUN_ID` (`{run_id}`)
+- `SAISONNIER_TASK_ID` (`{task_id}`)
+- `SAISONNIER_STATUS` (`{status}`: `running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`)
+- `SAISONNIER_CEP` (`{cep}`)
+- `SAISONNIER_WORKTREE_PATH` (`{path}`)
+- `SAISONNIER_BRANCH` (`{branch}`)
+- `SAISONNIER_START_SHA` (`{start_sha}`)
+- `SAISONNIER_END_SHA` (`{end_sha}`)
+- `SAISONNIER_EXIT_CODE` (`{exit_code}`)
+- `SAISONNIER_LABELS` (`{labels}`)
+- `SAISONNIER_PROMPT_FILE` (`{prompt_file}`)
+- `SAISONNIER_SESSION_PATH` (`{session_path}`)
+- `SAISONNIER_SESSION_ID` (`{session_id}`)
+- `SAISONNIER_LOG_PATH` (`{log_path}`)
 
 #### Example: Scoping `PI_AUTOMODE_SETTINGS_JSON` to `saisonnier` Workers
 

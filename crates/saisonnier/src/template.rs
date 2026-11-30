@@ -6,10 +6,16 @@ use std::process::Command;
 #[derive(Debug, Clone)]
 pub struct TemplateVars<'a> {
     pub run_id: &'a str,
+    pub task_id: &'a str,
+    pub status: &'a str,
     pub prompt_file: &'a Path,
+    pub log_path: &'a Path,
     pub branch: &'a str,
     pub cep: &'a str,
     pub path: &'a Path,
+    pub start_sha: &'a str,
+    pub end_sha: &'a str,
+    pub exit_code: &'a str,
     pub session_path: &'a Path,
     pub session_id: &'a str,
     pub model: &'a str,
@@ -108,13 +114,20 @@ fn sanitize_branch_name(raw: &str, fallback_id: &str) -> String {
 pub fn render_placeholders(input: &str, vars: &TemplateVars<'_>) -> String {
     input
         .replace("{run_id}", vars.run_id)
+        .replace("{task_id}", vars.task_id)
+        .replace("{status}", vars.status)
         .replace("{prompt_file}", &vars.prompt_file.to_string_lossy())
+        .replace("{log_path}", &vars.log_path.to_string_lossy())
         .replace("{branch}", vars.branch)
         .replace("{cep}", vars.cep)
         .replace("{path}", &vars.path.to_string_lossy())
+        .replace("{start_sha}", vars.start_sha)
+        .replace("{end_sha}", vars.end_sha)
+        .replace("{exit_code}", vars.exit_code)
         .replace("{session_path}", &vars.session_path.to_string_lossy())
         .replace("{session_id}", vars.session_id)
         .replace("{model}", vars.model)
+        .replace("{labels}", vars.labels)
 }
 
 pub fn build_command(spec: &CommandSpec, vars: &TemplateVars<'_>) -> anyhow::Result<Command> {
@@ -256,22 +269,28 @@ mod tests {
     fn test_render_placeholders_substitutes_all_fields() {
         let vars = TemplateVars {
             run_id: "r1",
+            task_id: "t1",
+            status: "completed",
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
+            start_sha: "1111111",
+            end_sha: "2222222",
+            exit_code: "0",
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "sonnet:high",
             labels: "env=staging,feature=auth",
         };
         let rendered = render_placeholders(
-            "run --id {run_id} --prompt {prompt_file} --branch {branch} --cep {cep} --path {path} --session {session_path} --sid {session_id} --model {model}",
+            "run --id {run_id} --task {task_id} --status {status} --prompt {prompt_file} --log {log_path} --branch {branch} --cep {cep} --path {path} --start {start_sha} --end {end_sha} --exit {exit_code} --session {session_path} --sid {session_id} --model {model} --labels {labels}",
             &vars,
         );
         assert_eq!(
             rendered,
-            "run --id r1 --prompt /repo/.git/vignoble/runs/r1.prompt.md --branch saisonnier/r1 --cep syrah --path /wt/syrah --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high"
+            "run --id r1 --task t1 --status completed --prompt /repo/.git/vignoble/runs/r1.prompt.md --log /repo/.git/vignoble/runs/r1.log --branch saisonnier/r1 --cep syrah --path /wt/syrah --start 1111111 --end 2222222 --exit 0 --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high --labels env=staging,feature=auth"
         );
     }
 
@@ -287,10 +306,16 @@ mod tests {
 
         let vars_with_model = TemplateVars {
             run_id: "r1",
+            task_id: "t1",
+            status: "running",
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
+            start_sha: "1111111",
+            end_sha: "",
+            exit_code: "",
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "sonnet:high",
@@ -451,10 +476,16 @@ mod tests {
     fn test_render_tmux_shell_command_exports_profile_env_and_validates_names() {
         let vars = TemplateVars {
             run_id: "r1",
+            task_id: "t1",
+            status: "running",
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
+            start_sha: "1111111",
+            end_sha: "",
+            exit_code: "",
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "opus",
@@ -496,10 +527,16 @@ mod tests {
 
         let vars = TemplateVars {
             run_id: "r1",
+            task_id: "t1",
+            status: "running",
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
+            log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
+            start_sha: "1111111",
+            end_sha: "",
+            exit_code: "",
             session_path: Path::new("/repo/.git/vignoble/runs/r1.session.jsonl"),
             session_id: "00000000-0000-4000-8000-000000000001",
             model: "custom-model",
@@ -597,12 +634,19 @@ mod tests {
             let capture_file = tmp.path().join(format!("{}.args.txt", slug));
             let session_id = format!("sid-{}-0001", slug);
 
+            let log_path = tmp.path().join(format!("{}.log", slug));
             let vars_with_model = TemplateVars {
                 run_id: "run-parity-1",
+                task_id: "task-parity-1",
+                status: "running",
                 prompt_file: &prompt_file,
+                log_path: &log_path,
                 branch: "saisonnier/parity",
                 cep: "syrah",
                 path: tmp.path(),
+                start_sha: "1111111",
+                end_sha: "",
+                exit_code: "",
                 session_path: &session_path,
                 session_id: &session_id,
                 model: "parity-model-v1",
