@@ -83,7 +83,8 @@ impl TestGitEnv {
         let mut cmd = Command::new(&self.cep_bin);
         cmd.current_dir(dir);
         cmd.env("HOME", self._tmp.path());
-        cmd.env_remove("VIGNOBLE_SAISONNIER")
+        cmd.env_remove("XDG_CONFIG_HOME")
+            .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL");
         cmd
     }

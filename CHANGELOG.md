@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `saisonnier` / `vignoble`: Replace hardcoded agent enums with declarative TOML agent definitions (`defaults.toml`), add built-in support for Codex (`codex`), OpenCode (`opencode`), and Mistral Vibe (`vibe`) alongside Pi (`pi`) and Claude Code (`claude`), enforce strict schema and multi-agent parity tests, and prompt on first interactive run to choose and persist `default_profile` in `~/.config/vignoble/config.toml`.
+
 ## [0.3.3] - 2026-11-30
 
 ## [0.3.2] - 2026-11-30

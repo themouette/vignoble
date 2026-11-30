@@ -387,7 +387,7 @@ pub fn run(cli: Cli) -> Result<()> {
     let cwd = env::current_dir()?;
     let git = GitRunner::new(&cwd, cli.debug);
 
-    let ctx = if command.has_parcelle() {
+    let mut ctx = if command.has_parcelle() {
         let main_root = git.main_repo_root().ok();
         let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
         let repo_name =
@@ -406,8 +406,8 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match command {
         Commands::List(args) => list::execute(&ctx, &args),
-        Commands::Run(args) => run::execute(&ctx, &args),
-        Commands::Enqueue(args) => enqueue::execute(&ctx, &args),
+        Commands::Run(args) => run::execute(&mut ctx, &args),
+        Commands::Enqueue(args) => enqueue::execute(&mut ctx, &args),
         Commands::Edit(args) => edit::execute(&ctx, &args),
         Commands::Hold(args) => hold::execute_hold(&ctx, &args),
         Commands::Unhold(args) => hold::execute_unhold(&ctx, &args),

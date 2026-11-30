@@ -182,15 +182,22 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             if let Some(ref base) = task.base {
                 println!("  Base:        {}", base);
             }
-            let profile_name = task
+            let effective_profile = task
                 .profile
                 .as_deref()
-                .unwrap_or(ctx.config.default_profile.as_str());
+                .or(ctx.config.default_profile.as_deref());
+            let profile_name = effective_profile.unwrap_or("(unset)");
             println!("  Profile:     {}", profile_name);
-            if let Some(model) = ctx
-                .config
-                .resolve_model(profile_name, task.model.as_deref(), None)
-            {
+            let resolved_model = effective_profile
+                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
+                .or_else(|| {
+                    task.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+            if let Some(model) = resolved_model {
                 println!("  Model:       {}", model);
             }
             if !task.labels.is_empty() {

@@ -153,11 +153,15 @@ pub(crate) fn claim_and_prepare(
     inline: bool,
     cli_model: Option<&str>,
 ) -> Result<RunReceipt> {
-    let profile_name = task
+    let profile_name = match task
         .profile
         .as_deref()
-        .unwrap_or(ctx.config.default_profile.as_str())
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit.to_string(),
+        None => ctx.config.default_profile_or_err()?.to_string(),
+    };
 
     let Some(profile) = ctx.config.profiles.get(&profile_name) else {
         bail!(

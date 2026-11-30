@@ -1,21 +1,26 @@
+use anyhow::{anyhow, bail, Context, Result as AnyhowResult};
 use cli_core::{
     config::{
-        discover_cascading_paths, discover_global_config_paths, load_toml_file, resolve_repo_name,
-        PathExpandContext,
+        atomic_write_file, discover_cascading_paths, discover_global_config_paths, load_toml_file,
+        resolve_repo_name, PathExpandContext,
     },
+    ui::{color_str, GREEN_TICK_SYMBOL},
     Result as CliResult,
 };
+use dialoguer::{console::Term, theme::ColorfulTheme, Select};
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use toml_edit::{value, DocumentMut, Item, Table};
 
 pub const APP_NAME: &str = "vignoble";
-pub const DEFAULT_PROFILE: &str = "pi";
 pub const DEFAULT_BRANCH_TEMPLATE: &str = "saisonnier/{run_id}";
 pub const DEFAULTS_TOML: &str = include_str!("defaults.toml");
 pub const BUILTIN_PROFILE_SLUGS: &[&str] = &["claude", "codex", "opencode", "pi", "vibe"];
+pub const NO_DEFAULT_PROFILE_ERR: &str = "No default agent profile configured. Pass '--profile <agent>' or run 'vignoble plugin install' to choose a default agent.";
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     discover_cascading_paths(APP_NAME, cwd, main_repo_root)
@@ -473,7 +478,7 @@ pub struct PartialConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveConfig {
-    pub default_profile: String,
+    pub default_profile: Option<String>,
     pub default_model: Option<String>,
     pub branch_template: String,
     pub base: Option<String>,
@@ -500,7 +505,7 @@ impl Default for EffectiveConfig {
             );
         }
         let base_cfg = Self {
-            default_profile: DEFAULT_PROFILE.to_string(),
+            default_profile: None,
             default_model: None,
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_string(),
             base: None,
@@ -517,7 +522,12 @@ impl Default for EffectiveConfig {
 impl EffectiveConfig {
     fn apply_saisonnier_section(&mut self, section: PartialSaisonnierSection, allow_plugin: bool) {
         if let Some(default_profile) = section.default_profile {
-            self.default_profile = default_profile;
+            let trimmed = default_profile.trim();
+            self.default_profile = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(default_model) = section.default_model {
             let trimmed = default_model.trim();
@@ -634,6 +644,77 @@ impl EffectiveConfig {
         Ok(config)
     }
 
+    /// Return the configured `default_profile`, or an actionable error when unset.
+    pub fn default_profile_or_err(&self) -> AnyhowResult<&str> {
+        self.default_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!(NO_DEFAULT_PROFILE_ERR))
+    }
+
+    /// Resolve the configured `default_profile`, or interactively prompt the user in a TTY
+    /// and persist the selection to `~/.config/vignoble/config.toml`.
+    pub fn resolve_or_prompt_default_profile(
+        &mut self,
+        expand_ctx: &PathExpandContext,
+    ) -> AnyhowResult<String> {
+        if let Some(existing) = self
+            .default_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(existing.to_string());
+        }
+
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            bail!("{}", NO_DEFAULT_PROFILE_ERR);
+        }
+
+        let slugs: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|(_, p)| p.run.is_some() || p.interactive.is_some() || p.resume.is_some())
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        if slugs.is_empty() {
+            bail!("No agent profiles configured.");
+        }
+
+        let default_idx = preselect_default_profile_index(&self.profiles, &slugs, expand_ctx);
+        let items: Vec<String> = slugs
+            .iter()
+            .map(|slug| format_picker_item(slug, &self.profiles, expand_ctx))
+            .collect();
+
+        let idx = Select::with_theme(&ColorfulTheme::default())
+            .with_prompt("Select default coding agent for saisonnier")
+            .items(&items)
+            .default(default_idx)
+            .interact_on(&Term::stderr())
+            .context("Failed to display default agent picker")?;
+
+        let chosen = slugs[idx].clone();
+        let config_path = global_config_file_path(expand_ctx);
+        persist_default_profile(&config_path, &chosen)?;
+        self.default_profile = Some(chosen.clone());
+
+        let display_name = self
+            .profiles
+            .get(&chosen)
+            .map(|p| p.display_name(&chosen))
+            .unwrap_or(&chosen);
+        eprintln!(
+            "{}Saved default agent profile '{}' ({}) in {}",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            chosen,
+            display_name,
+            config_path.display()
+        );
+        Ok(chosen)
+    }
+
     /// Resolve base ref using task override, `[saisonnier].base`, `[cep].base_ref`, then git default.
     pub fn resolve_base_ref(&self, git: &GitRunner, task_base: Option<&str>) -> Option<String> {
         if let Some(explicit) = task_base.filter(|s| !s.is_empty()) {
@@ -683,6 +764,207 @@ impl EffectiveConfig {
             return Some(m.to_string());
         }
         None
+    }
+}
+
+pub fn global_config_file_path(expand_ctx: &PathExpandContext) -> PathBuf {
+    if let Some(existing) = discover_global_config_paths(APP_NAME, expand_ctx).pop() {
+        return existing;
+    }
+    let base_dir = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+        .unwrap_or_else(|| expand_ctx.home_dir.join(".config"));
+    base_dir.join(APP_NAME).join("config.toml")
+}
+
+/// Write `default_profile = "<profile_slug>"` under `[saisonnier]` in `global_config_path`
+/// using `toml_edit`, preserving existing comments and sections, and writing atomically.
+pub fn persist_default_profile(global_config_path: &Path, profile_slug: &str) -> AnyhowResult<()> {
+    let mut doc: DocumentMut = if global_config_path.is_file() {
+        let raw = std::fs::read_to_string(global_config_path).with_context(|| {
+            format!(
+                "Failed to read configuration file {}",
+                global_config_path.display()
+            )
+        })?;
+        raw.parse::<DocumentMut>().with_context(|| {
+            format!(
+                "Failed to parse TOML configuration file {}",
+                global_config_path.display()
+            )
+        })?
+    } else {
+        DocumentMut::new()
+    };
+
+    if !doc.as_table().contains_key("saisonnier") {
+        doc.insert("saisonnier", Item::Table(Table::new()));
+    }
+    let saisonnier_table = doc["saisonnier"].as_table_like_mut().ok_or_else(|| {
+        anyhow!(
+            "'saisonnier' in {} is not a TOML table",
+            global_config_path.display()
+        )
+    })?;
+    saisonnier_table.insert("default_profile", value(profile_slug));
+
+    let serialized = doc.to_string();
+    atomic_write_file(global_config_path, serialized.as_bytes()).with_context(|| {
+        format!(
+            "Failed to write configuration file {}",
+            global_config_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub fn is_profile_plugin_installed(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> bool {
+    profiles
+        .get(slug)
+        .and_then(|p| p.plugin.as_ref())
+        .filter(|plugin| plugin.is_configured())
+        .map(|plugin| expand_ctx.expand_path(&plugin.skill_path).is_file())
+        .unwrap_or(false)
+}
+
+pub fn profile_binary_name<'a>(slug: &'a str, profile: &'a ProfileConfig) -> &'a str {
+    let spec = profile
+        .run
+        .as_ref()
+        .or(profile.interactive.as_ref())
+        .or(profile.resume.as_ref());
+    match spec {
+        Some(CommandSpec::Argv(args)) => args
+            .first()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug),
+        Some(CommandSpec::Shell(script)) => script
+            .split_whitespace()
+            .find(|&tok| {
+                tok != "env"
+                    && (!tok.contains('=')
+                        || tok.starts_with('/')
+                        || tok.starts_with("./")
+                        || tok.starts_with("../"))
+            })
+            .map(|tok| tok.trim_matches(|c| c == '\'' || c == '"'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug),
+        None => slug,
+    }
+}
+
+pub fn is_binary_in_path(bin_name: &str, expand_ctx: &PathExpandContext) -> bool {
+    if bin_name.is_empty() {
+        return false;
+    }
+    let candidate_path = Path::new(bin_name);
+    if candidate_path.components().count() > 1 {
+        return is_executable_file(candidate_path);
+    }
+
+    let path_str = expand_ctx
+        .env_overrides
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+
+    for dir in std::env::split_paths(&path_str) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let full = dir.join(bin_name);
+        if is_executable_file(&full) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let with_exe = dir.join(format!("{}.exe", bin_name));
+            if is_executable_file(&with_exe) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub fn preselect_default_profile_index(
+    profiles: &BTreeMap<String, ProfileConfig>,
+    slugs: &[String],
+    expand_ctx: &PathExpandContext,
+) -> usize {
+    let installed_indices: Vec<usize> = slugs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slug)| {
+            is_profile_plugin_installed(slug, profiles, expand_ctx).then_some(idx)
+        })
+        .collect();
+    if installed_indices.len() == 1 {
+        return installed_indices[0];
+    }
+
+    for (idx, slug) in slugs.iter().enumerate() {
+        if let Some(profile) = profiles.get(slug) {
+            let bin = profile_binary_name(slug, profile);
+            if is_binary_in_path(bin, expand_ctx) {
+                return idx;
+            }
+        }
+    }
+
+    installed_indices.first().copied().unwrap_or(0)
+}
+
+fn format_picker_item(
+    slug: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> String {
+    let Some(profile) = profiles.get(slug) else {
+        return slug.to_string();
+    };
+    let display = profile.display_name(slug);
+    let label = if display == slug {
+        slug.to_string()
+    } else {
+        format!("{} ({})", display, slug)
+    };
+    let installed = is_profile_plugin_installed(slug, profiles, expand_ctx);
+    let in_path = is_binary_in_path(profile_binary_name(slug, profile), expand_ctx);
+    match (installed, in_path) {
+        (true, _) => format!("{} [plugin installed]", label),
+        (false, true) => format!("{} [found in PATH]", label),
+        (false, false) => label,
     }
 }
 
@@ -768,7 +1050,8 @@ content = "// extension"
     #[test]
     fn test_default_config_contains_all_builtin_profiles() {
         let cfg = EffectiveConfig::default();
-        assert_eq!(cfg.default_profile, "pi");
+        assert_eq!(cfg.default_profile, None);
+        assert!(cfg.default_profile_or_err().is_err());
         assert_eq!(cfg.branch_template, "saisonnier/{run_id}");
 
         let keys: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
@@ -880,7 +1163,8 @@ path = "src/my-repo"
         let partial: PartialConfig = toml::from_str(toml_str).unwrap();
         let cfg = EffectiveConfig::default().apply_partial_for_repo(partial, None);
 
-        assert_eq!(cfg.default_profile, "claude");
+        assert_eq!(cfg.default_profile.as_deref(), Some("claude"));
+        assert_eq!(cfg.default_profile_or_err().unwrap(), "claude");
         assert_eq!(cfg.branch_template, "{user}/auto/{slug}-{run_id}");
         assert_eq!(cfg.cep_base_ref.as_deref(), Some("origin/main"));
 
@@ -924,13 +1208,13 @@ base = "origin/prod"
 "#;
         let partial_a: PartialConfig = toml::from_str(toml_str).unwrap();
         let cfg_web = EffectiveConfig::default().apply_partial_for_repo(partial_a, Some("web-ui"));
-        assert_eq!(cfg_web.default_profile, "claude");
+        assert_eq!(cfg_web.default_profile.as_deref(), Some("claude"));
         assert_eq!(cfg_web.base.as_deref(), Some("origin/prod"));
 
         let partial_b: PartialConfig = toml::from_str(toml_str).unwrap();
         let cfg_other =
             EffectiveConfig::default().apply_partial_for_repo(partial_b, Some("other-repo"));
-        assert_eq!(cfg_other.default_profile, "pi");
+        assert_eq!(cfg_other.default_profile.as_deref(), Some("pi"));
         assert_eq!(cfg_other.base.as_deref(), Some("origin/main"));
     }
 
@@ -1009,6 +1293,122 @@ WEB_UI_FLAG = "enabled"
         assert_eq!(
             pi.env.get("WEB_UI_FLAG").map(String::as_str),
             Some("enabled")
+        );
+    }
+
+    #[test]
+    fn test_persist_default_profile_preserves_comments_and_other_sections() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join(".config/vignoble/config.toml");
+
+        // 1. Writing to a non-existent file creates parent dirs and writes `[saisonnier]`.
+        persist_default_profile(&cfg_path, "codex").unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let loaded = EffectiveConfig::load_global_only(&expand_ctx).unwrap();
+        assert_eq!(loaded.default_profile.as_deref(), Some("codex"));
+
+        // 2. Writing to an existing file with comments and other tables preserves them verbatim.
+        let existing_with_comments = r#"# User top-level comment
+[cep]
+# Keep worktrees in ~/worktrees
+location = "~/worktrees"
+template = "{repo}/{name}"
+
+[saisonnier]
+# Existing model comment
+default_model = "sonnet"
+
+[parcelle.devbox]
+host = "dev@box"
+path = "src/repo"
+
+[repos."web-ui".sarment]
+stages = ["prod", "staging"]
+"#;
+        std::fs::write(&cfg_path, existing_with_comments).unwrap();
+
+        persist_default_profile(&cfg_path, "vibe").unwrap();
+        let updated_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(updated_raw.contains("# User top-level comment"));
+        assert!(updated_raw.contains("# Keep worktrees in ~/worktrees"));
+        assert!(updated_raw.contains("# Existing model comment"));
+        assert!(updated_raw.contains("[cep]"));
+        assert!(updated_raw.contains("[parcelle.devbox]"));
+        assert!(updated_raw.contains("[repos.\"web-ui\".sarment]"));
+        assert!(updated_raw.contains("default_profile = \"vibe\""));
+
+        let reloaded = EffectiveConfig::load_global_only(&expand_ctx).unwrap();
+        assert_eq!(reloaded.default_profile.as_deref(), Some("vibe"));
+        assert_eq!(reloaded.default_model.as_deref(), Some("sonnet"));
+
+        // 3. `global_config_file_path` prefers an existing global config file (`~/.config/vignoble/config.toml`)
+        // over a non-existent `XDG_CONFIG_HOME/vignoble/config.toml`, and falls back to `XDG_CONFIG_HOME` when creating a new file.
+        let xdg_dir = tmp.path().join("custom-xdg");
+        let xdg_ctx = PathExpandContext::for_home(tmp.path())
+            .with_env("XDG_CONFIG_HOME", xdg_dir.to_string_lossy());
+        assert_eq!(global_config_file_path(&xdg_ctx), cfg_path);
+
+        std::fs::remove_file(&cfg_path).unwrap();
+        assert_eq!(
+            global_config_file_path(&xdg_ctx),
+            xdg_dir.join("vignoble").join("config.toml")
+        );
+
+        let bare_cfg_path = tmp.path().join(".config/vignoble");
+        std::fs::remove_dir(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&bare_cfg_path, "[saisonnier]\ndefault_model = \"opus\"\n").unwrap();
+        assert_eq!(global_config_file_path(&xdg_ctx), bare_cfg_path);
+    }
+
+    #[test]
+    fn test_preselect_default_profile_index_prefers_single_installed_plugin_then_path_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = EffectiveConfig::default();
+        let slugs: Vec<String> = cfg.profiles.keys().cloned().collect();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Create fake executable `opencode` in PATH
+        let fake_opencode = bin_dir.join("opencode");
+        std::fs::write(&fake_opencode, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_opencode).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_opencode, perms).unwrap();
+        }
+
+        let expand_ctx =
+            PathExpandContext::for_home(tmp.path()).with_env("PATH", bin_dir.to_string_lossy());
+
+        // No plugins installed -> selects `opencode` because its binary is in PATH.
+        let opencode_idx = slugs.iter().position(|s| s == "opencode").unwrap();
+        assert_eq!(
+            preselect_default_profile_index(&cfg.profiles, &slugs, &expand_ctx),
+            opencode_idx
+        );
+
+        // Install `vibe` SKILL.md -> single installed plugin takes precedence over PATH binary.
+        let vibe_skill =
+            expand_ctx.expand_path(&cfg.profiles["vibe"].plugin.as_ref().unwrap().skill_path);
+        std::fs::create_dir_all(vibe_skill.parent().unwrap()).unwrap();
+        std::fs::write(&vibe_skill, "---\nversion: 0.1.0\n---\n").unwrap();
+        let vibe_idx = slugs.iter().position(|s| s == "vibe").unwrap();
+        assert_eq!(
+            preselect_default_profile_index(&cfg.profiles, &slugs, &expand_ctx),
+            vibe_idx
+        );
+
+        let env_wrapped = ProfileConfig {
+            run: Some(CommandSpec::Shell(
+                "env FOO=bar my-custom-agent -p".to_string(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(
+            profile_binary_name("custom", &env_wrapped),
+            "my-custom-agent"
         );
     }
 }

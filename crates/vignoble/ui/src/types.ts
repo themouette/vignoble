@@ -15,7 +15,7 @@ export interface ProfileView {
 }
 
 export interface ConfigView {
-  default_profile: string;
+  default_profile: string | null;
   default_model: string | null;
   branch_template: string;
   base: string | null;
@@ -34,7 +34,7 @@ export interface QueuedTask {
   model: string | null;
   labels: Record<string, string>;
   hold: boolean;
-  effective_profile: string;
+  effective_profile: string | null;
   effective_model: string | null;
 }
 

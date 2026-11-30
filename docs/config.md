@@ -246,6 +246,17 @@ git show origin/preprod:.gitlab-ci.yml | awk -F': ' '/CURRENT_STAGING/ {print $2
 
 ## 5. `saisonnier` — Autonomous Worker Configuration (`[saisonnier]` & `[parcelle]`)
 
+`saisonnier` and `vignoble plugin` ship with 5 declarative built-in agent profiles out of the box (defined in `crates/saisonnier/src/defaults.toml`):
+- **Pi (`pi`)** — `display_name = "Pi"` (`${PI_CODING_AGENT_DIR:-~/.pi/agent}`)
+- **Claude Code (`claude`)** — `display_name = "Claude Code"` (`~/.local/share/vignoble/claude-plugin` & `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`)
+- **Codex (`codex`)** — `display_name = "Codex"` (`${CODEX_HOME:-~/.codex}`)
+- **OpenCode (`opencode`)** — `display_name = "OpenCode"` (`~/.config/opencode`)
+- **Mistral Vibe (`vibe`)** — `display_name = "Mistral Vibe"` (`${VIBE_HOME:-~/.vibe}`)
+
+### First-Run Default Profile Selection
+
+`default_profile` starts unset (`None`) until configured. When you run `saisonnier run`, `saisonnier enqueue` (without `--profile`), or `vignoble plugin install` interactively while `default_profile` is unset, `vignoble` prompts you to choose your default coding agent (pre-selecting installed plugins or binaries found in `$PATH`) and writes `default_profile = "<slug>"` under `[saisonnier]` in `~/.config/vignoble/config.toml` while preserving existing comments and sections. In non-interactive environments, pass `--profile <agent>` or configure `default_profile` in `~/.config/vignoble/config.toml` or `.vignoble.toml`.
+
 Configure `saisonnier` under `[saisonnier]` (and optional remote hosts under `[parcelle.<name>]`):
 
 ```toml
@@ -257,17 +268,17 @@ base = "origin/main"
 
 [saisonnier.profiles.pi]
 model = "opus"
-run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
-interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
 [saisonnier.profiles.pi.env]
 PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true}'
 
-[saisonnier.profiles.claude]
-run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
-interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
+# Define or customize any agent profile declaratively in TOML:
+[saisonnier.profiles.custom-agent]
+display_name = "Custom Agent"
+run = 'custom-agent --headless ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
+interactive = 'custom-agent ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'custom-agent --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"}'
+session_file = "{session_path}"
 
 [parcelle.devbox]
 host = "user@devbox"
@@ -278,15 +289,18 @@ path = "projects/my-repo"
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `default_profile` | `string` | `"pi"` | Default agent profile name used when `--profile` is omitted. |
+| `default_profile` | `string` (optional) | Unset (prompted on first interactive run and saved to `~/.config/vignoble/config.toml`) | Default agent profile name used when `--profile` is omitted. |
 | `default_model` *(alias `model`)* | `string` (optional) | — | Default model name or pattern when neither `--model` nor `profiles.<name>.model` is set. When omitted, the agent CLI uses its own default model. |
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
+| `profiles.<name>.display_name` | `string` (optional) | Built-in display name or `<name>` | Human-readable agent name displayed in `vignoble plugin` and interactive pickers. |
 | `profiles.<name>.model` *(alias `default_model`)* | `string` (optional) | Falls back to `[saisonnier].default_model` | Default model for `<name>`, overridable per queued task (`saisonnier enqueue -m` / `saisonnier run -m` / `saisonnier edit -m`) or at launch/attach (`saisonnier tick -m` / `saisonnier resume -m`). |
-| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Autonomous one-shot command template (`saisonnier enqueue` or `saisonnier run --print`). Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, `$SAISONNIER_MODEL`, and `$SAISONNIER_LABELS` environment variables. |
-| `profiles.<name>.interactive` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive session command template used by `saisonnier run [prompt]` (falls back to `resume` or `run` when omitted). Runs on the dedicated `tmux -L vignoble` socket with `alternate-screen off` and `Ctrl-\` detach so `saisonnier logs`, `saisonnier inspect`, `saisonnier send`, and `saisonnier wait` can interact with and capture unwrapped scrollback. |
-| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi` and `claude` | Interactive resume command template used by `saisonnier resume [-m <model>] [--inline] [<target>]` (alias `saisonnier attach`). Wrapped in the `saisonnier exec` lifecycle inside `tmux` by default (or directly in the current terminal when `--inline` is passed) so resumed runs update their receipt, auto-release clean ceps on exit, and drain the queue. |
+| `profiles.<name>.run` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Autonomous one-shot command template (`saisonnier enqueue` or `saisonnier run --print`). Supports `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, `{run_id}`, and `{model}` placeholders, plus `$VIGNOBLE_SAISONNIER=1`, `$SAISONNIER_RUN_ID`, `$SAISONNIER_PROMPT`, `$SAISONNIER_PROMPT_FILE`, `$SAISONNIER_SESSION_PATH`, `$SAISONNIER_SESSION_ID`, `$SAISONNIER_CEP`, `$SAISONNIER_BRANCH`, `$SAISONNIER_MODEL`, and `$SAISONNIER_LABELS` environment variables. |
+| `profiles.<name>.interactive` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Interactive session command template used by `saisonnier run [prompt]` (falls back to `resume` or `run` when omitted). Runs on the dedicated `tmux -L vignoble` socket with `alternate-screen off` and `Ctrl-\` detach so `saisonnier logs`, `saisonnier inspect`, `saisonnier send`, and `saisonnier wait` can interact with and capture unwrapped scrollback. |
+| `profiles.<name>.resume` | `string` or `array of strings` | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Interactive resume command template used by `saisonnier resume [-m <model>] [--inline] [<target>]` (alias `saisonnier attach`). Wrapped in the `saisonnier exec` lifecycle inside `tmux` by default (or directly in the current terminal when `--inline` is passed) so resumed runs update their receipt, auto-release clean ceps on exit, and drain the queue. |
+| `profiles.<name>.session_file` | `string` (optional) | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Session JSONL path or single-segment `*` glob pattern supporting `{session_path}`, `{session_id}`, `~`, and `${VAR:-default}` for live transcript formatting and agent-minted session ID discovery. |
 | `profiles.<name>.env` | `table of string = string` | `{}` | Per-profile environment variables passed to `run`, `interactive`, and `resume`. Values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders. Entries merge key-by-key across cascading config files without clearing `run`, `interactive`, `resume`, or `model`, and built-in `VIGNOBLE_SAISONNIER` / `SAISONNIER_*` variables remain authoritative. |
+| `profiles.<name>.plugin` | `table` (global config only) | Built-in defaults for `pi`, `claude`, `codex`, `opencode`, and `vibe` | Declarative `vignoble plugin` specification (`install_dir`, `skill_path`, `cleanup_dirs`, `files`, `json_patches`, and `toml_patches`). Loaded exclusively from embedded `defaults.toml` and user-global `~/.config/vignoble/config.toml` (ignored in repo-local `.vignoble.toml`). |
 
 #### Example: Scoping `PI_AUTOMODE_SETTINGS_JSON` to `saisonnier` Workers
 

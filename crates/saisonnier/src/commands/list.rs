@@ -209,13 +209,20 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         println!("{}", color_str("Queued tasks:", "bold"));
         for task in &queued {
             let branch = task.branch.as_deref().unwrap_or("(auto)");
-            let profile = task
+            let effective_profile = task
                 .profile
                 .as_deref()
-                .unwrap_or(ctx.config.default_profile.as_str());
-            let resolved_model = ctx
-                .config
-                .resolve_model(profile, task.model.as_deref(), None);
+                .or(ctx.config.default_profile.as_deref());
+            let profile = effective_profile.unwrap_or("(unset)");
+            let resolved_model = effective_profile
+                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
+                .or_else(|| {
+                    task.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
             let profile_label = match resolved_model.as_deref() {
                 Some(model) => format!("{}:{}", profile, model),
                 None => profile.to_string(),
