@@ -2,7 +2,7 @@ use anyhow::{anyhow, bail, Context, Result as AnyhowResult};
 pub use cli_core::parcelle::{ParcelleConfig, PartialParcelleConfig};
 use cli_core::{
     config::{
-        atomic_write_file, discover_cascading_paths, discover_cascading_paths_with_context,
+        atomic_write_file, discover_cascading_paths_with_context,
         discover_cascading_paths_with_parcelle, discover_global_config_paths, load_toml_file,
         resolve_repo_name, PathExpandContext,
     },
@@ -26,7 +26,9 @@ pub const BUILTIN_PROFILE_SLUGS: &[&str] = &["claude", "codex", "opencode", "pi"
 pub const NO_DEFAULT_PROFILE_ERR: &str = "No default agent profile configured. Pass '--profile <agent>' or run 'vignoble plugin install' to choose a default agent.";
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
-    discover_cascading_paths(APP_NAME, cwd, main_repo_root)
+    let expand_ctx = PathExpandContext::from_env().ok();
+    let inferred = infer_local_parcelle_name(cwd, main_repo_root, expand_ctx.as_ref());
+    discover_config_paths_with_parcelle(cwd, main_repo_root, inferred.as_deref())
 }
 
 pub fn discover_config_paths_with_parcelle(
@@ -35,6 +37,28 @@ pub fn discover_config_paths_with_parcelle(
     parcelle_name: Option<&str>,
 ) -> Vec<PathBuf> {
     discover_cascading_paths_with_parcelle(APP_NAME, cwd, main_repo_root, parcelle_name)
+}
+
+fn infer_local_parcelle_name(
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Option<String> {
+    let target_root = main_repo_root.unwrap_or(cwd);
+    let target_canon = target_root.canonicalize().ok();
+    expand_ctx
+        .and_then(|ctx| cli_core::parcelle::load_registered_parcelles(ctx).ok())
+        .and_then(|parcelles| {
+            parcelles.into_iter().find_map(|(name, cfg)| {
+                if !cfg.is_local() {
+                    return None;
+                }
+                let cfg_path = Path::new(&cfg.path);
+                let matches = cfg_path == target_root
+                    || (target_canon.is_some() && cfg_path.canonicalize().ok() == target_canon);
+                matches.then_some(name)
+            })
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -697,6 +721,12 @@ impl EffectiveConfig {
     ) -> CliResult<Self> {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
+        let inferred_parcelle = if parcelle_name.is_none() {
+            infer_local_parcelle_name(cwd, main_repo_root, expand_ctx)
+        } else {
+            None
+        };
+        let effective_parcelle = parcelle_name.or(inferred_parcelle.as_deref());
         let global_paths: std::collections::HashSet<PathBuf> = expand_ctx
             .map(|ctx| {
                 discover_global_config_paths(APP_NAME, ctx)
@@ -709,7 +739,7 @@ impl EffectiveConfig {
             APP_NAME,
             cwd,
             main_repo_root,
-            parcelle_name,
+            effective_parcelle,
             expand_ctx,
         );
         for path in paths {
@@ -719,7 +749,7 @@ impl EffectiveConfig {
             config = config.apply_partial_with_context(
                 partial,
                 repo_name.as_deref(),
-                parcelle_name,
+                effective_parcelle,
                 is_global,
                 expand_ctx,
             );
@@ -1410,6 +1440,18 @@ branch_template = "work-parcelle/{run_id}"
             Some(&ParcelleConfig::local(
                 work_repo.to_string_lossy().into_owned()
             ))
+        );
+
+        let inferred_for_parcelle = EffectiveConfig::load_with_context(
+            &work_repo,
+            Some(&work_repo),
+            None,
+            Some(&expand_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            inferred_for_parcelle.branch_template,
+            "work-parcelle/{run_id}"
         );
     }
 

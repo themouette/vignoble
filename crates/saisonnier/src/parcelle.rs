@@ -1,5 +1,6 @@
 use crate::{config::EffectiveConfig, template::shell_quote};
 use anyhow::{bail, Context, Result};
+use cli_core::parcelle::resolve_parcelle;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -10,22 +11,7 @@ pub fn relay_command(
     stdin_payload: Option<&str>,
     allocate_tty: bool,
 ) -> Result<()> {
-    let Some(parcelle) = config.parcelles.get(parcelle_name) else {
-        if config.parcelles.is_empty() {
-            bail!(
-                "Unknown parcelle '{}'. Configure [parcelle.{}] with 'host' and 'path' in ~/.config/vignoble/config.toml.",
-                parcelle_name,
-                parcelle_name
-            );
-        }
-        let mut names: Vec<&str> = config.parcelles.keys().map(String::as_str).collect();
-        names.sort();
-        bail!(
-            "Unknown parcelle '{}'. Configured parcelles: {}",
-            parcelle_name,
-            names.join(", ")
-        );
-    };
+    let (resolved_name, parcelle) = resolve_parcelle(&config.parcelles, parcelle_name)?;
 
     let Some(host) = parcelle
         .host
@@ -35,7 +21,7 @@ pub fn relay_command(
     else {
         bail!(
             "Parcelle '{}' is a local parcelle and cannot be relayed over SSH.",
-            parcelle_name
+            resolved_name
         );
     };
 
@@ -61,7 +47,7 @@ pub fn relay_command(
         if !status.success() {
             bail!(
                 "Remote saisonnier on parcelle '{}' exited with {}",
-                parcelle_name,
+                resolved_name,
                 status
             );
         }
@@ -75,7 +61,7 @@ pub fn relay_command(
         if !status.success() {
             bail!(
                 "Remote saisonnier on parcelle '{}' exited with {}",
-                parcelle_name,
+                resolved_name,
                 status
             );
         }
@@ -124,6 +110,15 @@ mod tests {
             err_configured,
             "Unknown parcelle 'prod'. Configured parcelles: devbox, staging"
         );
+
+        cfg.parcelles.insert(
+            "local-web".to_string(),
+            ParcelleConfig::local("/Users/dev/web-ui"),
+        );
+        let err_local = relay_command(&cfg, "local-web", &["list".to_string()], None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_local.contains("local parcelle"));
     }
 
     #[test]

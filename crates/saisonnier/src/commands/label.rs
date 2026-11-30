@@ -26,8 +26,8 @@ pub struct LabelArgs {
     )]
     pub label: Vec<String>,
 
-    /// Target remote parcelle configured under [parcelle.<name>]
-    #[arg(long = "parcelle")]
+    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 
     /// Label specifications (key:value, +key:value, -key:value, -key)
@@ -40,23 +40,35 @@ pub struct LabelArgs {
 }
 
 impl LabelArgs {
-    pub fn has_parcelle(&self) -> bool {
-        if self.parcelle.is_some() {
-            return true;
-        }
-        let mut iter = self.specs.iter();
-        while let Some(arg) = iter.next() {
-            if arg == "--parcelle" {
-                return iter.next().is_some();
-            }
-            if arg.starts_with("--parcelle=") {
-                return true;
-            }
-        }
-        false
+    pub fn parcelle_query(&self) -> Result<Option<String>> {
+        Ok(self.scan_specs()?.1)
     }
 
-    fn resolve_specs_and_parcelle(&self) -> Result<(Vec<String>, Option<String>)> {
+    pub fn clear_parcelle(&mut self) {
+        self.parcelle = None;
+        let mut filtered = Vec::with_capacity(self.specs.len());
+        let mut idx = 0;
+        while idx < self.specs.len() {
+            let token = &self.specs[idx];
+            if token == "-l" || token == "--label" {
+                filtered.push(token.clone());
+                if let Some(next) = self.specs.get(idx + 1) {
+                    filtered.push(next.clone());
+                }
+                idx += 2;
+            } else if token == "-P" || token == "--parcelle" {
+                idx += 2;
+            } else if token.starts_with("--parcelle=") || token.starts_with("-P=") {
+                idx += 1;
+            } else {
+                filtered.push(token.clone());
+                idx += 1;
+            }
+        }
+        self.specs = filtered;
+    }
+
+    fn scan_specs(&self) -> Result<(Vec<String>, Option<String>)> {
         let mut specs = self.label.clone();
         let mut parcelle = self.parcelle.clone();
 
@@ -72,13 +84,16 @@ impl LabelArgs {
             } else if let Some(rest) = token.strip_prefix("--label=") {
                 specs.push(rest.to_string());
                 idx += 1;
-            } else if token == "--parcelle" {
+            } else if token == "-P" || token == "--parcelle" {
                 let Some(next) = self.specs.get(idx + 1) else {
-                    bail!("Missing parcelle name after '--parcelle'");
+                    bail!("Missing parcelle name after '{}'", token);
                 };
                 parcelle = Some(next.clone());
                 idx += 2;
-            } else if let Some(rest) = token.strip_prefix("--parcelle=") {
+            } else if let Some(rest) = token
+                .strip_prefix("--parcelle=")
+                .or_else(|| token.strip_prefix("-P="))
+            {
                 parcelle = Some(rest.to_string());
                 idx += 1;
             } else {
@@ -86,6 +101,12 @@ impl LabelArgs {
                 idx += 1;
             }
         }
+
+        Ok((specs, parcelle))
+    }
+
+    fn resolve_specs_and_parcelle(&self) -> Result<(Vec<String>, Option<String>)> {
+        let (specs, parcelle) = self.scan_specs()?;
 
         if self.replace_labels.is_none() && specs.is_empty() {
             bail!(
@@ -160,4 +181,65 @@ pub fn execute(ctx: &ExecutionContext, args: &LabelArgs) -> Result<()> {
     }
 
     bail!("No run or queued task found matching '{}'", args.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_label_args_resolves_and_clears_short_and_long_parcelle_tokens() {
+        let mut args = LabelArgs {
+            id: "task-1".to_string(),
+            replace_labels: None,
+            label: vec!["env:prod".to_string()],
+            parcelle: None,
+            specs: vec![
+                "+feature:auth".to_string(),
+                "-l".to_string(),
+                "team:core".to_string(),
+                "-P".to_string(),
+                "work/web-ui".to_string(),
+                "--label=stage:beta".to_string(),
+                "-old".to_string(),
+            ],
+        };
+        assert_eq!(
+            args.parcelle_query().unwrap().as_deref(),
+            Some("work/web-ui")
+        );
+        let (specs, parcelle) = args.resolve_specs_and_parcelle().unwrap();
+        assert_eq!(
+            specs,
+            vec![
+                "env:prod".to_string(),
+                "+feature:auth".to_string(),
+                "team:core".to_string(),
+                "stage:beta".to_string(),
+                "-old".to_string()
+            ]
+        );
+        assert_eq!(parcelle.as_deref(), Some("work/web-ui"));
+
+        args.clear_parcelle();
+        assert_eq!(args.parcelle_query().unwrap(), None);
+        let (cleared_specs, cleared_parcelle) = args.resolve_specs_and_parcelle().unwrap();
+        assert_eq!(cleared_specs, specs);
+        assert_eq!(cleared_parcelle, None);
+
+        let mut eq_args = LabelArgs {
+            id: "task-1".to_string(),
+            replace_labels: None,
+            label: Vec::new(),
+            parcelle: None,
+            specs: vec!["+a:b".to_string(), "-P=devbox/web-ui".to_string()],
+        };
+        assert_eq!(
+            eq_args.parcelle_query().unwrap().as_deref(),
+            Some("devbox/web-ui")
+        );
+        eq_args.clear_parcelle();
+        assert_eq!(eq_args.parcelle_query().unwrap(), None);
+        assert_eq!(eq_args.specs, vec!["+a:b".to_string()]);
+    }
 }

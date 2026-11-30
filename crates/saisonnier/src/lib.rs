@@ -36,7 +36,11 @@ use commands::{
 };
 use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
-use std::{env, ffi::OsString, path::PathBuf};
+use std::{
+    env,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 use store::VignobleStore;
 
 fn config_help_section() -> String {
@@ -270,24 +274,45 @@ pub enum Commands {
 }
 
 impl Commands {
-    fn has_parcelle(&self) -> bool {
+    fn parcelle_query(&self) -> Result<Option<String>> {
+        Ok(match self {
+            Commands::List(a) => a.parcelle.clone(),
+            Commands::Run(a) => a.parcelle.clone(),
+            Commands::Enqueue(a) => a.parcelle.clone(),
+            Commands::Edit(a) => a.parcelle.clone(),
+            Commands::Hold(a) => a.parcelle.clone(),
+            Commands::Unhold(a) => a.parcelle.clone(),
+            Commands::Label(a) => return a.parcelle_query(),
+            Commands::Cancel(a) => a.parcelle.clone(),
+            Commands::Clean(a) => a.parcelle.clone(),
+            Commands::Logs(a) => a.parcelle.clone(),
+            Commands::Inspect(a) => a.parcelle.clone(),
+            Commands::Resume(a) => a.parcelle.clone(),
+            Commands::Detach(_) => None,
+            Commands::Send(a) => a.parcelle.clone(),
+            Commands::Wait(a) => a.parcelle.clone(),
+            Commands::Tick(a) => a.parcelle.clone(),
+        })
+    }
+
+    fn clear_parcelle(&mut self) {
         match self {
-            Commands::List(a) => a.parcelle.is_some(),
-            Commands::Run(a) => a.parcelle.is_some(),
-            Commands::Enqueue(a) => a.parcelle.is_some(),
-            Commands::Edit(a) => a.parcelle.is_some(),
-            Commands::Hold(a) => a.parcelle.is_some(),
-            Commands::Unhold(a) => a.parcelle.is_some(),
-            Commands::Label(a) => a.has_parcelle(),
-            Commands::Cancel(a) => a.parcelle.is_some(),
-            Commands::Clean(a) => a.parcelle.is_some(),
-            Commands::Logs(a) => a.parcelle.is_some(),
-            Commands::Inspect(a) => a.parcelle.is_some(),
-            Commands::Resume(a) => a.parcelle.is_some(),
-            Commands::Detach(_) => false,
-            Commands::Send(a) => a.parcelle.is_some(),
-            Commands::Wait(a) => a.parcelle.is_some(),
-            Commands::Tick(a) => a.parcelle.is_some(),
+            Commands::List(a) => a.parcelle = None,
+            Commands::Run(a) => a.parcelle = None,
+            Commands::Enqueue(a) => a.parcelle = None,
+            Commands::Edit(a) => a.parcelle = None,
+            Commands::Hold(a) => a.parcelle = None,
+            Commands::Unhold(a) => a.parcelle = None,
+            Commands::Label(a) => a.clear_parcelle(),
+            Commands::Cancel(a) => a.parcelle = None,
+            Commands::Clean(a) => a.parcelle = None,
+            Commands::Logs(a) => a.parcelle = None,
+            Commands::Inspect(a) => a.parcelle = None,
+            Commands::Resume(a) => a.parcelle = None,
+            Commands::Detach(_) => {}
+            Commands::Send(a) => a.parcelle = None,
+            Commands::Wait(a) => a.parcelle = None,
+            Commands::Tick(a) => a.parcelle = None,
         }
     }
 }
@@ -359,12 +384,21 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
 
 fn build_local_context(debug: bool) -> Result<ExecutionContext> {
     let cwd = env::current_dir()?;
-    let git = GitRunner::new(&cwd, debug);
+    build_local_context_at(&cwd, None, debug)
+}
+
+fn build_local_context_at(
+    target_dir: &Path,
+    parcelle_name: Option<&str>,
+    debug: bool,
+) -> Result<ExecutionContext> {
+    let git = GitRunner::new(target_dir, debug);
     let main_repo_root = git.main_repo_root()?;
     let common_dir = git.git_common_dir()?;
-    let config = EffectiveConfig::load(&cwd, Some(&main_repo_root))?;
+    let config =
+        EffectiveConfig::load_with_parcelle(target_dir, Some(&main_repo_root), parcelle_name)?;
     let repo_name =
-        resolve_repo_name(&cwd, Some(&main_repo_root)).unwrap_or_else(|| "repo".to_string());
+        resolve_repo_name(target_dir, Some(&main_repo_root)).unwrap_or_else(|| "repo".to_string());
     let store = VignobleStore::from_git_common_dir(&common_dir);
     Ok(ExecutionContext {
         git,
@@ -376,7 +410,7 @@ fn build_local_context(debug: bool) -> Result<ExecutionContext> {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    let command = cli
+    let mut command = cli
         .command
         .unwrap_or_else(|| Commands::List(ListArgs::default()));
 
@@ -384,21 +418,29 @@ pub fn run(cli: Cli) -> Result<()> {
         return detach::execute(args);
     }
 
-    let cwd = env::current_dir()?;
-    let git = GitRunner::new(&cwd, cli.debug);
-
-    let mut ctx = if command.has_parcelle() {
+    let mut ctx = if let Some(parcelle_query) = command.parcelle_query()? {
+        let cwd = env::current_dir()?;
+        let git = GitRunner::new(&cwd, cli.debug);
         let main_root = git.main_repo_root().ok();
         let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
-        let repo_name =
-            resolve_repo_name(&cwd, main_root.as_deref()).unwrap_or_else(|| "repo".to_string());
-        let store = VignobleStore::from_git_common_dir(&PathBuf::new());
-        ExecutionContext {
-            git,
-            main_repo_root: main_root.unwrap_or_else(|| cwd.clone()),
-            repo_name,
-            store,
-            config,
+        let (resolved_name, parcelle_cfg) =
+            cli_core::parcelle::resolve_parcelle(&config.parcelles, &parcelle_query)?;
+        if parcelle_cfg.is_local() {
+            let target_path = PathBuf::from(&parcelle_cfg.path);
+            let local_ctx = build_local_context_at(&target_path, Some(resolved_name), cli.debug)?;
+            command.clear_parcelle();
+            local_ctx
+        } else {
+            let repo_name =
+                resolve_repo_name(&cwd, main_root.as_deref()).unwrap_or_else(|| "repo".to_string());
+            let store = VignobleStore::from_git_common_dir(&PathBuf::new());
+            ExecutionContext {
+                git,
+                main_repo_root: main_root.unwrap_or_else(|| cwd.clone()),
+                repo_name,
+                store,
+                config,
+            }
         }
     } else {
         build_local_context(cli.debug)?
@@ -668,6 +710,48 @@ mod tests {
                 assert!(args.release);
             }
             other => panic!("expected Cancel via stop alias, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_all_subcommands_accept_short_parcelle_flag() {
+        let cases: &[&[&str]] = &[
+            &["saisonnier", "list", "-P", "web-ui"],
+            &["saisonnier", "run", "-P", "web-ui", "Prompt"],
+            &["saisonnier", "enqueue", "-P", "web-ui", "Prompt"],
+            &["saisonnier", "edit", "-P", "web-ui", "task-1"],
+            &["saisonnier", "hold", "-P", "web-ui", "task-1"],
+            &["saisonnier", "unhold", "-P", "web-ui", "task-1"],
+            &["saisonnier", "label", "-P", "web-ui", "task-1", "+a:b"],
+            &["saisonnier", "label", "task-1", "+a:b", "-P", "web-ui"],
+            &["saisonnier", "label", "task-1", "+a:b", "-P=web-ui"],
+            &["saisonnier", "cancel", "-P", "web-ui", "task-1"],
+            &["saisonnier", "clean", "-P", "web-ui"],
+            &["saisonnier", "logs", "-P", "web-ui", "run-1"],
+            &["saisonnier", "inspect", "-P", "web-ui", "run-1"],
+            &["saisonnier", "resume", "-P", "web-ui", "run-1"],
+            &["saisonnier", "send", "-P", "web-ui", "syrah", "Prompt"],
+            &["saisonnier", "wait", "-P", "web-ui", "syrah"],
+            &["saisonnier", "tick", "-P", "web-ui"],
+        ];
+
+        for argv in cases {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {:?}: {}", argv, e));
+            let mut cmd = cli.command.expect("subcommand");
+            assert_eq!(
+                cmd.parcelle_query().unwrap().as_deref(),
+                Some("web-ui"),
+                "expected parcelle 'web-ui' for {:?}",
+                argv
+            );
+            cmd.clear_parcelle();
+            assert_eq!(
+                cmd.parcelle_query().unwrap(),
+                None,
+                "expected cleared parcelle for {:?}",
+                argv
+            );
         }
     }
 }

@@ -183,7 +183,7 @@ exit 0
 
 ## 4. Centralized Per-Repository Configuration (No Files in Repo Root)
 
-When working in shared repositories where you cannot commit a `.vignoble.toml` file (and want all your configuration centralized in `~/.config/vignoble/`), `vignoble` resolves the **main repository directory name** (`<repo>`, e.g. `web-ui` or `dd-source`) via `git rev-parse --git-common-dir`—so it matches `"web-ui"` even when your shell is inside a linked `cep` worktree like `~/worktrees/web-ui/syrah`.
+When working in shared repositories where you cannot commit a `.vignoble.toml` file (and want all your configuration centralized in `~/.config/vignoble/`), `vignoble` resolves the **main repository directory name** (`<repo>`, e.g. `web-ui` or `dd-source`) via `git rev-parse --git-common-dir`—so it matches `"web-ui"` even when your shell is inside a linked `cep` worktree like `~/worktrees/web-ui/syrah`. When a repository is registered as a parcelle (such as `"work/web-ui"` in `~/.config/vignoble/parcelles.toml`), `[repos."<parcelle-name>"]` and `~/.config/vignoble/repos/<parcelle-name>.toml` take precedence over `[repos."<repo-basename>"]` and `~/.config/vignoble/repos/<repo-basename>.toml`.
 
 You can organize per-repository configuration in two ways (or combine them):
 
@@ -325,10 +325,12 @@ PI_AUTOMODE_SETTINGS_JSON = '''
 - `runs/<run-id>.prompt.md` — Task prompt snapshot passed to the worker via `{prompt_file}` and `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE`.
 - `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume [<cep|branch|run-id>]`.
 
-### `[parcelle.<name>]` Entries
+### `[parcelle.<name>]` Entries (`config.toml` & `parcelles.toml`)
+
+Parcelles can be defined in `~/.config/vignoble/config.toml` or `~/.config/vignoble/parcelles.toml` (`parcelles.toml` entries take precedence over static `config.toml` entries). Every `saisonnier` subcommand accepts `-P <parcelle>` / `--parcelle <parcelle>` and resolves `<parcelle>` across four steps (`exact match` → `unique repository suffix` → `unique host prefix` → `error`).
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
-| `host` | `string` | SSH destination (for example `"user@devbox"`). |
-| `path` | `string` | Remote repository path on the target host. |
+| `host` | `string` (optional) | SSH destination (for example `"user@devbox"`). When omitted, the parcelle is a local repository on the current machine and `saisonnier -P <parcelle>` executes in-process against `path` with isolated repository configuration. |
+| `path` | `string` | Local repository path (supports `~` and `${VAR:-default}`) or remote repository path on `host`. |
 

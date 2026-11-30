@@ -82,8 +82,8 @@ pub struct EditArgs {
     #[arg(long = "inline")]
     pub inline: bool,
 
-    /// Target remote parcelle configured under [parcelle.<name>]
-    #[arg(long = "parcelle")]
+    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 }
 
