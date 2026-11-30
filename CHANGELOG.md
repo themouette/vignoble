@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `vignoble` / `parcelle`: Make `vignoble ui` multi-parcelle aware with zero-repo startup, unplanted current repository detection and one-click `POST /api/parcelles/plant`, a header parcelle selector, opaque parcelle ID routing (`?parcelle=<id>` / `X-Vignoble-Parcelle: <id>`, in-process locally or via `ssh <host> vignoble api --cwd <remote_path>` remotely), version drift and `🔒 SSH auth required` banners, and `-P <parcelle>` injection in copyable CLI commands.
 - `saisonnier`: Populate `end_sha` and fire `on_failed` / `post_run` (or `on_completed`) lifecycle hooks once during receipt reconciliation (`running -> crashed` and external `dirty` / `no_changes` -> `completed` transitions) without deadlocking `tick.lock` when hooks invoke `saisonnier` commands.
 - `saisonnier` / `vignoble`: Add `[saisonnier.hooks]` lifecycle hooks (`pre_run`, `on_completed`, `on_failed`, `post_run`) with cascading config merging, extended `{...}` template placeholders and `SAISONNIER_*` environment variables, and pre-tick `on_completed` / `post_run` execution so tasks unheld or enqueued by a hook are immediately drained.
 - `parcelle` / `vignoble`: Scaffold `crates/parcelle`, wire `parcelle` into the `vignoble` multicall binary (`SUITE_SUBTOOLS`, `postinstall`, `shell-init --with-completion`, and `install.sh`), and implement local `parcelle plant [--name <name>] [<path>]` and `parcelle uproot <parcelle>` (`rm`).
