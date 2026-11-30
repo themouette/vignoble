@@ -82,8 +82,17 @@ impl ExecutionContext {
 /// Reconcile `running` receipts whose worker process exited and update `end_sha` from
 /// `refs/heads/<branch>` when a held worktree is released.
 pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
+    reconcile_running_receipts_with_inline(ctx, ExecutionContext::should_run_inline(false))
+}
+
+pub fn reconcile_running_receipts_with_inline(
+    ctx: &ExecutionContext,
+    inline: bool,
+) -> Result<usize> {
     let mut reconciled = 0;
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let mut crashed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
+    let mut completed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
 
     for mut receipt in ctx.store.list_receipts()? {
         let mut session_id_updated = false;
@@ -100,6 +109,7 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
         }
 
         if receipt.status != RunStatus::Running {
+            let prev_status = receipt.status;
             let branch_updated = reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)?;
             if session_id_updated && !branch_updated {
                 ctx.store.write_receipt(&receipt)?;
@@ -107,12 +117,27 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
             if branch_updated || session_id_updated {
                 reconciled += 1;
             }
+            if branch_updated
+                && prev_status != RunStatus::Completed
+                && receipt.status == RunStatus::Completed
+            {
+                let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
+                completed_for_hooks.push((receipt, wt_path));
+            }
             continue;
         }
 
         let alive = is_receipt_process_alive(&receipt);
 
         if !alive {
+            if let Ok(latest) = ctx.store.read_receipt(&receipt.run_id) {
+                if latest.status != RunStatus::Running {
+                    continue;
+                }
+            }
+            if receipt.end_sha.is_none() {
+                receipt.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &receipt);
+            }
             receipt.status = RunStatus::Crashed;
             receipt.finished_at = Some(now_iso8601_utc());
             receipt.summary = Some(if !receipt.tmux_session.is_empty() {
@@ -122,11 +147,47 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
             });
             ctx.store.write_receipt(&receipt)?;
             reconcile_crashed_worktree(ctx, &worktrees, &receipt);
+            let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
+            crashed_for_hooks.push((receipt, wt_path));
             reconciled += 1;
         } else if session_id_updated {
             ctx.store.write_receipt(&receipt)?;
         }
     }
+
+    for (mut receipt, wt_path) in crashed_for_hooks {
+        let resolved_model =
+            ctx.config
+                .resolve_model(&receipt.profile, receipt.model.as_deref(), None);
+        exec::run_terminal_hooks_with_options(
+            ctx,
+            &mut receipt,
+            &wt_path,
+            resolved_model.as_deref(),
+            inline,
+            false,
+        );
+    }
+
+    for (mut receipt, wt_path) in completed_for_hooks {
+        let resolved_model =
+            ctx.config
+                .resolve_model(&receipt.profile, receipt.model.as_deref(), None);
+        if let Some(ref spec) = ctx.config.hooks.on_completed {
+            exec::run_warning_hook_with_options(
+                ctx,
+                "on_completed",
+                spec,
+                &receipt,
+                &wt_path,
+                resolved_model.as_deref(),
+                inline,
+                false,
+            );
+            exec::refresh_receipt_metadata(ctx, &mut receipt);
+        }
+    }
+
     Ok(reconciled)
 }
 
@@ -573,6 +634,57 @@ pub fn resolve_default_resume_target(ctx: &ExecutionContext) -> Result<RunReceip
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
     let markers = list_agent_markers(&ctx.git);
     resolve_default_resume_target_in(&ctx.store, &worktrees, &markers)
+}
+
+pub(crate) fn resolve_receipt_worktree_path(
+    ctx: &ExecutionContext,
+    worktrees: &[git_core::WorktreeInfo],
+    receipt: &crate::store::RunReceipt,
+) -> PathBuf {
+    worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+        .or_else(|| {
+            worktrees
+                .iter()
+                .find(|w| !w.is_main && w.short_name == receipt.cep)
+        })
+        .map(|w| w.path.clone())
+        .unwrap_or_else(|| ctx.main_repo_root.clone())
+}
+
+pub(crate) fn resolve_crashed_end_sha(
+    ctx: &ExecutionContext,
+    worktrees: &[git_core::WorktreeInfo],
+    receipt: &crate::store::RunReceipt,
+) -> Option<String> {
+    if let Some(wt) = worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+    {
+        if let Ok(sha) = worktree_head_sha(&ctx.git, &wt.path) {
+            return Some(sha);
+        }
+    }
+
+    let branch_ref = format!("refs/heads/{}", receipt.branch);
+    if let Ok(sha) = ctx
+        .git
+        .git(&["rev-parse", "--verify", "--quiet", &branch_ref])
+    {
+        return Some(sha);
+    }
+
+    if let Some(wt) = worktrees
+        .iter()
+        .find(|w| !w.is_main && w.short_name == receipt.cep && w.locked.is_none())
+    {
+        if let Ok(sha) = worktree_head_sha(&ctx.git, &wt.path) {
+            return Some(sha);
+        }
+    }
+
+    None
 }
 
 pub(crate) fn reconcile_crashed_worktree(

@@ -5,8 +5,9 @@ pub use crate::agent::{
 use crate::{
     agent::{format_session_jsonl, profile_redirects_stdout_to_session},
     commands::{
-        is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
-        resolve_run_target, ExecutionContext,
+        exec, is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
+        resolve_crashed_end_sha, resolve_receipt_worktree_path, resolve_run_target,
+        ExecutionContext,
     },
     config::EffectiveConfig,
     parcelle,
@@ -81,11 +82,32 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
     );
 
     if args.follow && was_running {
-        if let Ok(updated) = ctx.store.read_receipt(&receipt.run_id) {
+        if let Ok(mut updated) = ctx.store.read_receipt(&receipt.run_id) {
             if updated.status == RunStatus::Crashed {
                 if let Ok(_lock) = ctx.store.acquire_tick_lock() {
                     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                    let needs_hooks = updated.end_sha.is_none();
+                    if needs_hooks {
+                        updated.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &updated);
+                        let _ = ctx.store.write_receipt(&updated);
+                    }
                     reconcile_crashed_worktree(ctx, &worktrees, &updated);
+                    if needs_hooks {
+                        let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &updated);
+                        let resolved_model = ctx.config.resolve_model(
+                            &updated.profile,
+                            updated.model.as_deref(),
+                            None,
+                        );
+                        exec::run_terminal_hooks_with_options(
+                            ctx,
+                            &mut updated,
+                            &wt_path,
+                            resolved_model.as_deref(),
+                            ExecutionContext::should_run_inline(false),
+                            false,
+                        );
+                    }
                 }
             }
         }

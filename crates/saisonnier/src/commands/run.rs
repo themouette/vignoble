@@ -1,7 +1,7 @@
 use crate::{
     commands::{
         enqueue::{self, EnqueueArgs},
-        exec, reconcile_running_receipts, tick, ExecutionContext,
+        exec, reconcile_running_receipts_with_inline, tick, ExecutionContext,
     },
     parcelle,
     store::{
@@ -264,7 +264,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
 
     let claimed = {
         let _lock = ctx.store.acquire_tick_lock()?;
-        reconcile_running_receipts(ctx)?;
+        reconcile_running_receipts_with_inline(ctx, inline)?;
 
         let free_ceps = if args.no_tick || args.hold {
             Vec::new()
