@@ -1,9 +1,12 @@
 use anyhow::{anyhow, bail, Context, Result as AnyhowResult};
+pub use cli_core::parcelle::{ParcelleConfig, PartialParcelleConfig};
 use cli_core::{
     config::{
-        atomic_write_file, discover_cascading_paths, discover_global_config_paths, load_toml_file,
+        atomic_write_file, discover_cascading_paths, discover_cascading_paths_with_context,
+        discover_cascading_paths_with_parcelle, discover_global_config_paths, load_toml_file,
         resolve_repo_name, PathExpandContext,
     },
+    parcelle::{apply_partial_parcelles, discover_parcelles_toml_paths},
     ui::{color_str, GREEN_TICK_SYMBOL},
     Result as CliResult,
 };
@@ -24,6 +27,14 @@ pub const NO_DEFAULT_PROFILE_ERR: &str = "No default agent profile configured. P
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     discover_cascading_paths(APP_NAME, cwd, main_repo_root)
+}
+
+pub fn discover_config_paths_with_parcelle(
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    parcelle_name: Option<&str>,
+) -> Vec<PathBuf> {
+    discover_cascading_paths_with_parcelle(APP_NAME, cwd, main_repo_root, parcelle_name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,19 +438,6 @@ impl ProfileConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ParcelleConfig {
-    pub host: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct PartialParcelleConfig {
-    pub host: Option<String>,
-    pub path: Option<String>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PartialCepBaseSection {
@@ -472,7 +470,7 @@ pub struct PartialConfig {
     pub base_ref: Option<String>,
     pub cep: Option<PartialCepBaseSection>,
     pub saisonnier: Option<PartialSaisonnierSection>,
-    pub parcelle: HashMap<String, PartialParcelleConfig>,
+    pub parcelle: BTreeMap<String, PartialParcelleConfig>,
     pub repos: HashMap<String, RepoPartialConfig>,
 }
 
@@ -484,7 +482,7 @@ pub struct EffectiveConfig {
     pub base: Option<String>,
     pub cep_base_ref: Option<String>,
     pub profiles: BTreeMap<String, ProfileConfig>,
-    pub parcelles: HashMap<String, ParcelleConfig>,
+    pub parcelles: BTreeMap<String, ParcelleConfig>,
 }
 
 impl Default for EffectiveConfig {
@@ -511,7 +509,7 @@ impl Default for EffectiveConfig {
             base: None,
             cep_base_ref: None,
             profiles: BTreeMap::new(),
-            parcelles: HashMap::new(),
+            parcelles: BTreeMap::new(),
         };
         let defaults_partial: PartialConfig =
             toml::from_str(DEFAULTS_TOML).expect("Built-in defaults.toml must be valid TOML");
@@ -551,11 +549,28 @@ impl EffectiveConfig {
         }
     }
 
-    pub fn apply_partial_with_plugin_policy(
+    fn apply_repo_partial(&mut self, repo_cfg: RepoPartialConfig) {
+        if let Some(base_ref) = repo_cfg.base_ref {
+            self.cep_base_ref = Some(base_ref);
+        }
+        if let Some(repo_cep) = repo_cfg.cep {
+            if let Some(base_ref) = repo_cep.base_ref {
+                self.cep_base_ref = Some(base_ref);
+            }
+        }
+        if let Some(repo_saisonnier) = repo_cfg.saisonnier {
+            // Repo-specific sections never override plugin installation rules.
+            self.apply_saisonnier_section(repo_saisonnier, false);
+        }
+    }
+
+    fn apply_partial_with_context(
         mut self,
         mut partial: PartialConfig,
         repo_name: Option<&str>,
+        parcelle_name: Option<&str>,
         allow_plugin: bool,
+        expand_ctx: Option<&PathExpandContext>,
     ) -> Self {
         if let Some(base_ref) = partial.base_ref {
             self.cep_base_ref = Some(base_ref);
@@ -568,44 +583,78 @@ impl EffectiveConfig {
         if let Some(section) = partial.saisonnier {
             self.apply_saisonnier_section(section, allow_plugin);
         }
-        for (name, p) in partial.parcelle {
-            match (p.host, p.path) {
-                (Some(host), Some(path)) => {
-                    self.parcelles.insert(name, ParcelleConfig { host, path });
+        if !partial.parcelle.is_empty() {
+            let fallback_ctx;
+            let ctx = match expand_ctx {
+                Some(c) => c,
+                None => {
+                    fallback_ctx = PathExpandContext::from_env()
+                        .unwrap_or_else(|_| PathExpandContext::for_home("."));
+                    &fallback_ctx
                 }
-                (host_opt, path_opt) => {
-                    if let Some(existing) = self.parcelles.get_mut(&name) {
-                        if let Some(host) = host_opt {
-                            existing.host = host;
-                        }
-                        if let Some(path) = path_opt {
-                            existing.path = path;
-                        }
-                    }
-                }
-            }
+            };
+            apply_partial_parcelles(&mut self.parcelles, partial.parcelle, ctx);
         }
+
         if let Some(name) = repo_name {
-            if let Some(repo_cfg) = partial.repos.remove(name) {
-                if let Some(base_ref) = repo_cfg.base_ref {
-                    self.cep_base_ref = Some(base_ref);
-                }
-                if let Some(repo_cep) = repo_cfg.cep {
-                    if let Some(base_ref) = repo_cep.base_ref {
-                        self.cep_base_ref = Some(base_ref);
+            if parcelle_name.is_none() {
+                if let Some((_, basename)) = name.rsplit_once('/') {
+                    if let Some(repo_cfg) = partial.repos.remove(basename) {
+                        self.apply_repo_partial(repo_cfg);
                     }
                 }
-                if let Some(repo_saisonnier) = repo_cfg.saisonnier {
-                    // Repo-specific sections never override plugin installation rules.
-                    self.apply_saisonnier_section(repo_saisonnier, false);
-                }
+            }
+            if let Some(repo_cfg) = partial.repos.remove(name) {
+                self.apply_repo_partial(repo_cfg);
             }
         }
+
+        if let Some(p_name) = parcelle_name {
+            if repo_name.is_none() {
+                if let Some((_, basename)) = p_name.rsplit_once('/') {
+                    if let Some(repo_cfg) = partial.repos.remove(basename) {
+                        self.apply_repo_partial(repo_cfg);
+                    }
+                }
+            }
+            if let Some(parcelle_cfg) = partial.repos.remove(p_name) {
+                self.apply_repo_partial(parcelle_cfg);
+            }
+        }
+
         self
+    }
+
+    pub fn apply_partial_with_plugin_policy(
+        self,
+        partial: PartialConfig,
+        repo_name: Option<&str>,
+        allow_plugin: bool,
+    ) -> Self {
+        self.apply_partial_with_context(partial, repo_name, None, allow_plugin, None)
+    }
+
+    pub fn apply_partial_with_plugin_policy_and_parcelle(
+        self,
+        partial: PartialConfig,
+        repo_name: Option<&str>,
+        parcelle_name: Option<&str>,
+        allow_plugin: bool,
+    ) -> Self {
+        self.apply_partial_with_context(partial, repo_name, parcelle_name, allow_plugin, None)
     }
 
     pub fn apply_partial_for_repo(self, partial: PartialConfig, repo_name: Option<&str>) -> Self {
         self.apply_partial_with_plugin_policy(partial, repo_name, false)
+    }
+
+    pub fn apply_partial_for_repo_and_parcelle(
+        self,
+        partial: PartialConfig,
+        repo_name: Option<&str>,
+        parcelle_name: Option<&str>,
+    ) -> Self {
+        self.apply_partial_with_plugin_policy_and_parcelle(partial, repo_name, parcelle_name, false)
     }
 
     /// Load global configuration only (embedded `defaults.toml` + user-global config files
@@ -617,29 +666,63 @@ impl EffectiveConfig {
         let paths = discover_global_config_paths(APP_NAME, expand_ctx);
         for path in paths {
             let partial: PartialConfig = load_toml_file(&path)?;
-            config = config.apply_partial_with_plugin_policy(partial, None, true);
+            config = config.apply_partial_with_context(partial, None, None, true, Some(expand_ctx));
+        }
+        for path in discover_parcelles_toml_paths(expand_ctx) {
+            let partial: PartialConfig = load_toml_file(&path)?;
+            config =
+                config.apply_partial_with_context(partial, None, None, false, Some(expand_ctx));
         }
         Ok(config)
     }
 
     pub fn load(cwd: &Path, main_repo_root: Option<&Path>) -> CliResult<Self> {
+        Self::load_with_parcelle(cwd, main_repo_root, None)
+    }
+
+    pub fn load_with_parcelle(
+        cwd: &Path,
+        main_repo_root: Option<&Path>,
+        parcelle_name: Option<&str>,
+    ) -> CliResult<Self> {
+        let expand_ctx = PathExpandContext::from_env().ok();
+        Self::load_with_context(cwd, main_repo_root, parcelle_name, expand_ctx.as_ref())
+    }
+
+    pub fn load_with_context(
+        cwd: &Path,
+        main_repo_root: Option<&Path>,
+        parcelle_name: Option<&str>,
+        expand_ctx: Option<&PathExpandContext>,
+    ) -> CliResult<Self> {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
-        let global_paths: std::collections::HashSet<PathBuf> = PathExpandContext::from_env()
+        let global_paths: std::collections::HashSet<PathBuf> = expand_ctx
             .map(|ctx| {
-                discover_global_config_paths(APP_NAME, &ctx)
+                discover_global_config_paths(APP_NAME, ctx)
                     .into_iter()
                     .map(|p| p.canonicalize().unwrap_or(p))
                     .collect()
             })
             .unwrap_or_default();
-        let paths = discover_config_paths(cwd, main_repo_root);
+        let paths = discover_cascading_paths_with_context(
+            APP_NAME,
+            cwd,
+            main_repo_root,
+            parcelle_name,
+            expand_ctx,
+        );
         for path in paths {
             let partial: PartialConfig = load_toml_file(&path)?;
             let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
             let is_global = global_paths.contains(&canonical);
-            config =
-                config.apply_partial_with_plugin_policy(partial, repo_name.as_deref(), is_global);
+            config = config.apply_partial_with_context(
+                partial,
+                repo_name.as_deref(),
+                parcelle_name,
+                is_global,
+                expand_ctx,
+            );
         }
         Ok(config)
     }
@@ -1188,10 +1271,7 @@ path = "src/my-repo"
         );
         assert_eq!(
             cfg.parcelles["devbox"],
-            ParcelleConfig {
-                host: "dev@box.internal".into(),
-                path: "src/my-repo".into(),
-            }
+            ParcelleConfig::remote("dev@box.internal", "src/my-repo")
         );
     }
 
@@ -1216,6 +1296,121 @@ base = "origin/prod"
             EffectiveConfig::default().apply_partial_for_repo(partial_b, Some("other-repo"));
         assert_eq!(cfg_other.default_profile.as_deref(), Some("pi"));
         assert_eq!(cfg_other.base.as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn test_parcelle_repo_override_takes_precedence_over_repo_basename_and_merges_parcelles_toml() {
+        let toml_str = r#"
+[saisonnier]
+default_profile = "pi"
+branch_template = "saisonnier/{run_id}"
+base = "origin/main"
+
+[repos."web-ui".saisonnier]
+default_profile = "claude"
+branch_template = "basename/{run_id}"
+base = "origin/staging"
+
+[repos."work/web-ui".saisonnier]
+branch_template = "work-parcelle/{run_id}"
+"#;
+        let partial: PartialConfig = toml::from_str(toml_str).unwrap();
+        let cfg = EffectiveConfig::default().apply_partial_for_repo_and_parcelle(
+            partial,
+            Some("web-ui"),
+            Some("work/web-ui"),
+        );
+        assert_eq!(cfg.default_profile.as_deref(), Some("claude"));
+        assert_eq!(cfg.base.as_deref(), Some("origin/staging"));
+        assert_eq!(cfg.branch_template, "work-parcelle/{run_id}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".config/vignoble");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[parcelle.devbox]
+host = "user@devbox"
+path = "/srv/devbox"
+
+[parcelle."work/web-ui"]
+host = "user@old-host"
+path = "/srv/old-web-ui"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("parcelles.toml"),
+            r#"
+[parcelle."work/web-ui"]
+host = ""
+path = "~/work/web-ui"
+
+[parcelle."personal/web-ui"]
+path = "~/personal/web-ui"
+"#,
+        )
+        .unwrap();
+
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let loaded = EffectiveConfig::load_global_only(&expand_ctx).unwrap();
+        assert_eq!(
+            loaded.parcelles.get("devbox"),
+            Some(&ParcelleConfig::remote("user@devbox", "/srv/devbox"))
+        );
+        assert_eq!(
+            loaded.parcelles.get("work/web-ui"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("work/web-ui").to_string_lossy()
+            ))
+        );
+        assert_eq!(
+            loaded.parcelles.get("personal/web-ui"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("personal/web-ui").to_string_lossy()
+            ))
+        );
+
+        let work_repo = tmp.path().join("work/web-ui");
+        std::fs::create_dir_all(&work_repo).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[parcelle.devbox]
+host = "user@devbox"
+path = "/srv/devbox"
+
+[repos."web-ui".saisonnier]
+default_profile = "claude"
+branch_template = "basename/{run_id}"
+
+[repos."work/web-ui".saisonnier]
+branch_template = "work-parcelle/{run_id}"
+"#,
+        )
+        .unwrap();
+        let loaded_for_parcelle = EffectiveConfig::load_with_context(
+            &work_repo,
+            Some(&work_repo),
+            Some("work/web-ui"),
+            Some(&expand_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_for_parcelle.default_profile.as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            loaded_for_parcelle.branch_template,
+            "work-parcelle/{run_id}"
+        );
+        assert_eq!(
+            loaded_for_parcelle.parcelles.get("work/web-ui"),
+            Some(&ParcelleConfig::local(
+                work_repo.to_string_lossy().into_owned()
+            ))
+        );
     }
 
     #[test]

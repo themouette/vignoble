@@ -27,13 +27,25 @@ pub fn relay_command(
         );
     };
 
+    let Some(host) = parcelle
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    else {
+        bail!(
+            "Parcelle '{}' is a local parcelle and cannot be relayed over SSH.",
+            parcelle_name
+        );
+    };
+
     let remote_cmd = build_remote_command(&parcelle.path, saisonnier_args);
 
     let mut cmd = Command::new("ssh");
     if allocate_tty {
         cmd.arg("-t");
     }
-    cmd.arg(&parcelle.host).arg(&remote_cmd);
+    cmd.arg(host).arg(&remote_cmd);
 
     if let Some(payload) = stdin_payload {
         cmd.stdin(Stdio::piped())
@@ -41,7 +53,7 @@ pub fn relay_command(
             .stderr(Stdio::inherit());
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn ssh to '{}'", parcelle.host))?;
+            .with_context(|| format!("Failed to spawn ssh to '{}'", host))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(payload.as_bytes())?;
         }
@@ -59,7 +71,7 @@ pub fn relay_command(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .with_context(|| format!("Failed to execute ssh to '{}'", parcelle.host))?;
+            .with_context(|| format!("Failed to execute ssh to '{}'", host))?;
         if !status.success() {
             bail!(
                 "Remote saisonnier on parcelle '{}' exited with {}",
@@ -99,17 +111,11 @@ mod tests {
         let mut cfg = EffectiveConfig::default();
         cfg.parcelles.insert(
             "staging".to_string(),
-            ParcelleConfig {
-                host: "dev@staging".to_string(),
-                path: "/srv/repo".to_string(),
-            },
+            ParcelleConfig::remote("dev@staging", "/srv/repo"),
         );
         cfg.parcelles.insert(
             "devbox".to_string(),
-            ParcelleConfig {
-                host: "dev@box".to_string(),
-                path: "/home/dev/repo".to_string(),
-            },
+            ParcelleConfig::remote("dev@box", "/home/dev/repo"),
         );
         let err_configured = relay_command(&cfg, "prod", &["list".to_string()], None, false)
             .unwrap_err()
