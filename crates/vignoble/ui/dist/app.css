@@ -1069,6 +1069,12 @@ pre {
   min-width: 0;
 }
 
+.summary-toggle:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 .summary-chevron {
   font-size: 11px;
   color: #c4b5fd;

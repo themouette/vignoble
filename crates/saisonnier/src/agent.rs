@@ -277,7 +277,7 @@ pub fn format_session_jsonl_line(line: &str) -> String {
     format_session_jsonl_line_dedup(line, None)
 }
 
-pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
+fn collect_session_jsonl_chunks(content: &str) -> Vec<SessionChunk> {
     let mut chunks = Vec::new();
     let mut seen_codex_items = HashSet::new();
     for line in content.lines() {
@@ -290,13 +290,16 @@ pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
         };
         collect_session_event_chunks(&val, Some(&mut seen_codex_items), &mut chunks);
     }
+    chunks
+}
 
+fn extract_trailing_assistant_summary_from_chunks(chunks: &[SessionChunk]) -> Option<String> {
     let last_non_text_idx = chunks
         .iter()
         .rposition(|c| matches!(c, SessionChunk::Boundary | SessionChunk::ToolCall(_)));
     let trailing_slice = match last_non_text_idx {
         Some(idx) => &chunks[idx + 1..],
-        None => &chunks[..],
+        None => chunks,
     };
 
     let trailing_texts: Vec<&str> = trailing_slice
@@ -307,12 +310,24 @@ pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
         })
         .collect();
 
-    if !trailing_texts.is_empty() {
-        let joined = trailing_texts.join("\n");
-        let trimmed = joined.trim();
-        if !trimmed.is_empty() {
-            return Some(crate::commands::exec::truncate_summary(trimmed));
-        }
+    if trailing_texts.is_empty() {
+        return None;
+    }
+
+    let joined = trailing_texts.join("\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| crate::commands::exec::truncate_summary(trimmed))
+}
+
+pub fn extract_trailing_assistant_summary_from_session_jsonl(content: &str) -> Option<String> {
+    let chunks = collect_session_jsonl_chunks(content);
+    extract_trailing_assistant_summary_from_chunks(&chunks)
+}
+
+pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
+    let chunks = collect_session_jsonl_chunks(content);
+    if let Some(summary) = extract_trailing_assistant_summary_from_chunks(&chunks) {
+        return Some(summary);
     }
 
     chunks.iter().rev().find_map(|c| match c {
@@ -692,6 +707,7 @@ mod tests {
             slug: &'a str,
             sample_jsonl: &'a str,
             expected_formatted: &'a str,
+            expected_summary: &'a str,
             expected_extracted_session_id: Option<&'a str>,
         }
 
@@ -706,6 +722,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nClaude Code finished parity check.\n",
+                expected_summary: "Claude Code finished parity check.",
                 expected_extracted_session_id: None,
             },
             AgentSessionParityCase {
@@ -721,6 +738,7 @@ mod tests {
                     "\n",
                 ),
                 expected_formatted: "[bash] cargo test --workspace\nCodex finished parity check.\n",
+                expected_summary: "Codex finished parity check.",
                 expected_extracted_session_id: Some("019c0000-0000-7000-8000-000000000099"),
             },
             AgentSessionParityCase {
@@ -735,6 +753,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nOpenCode finished parity check.\n",
+                expected_summary: "OpenCode finished parity check.",
                 expected_extracted_session_id: Some("ses_parity_0001"),
             },
             AgentSessionParityCase {
@@ -746,6 +765,7 @@ mod tests {
                     "\n",
                 ),
                 expected_formatted: "[bash] cargo test --workspace\nPi finished parity check.\n",
+                expected_summary: "Pi finished parity check.",
                 expected_extracted_session_id: None,
             },
             AgentSessionParityCase {
@@ -760,6 +780,7 @@ mod tests {
                 ),
                 expected_formatted:
                     "[bash] cargo test --workspace\nMistral Vibe finished parity check.\n",
+                expected_summary: "Mistral Vibe finished parity check.",
                 expected_extracted_session_id: None,
             },
         ];
@@ -844,6 +865,12 @@ mod tests {
                 case.slug
             );
             assert_eq!(
+                extract_summary_from_session_jsonl(&raw_transcript).as_deref(),
+                Some(case.expected_summary),
+                "{} extracted summary mismatch",
+                case.slug
+            );
+            assert_eq!(
                 extract_session_id_from_jsonl(&raw_transcript).as_deref(),
                 case.expected_extracted_session_id,
                 "{} extracted session_id mismatch",
@@ -869,6 +896,21 @@ mod tests {
             )
         );
 
+        let multi_chunk_jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_1"}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"read","state":{"input":{"path":"README.md"}}}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Summary paragraph 1"}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"- Bullet A\n- Bullet B"}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(multi_chunk_jsonl).as_deref(),
+            Some("Summary paragraph 1\n- Bullet A\n- Bullet B")
+        );
+
         let multi_turn_jsonl = concat!(
             r#"{"type":"user","message":{"role":"user","content":"First prompt"}}"#,
             "\n",
@@ -882,6 +924,36 @@ mod tests {
         assert_eq!(
             extract_summary_from_session_jsonl(multi_turn_jsonl).as_deref(),
             Some("Second turn line 1\nSecond turn line 2")
+        );
+
+        let tool_only_jsonl = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Run cargo check"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"command":"cargo check"}}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(tool_only_jsonl),
+            None
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(tool_only_jsonl).as_deref(),
+            Some("[bash] cargo check")
+        );
+
+        let trailing_boundary_jsonl = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Earlier assistant message"}]}}"#,
+            "\n",
+            r#"{"type":"turn.started"}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(trailing_boundary_jsonl),
+            None
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(trailing_boundary_jsonl).as_deref(),
+            Some("Earlier assistant message")
         );
     }
 }

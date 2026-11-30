@@ -240,6 +240,7 @@ mod tests {
 
     #[test]
     fn test_format_inspect_summary_indents_multiline_summary() {
+        assert_eq!(format_inspect_summary(""), "  Summary:     ");
         assert_eq!(
             format_inspect_summary("Single line"),
             "  Summary:     Single line"
