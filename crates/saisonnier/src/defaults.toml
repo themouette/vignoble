@@ -1,0 +1,27 @@
+[saisonnier.profiles.pi]
+display_name = "Pi"
+run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
+interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
+session_file = "{session_path}"
+
+[saisonnier.profiles.claude]
+display_name = "Claude Code"
+run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
+interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
+session_file = "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/{session_id}.jsonl"
+
+[saisonnier.profiles.codex]
+display_name = "Codex"
+run = 'codex exec --json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
+interactive = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} resume "$SAISONNIER_SESSION_ID"'
+session_file = "{session_path}"
+
+[saisonnier.profiles.opencode]
+display_name = "OpenCode"
+run = 'opencode run --format json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
+interactive = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+--prompt "$SAISONNIER_PROMPT"}'
+resume = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_ID"'
+session_file = "{session_path}"

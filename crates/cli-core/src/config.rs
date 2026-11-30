@@ -1,8 +1,131 @@
 use crate::error::{CliError, Result};
 use serde::de::DeserializeOwned;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathExpandContext {
+    pub home_dir: PathBuf,
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+impl PathExpandContext {
+    pub fn from_env() -> Result<Self> {
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .ok_or_else(|| {
+                CliError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Could not resolve home directory",
+                ))
+            })?;
+        let env_overrides = std::env::vars().collect();
+        Ok(Self {
+            home_dir,
+            env_overrides,
+        })
+    }
+
+    pub fn for_home(home: impl Into<PathBuf>) -> Self {
+        Self {
+            home_dir: home.into(),
+            env_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env_overrides.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn expand_str(&self, input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+
+        while let Some(start) = rest.find("${") {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 2..];
+            let Some(end) = after_open.find('}') else {
+                out.push_str(&rest[start..]);
+                rest = "";
+                break;
+            };
+            let expr = &after_open[..end];
+            let resolved = match expr.split_once(":-") {
+                Some((var_name, default_val)) => self
+                    .env_overrides
+                    .get(var_name.trim())
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(default_val),
+                None => self
+                    .env_overrides
+                    .get(expr.trim())
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            };
+            out.push_str(&self.expand_leading_tilde(resolved));
+            rest = &after_open[end + 1..];
+        }
+        out.push_str(rest);
+        self.expand_leading_tilde(&out)
+    }
+
+    pub fn expand_path(&self, input: &str) -> PathBuf {
+        PathBuf::from(self.expand_str(input))
+    }
+
+    fn expand_leading_tilde(&self, input: &str) -> String {
+        if input == "~" {
+            return self.home_dir.to_string_lossy().into_owned();
+        }
+        if let Some(stripped) = input
+            .strip_prefix("~/")
+            .or_else(|| input.strip_prefix("~\\"))
+        {
+            return self.home_dir.join(stripped).to_string_lossy().into_owned();
+        }
+        input.to_string()
+    }
+}
+
+pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(content)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CliError::Io(err));
+    }
+
+    Ok(())
+}
 
 /// Resolve the repository directory name from `main_repo_root` (preferred, so linked worktrees
 /// still resolve to the main repository name) or `cwd`.
@@ -179,5 +302,61 @@ mod tests {
             Some("web-ui")
         );
         assert_eq!(resolve_repo_name(cwd, None).as_deref(), Some("syrah"));
+    }
+
+    #[test]
+    fn test_path_expand_context_expands_tilde_and_env_fallbacks() {
+        let tmp = tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+
+        assert_eq!(ctx.expand_path("~"), tmp.path());
+        assert_eq!(
+            ctx.expand_path("~/.config/vignoble/config.toml"),
+            tmp.path().join(".config/vignoble/config.toml")
+        );
+        assert_eq!(
+            ctx.expand_path("${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/{session_id}.jsonl"),
+            tmp.path().join(".claude/projects/*/{session_id}.jsonl")
+        );
+
+        // Empty env override falls back to the `:-` default.
+        let empty_override = ctx.clone().with_env("CLAUDE_CONFIG_DIR", "");
+        assert_eq!(
+            empty_override.expand_path("${CLAUDE_CONFIG_DIR:-~/.claude}/projects"),
+            tmp.path().join(".claude/projects")
+        );
+
+        // Non-empty env override takes precedence and supports `~` inside the override value.
+        let custom_override = ctx
+            .with_env("CLAUDE_CONFIG_DIR", "~/custom-claude")
+            .with_env("PI_CODING_AGENT_DIR", "/opt/pi/agent");
+        assert_eq!(
+            custom_override.expand_path("${CLAUDE_CONFIG_DIR:-~/.claude}/projects"),
+            tmp.path().join("custom-claude/projects")
+        );
+        assert_eq!(
+            custom_override
+                .expand_path("${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills/vignoble/SKILL.md"),
+            PathBuf::from("/opt/pi/agent/skills/vignoble/SKILL.md")
+        );
+    }
+
+    #[test]
+    fn test_atomic_write_file_creates_parents_and_replaces_target() {
+        let tmp = tempdir().unwrap();
+        let target = tmp.path().join("nested").join("dir").join("config.toml");
+
+        atomic_write_file(&target, b"first = 1\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first = 1\n");
+
+        atomic_write_file(&target, b"second = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second = 2\n");
+
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), target);
     }
 }

@@ -1,11 +1,12 @@
 use crate::{
-    config::{CommandSpec, ProfileConfig},
+    config::{CommandSpec, EffectiveConfig},
     store::RunReceipt,
 };
+use cli_core::config::PathExpandContext;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltInAgent {
@@ -37,108 +38,210 @@ impl BuiltInAgent {
             _ => None,
         }
     }
-
-    pub fn default_profile(self) -> ProfileConfig {
-        match self {
-            Self::Pi => ProfileConfig {
-                run: Some(CommandSpec::Shell(
-                    r#"pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT""#.to_string(),
-                )),
-                interactive: Some(CommandSpec::Shell(
-                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}"#.to_string(),
-                )),
-                resume: Some(CommandSpec::Shell(
-                    r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#.to_string(),
-                )),
-                model: None,
-                env: BTreeMap::new(),
-            },
-            Self::Claude => ProfileConfig {
-                run: Some(CommandSpec::Shell(
-                    r#"claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT""#.to_string(),
-                )),
-                interactive: Some(CommandSpec::Shell(
-                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}"#.to_string(),
-                )),
-                resume: Some(CommandSpec::Shell(
-                    r#"claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID""#.to_string(),
-                )),
-                model: None,
-                env: BTreeMap::new(),
-            },
-        }
-    }
-
-    pub fn resolve_session_jsonl_path_in(
-        self,
-        receipt: &RunReceipt,
-        claude_projects_dir: Option<&Path>,
-    ) -> Option<PathBuf> {
-        match self {
-            Self::Pi => receipt
-                .session_path
-                .is_file()
-                .then(|| receipt.session_path.clone()),
-            Self::Claude => {
-                if receipt.session_path.is_file() {
-                    return Some(receipt.session_path.clone());
-                }
-                find_claude_session_file(&receipt.session_id, claude_projects_dir)
-            }
-        }
-    }
 }
 
-pub fn default_claude_projects_dir() -> Option<PathBuf> {
-    if let Some(config_dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(config_dir).join("projects"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .map(|home| home.join(".claude").join("projects"))
+pub fn is_safe_session_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn resolve_session_jsonl_path(receipt: &RunReceipt) -> Option<PathBuf> {
-    resolve_session_jsonl_path_in(receipt, default_claude_projects_dir().as_deref())
+pub fn profile_redirects_stdout_to_session(config: &EffectiveConfig, profile_name: &str) -> bool {
+    let Some(CommandSpec::Shell(script)) = config
+        .profiles
+        .get(profile_name)
+        .and_then(|p| p.run.as_ref())
+    else {
+        return false;
+    };
+    script.contains('>')
+        && (script.contains("SAISONNIER_SESSION_PATH") || script.contains("{session_path}"))
 }
 
-pub fn resolve_session_jsonl_path_in(
+pub fn resolve_session_jsonl_path(
+    config: &EffectiveConfig,
     receipt: &RunReceipt,
-    claude_projects_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(agent) = BuiltInAgent::from_slug(&receipt.profile) {
-        return agent.resolve_session_jsonl_path_in(receipt, claude_projects_dir);
-    }
     if receipt.session_path.is_file() {
         return Some(receipt.session_path.clone());
     }
-    find_claude_session_file(&receipt.session_id, claude_projects_dir)
+    let expand_ctx = PathExpandContext::from_env().ok()?;
+    resolve_session_jsonl_path_with_context(config, receipt, &expand_ctx)
 }
 
-fn find_claude_session_file(
-    raw_session_id: &str,
-    claude_projects_dir: Option<&Path>,
+pub fn resolve_session_jsonl_path_with_context(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    expand_ctx: &PathExpandContext,
 ) -> Option<PathBuf> {
-    let session_id = raw_session_id.trim();
-    if session_id.is_empty()
-        || !session_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if receipt.session_path.is_file() {
+        return Some(receipt.session_path.clone());
+    }
+    let pattern = config
+        .profiles
+        .get(&receipt.profile)
+        .and_then(|p| p.session_file.as_deref())?;
+    resolve_session_pattern(pattern, receipt, expand_ctx)
+}
+
+pub fn resolve_session_pattern(
+    pattern: &str,
+    receipt: &RunReceipt,
+    expand_ctx: &PathExpandContext,
+) -> Option<PathBuf> {
+    let trimmed_pattern = pattern.trim();
+    if trimmed_pattern.is_empty() {
         return None;
     }
-    let projects_dir = claude_projects_dir?;
-    let file_name = format!("{}.jsonl", session_id);
-    let entries = fs::read_dir(projects_dir).ok()?;
-    for entry in entries.flatten() {
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+
+    if trimmed_pattern.contains("{session_id}") && !is_safe_session_id(&receipt.session_id) {
+        return None;
+    }
+
+    let substituted = trimmed_pattern
+        .replace("{session_path}", &receipt.session_path.to_string_lossy())
+        .replace("{session_id}", receipt.session_id.trim())
+        .replace("{run_id}", receipt.run_id.trim());
+    let expanded = expand_ctx.expand_str(&substituted);
+
+    // Reject recursive `**` globs.
+    if expanded.contains("**") {
+        return None;
+    }
+
+    if !expanded.contains('*') {
+        let candidate = PathBuf::from(&expanded);
+        return candidate.is_file().then_some(candidate);
+    }
+
+    resolve_single_segment_glob(Path::new(&expanded))
+}
+
+fn resolve_single_segment_glob(path: &Path) -> Option<PathBuf> {
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut wildcard_idx = None;
+    let mut wildcard_pattern = String::new();
+
+    for (idx, comp) in components.iter().enumerate() {
+        let s = comp.as_os_str().to_str()?;
+        if s.contains('*') {
+            if wildcard_idx.is_some() {
+                // Only single-segment `*` globs are permitted.
+                return None;
+            }
+            if !matches!(comp, Component::Normal(_)) {
+                return None;
+            }
+            wildcard_idx = Some(idx);
+            wildcard_pattern = s.to_string();
+        }
+    }
+
+    let idx = wildcard_idx?;
+    let mut parent_dir = PathBuf::new();
+    for comp in &components[..idx] {
+        parent_dir.push(comp.as_os_str());
+    }
+    if parent_dir.as_os_str().is_empty() {
+        parent_dir.push(".");
+    }
+
+    let mut suffix_rel = PathBuf::new();
+    for comp in &components[idx + 1..] {
+        suffix_rel.push(comp.as_os_str());
+    }
+
+    let mut entries: Vec<_> = fs::read_dir(&parent_dir).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !wildcard_segment_matches(&wildcard_pattern, name_str) {
             continue;
         }
-        let candidate = entry.path().join(&file_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        let entry_path = entry.path();
+        if suffix_rel.as_os_str().is_empty() {
+            if entry_path.is_file() {
+                return Some(entry_path);
+            }
+        } else if entry_path.is_dir() {
+            let candidate = entry_path.join(&suffix_rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn wildcard_segment_matches(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return !text.is_empty();
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+
+    let mut remainder = text;
+    if let Some(first) = parts.first() {
+        if !first.is_empty() {
+            let Some(rest) = remainder.strip_prefix(first) else {
+                return false;
+            };
+            remainder = rest;
+        }
+    }
+    if let Some(last) = parts.last() {
+        if !last.is_empty() {
+            let Some(rest) = remainder.strip_suffix(last) else {
+                return false;
+            };
+            remainder = rest;
+        }
+    }
+    for middle in &parts[1..parts.len() - 1] {
+        if middle.is_empty() {
+            continue;
+        }
+        let Some(pos) = remainder.find(middle) else {
+            return false;
+        };
+        remainder = &remainder[pos + middle.len()..];
+    }
+    true
+}
+
+pub fn extract_session_id_from_jsonl(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let event_type = val.get("type").and_then(Value::as_str);
+        let candidate = val
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .filter(|_| event_type.is_none() || event_type == Some("thread.started"))
+            .or_else(|| val.get("sessionID").and_then(Value::as_str))
+            .or_else(|| {
+                val.get("part")
+                    .and_then(|p| p.get("sessionID"))
+                    .and_then(Value::as_str)
+            });
+        if let Some(id) = candidate {
+            if is_safe_session_id(id) {
+                return Some(id.trim().to_string());
+            }
         }
     }
     None
@@ -185,13 +288,24 @@ const IGNORED_FALLBACK_KEYS: &[&str] = &[
 
 pub fn format_session_jsonl(content: &str) -> String {
     let mut out = String::new();
+    let mut seen_codex_items = HashSet::new();
     for line in content.lines() {
-        out.push_str(&format_session_jsonl_line(line));
+        out.push_str(&format_session_jsonl_line_dedup(
+            line,
+            Some(&mut seen_codex_items),
+        ));
     }
     out
 }
 
 pub fn format_session_jsonl_line(line: &str) -> String {
+    format_session_jsonl_line_dedup(line, None)
+}
+
+fn format_session_jsonl_line_dedup(
+    line: &str,
+    seen_codex_items: Option<&mut HashSet<String>>,
+) -> String {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -199,13 +313,81 @@ pub fn format_session_jsonl_line(line: &str) -> String {
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return String::new();
     };
-    format_session_event_value(&val)
+    format_session_event_value(&val, seen_codex_items)
 }
 
-fn format_session_event_value(val: &Value) -> String {
+fn format_session_event_value(
+    val: &Value,
+    seen_codex_items: Option<&mut HashSet<String>>,
+) -> String {
+    let event_type = val.get("type").and_then(Value::as_str);
+
+    // Codex JSONL events: `{"type":"item.completed"|"item.started","item":{...}}`
+    if matches!(event_type, Some("item.completed" | "item.started")) {
+        if let Some(item) = val.get("item") {
+            let formatted = format_codex_item(item);
+            if !formatted.is_empty() {
+                if let Some(seen) = seen_codex_items {
+                    if let Some(id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                        let key = format!("{}:{}", item_type, id);
+                        if !seen.insert(key) {
+                            return String::new();
+                        }
+                    }
+                }
+                return formatted;
+            }
+        }
+        return String::new();
+    }
+
+    // OpenCode JSONL events with `part` or top-level `type == "text"`
+    if let Some(part) = val.get("part") {
+        let part_type = part.get("type").and_then(Value::as_str);
+        if event_type == Some("text") || part_type == Some("text") {
+            if let Some(text) = part
+                .get("text")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+            {
+                let mut out = String::new();
+                append_assistant_text(&mut out, text);
+                return out;
+            }
+            return String::new();
+        }
+        if matches!(
+            event_type,
+            Some("tool_use" | "tool" | "toolCall" | "tool_call" | "function_call")
+        ) || matches!(
+            part_type,
+            Some("tool" | "tool_use" | "toolCall" | "tool_call" | "function_call")
+        ) {
+            if let Some(formatted) =
+                format_tool_call_block(part).or_else(|| format_tool_call_block(val))
+            {
+                return format!("{}\n", formatted);
+            }
+            return String::new();
+        }
+    } else if event_type == Some("text") && val.get("message").is_none() {
+        if let Some(text) = val.get("text").and_then(Value::as_str) {
+            let mut out = String::new();
+            append_assistant_text(&mut out, text);
+            return out;
+        }
+        return String::new();
+    }
+
     if matches!(
-        val.get("type").and_then(Value::as_str),
-        Some("toolCall" | "tool_use" | "tool_call" | "function_call")
+        event_type,
+        Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call")
     ) {
         if let Some(formatted) = format_tool_call_block(val) {
             return format!("{}\n", formatted);
@@ -214,10 +396,7 @@ fn format_session_event_value(val: &Value) -> String {
     }
 
     let msg = val.get("message").unwrap_or(val);
-    let role = msg
-        .get("role")
-        .and_then(Value::as_str)
-        .or_else(|| val.get("type").and_then(Value::as_str));
+    let role = msg.get("role").and_then(Value::as_str).or(event_type);
     if role != Some("assistant") {
         return String::new();
     }
@@ -235,7 +414,7 @@ fn format_session_event_value(val: &Value) -> String {
                             append_assistant_text(&mut out, text);
                         }
                     }
-                    Some("toolCall" | "tool_use" | "tool_call" | "function_call") => {
+                    Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call") => {
                         if let Some(formatted) = format_tool_call_block(item) {
                             out.push_str(&formatted);
                             out.push('\n');
@@ -261,6 +440,44 @@ fn format_session_event_value(val: &Value) -> String {
     out
 }
 
+fn format_codex_item(item: &Value) -> String {
+    match item.get("type").and_then(Value::as_str) {
+        Some("agent_message") => {
+            let mut out = String::new();
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                append_assistant_text(&mut out, text);
+            }
+            out
+        }
+        Some("command_execution") => {
+            let cmd_summary = match item.get("command") {
+                Some(Value::String(s)) => summarize_arg_str(s),
+                Some(Value::Array(arr)) => {
+                    let joined = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    summarize_arg_str(&joined)
+                }
+                _ => None,
+            };
+            match cmd_summary {
+                Some(cmd) if !cmd.is_empty() => format!("[bash] {}\n", cmd),
+                _ => "[bash]\n".to_string(),
+            }
+        }
+        Some("mcp_tool_call" | "tool_call" | "tool_use" | "function_call") => {
+            if let Some(formatted) = format_tool_call_block(item) {
+                format!("{}\n", formatted)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
 fn append_assistant_text(out: &mut String, text: &str) {
     let cleaned = text.trim_matches('\n').trim_end();
     if !cleaned.trim().is_empty() {
@@ -282,7 +499,14 @@ fn format_tool_call_block(block: &Value) -> Option<String> {
     let args_val = block
         .get("arguments")
         .or_else(|| block.get("input"))
-        .or_else(|| block.get("args"));
+        .or_else(|| block.get("args"))
+        .or_else(|| {
+            block.get("state").and_then(|s| {
+                s.get("input")
+                    .or_else(|| s.get("arguments"))
+                    .or_else(|| s.get("args"))
+            })
+        });
 
     match extract_tool_key_arg(args_val) {
         Some(arg) if !arg.is_empty() => Some(format!("[{}] {}", name, arg)),
@@ -352,7 +576,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_builtin_agent_slug_roundtrip_and_default_profiles() {
+    fn test_builtin_agent_slug_roundtrip() {
         assert_eq!(BuiltInAgent::from_slug("pi"), Some(BuiltInAgent::Pi));
         assert_eq!(
             BuiltInAgent::from_slug("CLAUDE"),
@@ -363,10 +587,74 @@ mod tests {
         for &agent in BuiltInAgent::ALL {
             assert_eq!(BuiltInAgent::from_slug(agent.slug()), Some(agent));
             assert!(!agent.display_name().is_empty());
-            let profile = agent.default_profile();
-            assert!(profile.run.is_some());
-            assert!(profile.interactive.is_some());
-            assert!(profile.resume.is_some());
         }
+    }
+
+    #[test]
+    fn test_extract_session_id_from_jsonl_supports_codex_and_opencode_and_rejects_traversal() {
+        let codex_jsonl = concat!(
+            r#"{"type":"thread.started","thread_id":"019c1234-5678-7000-8000-abcdef123456"}"#,
+            "\n",
+            r#"{"type":"turn.started"}"#,
+            "\n"
+        );
+        assert_eq!(
+            extract_session_id_from_jsonl(codex_jsonl).as_deref(),
+            Some("019c1234-5678-7000-8000-abcdef123456")
+        );
+
+        let opencode_jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_abc123_XYZ"}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_abc123_XYZ","part":{"type":"text","text":"done"}}"#,
+            "\n"
+        );
+        assert_eq!(
+            extract_session_id_from_jsonl(opencode_jsonl).as_deref(),
+            Some("ses_abc123_XYZ")
+        );
+
+        let unsafe_jsonl = r#"{"type":"thread.started","thread_id":"../evil/path"}"#;
+        assert_eq!(extract_session_id_from_jsonl(unsafe_jsonl), None);
+
+        let non_start_thread_jsonl = r#"{"type":"item.completed","thread_id":"child_thread_99"}"#;
+        assert_eq!(extract_session_id_from_jsonl(non_start_thread_jsonl), None);
+    }
+
+    #[test]
+    fn test_format_session_jsonl_supports_codex_and_opencode_events() {
+        let codex_jsonl = concat!(
+            r#"{"type":"thread.started","thread_id":"019c0000-0000-7000-8000-000000000001"}"#,
+            "\n",
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test --workspace","status":"in_progress"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cargo test --workspace","exit_code":0,"status":"completed"}}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Codex finished running tests."}}"#,
+            "\n",
+        );
+        assert_eq!(
+            format_session_jsonl(codex_jsonl),
+            "[bash] cargo test --workspace\nCodex finished running tests.\n"
+        );
+
+        let opencode_jsonl = concat!(
+            r#"{"type":"step_start","sessionID":"ses_01"}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_01","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"git status"}}}}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_01","part":{"type":"tool","tool":"read","input":{"filePath":"crates/saisonnier/src/agent.rs"}}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_01","part":{"type":"text","text":"OpenCode completed inspection."}}"#,
+            "\n",
+        );
+        assert_eq!(
+            format_session_jsonl(opencode_jsonl),
+            concat!(
+                "[bash] git status\n",
+                "[read] crates/saisonnier/src/agent.rs\n",
+                "OpenCode completed inspection.\n",
+            )
+        );
     }
 }
