@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `saisonnier` / `vignoble`: Replace hardcoded agent enums with declarative TOML agent definitions (`defaults.toml`), add built-in support for Codex (`codex`), OpenCode (`opencode`), and Mistral Vibe (`vibe`) alongside Pi (`pi`) and Claude Code (`claude`), enforce strict schema and multi-agent parity tests, and prompt on first interactive run to choose and persist `default_profile` in `~/.config/vignoble/config.toml`.
+- `saisonnier` / `vignoble`: Preserve multi-line worker summaries from session transcripts and final logs across `saisonnier inspect` and `vignoble ui`, with a foldable summary card in the review tab.
+- `saisonnier` / `vignoble`: Continue parent worker sessions on follow-up tasks (`saisonnier enqueue -c` / `--continue-from`, `continue_from:` in `$EDITOR`, and `vignoble ui` follow-up actions), inheriting branch, profile, model, and labels and copying the parent `.session.jsonl` transcript into the new run.
+- `saisonnier` / `vignoble`: Support custom titles on queued tasks and runs (`-t` / `--title` on `enqueue`, `run`, and `edit`, `title:` in `$EDITOR`, `SAISONNIER_TITLE` in worker environments, `saisonnier list` / `inspect` output, and inline title editing in `vignoble ui`).
 
 ## [0.3.3] - 2026-11-30
 

@@ -3887,21 +3887,26 @@ git commit -m "Resume print run"
     // strips the single trailing newline, and uses a session+PID-scoped named tmux buffer (`-b saisonnier-...`).
     fs::write(&tmux_log, "").unwrap();
     let git_for_thread = env.git();
+    let tmux_log_for_prompt = tmux_log.clone();
     let marker_changer = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(2) {
-            if get_agent_marker(&git_for_thread, "syrah").as_deref() == Some("🤖") {
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if fs::read_to_string(&tmux_log_for_prompt)
+                .map(|s| s.contains("send-keys"))
+                .unwrap_or(false)
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let observed = get_agent_marker(&git_for_thread, "syrah");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        set_agent_marker(&git_for_thread, "syrah", "❓").unwrap();
         assert_eq!(
-            get_agent_marker(&git_for_thread, "syrah").as_deref(),
+            observed.as_deref(),
             Some("🤖"),
             "expected saisonnier prompt to set marker to 🤖 before waiting"
         );
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        set_agent_marker(&git_for_thread, "syrah", "❓").unwrap();
     });
 
     env.cmd()
@@ -3909,6 +3914,8 @@ git commit -m "Resume print run"
         .args([
             "prompt",
             "--wait",
+            "--timeout",
+            "10",
             "syrah",
             "--",
             "-t tricky flag\nsecond line\n",
@@ -3948,43 +3955,71 @@ git commit -m "Resume print run"
         .failure()
         .stderr(predicate::str::contains("Timed out after 0s"));
 
+    fs::write(&tmux_log, "").unwrap();
     let git_for_wait = env.git();
+    let tmux_log_for_wait = tmux_log.clone();
+    let waiting_thread = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if fs::read_to_string(&tmux_log_for_wait)
+                .map(|s| s.matches("has-session").count() >= 2)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        set_agent_marker(&git_for_wait, "syrah", "💬").unwrap();
+    });
+
+    // Default `saisonnier wait` (no target) returns as soon as `syrah` enters `💬` (`waiting`).
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["wait", "--timeout", "10"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&live_id))
+        .stdout(predicate::str::contains("waiting"));
+
+    waiting_thread.join().unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
     let store_for_wait = env.store();
     let live_id_for_wait = live_id.clone();
-    let transition_thread = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        set_agent_marker(&git_for_wait, "syrah", "💬").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    let tmux_log_for_finish = tmux_log.clone();
+    let finish_thread = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if fs::read_to_string(&tmux_log_for_finish)
+                .map(|s| s.matches("has-session").count() >= 2)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let mut r = store_for_wait.read_receipt(&live_id_for_wait).unwrap();
         r.status = RunStatus::Completed;
         r.finished_at = Some("2026-11-30T05:01:00Z".to_string());
         store_for_wait.write_receipt(&r).unwrap();
     });
 
-    // Default `saisonnier wait` (no target) returns as soon as `syrah` enters `💬` (`waiting`).
-    env.cmd()
-        .env("PATH", &path_with_fakes)
-        .args(["wait"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(&live_id))
-        .stdout(predicate::str::contains("waiting"));
-
     // `saisonnier wait syrah --until finished` ignores `💬` and waits until `status` is `Completed`.
     env.cmd()
         .env("PATH", &path_with_fakes)
-        .args(["wait", "syrah", "--until", "finished"])
+        .args(["wait", "syrah", "--until", "finished", "--timeout", "10"])
         .assert()
         .success()
         .stdout(predicate::str::contains(&live_id))
         .stdout(predicate::str::contains("completed"));
 
-    transition_thread.join().unwrap();
+    finish_thread.join().unwrap();
 
     // 5. `saisonnier logs -f` polls `capture-pane` scrollback during an interactive run and deduplicates `.log` on exit.
     let follow_id = "20261130-050200-followcap".to_string();
     let follow_session = format!("saisonnier-{}", follow_id);
     fs::write(&pane_scrollback, "Line 1 from capture\n").unwrap();
+    fs::write(&tmux_log, "").unwrap();
     let follow_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: follow_id.clone(),
@@ -4001,7 +4036,7 @@ git commit -m "Resume print run"
         log_path: env.store().log_path(&follow_id),
         session_path: env.store().session_path(&follow_id),
         session_id: "00000000-0000-4000-8000-000000000096".to_string(),
-        tmux_session: follow_session,
+        tmux_session: follow_session.clone(),
         pid: None,
         started_at: "2026-11-30T05:02:00Z".to_string(),
         finished_at: None,
@@ -4016,28 +4051,40 @@ git commit -m "Resume print run"
     env.store().write_receipt(&follow_receipt).unwrap();
 
     let scrollback_for_thread = pane_scrollback.clone();
+    let tmux_log_for_follow = tmux_log.clone();
+    let expected_capture = format!("capture-pane -p -J -S - -t ={}:", follow_session);
     let store_for_follow = env.store();
     let follow_id_for_thread = follow_id.clone();
     let log_path_for_thread = follow_receipt.log_path.clone();
     let follow_updater = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_secs(2) {
-            if store_for_follow
-                .read_receipt(&follow_id_for_thread)
-                .map(|r| r.seen)
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            if fs::read_to_string(&tmux_log_for_follow)
+                .map(|s| s.contains(&expected_capture))
                 .unwrap_or(false)
             {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
         fs::write(
             &scrollback_for_thread,
             "Line 1 from capture\nLine 2 streamed mid-run\n",
         )
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        let count_after_write = fs::read_to_string(&tmux_log_for_follow)
+            .map(|s| s.matches(&expected_capture).count())
+            .unwrap_or(0);
+        let poll_start = std::time::Instant::now();
+        while poll_start.elapsed() < std::time::Duration::from_secs(10) {
+            if fs::read_to_string(&tmux_log_for_follow)
+                .map(|s| s.matches(&expected_capture).count() > count_after_write)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         fs::write(
             &log_path_for_thread,
             "Line 1 from capture\nLine 2 streamed mid-run\nLine 3 flushed on exit\n",
