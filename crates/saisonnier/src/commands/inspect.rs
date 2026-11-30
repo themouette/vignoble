@@ -38,7 +38,7 @@ enum InspectOutput {
         log_tail: Option<String>,
     },
     Queued {
-        task: QueuedTask,
+        task: Box<QueuedTask>,
     },
 }
 
@@ -94,6 +94,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 unread_suffix
             );
             println!("  Task ID:     {}", receipt.task_id);
+            if let Some(ref parent_id) = receipt.continue_from {
+                println!("  Continued:   {}", parent_id);
+            }
             println!("  Cep:         {}", color_str(&receipt.cep, "cyan"));
             println!("  Branch:      {}", receipt.branch);
             if let Some(ref base) = receipt.base {
@@ -175,6 +178,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             println!("  Status:      {}", status_label);
             println!("  Hold:        {}", task.hold);
             println!("  Created:     {}", task.created_at);
+            if let Some(ref parent_id) = task.continue_from {
+                println!("  Continued:   {}", parent_id);
+            }
             println!(
                 "  Branch:      {}",
                 task.branch.as_deref().unwrap_or("(auto)")

@@ -828,6 +828,7 @@ mod tests {
                 seen: false,
                 labels: BTreeMap::new(),
                 interactive: false,
+                continue_from: None,
             };
 
             assert!(

@@ -173,12 +173,8 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         cmd.env_remove("SAISONNIER_MODEL");
     }
 
-    let pre_resume_session_raw = if args.resume {
-        crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
-            .and_then(|p| fs::read_to_string(p).ok())
-    } else {
-        None
-    };
+    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        .and_then(|p| fs::read_to_string(p).ok());
 
     let exit_code = if args.resume || is_interactive {
         if !receipt.tmux_session.is_empty() {
@@ -278,7 +274,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         }
     }
 
-    let session_updated = !args.resume || session_raw != pre_resume_session_raw;
+    let session_updated = session_raw != pre_run_session_raw;
     let trailing_session_summary = session_raw
         .as_deref()
         .filter(|_| session_updated)

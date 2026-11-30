@@ -23,6 +23,8 @@ pub struct QueuedTask {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub continue_from: Option<String>,
+    #[serde(default)]
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub hold: bool,
@@ -107,6 +109,8 @@ pub struct RunReceipt {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default)]
+    pub continue_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1000,6 +1004,7 @@ mod tests {
             seen: false,
             labels: Default::default(),
             interactive: false,
+            continue_from: None,
         };
 
         let receipts = vec![

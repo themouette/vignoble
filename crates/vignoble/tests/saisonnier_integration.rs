@@ -518,6 +518,7 @@ echo "line 4"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&unowned_crashed_receipt).unwrap();
     env.cmd().args(["list"]).assert().success();
@@ -566,6 +567,7 @@ echo "line 4"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -624,6 +626,7 @@ echo "line 4"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -680,6 +683,7 @@ echo "line 4"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1232,6 +1236,7 @@ exit 0
         seen: true,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&missing_cep_receipt).unwrap();
 
@@ -1375,6 +1380,7 @@ resume = "true"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1429,6 +1435,7 @@ resume = "true"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1520,6 +1527,7 @@ resume = "true"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1595,6 +1603,7 @@ resume = "true"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1702,6 +1711,7 @@ resume = "true"
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -2773,6 +2783,7 @@ git commit -m "Commit from queued task after resume auto-release"
         seen: true,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&crashed_resume_receipt).unwrap();
 
@@ -2995,6 +3006,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&other_receipt).unwrap();
 
@@ -3070,6 +3082,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&inspect_crash_receipt).unwrap();
 
@@ -3108,6 +3121,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&cancel_crash_receipt).unwrap();
 
@@ -3158,6 +3172,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         seen: false,
         labels: Default::default(),
         interactive: false,
+        continue_from: None,
     };
     env.store().write_receipt(&cancel_cep_receipt).unwrap();
 
@@ -3271,6 +3286,7 @@ exit 0
                 seen: false,
                 labels: Default::default(),
                 interactive: false,
+                continue_from: None,
             })
             .unwrap();
     }
@@ -3436,6 +3452,7 @@ exit 0
                 seen: false,
                 labels: Default::default(),
                 interactive: false,
+                continue_from: None,
             })
             .unwrap();
 
@@ -3825,6 +3842,7 @@ git commit -m "Resume print run"
         seen: false,
         labels: Default::default(),
         interactive: true,
+        continue_from: None,
     };
     env.store().write_receipt(&live_receipt).unwrap();
 
@@ -3974,6 +3992,7 @@ git commit -m "Resume print run"
         seen: false,
         labels: Default::default(),
         interactive: true,
+        continue_from: None,
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -4152,6 +4171,7 @@ path = "/work/repo"
                 seen: false,
                 labels: Default::default(),
                 interactive: true,
+                continue_from: None,
             })
             .unwrap();
     }
@@ -4494,4 +4514,169 @@ cleanup_dirs = ["~/evil-repo-agent"]
         .args(["enqueue", "--no-tick", "Task using persisted default"])
         .assert()
         .success();
+}
+
+#[test]
+fn test_enqueue_continue_from_inherits_defaults_and_copies_parent_session_jsonl() {
+    let env = TestEnv::setup(&["merlot", "syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "default_worker"
+base = "origin/main"
+
+[saisonnier.profiles.default_worker]
+run = "true"
+
+[saisonnier.profiles.session_worker]
+run = '''
+if [ -f "$SAISONNIER_SESSION_PATH" ]; then
+  prior_lines=$(wc -l < "$SAISONNIER_SESSION_PATH" | tr -d ' ')
+else
+  prior_lines=0
+  printf '{"type":"session","id":"00000000-0000-4000-8000-000000000777"}\n' > "$SAISONNIER_SESSION_PATH"
+fi
+printf '{"type":"message","message":{"role":"user","content":[{"type":"text","text":"%s (prior_lines=%s)"}]}}\n' "$SAISONNIER_PROMPT" "$prior_lines" >> "$SAISONNIER_SESSION_PATH"
+printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Done: %s (prior_lines=%s)"}]}}\n' "$SAISONNIER_PROMPT" "$prior_lines" >> "$SAISONNIER_SESSION_PATH"
+echo "$SAISONNIER_PROMPT ($SAISONNIER_RUN_ID)" >> session_steps.txt
+git add session_steps.txt
+git commit -m "Step: $SAISONNIER_PROMPT"
+'''
+"#,
+    );
+
+    // 1. Run parent task on `syrah` (lock `merlot` temporarily so the parent run claims `syrah`).
+    lock_worktree(&env.git(), &env.cep_path("merlot"), Some("temp-hold")).unwrap();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/followup-session",
+            "--base",
+            "origin/main",
+            "--profile",
+            "session_worker",
+            "-m",
+            "sonnet",
+            "-l",
+            "feature:followup",
+            "-l",
+            "team:core",
+            "Initial turn",
+        ])
+        .assert()
+        .success();
+
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path("merlot")).unwrap();
+
+    let parent_receipt = env.store().list_receipts().unwrap()[0].clone();
+    assert_eq!(parent_receipt.status, RunStatus::Completed);
+    assert_eq!(parent_receipt.cep, "syrah");
+    assert_eq!(parent_receipt.branch, "feat/followup-session");
+    assert_eq!(parent_receipt.profile, "session_worker");
+    assert_eq!(parent_receipt.model.as_deref(), Some("sonnet"));
+    assert!(!parent_receipt.session_id.is_empty());
+    let parent_session_snapshot = fs::read_to_string(&parent_receipt.session_path).unwrap();
+    assert_eq!(parent_session_snapshot.lines().count(), 3);
+    assert!(parent_session_snapshot.contains("Initial turn (prior_lines=0)"));
+
+    // 2. Enqueue a follow-up task with `--continue-from feat/followup-session --no-tick`
+    //    and verify omitted fields default from `parent_receipt` while label mutations apply on top.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--continue-from",
+            "feat/followup-session",
+            "-l",
+            "+stage:second",
+            "-l",
+            "-team:core",
+            "--no-tick",
+            "Second turn",
+        ])
+        .assert()
+        .success();
+
+    let queued_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(queued_tasks.len(), 1);
+    let followup_task = &queued_tasks[0];
+    assert_eq!(
+        followup_task.continue_from.as_deref(),
+        Some(parent_receipt.run_id.as_str())
+    );
+    assert_eq!(
+        followup_task.branch.as_deref(),
+        Some("feat/followup-session")
+    );
+    assert_eq!(followup_task.base.as_deref(), Some("origin/main"));
+    assert_eq!(followup_task.profile.as_deref(), Some("session_worker"));
+    assert_eq!(followup_task.model.as_deref(), Some("sonnet"));
+    assert_eq!(
+        followup_task.labels.get("feature").map(String::as_str),
+        Some("followup")
+    );
+    assert_eq!(
+        followup_task.labels.get("stage").map(String::as_str),
+        Some("second")
+    );
+    assert!(!followup_task.labels.contains_key("team"));
+
+    env.cmd()
+        .args(["inspect", &followup_task.task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Continued:   {}",
+            parent_receipt.run_id
+        )));
+
+    // 3. Run `saisonnier tick` with both `merlot` and `syrah` free:
+    //    verify `tick` prefers `syrah`, copies `parent_receipt.session_path` into the new run's
+    //    `session_path` before launching the worker, preserves `session_id`, and leaves the parent
+    //    session file untouched.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["tick"])
+        .assert()
+        .success();
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 2);
+    let child_receipt = receipts
+        .into_iter()
+        .find(|r| r.run_id != parent_receipt.run_id)
+        .unwrap();
+    assert_eq!(child_receipt.status, RunStatus::Completed);
+    assert_eq!(child_receipt.cep, "syrah");
+    assert_eq!(
+        child_receipt.continue_from.as_deref(),
+        Some(parent_receipt.run_id.as_str())
+    );
+    assert_eq!(child_receipt.session_id, parent_receipt.session_id);
+    assert_eq!(
+        child_receipt.summary.as_deref(),
+        Some("Done: Second turn (prior_lines=3)")
+    );
+
+    let child_session_raw = fs::read_to_string(&child_receipt.session_path).unwrap();
+    assert_eq!(child_session_raw.lines().count(), 5);
+    assert!(child_session_raw.starts_with(&parent_session_snapshot));
+    assert!(child_session_raw.contains("Second turn (prior_lines=3)"));
+    assert_eq!(
+        fs::read_to_string(&parent_receipt.session_path).unwrap(),
+        parent_session_snapshot,
+        "parent session file must remain an untouched snapshot of the parent run"
+    );
+
+    env.cmd()
+        .args(["inspect", &child_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Continued:   {}",
+            parent_receipt.run_id
+        )));
 }
