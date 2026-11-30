@@ -1,11 +1,12 @@
 # vignoble 🍇
 
-A fast, Git-native workflow suite for managing long-living worktree pools (**`cep`**), branch stage progression (**`sarment`**), and autonomous coding-agent workers (**`saisonnier`**).
+A fast, Git-native workflow suite for managing long-living worktree pools (**`cep`**), branch stage progression (**`sarment`**), autonomous coding-agent workers (**`saisonnier`**), and multi-repository workspaces (**`parcelle`**).
 
 - **`vignoble`**: Suite manager (`update`, `postinstall`, `shell-init`, `plugin`) and single multicall binary for the suite
 - **`cep`**: Long-living, reusable worktrees named after French grape varieties (*cépages*) with claim/release exclusivity
 - **`sarment`**: Branch sync status and stage waterfall (`dev` → `staging` → `preprod` → `prod`) with safe cleanup
 - **`saisonnier`**: Self-draining autonomous task queue running configured coding agents across your `cep` pool
+- **`parcelle`**: Multi-repository registry (`plant`, `uproot`) managing `~/.config/vignoble/parcelles.toml`
 
 ## Install
 
@@ -70,12 +71,21 @@ saisonnier tick                               # Claim available ceps for queued 
 saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
 ```
 
+### `parcelle` — Multi-Repository Registry
+
+```bash
+parcelle plant .                  # Register the current Git repository in ~/.config/vignoble/parcelles.toml
+parcelle plant ~/personal/web-ui  # Register another repo (disambiguates duplicate basenames as '<parent>/<repo>')
+parcelle plant --name work/ui .   # Register with an explicit parcelle name
+parcelle uproot web-ui            # Remove a registered parcelle from parcelles.toml (alias: rm)
+```
+
 ### `vignoble` — Suite & Agent Plugin Management
 
 ```bash
 vignoble ui                       # Start the web UI on a random port and open the browser
 vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
-vignoble postinstall              # Ensure cep, sarment, and saisonnier links exist next to vignoble
+vignoble postinstall              # Ensure cep, sarment, saisonnier, and parcelle links exist next to vignoble
 vignoble plugin install [agents]  # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe (interactive menu when omitted)
 vignoble plugin uninstall [agents]# Remove skill & hooks (interactive menu when omitted)
 vignoble plugin upgrade           # Upgrade already-installed agent plugins to match current version

@@ -8,7 +8,7 @@ Run autonomous coding-agent tasks across a pool of reusable `cep` worktrees.
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
+This installs `vignoble`, `sarment`, `cep`, `saisonnier`, and `parcelle` to `~/.local/bin`.
 
 ## Usage
 

@@ -1,0 +1,41 @@
+# parcelle
+
+Manage local and remote repositories across your `vignoble` workspace.
+
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
+```
+
+This installs `vignoble`, `sarment`, `cep`, `saisonnier`, and `parcelle` to `~/.local/bin`.
+
+## Usage
+
+```bash
+# Register the current Git repository in ~/.config/vignoble/parcelles.toml
+# (resolves the canonical main repository root even when invoked inside a linked cep worktree)
+parcelle plant .
+
+# Register another local repository (automatically disambiguates duplicate basenames as '<parent>/<repo>')
+parcelle plant ~/personal/web-ui
+
+# Register a local repository with an explicit name
+parcelle plant --name work/web-ui ~/work/web-ui
+
+# Remove a registered parcelle from ~/.config/vignoble/parcelles.toml (supports short-name resolution)
+parcelle uproot web-ui
+parcelle rm personal/web-ui
+```
+
+### Parcelle Name Resolution Precedence
+
+When resolving `<parcelle>` in `parcelle uproot` or `saisonnier -P <parcelle>`:
+
+1. **Exact full-name match** (e.g. `web-ui` or `devbox/web-ui`)
+2. **Unambiguous `<repo>` suffix match** (`<host>/<query>`)
+3. **Unambiguous `<host>` prefix match** (`<query>/<repo>`)
+
+## Configuration
+
+Dynamic registrations written by `parcelle plant` are stored in `~/.config/vignoble/parcelles.toml` using quoted table keys (`[parcelle."<name>"]`) and merged on top of static `[parcelle.<name>]` entries from `~/.config/vignoble/config.toml`.
