@@ -2,8 +2,13 @@ pub mod commands;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use cli_core::{config::discover_cascading_paths, parcelle::VIGNOBLE_APP_NAME, ui::color_str};
+use cli_core::{
+    config::discover_cascading_paths,
+    parcelle::VIGNOBLE_APP_NAME,
+    ui::{agent_symbols_help_section, color_str, sync_symbols_help_section},
+};
 use commands::{
+    list::{self, ListArgs},
     plant::{self, PlantArgs},
     uproot::{self, UprootArgs},
 };
@@ -42,10 +47,12 @@ fn config_help_section() -> String {
 fn grouped_commands_help() -> String {
     format!(
         "{}\n\
+         \x20 {:<10} List ceps and worker status across local and remote parcelles (default) [alias: ls]\n\
          \x20 {:<10} Register a repository in ~/.config/vignoble/parcelles.toml\n\
          \x20 {:<10} Remove a registered parcelle from ~/.config/vignoble/parcelles.toml [alias: rm]\n\
          \x20 {:<10} Print this message or the help of the given subcommand(s)",
-        color_str("Parcelle Registry:", "bold"),
+        color_str("Parcelle Registry & Inventory:", "bold"),
+        color_str("list", "cyan"),
         color_str("plant", "cyan"),
         color_str("uproot", "cyan"),
         color_str("help", "cyan"),
@@ -56,11 +63,18 @@ fn colored_after_help() -> String {
     let bin_name = "parcelle";
 
     format!(
-        "Parcelle name resolution precedence:\n\
+        "{}\n\n\
+         {}\n\n\
+         Parcelle name resolution precedence:\n\
          \x20 1. Exact full-name match (e.g. 'web-ui' or 'devbox/web-ui')\n\
          \x20 2. Unambiguous repository suffix match ('<host>/<query>')\n\
          \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\n\
          More usage examples:\n\n\
+         \x20 # List all ceps and worker status across local and remote parcelles\n\
+         \x20 {bin_name}\n\
+         \x20 {bin_name} list --json\n\n\
+         \x20 # Filter inventory to a single parcelle by full or short name\n\
+         \x20 {bin_name} list web-ui\n\n\
          \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} plant .\n\n\
          \x20 # Register a repository under a custom parcelle name\n\
@@ -68,6 +82,8 @@ fn colored_after_help() -> String {
          \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} uproot web-ui\n\n\
          {}",
+        sync_symbols_help_section(),
+        agent_symbols_help_section(),
         config_help_section(),
         bin_name = bin_name,
     )
@@ -95,7 +111,7 @@ fn top_level_help_template() -> String {
 )]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 
     /// Turn on debug output
     #[arg(short = 'd', long = "debug", env = "PARCELLE_DEBUG", global = true)]
@@ -104,6 +120,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// List ceps and worker status across local and remote parcelles (default)
+    #[command(visible_alias = "ls")]
+    List(ListArgs),
+
     /// Register a repository in ~/.config/vignoble/parcelles.toml
     Plant(PlantArgs),
 
@@ -117,7 +137,11 @@ pub fn build_cli() -> clap::Command {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    match cli
+        .command
+        .unwrap_or_else(|| Commands::List(ListArgs::default()))
+    {
+        Commands::List(args) => list::execute(&args, cli.debug),
         Commands::Plant(args) => plant::execute(&args, cli.debug),
         Commands::Uproot(args) => uproot::execute(&args),
     }
@@ -161,10 +185,22 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parses_plant_and_uproot_aliases() {
+    fn test_cli_parses_list_plant_and_uproot_aliases() {
+        let bare = Cli::try_parse_from(["parcelle"]).unwrap();
+        assert!(bare.command.is_none());
+
+        let ls_filtered = Cli::try_parse_from(["parcelle", "ls", "web-ui", "--json"]).unwrap();
+        match ls_filtered.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(args.parcelle.as_deref(), Some("web-ui"));
+                assert!(args.json);
+            }
+            other => panic!("expected List via ls alias, got {:?}", other),
+        }
+
         let plant_default = Cli::try_parse_from(["parcelle", "plant"]).unwrap();
         match plant_default.command {
-            Commands::Plant(args) => {
+            Some(Commands::Plant(args)) => {
                 assert_eq!(args.target, ".");
                 assert_eq!(args.name, None);
             }
@@ -175,7 +211,7 @@ mod tests {
             Cli::try_parse_from(["parcelle", "plant", "--name", "work/web-ui", "/tmp/web-ui"])
                 .unwrap();
         match plant_named.command {
-            Commands::Plant(args) => {
+            Some(Commands::Plant(args)) => {
                 assert_eq!(args.target, "/tmp/web-ui");
                 assert_eq!(args.name.as_deref(), Some("work/web-ui"));
             }
@@ -184,7 +220,7 @@ mod tests {
 
         let uproot_rm = Cli::try_parse_from(["parcelle", "rm", "web-ui"]).unwrap();
         match uproot_rm.command {
-            Commands::Uproot(args) => assert_eq!(args.parcelle, "web-ui"),
+            Some(Commands::Uproot(args)) => assert_eq!(args.parcelle, "web-ui"),
             other => panic!("expected Uproot via rm alias, got {:?}", other),
         }
     }
