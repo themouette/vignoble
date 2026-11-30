@@ -222,20 +222,20 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-l <label-filter>] [--held | --ready] [--json]`; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-f <label-filter>] [--held | --ready] [--json]`; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
 - **Start an interactive session in a pooled worktree:** `saisonnier run [-d] [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] ["<prompt>"]` (pass `--print` for one-shot autonomous mode).
 - **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] "<prompt>"` (or `-f <file>`).
-- **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-l <label-filter>]` and `saisonnier unhold [<target>...] [-l <label-filter>] [--no-tick]`.
+- **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-f <label-filter>]` and `saisonnier unhold [<target>...] [-f <label-filter>] [--no-tick]`.
 - **Send a prompt to an active session:** `saisonnier send [-w] [--until <blocked|waiting|finished>] <cep|branch|run-id> "<prompt>"` (alias: `saisonnier prompt`).
 - **Wait for a worker to request input or finish:** `saisonnier wait [--until <blocked|waiting|finished>] [--timeout <secs>] [--json] [<cep|branch|run-id>]`
-- **Edit a queued task:** `saisonnier edit <task-id>` (`$EDITOR` or `-p` / `-f` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
-- **Add, update, or remove labels on a task or run:** `saisonnier label <cep|branch|task-or-run-id> <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
+- **Edit a queued task or run:** `saisonnier edit [<task-id>] [-f <label-filter>]` (`$EDITOR` or `-t` / `-p` / `-F` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
+- **Add, update, or remove labels on tasks or runs:** `saisonnier label [<cep|branch|task-or-run-id>...] [-f <label-filter>] <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <cep|branch|task-or-run-id>`
 - **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [-b <branch>] [--recreate-branch] [--detach] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
 - **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
-- **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-l <label-filter>]` (alias: `saisonnier stop`)
-- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [-l <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
+- **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-f <label-filter>]` (alias: `saisonnier stop`)
+- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [--force] [-f <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
 - **Lifecycle hooks (`[saisonnier.hooks]`):** Configure `pre_run`, `on_completed`, `on_failed`, and `post_run` commands in `.vignoble.toml` or `~/.config/vignoble/config.toml` (with `SAISONNIER_HOOK`, `SAISONNIER_RUN_ID`, `SAISONNIER_TASK_ID`, `SAISONNIER_STATUS`, `SAISONNIER_CEP`, `SAISONNIER_WORKTREE_PATH`, `SAISONNIER_BRANCH`, `SAISONNIER_START_SHA`, `SAISONNIER_END_SHA`, `SAISONNIER_EXIT_CODE`, `SAISONNIER_LABELS`, `SAISONNIER_PROMPT_FILE`, `SAISONNIER_SESSION_PATH`, `SAISONNIER_SESSION_ID`, `SAISONNIER_LOG_PATH`, and `{{...}}` placeholders).
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 

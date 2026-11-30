@@ -340,6 +340,7 @@ mod tests {
             assert!(out.contains("cep"));
             assert!(out.contains("saisonnier"));
             assert!(out.contains("parcelle"));
+            assert!(out.contains("filter"));
         }
     }
 

@@ -1,9 +1,11 @@
 use crate::{
-    commands::{reconcile_running_receipts, ExecutionContext},
+    commands::{
+        reconcile_running_receipts, resolve_filtered_targets, ExecutionContext, TargetScope,
+    },
     parcelle,
     store::{
-        format_duration, format_labels_display, matches_label_filters, now_unix_secs,
-        parse_iso8601_utc_secs, parse_label_filters, QueuedTask, RunReceipt, RunStatus,
+        format_duration, format_labels_display, now_unix_secs, parse_iso8601_utc_secs,
+        parse_label_filters, QueuedTask, RunReceipt, RunStatus,
     },
     tmux,
 };
@@ -30,12 +32,12 @@ pub struct ListArgs {
 
     /// Filter tasks and runs by label (e.g. key:value, key, -key, -key:value)
     #[arg(
-        short = 'l',
-        long = "label",
+        short = 'f',
+        long = "filter",
         value_name = "FILTER",
         allow_hyphen_values = true
     )]
-    pub label: Vec<String>,
+    pub filter: Vec<String>,
 
     /// Show only queued tasks that are currently on hold
     #[arg(long = "held", conflicts_with = "ready")]
@@ -67,7 +69,7 @@ pub struct StatusReport {
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
-    let label_filters = parse_label_filters(&args.label)?;
+    let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["list".to_string()];
@@ -80,8 +82,8 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             forwarded.push("--limit".to_string());
             forwarded.push(args.limit.to_string());
         }
-        for filter in &args.label {
-            forwarded.push("--label".to_string());
+        for filter in &args.filter {
+            forwarded.push("--filter".to_string());
             forwarded.push(filter.clone());
         }
         if args.held {
@@ -98,16 +100,17 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?;
     }
 
-    let mut queued = ctx.store.list_tasks()?;
-    if args.held {
-        queued.retain(|task| task.hold);
-    } else if args.ready {
-        queued.retain(|task| !task.hold);
-    }
-    if !label_filters.is_empty() {
-        queued.retain(|task| matches_label_filters(&task.labels, &label_filters));
-    }
-    let receipts = ctx.store.list_receipts()?;
+    let resolved = resolve_filtered_targets(
+        ctx,
+        TargetScope::List {
+            held_only: args.held,
+            ready_only: args.ready,
+        },
+        &[],
+        &label_filters,
+    )?;
+    let queued = resolved.tasks;
+    let receipts = resolved.runs;
     let markers = list_agent_markers(&ctx.git);
     let session_attachments = if receipts
         .iter()
@@ -122,9 +125,6 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     let mut active = Vec::new();
     let mut recent = Vec::new();
     for receipt in receipts {
-        if !label_filters.is_empty() && !matches_label_filters(&receipt.labels, &label_filters) {
-            continue;
-        }
         if receipt.status == RunStatus::Running {
             let marker = markers.get(&receipt.cep).cloned();
             let elapsed_secs =

@@ -1,13 +1,13 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts,
+        is_worktree_owned_by_run, reconcile_running_receipts, resolve_filtered_targets,
         tick::{self, TickArgs},
-        ExecutionContext,
+        ExecutionContext, TargetScope,
     },
     parcelle,
-    store::{matches_label_filters, parse_label_filters, LabelFilter, RunReceipt, RunStatus},
+    store::{matches_label_filters, parse_label_filters, RunReceipt},
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::worktree::{
@@ -28,17 +28,17 @@ pub struct CleanArgs {
     pub all: bool,
 
     /// Force release of a held worktree even if it has uncommitted changes
-    #[arg(short = 'f', long = "force")]
+    #[arg(long = "force")]
     pub force: bool,
 
     /// Filter finished runs by label (e.g. key:value, key, -key, -key:value)
     #[arg(
-        short = 'l',
-        long = "label",
+        short = 'f',
+        long = "filter",
         value_name = "FILTER",
         allow_hyphen_values = true
     )]
-    pub label: Vec<String>,
+    pub filter: Vec<String>,
 
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
     #[arg(short = 'P', long = "parcelle")]
@@ -46,7 +46,7 @@ pub struct CleanArgs {
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
-    let label_filters = parse_label_filters(&args.label)?;
+    let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["clean".to_string()];
@@ -59,8 +59,8 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         if args.force {
             forwarded.push("--force".to_string());
         }
-        for filter in &args.label {
-            forwarded.push("--label".to_string());
+        for filter in &args.filter {
+            forwarded.push("--filter".to_string());
             forwarded.push(filter.clone());
         }
         if !args.ids.is_empty() {
@@ -75,7 +75,15 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?;
     }
 
-    let targets = resolve_targets(ctx, args, &label_filters)?;
+    let targets = resolve_filtered_targets(
+        ctx,
+        TargetScope::FinishedRuns {
+            include_all_statuses: args.all,
+        },
+        &args.ids,
+        &label_filters,
+    )?
+    .runs;
     if targets.is_empty() {
         if !label_filters.is_empty() {
             let matching_queued = ctx
@@ -85,15 +93,15 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
                 .filter(|t| matches_label_filters(&t.labels, &label_filters))
                 .count();
             if matching_queued > 0 {
-                let label_args = args
-                    .label
+                let filter_args = args
+                    .filter
                     .iter()
-                    .map(|l| format!("-l {}", l))
+                    .map(|f| format!("-f {}", f))
                     .collect::<Vec<_>>()
                     .join(" ");
                 println!(
                     "No matching finished runs to clean ({} queued task(s) match. Remove them with 'saisonnier cancel {}').",
-                    matching_queued, label_args
+                    matching_queued, filter_args
                 );
                 return Ok(());
             }
@@ -121,58 +129,6 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn resolve_targets(
-    ctx: &ExecutionContext,
-    args: &CleanArgs,
-    label_filters: &[LabelFilter],
-) -> Result<Vec<RunReceipt>> {
-    if !args.ids.is_empty() {
-        let mut selected = Vec::new();
-        for id in &args.ids {
-            let receipt = ctx
-                .store
-                .find_receipt(id)?
-                .ok_or_else(|| anyhow!("No run receipt found matching '{}'", id))?;
-            if receipt.status == RunStatus::Running {
-                bail!(
-                    "Run '{}' is still running. Stop it first with 'saisonnier cancel {}'.",
-                    receipt.run_id,
-                    receipt.run_id
-                );
-            }
-            if !matches_label_filters(&receipt.labels, label_filters) {
-                continue;
-            }
-            if !selected
-                .iter()
-                .any(|r: &RunReceipt| r.run_id == receipt.run_id)
-            {
-                selected.push(receipt);
-            }
-        }
-        return Ok(selected);
-    }
-
-    let all_receipts = ctx.store.list_receipts()?;
-    let filtered = all_receipts
-        .into_iter()
-        .filter(|r| {
-            if r.status == RunStatus::Running {
-                return false;
-            }
-            if !matches_label_filters(&r.labels, label_filters) {
-                return false;
-            }
-            if args.all {
-                true
-            } else {
-                matches!(r.status, RunStatus::Completed | RunStatus::NoChanges)
-            }
-        })
-        .collect();
-    Ok(filtered)
 }
 
 fn try_release_owned_cep(

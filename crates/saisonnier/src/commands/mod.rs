@@ -17,7 +17,10 @@ pub mod wait;
 
 use crate::{
     config::EffectiveConfig,
-    store::{now_iso8601_utc, QueuedTask, RunReceipt, RunStatus, VignobleStore},
+    store::{
+        matches_label_filters, now_iso8601_utc, LabelFilter, QueuedTask, RunReceipt, RunStatus,
+        VignobleStore,
+    },
     tmux,
 };
 use anyhow::{anyhow, bail, Result};
@@ -40,6 +43,21 @@ pub const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
 pub enum ResolvedTarget {
     Run(Box<RunReceipt>),
     Queued(Box<QueuedTask>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetScope {
+    QueuedOnly,
+    QueuedAndRunning,
+    FinishedRuns { include_all_statuses: bool },
+    QueuedAndAllRuns,
+    List { held_only: bool, ready_only: bool },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedTargets {
+    pub tasks: Vec<QueuedTask>,
+    pub runs: Vec<RunReceipt>,
 }
 
 pub struct ExecutionContext {
@@ -236,6 +254,249 @@ pub fn resolve_target_in(
 pub fn resolve_target(ctx: &ExecutionContext, target: &str) -> Result<Option<ResolvedTarget>> {
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
     resolve_target_in(&ctx.store, &worktrees, target)
+}
+
+fn find_queued_tasks_by_target(all_tasks: &[QueuedTask], target: &str) -> Result<Vec<QueuedTask>> {
+    if let Some(exact) = all_tasks.iter().find(|t| t.task_id == target) {
+        return Ok(vec![exact.clone()]);
+    }
+
+    let branch_matches: Vec<QueuedTask> = all_tasks
+        .iter()
+        .filter(|t| t.branch.as_deref() == Some(target))
+        .cloned()
+        .collect();
+    if !branch_matches.is_empty() {
+        return Ok(branch_matches);
+    }
+
+    let prefix_matches: Vec<&QueuedTask> = all_tasks
+        .iter()
+        .filter(|t| t.task_id.starts_with(target))
+        .collect();
+    match prefix_matches.as_slice() {
+        [only] => Ok(vec![(*only).clone()]),
+        [] => bail!("No queued task found matching '{}'", target),
+        _ => bail!("Task ID prefix '{}' is ambiguous", target),
+    }
+}
+
+fn push_unique_task(tasks: &mut Vec<QueuedTask>, task: QueuedTask) {
+    if !tasks
+        .iter()
+        .any(|existing| existing.task_id == task.task_id)
+    {
+        tasks.push(task);
+    }
+}
+
+fn push_unique_run(runs: &mut Vec<RunReceipt>, receipt: RunReceipt) {
+    if !runs
+        .iter()
+        .any(|existing| existing.run_id == receipt.run_id)
+    {
+        runs.push(receipt);
+    }
+}
+
+impl TargetScope {
+    fn accepts_task(self, task: &QueuedTask) -> bool {
+        match self {
+            Self::List {
+                held_only,
+                ready_only,
+            } => (!held_only || task.hold) && (!ready_only || !task.hold),
+            Self::QueuedOnly | Self::QueuedAndRunning | Self::QueuedAndAllRuns => true,
+            Self::FinishedRuns { .. } => false,
+        }
+    }
+
+    fn accepts_run(self, receipt: &RunReceipt, explicit_target: bool) -> bool {
+        match self {
+            Self::List { .. } | Self::QueuedAndAllRuns => true,
+            Self::QueuedOnly => false,
+            Self::QueuedAndRunning => receipt.status == RunStatus::Running,
+            Self::FinishedRuns {
+                include_all_statuses,
+            } => {
+                receipt.status != RunStatus::Running
+                    && (explicit_target
+                        || include_all_statuses
+                        || matches!(receipt.status, RunStatus::Completed | RunStatus::NoChanges))
+            }
+        }
+    }
+
+    fn empty_error(self, has_targets: bool) -> Option<&'static str> {
+        let suffix = if has_targets {
+            "matching targets and label filter"
+        } else {
+            "matching label filter"
+        };
+        match (self, suffix) {
+            (Self::List { .. } | Self::FinishedRuns { .. }, _) => None,
+            (Self::QueuedOnly, "matching targets and label filter") => {
+                Some("No queued tasks found matching targets and label filter")
+            }
+            (Self::QueuedOnly, _) => Some("No queued tasks found matching label filter"),
+            (Self::QueuedAndRunning, "matching targets and label filter") => Some(
+                "No queued tasks or running saisonniers found matching targets and label filter",
+            ),
+            (Self::QueuedAndRunning, _) => {
+                Some("No queued tasks or running saisonniers found matching label filter")
+            }
+            (Self::QueuedAndAllRuns, "matching targets and label filter") => {
+                Some("No queued tasks or runs found matching targets and label filter")
+            }
+            (Self::QueuedAndAllRuns, _) => {
+                Some("No queued tasks or runs found matching label filter")
+            }
+        }
+    }
+}
+
+pub fn resolve_filtered_targets_in(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    scope: TargetScope,
+    targets: &[String],
+    label_filters: &[LabelFilter],
+) -> Result<ResolvedTargets> {
+    let matches_filters = |labels: &std::collections::BTreeMap<String, String>| {
+        label_filters.is_empty() || matches_label_filters(labels, label_filters)
+    };
+
+    if targets.is_empty() {
+        let tasks = if matches!(scope, TargetScope::FinishedRuns { .. }) {
+            Vec::new()
+        } else {
+            store
+                .list_tasks()?
+                .into_iter()
+                .filter(|t| scope.accepts_task(t) && matches_filters(&t.labels))
+                .collect()
+        };
+        let runs = if matches!(scope, TargetScope::QueuedOnly) {
+            Vec::new()
+        } else {
+            store
+                .list_receipts()?
+                .into_iter()
+                .filter(|r| scope.accepts_run(r, false) && matches_filters(&r.labels))
+                .collect()
+        };
+        if tasks.is_empty() && runs.is_empty() {
+            if let Some(msg) = scope.empty_error(false) {
+                bail!("{}", msg);
+            }
+        }
+        return Ok(ResolvedTargets { tasks, runs });
+    }
+
+    let all_tasks = if matches!(scope, TargetScope::FinishedRuns { .. }) {
+        Vec::new()
+    } else {
+        store.list_tasks()?
+    };
+    let mut tasks = Vec::new();
+    let mut runs = Vec::new();
+
+    for target in targets {
+        match scope {
+            TargetScope::QueuedOnly => {
+                for task in find_queued_tasks_by_target(&all_tasks, target)? {
+                    if matches_filters(&task.labels) {
+                        push_unique_task(&mut tasks, task);
+                    }
+                }
+            }
+            TargetScope::FinishedRuns { .. } => {
+                let receipt = store
+                    .find_receipt(target)?
+                    .ok_or_else(|| anyhow!("No run receipt found matching '{}'", target))?;
+                if receipt.status == RunStatus::Running {
+                    bail!(
+                        "Run '{}' is still running. Stop it first with 'saisonnier cancel {}'.",
+                        receipt.run_id,
+                        receipt.run_id
+                    );
+                }
+                if matches_filters(&receipt.labels) {
+                    push_unique_run(&mut runs, receipt);
+                }
+            }
+            TargetScope::QueuedAndRunning
+            | TargetScope::QueuedAndAllRuns
+            | TargetScope::List { .. } => {
+                if let Some(task) = store.find_task(target)? {
+                    if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                        push_unique_task(&mut tasks, task);
+                    }
+                    continue;
+                }
+
+                let branch_tasks: Vec<&QueuedTask> = all_tasks
+                    .iter()
+                    .filter(|t| t.branch.as_deref() == Some(target.as_str()))
+                    .collect();
+                let mut push_branch_tasks = || {
+                    for task in &branch_tasks {
+                        if scope.accepts_task(task) && matches_filters(&task.labels) {
+                            push_unique_task(&mut tasks, (*task).clone());
+                        }
+                    }
+                };
+
+                match resolve_run_target_in(store, worktrees, target) {
+                    Ok(Some(receipt)) if scope.accepts_run(&receipt, true) => {
+                        if matches_filters(&receipt.labels) {
+                            push_unique_run(&mut runs, receipt);
+                        }
+                    }
+                    Ok(Some(receipt)) => {
+                        if !branch_tasks.is_empty() {
+                            push_branch_tasks();
+                        } else {
+                            bail!(
+                                "Run '{}' is not running (status: {})",
+                                receipt.run_id,
+                                receipt.status.as_str()
+                            );
+                        }
+                    }
+                    Ok(None) if !branch_tasks.is_empty() => push_branch_tasks(),
+                    Err(_) if !branch_tasks.is_empty() => push_branch_tasks(),
+                    Ok(None) => match scope {
+                        TargetScope::QueuedAndRunning => {
+                            bail!(
+                                "No queued task or running saisonnier found matching '{}'",
+                                target
+                            )
+                        }
+                        _ => bail!("No run or queued task found matching '{}'", target),
+                    },
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    if tasks.is_empty() && runs.is_empty() {
+        if let Some(msg) = scope.empty_error(true) {
+            bail!("{}", msg);
+        }
+    }
+    Ok(ResolvedTargets { tasks, runs })
+}
+
+pub fn resolve_filtered_targets(
+    ctx: &ExecutionContext,
+    scope: TargetScope,
+    targets: &[String],
+    label_filters: &[LabelFilter],
+) -> Result<ResolvedTargets> {
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    resolve_filtered_targets_in(&ctx.store, &worktrees, scope, targets, label_filters)
 }
 
 pub fn resolve_default_resume_target_in(
@@ -687,5 +948,206 @@ mod tests {
         assert!(ambig_waiting
             .to_string()
             .contains("Multiple saisonnier runs are waiting for input"));
+    }
+
+    #[test]
+    fn test_resolve_filtered_targets_across_all_scopes() {
+        use crate::store::parse_label_filters;
+        use std::collections::BTreeMap;
+
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let make_labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        let t1 = QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: "20261128-0001-t1".to_string(),
+            created_at: "2026-11-28T00:01:00Z".to_string(),
+            title: None,
+            prompt: "Task 1".to_string(),
+            branch: Some("feat/q-auth".to_string()),
+            base: None,
+            profile: None,
+            model: None,
+            continue_from: None,
+            labels: make_labels(&[("feature", "auth"), ("env", "staging")]),
+            hold: true,
+            interactive: false,
+        };
+        let t2 = QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: "20261128-0002-t2".to_string(),
+            created_at: "2026-11-28T00:02:00Z".to_string(),
+            title: None,
+            prompt: "Task 2".to_string(),
+            branch: Some("feat/q-billing".to_string()),
+            base: None,
+            profile: None,
+            model: None,
+            continue_from: None,
+            labels: make_labels(&[("feature", "billing"), ("env", "prod")]),
+            hold: false,
+            interactive: false,
+        };
+        store.write_task(&t1).unwrap();
+        store.write_task(&t2).unwrap();
+
+        let mut r_running = make_receipt(
+            &store,
+            "20261128-0010-run",
+            "syrah",
+            "feat/r-running",
+            RunStatus::Running,
+            "2026-11-28T00:10:00Z",
+        );
+        r_running.labels = make_labels(&[("feature", "auth"), ("env", "prod")]);
+
+        let mut r_completed = make_receipt(
+            &store,
+            "20261128-0011-ok",
+            "merlot",
+            "feat/r-ok",
+            RunStatus::Completed,
+            "2026-11-28T00:11:00Z",
+        );
+        r_completed.labels = make_labels(&[("feature", "auth"), ("env", "staging")]);
+
+        let mut r_failed = make_receipt(
+            &store,
+            "20261128-0012-fail",
+            "merlot",
+            "feat/r-fail",
+            RunStatus::Failed,
+            "2026-11-28T00:12:00Z",
+        );
+        r_failed.labels = make_labels(&[("feature", "auth"), ("env", "staging")]);
+
+        store.write_receipt(&r_running).unwrap();
+        store.write_receipt(&r_completed).unwrap();
+        store.write_receipt(&r_failed).unwrap();
+
+        let worktrees = vec![
+            make_wt("repo", true, None),
+            make_wt(
+                "syrah",
+                false,
+                Some("saisonnier:20261128-0010-run (feat/r-running)"),
+            ),
+            make_wt("merlot", false, None),
+        ];
+
+        let auth_filter = parse_label_filters(["feature:auth"]).unwrap();
+        let staging_filter = parse_label_filters(["env:staging"]).unwrap();
+
+        // 1. TargetScope::List respects held/ready and filters both tasks and runs.
+        let list_held = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::List {
+                held_only: true,
+                ready_only: false,
+            },
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(list_held.tasks.len(), 1);
+        assert_eq!(list_held.tasks[0].task_id, t1.task_id);
+        assert_eq!(list_held.runs.len(), 3);
+
+        // 2. TargetScope::QueuedOnly filters tasks and intersects explicit targets with filters.
+        let queued_auth = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::QueuedOnly,
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(queued_auth.tasks, vec![t1.clone()]);
+
+        let queued_intersect_err = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::QueuedOnly,
+            std::slice::from_ref(&t2.task_id),
+            &auth_filter,
+        )
+        .unwrap_err();
+        assert!(queued_intersect_err
+            .to_string()
+            .contains("No queued tasks found matching targets and label filter"));
+
+        // 3. TargetScope::QueuedAndRunning selects matching queued tasks + Running receipts.
+        let cancel_auth = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::QueuedAndRunning,
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(cancel_auth.tasks, vec![t1.clone()]);
+        assert_eq!(cancel_auth.runs, vec![r_running.clone()]);
+
+        // 4. TargetScope::FinishedRuns respects include_all_statuses.
+        let clean_completed = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::FinishedRuns {
+                include_all_statuses: false,
+            },
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(clean_completed.runs, vec![r_completed.clone()]);
+
+        let clean_all = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::FinishedRuns {
+                include_all_statuses: true,
+            },
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(clean_all.runs.len(), 2);
+
+        // 5. TargetScope::QueuedAndAllRuns selects both queued tasks and all run receipts matching filter,
+        //    and intersects explicit targets (including queued branch names) with filters.
+        let all_staging = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::QueuedAndAllRuns,
+            &[],
+            &staging_filter,
+        )
+        .unwrap();
+        assert_eq!(all_staging.tasks, vec![t1.clone()]);
+        assert_eq!(all_staging.runs.len(), 2);
+
+        let by_explicit_and_filter = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::QueuedAndAllRuns,
+            &[
+                "feat/q-auth".to_string(),
+                "syrah".to_string(),
+                r_completed.run_id.clone(),
+            ],
+            &staging_filter,
+        )
+        .unwrap();
+        assert_eq!(by_explicit_and_filter.tasks, vec![t1]);
+        assert_eq!(by_explicit_and_filter.runs, vec![r_completed]);
     }
 }
