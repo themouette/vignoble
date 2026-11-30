@@ -1174,30 +1174,60 @@ exit 0
     assert_eq!(dirty_run.status, RunStatus::Dirty);
     assert_eq!(dirty_run.cep, initial_cep);
 
-    // 3. By default `resume` is pinned to `initial_cep` and fails while `initial_cep` is locked by `dirty_run`.
-    //    Passing `--any-cep` claims `alternate_cep`, updates `completed_run.cep`, and auto-releases `alternate_cep` on clean exit.
+    // 3. `resume` enforces the same-cep session history constraint:
+    //    - while `initial_cep` is locked by `dirty_run`, `resume` fails with a clear claimed-worktree error;
+    //    - if a run's original worktree no longer exists, `resume` fails with a clear missing-worktree error.
+    let expected_busy_err = format!(
+        "Cannot resume '{}': worktree '{}' is required for this session's history, but it is currently claimed (saisonnier:{} (feat/dirty)). Wait for it to finish or release it with 'cep release {}'.",
+        completed_run.run_id, initial_cep, dirty_run.run_id, initial_cep
+    );
     env.cmd()
         .args(["resume", "--inline", &completed_run.run_id])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--any-cep"));
+        .stderr(predicate::str::contains(&expected_busy_err));
 
+    let missing_cep_run_id = "20261128-090001-missing".to_string();
+    let missing_cep_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: missing_cep_run_id.clone(),
+        task_id: "20261128-090000-missing".to_string(),
+        cep: "chardonnay".to_string(),
+        branch: "feat/completed".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: completed_run.start_sha.clone(),
+        end_sha: completed_run.end_sha.clone(),
+        profile: "committer".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&missing_cep_run_id),
+        log_path: env.store().log_path(&missing_cep_run_id),
+        session_path: env.store().session_path(&missing_cep_run_id),
+        session_id: "00000000-0000-4000-8000-000000000088".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-11-28T09:00:01Z".to_string(),
+        finished_at: Some("2026-11-28T09:00:05Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Completed,
+        summary: None,
+        seen: true,
+        labels: Default::default(),
+        interactive: false,
+    };
+    env.store().write_receipt(&missing_cep_receipt).unwrap();
+
+    let expected_missing_err = format!(
+        "Cannot resume '{}': worktree 'chardonnay' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create chardonnay'.",
+        missing_cep_run_id
+    );
     env.cmd()
-        .args(["resume", "--inline", "--any-cep", &completed_run.run_id])
+        .args(["resume", "--inline", &missing_cep_run_id])
         .assert()
-        .success();
-    let resumed_receipt = env.store().read_receipt(&completed_run.run_id).unwrap();
-    assert_eq!(resumed_receipt.cep, alternate_cep);
-    assert_eq!(resumed_receipt.status, RunStatus::Completed);
-    let alternate_after_resume = list_worktrees(&env.git())
-        .unwrap()
-        .into_iter()
-        .find(|w| w.short_name == alternate_cep)
-        .unwrap();
-    assert!(alternate_after_resume.locked.is_none());
-    assert_eq!(alternate_after_resume.head, WorktreeHead::Detached);
+        .failure()
+        .stderr(predicate::str::contains(&expected_missing_err));
+    env.store().remove_receipt(&missing_cep_run_id).unwrap();
 
-    // Re-lock `alternate_cep` under `saisonnier:resume:<run_id>` to verify `clean` releases resume-locked worktrees too.
+    // Lock `alternate_cep` under `saisonnier:resume:<run_id>` to verify `clean` releases resume-locked worktrees too.
     run_git(
         &env.cep_path(alternate_cep),
         &["checkout", "feat/completed"],
@@ -4122,4 +4152,190 @@ path = "/work/repo"
         "expected list output to order ❓ before 💬 before 🤖, got:\n{}",
         list_out
     );
+}
+
+#[test]
+fn test_resume_deleted_branch_recovery_flags_and_non_tty_error() {
+    let env = TestEnv::setup(&["syrah"]);
+    let resume_state_file = env._tmp.path().join("resume-branch-state.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "feature work" > feature.txt
+git add feature.txt
+git commit -m "Feature commit"
+'''
+resume = '''
+head_sha=$(git rev-parse HEAD)
+head_ref=$(git symbolic-ref -q --short HEAD || echo "DETACHED")
+printf '%s|%s|%s|%s\n' "{{cep}}" "{{branch}}" "$head_ref" "$head_sha" > '{}'
+'''
+"#,
+        resume_state_file.display()
+    ));
+
+    // Run a task that creates a commit on `feat/merged-and-deleted` and auto-releases `syrah`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/merged-and-deleted",
+            "Implement feature before branch deletion",
+        ])
+        .assert()
+        .success();
+
+    let run = env.store().list_receipts().unwrap()[0].clone();
+    assert_eq!(run.status, RunStatus::Completed);
+    let end_sha = run.end_sha.clone().expect("expected end_sha");
+    let short_sha = &end_sha[..7];
+
+    // Delete the local branch (simulating `sarment clean` after merge).
+    run_git(&env.repo_dir, &["branch", "-D", "feat/merged-and-deleted"]);
+    assert!(!env.git().branch_exists("feat/merged-and-deleted", None));
+
+    // 1. Non-TTY `saisonnier resume` without recovery flags fails with a clear message and leaves `syrah` unlocked.
+    env.cmd()
+        .args(["resume", "--inline", &run.run_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Cannot resume '{}': branch 'feat/merged-and-deleted' for run '{}' no longer exists locally. Pass '--recreate-branch' to recreate it at {}, '--detach' to resume on detached HEAD, or '-b <new-branch>' to create a new branch.",
+            run.run_id, run.run_id, short_sha
+        )));
+    let syrah_after_err = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_after_err.locked.is_none());
+
+    // 2. `--detach` resumes on detached HEAD at `end_sha` in `syrah` without recreating the deleted branch.
+    env.cmd()
+        .args(["resume", "--inline", "--detach", &run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!("syrah|feat/merged-and-deleted|DETACHED|{}", end_sha)
+    );
+    assert!(!env.git().branch_exists("feat/merged-and-deleted", None));
+
+    // 3. `--recreate-branch` recreates `feat/merged-and-deleted` at `end_sha` in `syrah`.
+    env.cmd()
+        .args(["resume", "--inline", "--recreate-branch", &run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!(
+            "syrah|feat/merged-and-deleted|feat/merged-and-deleted|{}",
+            end_sha
+        )
+    );
+    assert!(env.git().branch_exists("feat/merged-and-deleted", None));
+
+    // Delete the branch again and resume with `-b feat/reopened-v2`, verifying `receipt.branch` updates.
+    run_git(&env.repo_dir, &["branch", "-D", "feat/merged-and-deleted"]);
+    env.cmd()
+        .args(["resume", "--inline", "-b", "feat/reopened-v2", &run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!("syrah|feat/reopened-v2|feat/reopened-v2|{}", end_sha)
+    );
+    assert!(env.git().branch_exists("feat/reopened-v2", None));
+    let updated_receipt = env.store().read_receipt(&run.run_id).unwrap();
+    assert_eq!(updated_receipt.branch, "feat/reopened-v2");
+}
+
+#[test]
+fn test_resume_branch_checked_out_in_main_worktree_recovery_flags_and_non_tty_error() {
+    let env = TestEnv::setup(&["syrah"]);
+    let resume_state_file = env._tmp.path().join("resume-checked-out.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "work on branch" > branch.txt
+git add branch.txt
+git commit -m "Branch commit"
+'''
+resume = '''
+head_sha=$(git rev-parse HEAD)
+head_ref=$(git symbolic-ref -q --short HEAD || echo "DETACHED")
+printf '%s|%s|%s|%s\n' "{{cep}}" "{{branch}}" "$head_ref" "$head_sha" > '{}'
+'''
+"#,
+        resume_state_file.display()
+    ));
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/checked-out-in-main",
+            "Work on branch later checked out in main",
+        ])
+        .assert()
+        .success();
+
+    let run = env.store().list_receipts().unwrap()[0].clone();
+    let end_sha = run.end_sha.clone().expect("expected end_sha");
+
+    // Check out `feat/checked-out-in-main` in the main repository worktree (`my-repo`).
+    run_git(&env.repo_dir, &["checkout", "feat/checked-out-in-main"]);
+
+    // 1. Non-TTY `saisonnier resume` without flags fails with a clear error naming the holder worktree (`my-repo`).
+    env.cmd()
+        .args(["resume", "--inline", &run.run_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Cannot resume '{}': branch 'feat/checked-out-in-main' is currently checked out in worktree 'my-repo'. Pass '--detach' to resume on detached HEAD or '-b <new-branch>' to create a new branch.",
+            run.run_id
+        )));
+
+    // 2. `--detach` resumes on detached HEAD at `feat/checked-out-in-main` in `syrah`.
+    env.cmd()
+        .args(["resume", "--inline", "--detach", &run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!("syrah|feat/checked-out-in-main|DETACHED|{}", end_sha)
+    );
+
+    // 3. `-b feat/followup-branch` creates the new branch from `feat/checked-out-in-main` in `syrah` and updates `receipt.branch`.
+    env.cmd()
+        .args([
+            "resume",
+            "--inline",
+            "-b",
+            "feat/followup-branch",
+            &run.run_id,
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!(
+            "syrah|feat/followup-branch|feat/followup-branch|{}",
+            end_sha
+        )
+    );
+    let updated_receipt = env.store().read_receipt(&run.run_id).unwrap();
+    assert_eq!(updated_receipt.branch, "feat/followup-branch");
 }

@@ -60,7 +60,7 @@ saisonnier cancel <cep|branch|id>             # Remove a queued task or stop an 
 saisonnier clean [<run-id>...]                # Remove reviewed run receipts and release held ceps
 
 # Worker & Run Execution
-saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker or claim a cep and resume a past run (alias: attach)
+saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)
 saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
 saisonnier send <target> "Update tests too"   # Send a prompt to a live interactive worker (pass -w to wait for turn)
 saisonnier wait [<target>]                    # Wait until an active worker needs input (❓/💬) or finishes

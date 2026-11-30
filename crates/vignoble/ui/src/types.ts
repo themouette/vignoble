@@ -109,6 +109,12 @@ export interface CommitEntry {
   relative_time: string;
 }
 
+export type ResumeBranchAction =
+  | "recreate"
+  | "detach"
+  | "detach_holder"
+  | "new_branch";
+
 export interface RunDetailResponse {
   receipt: RunReceipt;
   marker: string | null;
@@ -123,6 +129,9 @@ export interface RunDetailResponse {
   cep_held: boolean;
   attached: boolean;
   can_resume: boolean;
+  branch_exists: boolean;
+  branch_checked_out_in: string | null;
+  branch_holder_can_detach?: boolean;
   resume_cli_command: string;
 }
 

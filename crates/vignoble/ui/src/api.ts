@@ -1,6 +1,7 @@
 import type {
   AppStateResponse,
   QueuedTask,
+  ResumeBranchAction,
   RunDetailResponse,
   RunReceipt,
 } from "./types";
@@ -140,6 +141,8 @@ export async function resumeRun(
     model?: string;
     follow_up_prompt?: string;
     mode?: string;
+    branch_action?: ResumeBranchAction;
+    new_branch?: string;
   }
 ): Promise<{
   ok: boolean;
