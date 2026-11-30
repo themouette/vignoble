@@ -319,8 +319,8 @@ PI_AUTOMODE_SETTINGS_JSON = '''
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 
-- `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` or `saisonnier run`, editable via `saisonnier edit <task-id>`, holdable via `saisonnier hold` / `unhold`, or removable via `saisonnier cancel <cep|branch|task-id>`.
-- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <cep|branch|run-id>` and removed via `saisonnier clean [<run-id>...]`.
+- `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` or `saisonnier run`, editable via `saisonnier edit <task-id>`, holdable via `saisonnier hold` / `unhold`, or removable via `saisonnier cancel [<cep|branch|task-id>...] [-l <filter>]`.
+- `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <cep|branch|run-id>` and removed via `saisonnier clean [<run-id>...] [-a] [-l <filter>]`.
 - `runs/<run-id>.log` — Combined stdout/stderr or unwrapped `tmux capture-pane -p -J` pane output captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`.
 - `runs/<run-id>.prompt.md` — Task prompt snapshot passed to the worker via `{prompt_file}` and `$SAISONNIER_PROMPT` / `$SAISONNIER_PROMPT_FILE`.
 - `runs/<run-id>.session.jsonl` — Agent session path exposed via `{session_path}` / `$SAISONNIER_SESSION_PATH` for `saisonnier resume [<cep|branch|run-id>]`.

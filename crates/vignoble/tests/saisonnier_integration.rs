@@ -4902,3 +4902,258 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .success();
     assert_eq!(env.store().read_receipt(&run_id).unwrap().title, None);
 }
+
+#[test]
+fn test_clean_and_cancel_label_filters_and_multi_target() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+if [ "${FAIL_RUN:-0}" = "1" ]; then
+  echo "failing run"
+  exit 1
+fi
+echo "ran $SAISONNIER_PROMPT" >> out.txt
+git add out.txt
+git commit -m "Commit for $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    // 1. `saisonnier cancel` without targets or `--label` returns an error.
+    env.cmd()
+        .args(["cancel"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Provide at least one target"));
+
+    // 2. Enqueue three tasks on hold with different labels.
+    //    When no finished runs exist, `saisonnier rm -l <label>` points to `saisonnier cancel -l <label>`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/q-auth-1",
+            "-l",
+            "feature:auth",
+            "-l",
+            "env:staging",
+            "Queued auth 1",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/q-auth-2",
+            "-l",
+            "feature:auth",
+            "-l",
+            "env:prod",
+            "Queued auth 2",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/q-billing",
+            "-l",
+            "feature:billing",
+            "Queued billing",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["rm", "-l", "feature:auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No matching finished runs to clean",
+        ))
+        .stdout(predicate::str::contains(
+            "saisonnier cancel -l feature:auth",
+        ));
+
+    // 3. `saisonnier cancel -l feature:auth -l -env:prod` removes only the matching queued task.
+    env.cmd()
+        .args(["cancel", "-l", "feature:auth", "-l", "-env:prod"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✔ Removed queued task"));
+
+    let remaining_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(remaining_tasks.len(), 2);
+    assert!(remaining_tasks
+        .iter()
+        .any(|t| t.branch.as_deref() == Some("feat/q-auth-2")));
+    assert!(remaining_tasks
+        .iter()
+        .any(|t| t.branch.as_deref() == Some("feat/q-billing")));
+
+    // 4. Multi-target `saisonnier cancel` removes both remaining queued tasks in one call.
+    let task_ids: Vec<String> = remaining_tasks.iter().map(|t| t.task_id.clone()).collect();
+    env.cmd()
+        .args(["cancel", &task_ids[0], &task_ids[1]])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&task_ids[0]))
+        .stdout(predicate::str::contains(&task_ids[1]));
+    assert!(env.store().list_tasks().unwrap().is_empty());
+
+    // 5. Create three finished runs:
+    //    - completed run with `feature:auth`
+    //    - failed run with `feature:auth` (holds a cep)
+    //    - completed run with `feature:billing`
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/run-auth-ok",
+            "-l",
+            "feature:auth",
+            "Auth completed run",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .env("FAIL_RUN", "1")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/run-auth-fail",
+            "-l",
+            "feature:auth",
+            "Auth failed run",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/run-billing-ok",
+            "-l",
+            "feature:billing",
+            "Billing completed run",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(env.store().list_receipts().unwrap().len(), 3);
+
+    // 6. `saisonnier rm -l feature:auth` removes only the completed `feature:auth` run.
+    //    It keeps the failed `feature:auth` run and the completed `feature:billing` run.
+    env.cmd()
+        .args(["rm", "-l", "feature:auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed run"));
+
+    let receipts_after_rm = env.store().list_receipts().unwrap();
+    assert_eq!(receipts_after_rm.len(), 2);
+    assert!(receipts_after_rm
+        .iter()
+        .any(|r| r.branch == "feat/run-auth-fail" && r.status == RunStatus::Failed));
+    assert!(receipts_after_rm
+        .iter()
+        .any(|r| r.branch == "feat/run-billing-ok" && r.status == RunStatus::Completed));
+
+    // 7. `saisonnier rm -a -l feature:auth` removes the failed `feature:auth` run and releases its cep.
+    //    It leaves the `feature:billing` run intact.
+    env.cmd()
+        .args(["rm", "-a", "-l", "feature:auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree"))
+        .stdout(predicate::str::contains("Removed run"));
+
+    let receipts_after_rm_all = env.store().list_receipts().unwrap();
+    assert_eq!(receipts_after_rm_all.len(), 1);
+    assert_eq!(receipts_after_rm_all[0].branch, "feat/run-billing-ok");
+
+    // 8. `saisonnier cancel -l <label> --release` cancels a matching active run and a matching queued task.
+    let mut sleeper = StdCommand::new("sleep").arg("30").spawn().unwrap();
+    let active_run_id = "20261130-030000-activelbl".to_string();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (feat/active-auth)", active_run_id)),
+    )
+    .unwrap();
+    let mut active_labels = std::collections::BTreeMap::new();
+    active_labels.insert("feature".to_string(), "auth".to_string());
+    let active_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: active_run_id.clone(),
+        task_id: "20261130-030000-task".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/active-auth".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: "0000000000000000000000000000000000000000".to_string(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&active_run_id),
+        log_path: env.store().log_path(&active_run_id),
+        session_path: env.store().session_path(&active_run_id),
+        session_id: "00000000-0000-4000-8000-000000000099".to_string(),
+        tmux_session: String::new(),
+        pid: Some(sleeper.id()),
+        started_at: "2026-11-30T03:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: active_labels,
+        interactive: false,
+        continue_from: None,
+    };
+    env.store().write_receipt(&active_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/queued-auth-batch",
+            "-l",
+            "feature:auth",
+            "Queued auth batch",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["cancel", "--release", "-l", "feature:auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed queued task"))
+        .stdout(predicate::str::contains(format!(
+            "Cancelled run {} and released worktree syrah",
+            active_run_id
+        )));
+    let _ = sleeper.wait();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    assert_eq!(
+        env.store().read_receipt(&active_run_id).unwrap().status,
+        RunStatus::Cancelled
+    );
+}
