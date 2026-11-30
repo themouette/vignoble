@@ -3696,7 +3696,13 @@ run = "true"
         // (e) Remote JSON error envelope on non-zero exit (matching `execute_api` stdout output).
         let json_err_ssh = write_fake_ssh(
             "fake-ssh-json-err",
-            "#!/bin/sh\nprintf '{\"error\":\"No run receipt found matching \\x27run-999\\x27\",\"version\":\"0.4.0\",\"api_version\":1}\\n'\necho \"Error: No run receipt found matching 'run-999'\" >&2\nexit 1\n",
+            r#"#!/bin/sh
+cat <<'EOF'
+{"error":"No run receipt found matching 'run-999'","version":"0.4.0","api_version":1}
+EOF
+echo "Error: No run receipt found matching 'run-999'" >&2
+exit 1
+"#,
         );
         let json_err = dispatch_parcelle_api_with_ssh(
             &parcelle,
