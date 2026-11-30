@@ -13,6 +13,9 @@ pub enum CliError {
     #[error("{0}")]
     Parcelle(String),
 
+    #[error(transparent)]
+    Ssh(#[from] crate::ssh::SshError),
+
     #[error("Update error: {0}")]
     UpdateError(String),
 
