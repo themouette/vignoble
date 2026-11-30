@@ -15,6 +15,7 @@ pub const APP_NAME: &str = "vignoble";
 pub const DEFAULT_PROFILE: &str = "pi";
 pub const DEFAULT_BRANCH_TEMPLATE: &str = "saisonnier/{run_id}";
 pub const DEFAULTS_TOML: &str = include_str!("defaults.toml");
+pub const BUILTIN_PROFILE_SLUGS: &[&str] = &["claude", "codex", "opencode", "pi", "vibe"];
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     discover_cascading_paths(APP_NAME, cwd, main_repo_root)
@@ -28,6 +29,7 @@ pub enum CommandSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PluginFileSpec {
     pub path: String,
     pub content: String,
@@ -123,6 +125,214 @@ impl PluginConfig {
         if let Some(toml_patches) = partial.toml_patches {
             self.toml_patches = toml_patches;
         }
+    }
+}
+
+/// Strict schema for `defaults.toml`. Every built-in agent profile must define every field.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteBuiltInConfig {
+    pub saisonnier: CompleteBuiltInSaisonnierSection,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteBuiltInSaisonnierSection {
+    pub profiles: BTreeMap<String, CompleteBuiltInProfile>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteBuiltInProfile {
+    pub display_name: String,
+    pub run: CommandSpec,
+    pub interactive: CommandSpec,
+    pub resume: CommandSpec,
+    pub session_file: String,
+    pub plugin: CompleteBuiltInPluginSpec,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CompleteBuiltInPluginSpec {
+    pub install_dir: String,
+    pub skill_path: String,
+    pub cleanup_dirs: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<PluginFileSpec>,
+    #[serde(default)]
+    pub json_patches: Vec<CompleteBuiltInJsonPatchSpec>,
+    #[serde(default)]
+    pub toml_patches: Vec<CompleteBuiltInTomlPatchSpec>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompleteBuiltInJsonPatchSpec {
+    SetKey {
+        path: String,
+        pointer: Vec<String>,
+        value: Value,
+    },
+    UpsertArrayBySubstring {
+        path: String,
+        pointer: Vec<String>,
+        match_substring: String,
+        value: Value,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompleteBuiltInTomlPatchSpec {
+    UpsertArrayOfTablesBySubstring {
+        path: String,
+        key: String,
+        match_substring: String,
+        entries: Vec<BTreeMap<String, String>>,
+    },
+}
+
+impl CommandSpec {
+    pub fn is_non_empty(&self) -> bool {
+        match self {
+            Self::Shell(script) => !script.trim().is_empty(),
+            Self::Argv(args) => !args.is_empty() && args.iter().all(|a| !a.trim().is_empty()),
+        }
+    }
+}
+
+impl CompleteBuiltInConfig {
+    pub fn parse_and_validate(toml_str: &str) -> Result<Self, String> {
+        let parsed: Self = toml::from_str(toml_str).map_err(|e| e.to_string())?;
+        if parsed.saisonnier.profiles.is_empty() {
+            return Err("Built-in config must define at least one profile".to_string());
+        }
+        for (slug, profile) in &parsed.saisonnier.profiles {
+            if profile.display_name.trim().is_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty display_name",
+                    slug
+                ));
+            }
+            if !profile.run.is_non_empty() {
+                return Err(format!("Built-in profile '{}' has empty run command", slug));
+            }
+            if !profile.interactive.is_non_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty interactive command",
+                    slug
+                ));
+            }
+            if !profile.resume.is_non_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty resume command",
+                    slug
+                ));
+            }
+            if profile.session_file.trim().is_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty session_file",
+                    slug
+                ));
+            }
+            if profile.plugin.install_dir.trim().is_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty plugin.install_dir",
+                    slug
+                ));
+            }
+            if profile.plugin.skill_path.trim().is_empty() {
+                return Err(format!(
+                    "Built-in profile '{}' has empty plugin.skill_path",
+                    slug
+                ));
+            }
+            if profile.plugin.cleanup_dirs.is_empty()
+                || profile
+                    .plugin
+                    .cleanup_dirs
+                    .iter()
+                    .any(|d| d.trim().is_empty())
+            {
+                return Err(format!(
+                    "Built-in profile '{}' must define non-empty plugin.cleanup_dirs",
+                    slug
+                ));
+            }
+            if profile.plugin.files.is_empty()
+                && profile.plugin.json_patches.is_empty()
+                && profile.plugin.toml_patches.is_empty()
+            {
+                return Err(format!(
+                    "Built-in profile '{}' must define plugin.files, plugin.json_patches, or plugin.toml_patches",
+                    slug
+                ));
+            }
+            for file in &profile.plugin.files {
+                if file.path.trim().is_empty() || file.content.trim().is_empty() {
+                    return Err(format!(
+                        "Built-in profile '{}' has empty plugin.files entry",
+                        slug
+                    ));
+                }
+            }
+            for patch in &profile.plugin.json_patches {
+                match patch {
+                    CompleteBuiltInJsonPatchSpec::SetKey { path, pointer, .. } => {
+                        if path.trim().is_empty() || pointer.is_empty() {
+                            return Err(format!(
+                                "Built-in profile '{}' has invalid set_key json_patch",
+                                slug
+                            ));
+                        }
+                    }
+                    CompleteBuiltInJsonPatchSpec::UpsertArrayBySubstring {
+                        path,
+                        pointer,
+                        match_substring,
+                        ..
+                    } => {
+                        if path.trim().is_empty()
+                            || pointer.is_empty()
+                            || match_substring.trim().is_empty()
+                        {
+                            return Err(format!(
+                                "Built-in profile '{}' has invalid upsert_array_by_substring json_patch",
+                                slug
+                            ));
+                        }
+                    }
+                }
+            }
+            for patch in &profile.plugin.toml_patches {
+                match patch {
+                    CompleteBuiltInTomlPatchSpec::UpsertArrayOfTablesBySubstring {
+                        path,
+                        key,
+                        match_substring,
+                        entries,
+                    } => {
+                        if path.trim().is_empty()
+                            || key.trim().is_empty()
+                            || match_substring.trim().is_empty()
+                            || entries.is_empty()
+                            || entries.iter().any(|e| {
+                                e.is_empty()
+                                    || e.iter()
+                                        .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
+                            })
+                        {
+                            return Err(format!(
+                                "Built-in profile '{}' has invalid upsert_array_of_tables_by_substring toml_patch",
+                                slug
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -274,6 +484,21 @@ pub struct EffectiveConfig {
 
 impl Default for EffectiveConfig {
     fn default() -> Self {
+        #[cfg(debug_assertions)]
+        {
+            let strict = CompleteBuiltInConfig::parse_and_validate(DEFAULTS_TOML)
+                .expect("Built-in defaults.toml must satisfy strict CompleteBuiltInConfig schema");
+            let strict_keys: Vec<&str> = strict
+                .saisonnier
+                .profiles
+                .keys()
+                .map(String::as_str)
+                .collect();
+            debug_assert_eq!(
+                strict_keys, BUILTIN_PROFILE_SLUGS,
+                "Built-in defaults.toml profiles must match BUILTIN_PROFILE_SLUGS"
+            );
+        }
         let base_cfg = Self {
             default_profile: DEFAULT_PROFILE.to_string(),
             default_model: None,
@@ -466,13 +691,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_defaults_toml_satisfies_strict_complete_builtin_schema() {
+        let strict = CompleteBuiltInConfig::parse_and_validate(DEFAULTS_TOML)
+            .expect("defaults.toml must satisfy CompleteBuiltInConfig");
+        let slugs: Vec<&str> = strict
+            .saisonnier
+            .profiles
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(slugs, BUILTIN_PROFILE_SLUGS);
+    }
+
+    #[test]
+    fn test_strict_builtin_schema_rejects_unknown_fields_and_missing_capabilities() {
+        // Adding a capability field to one agent without updating CompleteBuiltInProfile fails.
+        let with_unknown_profile_field = format!(
+            "{}\n[saisonnier.profiles.pi]\nunmodeled_capability = true\n",
+            DEFAULTS_TOML
+        );
+        assert!(CompleteBuiltInConfig::parse_and_validate(&with_unknown_profile_field).is_err());
+
+        let with_unknown_plugin_field = r#"
+[saisonnier.profiles.pi]
+display_name = "Pi"
+run = "pi -p"
+interactive = "pi"
+resume = "pi --session"
+session_file = "{session_path}"
+
+[saisonnier.profiles.pi.plugin]
+install_dir = "~/.pi/agent"
+skill_path = "~/.pi/agent/skills/vignoble/SKILL.md"
+cleanup_dirs = ["~/.pi/agent/skills/vignoble"]
+extra_plugin_field = "rejected"
+"#;
+        assert!(CompleteBuiltInConfig::parse_and_validate(with_unknown_plugin_field).is_err());
+
+        // Omitting any required field (e.g. interactive, resume, session_file, plugin) fails.
+        for missing_line in [
+            r#"display_name = "Pi""#,
+            r#"run = "pi -p""#,
+            r#"interactive = "pi""#,
+            r#"resume = "pi --session""#,
+            r#"session_file = "{session_path}""#,
+            r#"install_dir = "~/.pi/agent""#,
+            r#"skill_path = "~/.pi/agent/skills/vignoble/SKILL.md""#,
+            r#"cleanup_dirs = ["~/.pi/agent/skills/vignoble"]"#,
+        ] {
+            let valid_single = r#"
+[saisonnier.profiles.pi]
+display_name = "Pi"
+run = "pi -p"
+interactive = "pi"
+resume = "pi --session"
+session_file = "{session_path}"
+
+[saisonnier.profiles.pi.plugin]
+install_dir = "~/.pi/agent"
+skill_path = "~/.pi/agent/skills/vignoble/SKILL.md"
+cleanup_dirs = ["~/.pi/agent/skills/vignoble"]
+
+[[saisonnier.profiles.pi.plugin.files]]
+path = "~/.pi/agent/extensions/vignoble.ts"
+content = "// extension"
+"#;
+            let broken = valid_single.replace(missing_line, "");
+            assert!(
+                CompleteBuiltInConfig::parse_and_validate(&broken).is_err(),
+                "Expected error when omitting `{}`",
+                missing_line
+            );
+        }
+    }
+
+    #[test]
     fn test_default_config_contains_all_builtin_profiles() {
         let cfg = EffectiveConfig::default();
         assert_eq!(cfg.default_profile, "pi");
         assert_eq!(cfg.branch_template, "saisonnier/{run_id}");
 
         let keys: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["claude", "codex", "opencode", "pi", "vibe"]);
+        assert_eq!(keys, BUILTIN_PROFILE_SLUGS);
 
         for (slug, expected_name) in [
             ("pi", "Pi"),

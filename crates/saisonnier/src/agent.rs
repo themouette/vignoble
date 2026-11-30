@@ -610,4 +610,174 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn test_builtin_profiles_session_file_and_transcript_formatting_parity() {
+        use crate::config::BUILTIN_PROFILE_SLUGS;
+        use crate::store::{RunStatus, SCHEMA_VERSION};
+        use std::collections::BTreeMap;
+
+        struct AgentSessionParityCase<'a> {
+            slug: &'a str,
+            sample_jsonl: &'a str,
+            expected_formatted: &'a str,
+            expected_extracted_session_id: Option<&'a str>,
+        }
+
+        let cases = [
+            AgentSessionParityCase {
+                slug: "claude",
+                sample_jsonl: concat!(
+                    r#"{"type":"user","message":{"role":"user","content":"Run tests"}}"#,
+                    "\n",
+                    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"bash","input":{"command":"cargo test --workspace"}},{"type":"text","text":"Claude Code finished parity check."}]}}"#,
+                    "\n",
+                ),
+                expected_formatted:
+                    "[bash] cargo test --workspace\nClaude Code finished parity check.\n",
+                expected_extracted_session_id: None,
+            },
+            AgentSessionParityCase {
+                slug: "codex",
+                sample_jsonl: concat!(
+                    r#"{"type":"thread.started","thread_id":"019c0000-0000-7000-8000-000000000099"}"#,
+                    "\n",
+                    r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test --workspace","status":"in_progress"}}"#,
+                    "\n",
+                    r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cargo test --workspace","exit_code":0,"status":"completed"}}"#,
+                    "\n",
+                    r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Codex finished parity check."}}"#,
+                    "\n",
+                ),
+                expected_formatted: "[bash] cargo test --workspace\nCodex finished parity check.\n",
+                expected_extracted_session_id: Some("019c0000-0000-7000-8000-000000000099"),
+            },
+            AgentSessionParityCase {
+                slug: "opencode",
+                sample_jsonl: concat!(
+                    r#"{"type":"step_start","sessionID":"ses_parity_0001"}"#,
+                    "\n",
+                    r#"{"type":"tool_use","sessionID":"ses_parity_0001","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"cargo test --workspace"}}}}"#,
+                    "\n",
+                    r#"{"type":"text","sessionID":"ses_parity_0001","part":{"type":"text","text":"OpenCode finished parity check."}}"#,
+                    "\n",
+                ),
+                expected_formatted:
+                    "[bash] cargo test --workspace\nOpenCode finished parity check.\n",
+                expected_extracted_session_id: Some("ses_parity_0001"),
+            },
+            AgentSessionParityCase {
+                slug: "pi",
+                sample_jsonl: concat!(
+                    r#"{"type":"session","id":"00000000-0000-4000-8000-000000000001"}"#,
+                    "\n",
+                    r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cargo test --workspace"}},{"type":"text","text":"Pi finished parity check."}]}}"#,
+                    "\n",
+                ),
+                expected_formatted: "[bash] cargo test --workspace\nPi finished parity check.\n",
+                expected_extracted_session_id: None,
+            },
+            AgentSessionParityCase {
+                slug: "vibe",
+                sample_jsonl: concat!(
+                    r#"{"role":"user","content":"Run tests"}"#,
+                    "\n",
+                    r#"{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"cargo test --workspace\"}"}}]}"#,
+                    "\n",
+                    r#"{"role":"assistant","content":"Mistral Vibe finished parity check."}"#,
+                    "\n",
+                ),
+                expected_formatted:
+                    "[bash] cargo test --workspace\nMistral Vibe finished parity check.\n",
+                expected_extracted_session_id: None,
+            },
+        ];
+
+        let cfg = EffectiveConfig::default();
+        let case_slugs: Vec<&str> = cases.iter().map(|c| c.slug).collect();
+        let builtin_slugs: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+        assert_eq!(case_slugs, BUILTIN_PROFILE_SLUGS);
+        assert_eq!(case_slugs, builtin_slugs);
+
+        for case in &cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let expand_ctx = PathExpandContext::for_home(tmp.path());
+            let run_id = format!("20261130-0001-{}", case.slug);
+            let session_id = format!("session_{}_0001", case.slug);
+            let session_path = tmp
+                .path()
+                .join(".git")
+                .join("vignoble")
+                .join("runs")
+                .join(format!("{}.session.jsonl", run_id));
+
+            let receipt = RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.clone(),
+                task_id: format!("{}-task", run_id),
+                cep: "syrah".to_string(),
+                branch: format!("saisonnier/{}", run_id),
+                base: Some("origin/main".to_string()),
+                start_sha: "1111111".to_string(),
+                end_sha: None,
+                profile: case.slug.to_string(),
+                model: None,
+                prompt_file: tmp.path().join("prompt.md"),
+                log_path: tmp.path().join("output.log"),
+                session_path: session_path.clone(),
+                session_id: session_id.clone(),
+                tmux_session: String::new(),
+                pid: None,
+                started_at: "2026-11-30T00:00:00Z".to_string(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: BTreeMap::new(),
+                interactive: false,
+            };
+
+            assert!(
+                resolve_session_jsonl_path_with_context(&cfg, &receipt, &expand_ctx).is_none(),
+                "{} resolved session file before transcript existed",
+                case.slug
+            );
+
+            let pattern = cfg.profiles[case.slug]
+                .session_file
+                .as_deref()
+                .expect("built-in profile must have session_file");
+            let expected_path = if pattern == "{session_path}" {
+                session_path.clone()
+            } else {
+                let rel = pattern
+                    .replace("${CLAUDE_CONFIG_DIR:-~/.claude}", ".claude")
+                    .replace('*', "project-hash")
+                    .replace("{session_id}", &session_id);
+                tmp.path().join(rel)
+            };
+
+            fs::create_dir_all(expected_path.parent().unwrap()).unwrap();
+            fs::write(&expected_path, case.sample_jsonl).unwrap();
+
+            let resolved = resolve_session_jsonl_path_with_context(&cfg, &receipt, &expand_ctx)
+                .unwrap_or_else(|| panic!("{} failed to resolve session_file", case.slug));
+            assert_eq!(resolved, expected_path, "{} resolved wrong path", case.slug);
+
+            let raw_transcript = fs::read_to_string(&resolved).unwrap();
+            assert_eq!(
+                format_session_jsonl(&raw_transcript),
+                case.expected_formatted,
+                "{} formatted session JSONL mismatch",
+                case.slug
+            );
+            assert_eq!(
+                extract_session_id_from_jsonl(&raw_transcript).as_deref(),
+                case.expected_extracted_session_id,
+                "{} extracted session_id mismatch",
+                case.slug
+            );
+        }
+    }
 }
