@@ -98,7 +98,17 @@ impl PathExpandContext {
 
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
     let target_path = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        fs::canonicalize(path).unwrap_or_else(|_| {
+            fs::read_link(path)
+                .map(|link| {
+                    if link.is_relative() {
+                        path.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                    } else {
+                        link
+                    }
+                })
+                .unwrap_or_else(|_| path.to_path_buf())
+        })
     } else {
         path.to_path_buf()
     };
