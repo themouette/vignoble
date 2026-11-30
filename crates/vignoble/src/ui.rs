@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use cli_core::{config::resolve_repo_name, ui::color_str};
+use cli_core::{config::resolve_repo_name, ui::color_str, version::API_VERSION};
 use git_core::{
     refs::collect_branches_status_for,
     worktree::{list_agent_markers, list_worktrees},
@@ -35,9 +35,9 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     thread,
@@ -66,6 +66,23 @@ pub struct UiArgs {
     pub debug: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct ApiArgs {
+    /// Target repository path (defaults to current working directory)
+    #[arg(long = "cwd")]
+    pub cwd: Option<PathBuf>,
+
+    /// Print debug output for git commands
+    #[arg(short = 'd', long = "debug")]
+    pub debug: bool,
+
+    /// HTTP method (GET, POST, PUT, PATCH, DELETE)
+    pub method: String,
+
+    /// API endpoint path (for example /api/state or state)
+    pub endpoint: String,
+}
+
 #[derive(Clone)]
 struct ServerState {
     cwd: PathBuf,
@@ -73,6 +90,7 @@ struct ServerState {
     auth_token: String,
     port: u16,
     tmux_program: PathBuf,
+    parcelle_name: Option<String>,
 }
 
 impl ServerState {
@@ -83,6 +101,7 @@ impl ServerState {
             auth_token,
             port,
             tmux_program: PathBuf::from("tmux"),
+            parcelle_name: None,
         }
     }
 
@@ -94,7 +113,11 @@ impl ServerState {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
         let common_dir = git.git_common_dir()?;
-        let config = SaisonnierConfig::load(&self.cwd, Some(&main_repo_root))?;
+        let config = SaisonnierConfig::load_with_parcelle(
+            &self.cwd,
+            Some(&main_repo_root),
+            self.parcelle_name.as_deref(),
+        )?;
         let repo_name = resolve_repo_name(&self.cwd, Some(&main_repo_root))
             .unwrap_or_else(|| "repo".to_string());
         let store = VignobleStore::from_git_common_dir(&common_dir);
@@ -178,6 +201,7 @@ struct AppStateResponse {
     repo_name: String,
     main_repo_root: String,
     version: String,
+    api_version: u32,
     config: ConfigView,
     queued: Vec<QueuedTaskView>,
     active: Vec<RunView>,
@@ -351,6 +375,200 @@ pub fn execute(args: &UiArgs) -> Result<()> {
     let listener = TcpListener::bind(&bind_addr)
         .with_context(|| format!("Failed to bind local UI server on {}", bind_addr))?;
     serve_with_listener(listener, cwd, auth_token, args.debug, !args.no_open)
+}
+
+/// Execute the `vignoble api` subcommand and print the JSON response to stdout.
+pub fn execute_api(args: &ApiArgs) -> Result<()> {
+    match execute_api_inner(args) {
+        Ok(payload) => {
+            println!("{}", serde_json::to_string(&payload)?);
+            Ok(())
+        }
+        Err(err) => {
+            let err_payload = json!({
+                "error": err.to_string(),
+                "version": crate::VERSION,
+                "api_version": API_VERSION,
+            });
+            if let Ok(serialized) = serde_json::to_string(&err_payload) {
+                println!("{}", serialized);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn execute_api_inner(args: &ApiArgs) -> Result<Value> {
+    let cwd = match &args.cwd {
+        Some(path) => path.clone(),
+        None => env::current_dir().context("Could not determine current working directory")?,
+    };
+    let method_upper = args.method.trim().to_ascii_uppercase();
+    let body = if !std::io::stdin().is_terminal()
+        && !matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE")
+    {
+        read_stdin_bounded(MAX_REQUEST_BODY_BYTES)?
+    } else {
+        Vec::new()
+    };
+    let _guard = StdoutToStderrGuard::redirect();
+    dispatch_api_oneshot(&cwd, args.debug, &args.method, &args.endpoint, &body)
+}
+
+struct StdoutToStderrGuard {
+    #[cfg(unix)]
+    saved_stdout_fd: Option<i32>,
+}
+
+impl StdoutToStderrGuard {
+    fn redirect() -> Self {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn dup(oldfd: i32) -> i32;
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            let _ = std::io::stdout().flush();
+            unsafe {
+                let saved = dup(1);
+                if saved >= 0 {
+                    if dup2(2, 1) >= 0 {
+                        return Self {
+                            saved_stdout_fd: Some(saved),
+                        };
+                    }
+                    let _ = close(saved);
+                }
+            }
+            Self {
+                saved_stdout_fd: None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for StdoutToStderrGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = self.saved_stdout_fd.take() {
+            extern "C" {
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            let _ = std::io::stdout().flush();
+            unsafe {
+                let _ = dup2(saved, 1);
+                let _ = close(saved);
+            }
+        }
+    }
+}
+
+/// Execute one API request against `cwd` and attach `version` and `api_version` fields.
+pub fn dispatch_api_oneshot(
+    cwd: &Path,
+    debug: bool,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<Value> {
+    let state = ServerState::new(cwd.to_path_buf(), debug, String::new(), 0);
+    dispatch_api_oneshot_with_state(&state, method, endpoint, body)
+}
+
+fn dispatch_api_oneshot_with_state(
+    state: &ServerState,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<Value> {
+    if body.len() > MAX_REQUEST_BODY_BYTES {
+        bail!(
+            "Request body too large ({} bytes exceeds {} byte limit)",
+            body.len(),
+            MAX_REQUEST_BODY_BYTES
+        );
+    }
+    let normalized_method = method.trim().to_ascii_uppercase();
+    if normalized_method.is_empty() {
+        bail!("API method cannot be empty");
+    }
+    let (canonical_path, owned_segments, query) = parse_oneshot_endpoint(endpoint)?;
+    let segment_refs: Vec<&str> = owned_segments.iter().map(String::as_str).collect();
+    let req = HttpRequest {
+        method: normalized_method,
+        path: canonical_path,
+        query,
+        headers: HashMap::new(),
+        body: body.to_vec(),
+    };
+    let mut payload = dispatch_api(&req, &segment_refs, state)?;
+    inject_version_envelope(&mut payload);
+    Ok(payload)
+}
+
+fn parse_oneshot_endpoint(
+    endpoint: &str,
+) -> Result<(String, Vec<String>, HashMap<String, String>)> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        bail!("API endpoint cannot be empty");
+    }
+    let (raw_path, raw_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+    let decoded_path = percent_decode(raw_path);
+    let query = raw_query.map(parse_query_string).unwrap_or_default();
+
+    let mut segments: Vec<String> = decoded_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segments.first().map(String::as_str) == Some("api") {
+        segments.remove(0);
+    }
+    let canonical_path = if segments.is_empty() {
+        "/api".to_string()
+    } else {
+        format!("/api/{}", segments.join("/"))
+    };
+    Ok((canonical_path, segments, query))
+}
+
+fn inject_version_envelope(payload: &mut Value) {
+    if let Value::Object(ref mut map) = payload {
+        map.insert("version".to_string(), json!(crate::VERSION));
+        map.insert("api_version".to_string(), json!(API_VERSION));
+    }
+}
+
+fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .context("Failed to read request body from stdin")?;
+    if buf.len() > max_bytes {
+        bail!(
+            "Request body too large ({} bytes exceeds {} byte limit)",
+            buf.len(),
+            max_bytes
+        );
+    }
+    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+        buf.clear();
+    }
+    Ok(buf)
 }
 
 pub fn serve_with_listener(
@@ -1135,6 +1353,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
         repo_name: ctx.repo_name.clone(),
         main_repo_root: ctx.main_repo_root.display().to_string(),
         version: crate::VERSION.to_string(),
+        api_version: API_VERSION,
         config: config_view,
         queued,
         active,
@@ -2953,5 +3172,69 @@ git commit -m "Held worker commit"
             .collect();
         assert!(branches.contains(&"feat/ui-held"));
         assert!(branches.contains(&"feat/ui-held-2"));
+    }
+
+    #[test]
+    fn test_dispatch_api_oneshot_state_and_enqueue_with_version_envelope() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("oneshot-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+        let state_payload =
+            dispatch_api_oneshot(&repo_dir, false, "GET", "/api/state", &[]).unwrap();
+        assert_eq!(state_payload["version"], json!(crate::VERSION));
+        assert_eq!(state_payload["api_version"], json!(API_VERSION));
+        assert_eq!(state_payload["repo_name"], json!("oneshot-repo"));
+        assert!(state_payload["worktrees"].is_array());
+        assert_eq!(state_payload["queued"], json!([]));
+        assert_eq!(state_payload["active"], json!([]));
+        assert_eq!(state_payload["recent"], json!([]));
+
+        let stripped_state = dispatch_api_oneshot(&repo_dir, false, "get", "state", &[]).unwrap();
+        assert_eq!(stripped_state["version"], json!(crate::VERSION));
+        assert_eq!(stripped_state["api_version"], json!(API_VERSION));
+        assert_eq!(stripped_state["repo_name"], json!("oneshot-repo"));
+
+        let body = serde_json::to_vec(&json!({
+            "title": "Oneshot Task",
+            "prompt": "Implement oneshot test",
+            "branch": "feat/oneshot",
+            "no_tick": true
+        }))
+        .unwrap();
+        let enq_payload =
+            dispatch_api_oneshot(&repo_dir, false, "POST", "/api/tasks", &body).unwrap();
+        assert_eq!(enq_payload["ok"], json!(true));
+        assert_eq!(enq_payload["version"], json!(crate::VERSION));
+        assert_eq!(enq_payload["api_version"], json!(API_VERSION));
+        assert_eq!(enq_payload["state"]["version"], json!(crate::VERSION));
+        assert_eq!(enq_payload["state"]["api_version"], json!(API_VERSION));
+        assert_eq!(enq_payload["state"]["queued"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            enq_payload["state"]["queued"][0]["title"],
+            json!("Oneshot Task")
+        );
+        assert_eq!(
+            enq_payload["state"]["queued"][0]["branch"],
+            json!("feat/oneshot")
+        );
     }
 }
