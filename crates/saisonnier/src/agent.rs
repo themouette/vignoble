@@ -807,6 +807,7 @@ mod tests {
                 schema_version: SCHEMA_VERSION,
                 run_id: run_id.clone(),
                 task_id: format!("{}-task", run_id),
+                title: None,
                 cep: "syrah".to_string(),
                 branch: format!("saisonnier/{}", run_id),
                 base: Some("origin/main".to_string()),

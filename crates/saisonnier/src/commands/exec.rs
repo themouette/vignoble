@@ -259,6 +259,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         if latest.status == RunStatus::Cancelled {
             return Ok(());
         }
+        receipt.title = latest.title;
         receipt.labels = latest.labels;
         receipt.seen = receipt.seen || latest.seen;
     }

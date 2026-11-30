@@ -27,6 +27,7 @@ export interface QueuedTask {
   schema_version: number;
   task_id: string;
   created_at: string;
+  title?: string | null;
   prompt: string;
   branch: string | null;
   base: string | null;
@@ -42,6 +43,7 @@ export interface RunReceipt {
   schema_version: number;
   run_id: string;
   task_id: string;
+  title?: string | null;
   cep: string;
   branch: string;
   base: string | null;

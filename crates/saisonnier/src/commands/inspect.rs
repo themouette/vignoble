@@ -94,6 +94,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 unread_suffix
             );
             println!("  Task ID:     {}", receipt.task_id);
+            if let Some(ref title) = receipt.title {
+                println!("  Title:       {}", title);
+            }
             if let Some(ref parent_id) = receipt.continue_from {
                 println!("  Continued:   {}", parent_id);
             }
@@ -176,6 +179,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 color_str(status_label, "yellow")
             );
             println!("  Status:      {}", status_label);
+            if let Some(ref title) = task.title {
+                println!("  Title:       {}", title);
+            }
             println!("  Hold:        {}", task.hold);
             println!("  Created:     {}", task.created_at);
             if let Some(ref parent_id) = task.continue_from {

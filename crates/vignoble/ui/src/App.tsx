@@ -22,6 +22,7 @@ import {
   triggerTick,
   unholdTask,
   updateRunLabels,
+  updateRunTitle,
   updateTaskLabels,
 } from "./api";
 import type {
@@ -435,6 +436,7 @@ export function App(): React.ReactElement {
       matchesSearchAndLabels(
         [
           t.task_id,
+          t.title,
           t.prompt,
           t.branch,
           (t.effective_profile ?? "").toLowerCase(),
@@ -451,7 +453,15 @@ export function App(): React.ReactElement {
     if (!state) return [];
     return state.active.filter((r) =>
       matchesSearchAndLabels(
-        [r.run_id, r.cep, r.branch, r.prompt_preview, r.profile, r.model],
+        [
+          r.run_id,
+          r.title,
+          r.cep,
+          r.branch,
+          r.prompt_preview,
+          r.profile,
+          r.model,
+        ],
         r.labels,
         searchQuery
       )
@@ -472,6 +482,7 @@ export function App(): React.ReactElement {
       return matchesSearchAndLabels(
         [
           r.run_id,
+          r.title,
           r.cep,
           r.branch,
           r.status,
@@ -636,7 +647,9 @@ export function App(): React.ReactElement {
           </span>
           <span className="duration-tag">{run.duration_label}</span>
         </div>
-        <div className="card-title">{run.prompt_preview || run.branch}</div>
+        <div className="card-title">
+          {run.title || run.prompt_preview || run.branch}
+        </div>
         <LabelChips
           labels={run.labels}
           activeFilter={searchQuery.trim()}
@@ -675,7 +688,7 @@ export function App(): React.ReactElement {
             {task.effective_model ? `:${task.effective_model}` : ""}
           </span>
         </div>
-        <div className="card-title">{firstLine(task.prompt)}</div>
+        <div className="card-title">{task.title || firstLine(task.prompt)}</div>
         <LabelChips
           labels={task.labels}
           activeFilter={searchQuery.trim()}
@@ -715,7 +728,8 @@ export function App(): React.ReactElement {
           <span className="duration-tag">{run.duration_label}</span>
         </div>
         <div className="card-title">
-          {run.prompt_preview ||
+          {run.title ||
+            run.prompt_preview ||
             (run.summary ? firstLine(run.summary) : "") ||
             run.branch}
         </div>
@@ -1546,6 +1560,7 @@ function QueuedTaskInspector({
   onDeleted,
   notify,
 }: QueuedTaskInspectorProps): React.ReactElement {
+  const [title, setTitle] = useState<string>(task.title ?? "");
   const [prompt, setPrompt] = useState<string>(task.prompt);
   const [branch, setBranch] = useState<string>(task.branch ?? "");
   const [base, setBase] = useState<string>(task.base ?? "");
@@ -1556,6 +1571,7 @@ function QueuedTaskInspector({
   const [saving, setSaving] = useState<boolean>(false);
 
   const isDirty =
+    title !== (task.title ?? "") ||
     prompt !== task.prompt ||
     branch !== (task.branch ?? "") ||
     base !== (task.base ?? "") ||
@@ -1612,6 +1628,7 @@ function QueuedTaskInspector({
     setSaving(true);
     try {
       const res = await editTask(task.task_id, {
+        title,
         prompt,
         branch,
         base,
@@ -1660,6 +1677,7 @@ function QueuedTaskInspector({
     try {
       if (isDirty) {
         await editTask(task.task_id, {
+          title,
           prompt,
           branch,
           base,
@@ -1802,7 +1820,9 @@ function QueuedTaskInspector({
               </button>
             )}
           </div>
-          <h2 className="detail-title">{firstLine(task.prompt, 90)}</h2>
+          <h2 className="detail-title">
+            {task.title || firstLine(task.prompt, 90)}
+          </h2>
           <p className="muted-text">Created at {task.created_at}</p>
         </div>
 
@@ -1841,6 +1861,17 @@ function QueuedTaskInspector({
       </div>
 
       <form className="editor-form" onSubmit={handleSave}>
+        <label className="form-field">
+          <span>Title (optional)</span>
+          <input
+            type="text"
+            className="input"
+            placeholder="Optional short title (defaults to first line of prompt)…"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+        </label>
+
         <div className="form-grid">
           <label className="form-field">
             <span>Target Branch</span>
@@ -1920,6 +1951,7 @@ function QueuedTaskInspector({
             className="btn btn-ghost"
             disabled={!isDirty || saving}
             onClick={() => {
+              setTitle(task.title ?? "");
               setPrompt(task.prompt);
               setBranch(task.branch ?? "");
               setBase(task.base ?? "");
@@ -2082,6 +2114,8 @@ function RunInspector({
   const [branchAction, setBranchAction] = useState<ResumeBranchAction | "">("");
   const [newBranchName, setNewBranchName] = useState<string>("");
   const [labelInput, setLabelInput] = useState<string>("");
+  const [editingTitle, setEditingTitle] = useState<boolean>(false);
+  const [titleDraft, setTitleDraft] = useState<string>("");
   const [summaryExpanded, setSummaryExpanded] = useState<boolean>(true);
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
@@ -2089,6 +2123,11 @@ function RunInspector({
   useEffect(() => {
     setSummaryExpanded(true);
   }, [runId]);
+
+  useEffect(() => {
+    setEditingTitle(false);
+    setTitleDraft(detail?.receipt.title ?? "");
+  }, [runId, detail?.receipt.title]);
 
   useEffect(() => {
     setLastResumeResult(null);
@@ -2139,6 +2178,32 @@ function RunInspector({
   const meta = statusMeta(receipt.status);
   const isRunning = receipt.status === "running";
   const labelEntries = sortedLabelEntries(receipt.labels);
+
+  const handleSaveRunTitle = async (
+    e?: React.FormEvent,
+    overrideDraft?: string
+  ) => {
+    if (e) e.preventDefault();
+    const rawTitle = (overrideDraft ?? titleDraft).trim();
+    setBusy(true);
+    try {
+      const res = await updateRunTitle(receipt.run_id, rawTitle);
+      onStateUpdate(res.state);
+      onReceiptUpdated(res.receipt);
+      setEditingTitle(false);
+      setTitleDraft(res.receipt.title ?? "");
+      notify(
+        res.receipt.title
+          ? `Updated title on run ${receipt.run_id}`
+          : `Cleared custom title on run ${receipt.run_id}`,
+        "success"
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleAddRunLabel = async (raw: string) => {
     const trimmed = raw.trim();
@@ -2342,7 +2407,86 @@ function RunInspector({
             </span>
             <span className="duration-tag">⏱ {detail.duration_label}</span>
           </div>
-          <h2 className="detail-title">{firstLine(detail.prompt, 100)}</h2>
+          <div className="detail-title-row">
+            {editingTitle ? (
+              <form
+                className="detail-title-edit-form"
+                onSubmit={(e) => void handleSaveRunTitle(e)}
+              >
+                <input
+                  type="text"
+                  className="input detail-title-input"
+                  autoFocus
+                  disabled={busy}
+                  aria-label="Edit run title"
+                  placeholder={
+                    firstLine(detail.prompt, 100) ||
+                    "Optional short title (empty resets to prompt)…"
+                  }
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingTitle(false);
+                      setTitleDraft(receipt.title ?? "");
+                    }
+                  }}
+                />
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-xs"
+                  disabled={busy}
+                >
+                  Save
+                </button>
+                {receipt.title && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy}
+                    onClick={() => void handleSaveRunTitle(undefined, "")}
+                    title="Clear custom title to fall back to prompt"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditingTitle(false);
+                    setTitleDraft(receipt.title ?? "");
+                  }}
+                >
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <>
+                <h2 className="detail-title">
+                  {receipt.title ||
+                    firstLine(detail.prompt, 100) ||
+                    (receipt.summary ? firstLine(receipt.summary, 100) : "") ||
+                    receipt.branch}
+                </h2>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs detail-title-edit-btn"
+                  disabled={busy}
+                  onClick={() => {
+                    setTitleDraft(receipt.title ?? "");
+                    setEditingTitle(true);
+                  }}
+                  title="Edit run title"
+                  aria-label="Edit run title"
+                >
+                  ✎ Edit title
+                </button>
+              </>
+            )}
+          </div>
           <div className="detail-submeta">
             <span>
               Run ID: <code>{receipt.run_id}</code>
@@ -2756,6 +2900,10 @@ function RunInspector({
                   <code>{receipt.task_id}</code>
                 </div>
                 <div>
+                  <span className="kv-key">Title</span>
+                  <code>{receipt.title ?? "(prompt fallback)"}</code>
+                </div>
+                <div>
                   <span className="kv-key">Worktree (Cep)</span>
                   <code>{receipt.cep}</code>
                 </div>
@@ -3106,6 +3254,7 @@ function EnqueueModal({
   onCreated,
   notify,
 }: EnqueueModalProps): React.ReactElement {
+  const [title, setTitle] = useState<string>("");
   const [prompt, setPrompt] = useState<string>("");
   const [branch, setBranch] = useState<string>("");
   const [base, setBase] = useState<string>("");
@@ -3155,6 +3304,7 @@ function EnqueueModal({
     setSubmitting(true);
     try {
       const res = await enqueueTask({
+        title: title.trim() || undefined,
         prompt,
         branch: branch.trim() || undefined,
         base: base.trim() || undefined,
@@ -3198,6 +3348,17 @@ function EnqueueModal({
         </div>
 
         <form onSubmit={handleSubmit} className="modal-form">
+          <label className="form-field">
+            <span>Title (optional)</span>
+            <input
+              type="text"
+              className="input"
+              placeholder="Optional short title (defaults to first line of prompt)…"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </label>
+
           <label className="form-field">
             <span>Task Prompt</span>
             <textarea

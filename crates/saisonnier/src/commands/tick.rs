@@ -2,8 +2,8 @@ use crate::{
     commands::{exec, reconcile_running_receipts, ExecutionContext},
     parcelle,
     store::{
-        generate_sortable_id, generate_uuid_v4, now_iso8601_utc, QueuedTask, RunReceipt, RunStatus,
-        SCHEMA_VERSION,
+        generate_sortable_id, generate_uuid_v4, normalize_title, now_iso8601_utc, QueuedTask,
+        RunReceipt, RunStatus, SCHEMA_VERSION,
     },
     template::{current_user, render_branch_template},
     tmux,
@@ -207,10 +207,16 @@ pub(crate) fn claim_and_prepare(
     let branch = match task.branch.as_deref().filter(|b| !b.is_empty()) {
         Some(explicit) => explicit.to_string(),
         None => {
+            let slug_source = task
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(&task.prompt);
             let rendered = render_branch_template(
                 &ctx.config.branch_template,
                 &run_id,
-                &task.prompt,
+                slug_source,
                 &current_user(),
             );
             avoid_git_ref_prefix_collision(&ctx.git, &rendered)
@@ -262,6 +268,7 @@ pub(crate) fn claim_and_prepare(
         schema_version: SCHEMA_VERSION,
         run_id: run_id.clone(),
         task_id: task.task_id.clone(),
+        title: normalize_title(task.title.as_deref()),
         cep: cep.short_name.clone(),
         branch,
         base,

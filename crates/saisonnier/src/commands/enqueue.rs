@@ -4,7 +4,10 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{apply_label_specs, generate_sortable_id, now_iso8601_utc, QueuedTask, SCHEMA_VERSION},
+    store::{
+        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc, QueuedTask,
+        SCHEMA_VERSION,
+    },
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -26,6 +29,10 @@ pub struct EnqueueArgs {
     /// Read prompt text from a file (use '-' for stdin)
     #[arg(short = 'f', long = "file")]
     pub file: Option<PathBuf>,
+
+    /// Optional short title for the task (defaults to the first line of the prompt)
+    #[arg(short = 't', long = "title")]
+    pub title: Option<String>,
 
     /// Target branch name (auto-generated from branch_template when omitted)
     #[arg(short = 'b', long = "branch")]
@@ -123,6 +130,10 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         let mut labels = BTreeMap::new();
         apply_label_specs(&mut labels, &args.label)?;
         let mut forwarded = vec!["enqueue".to_string(), "--file".to_string(), "-".to_string()];
+        if let Some(ref title) = args.title {
+            forwarded.push("--title".to_string());
+            forwarded.push(title.clone());
+        }
         if let Some(ref branch) = args.branch {
             forwarded.push("--branch".to_string());
             forwarded.push(branch.clone());
@@ -255,11 +266,18 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         .map(String::from)
         .or_else(|| parent_receipt.as_ref().and_then(|p| p.model.clone()));
     let continue_from = parent_receipt.as_ref().map(|p| p.run_id.clone());
+    let title = match args.title.as_deref() {
+        Some(explicit) => normalize_title(Some(explicit)),
+        None => parent_receipt
+            .as_ref()
+            .and_then(|p| normalize_title(p.title.as_deref())),
+    };
 
     let task = QueuedTask {
         schema_version: SCHEMA_VERSION,
         task_id: generate_sortable_id(),
         created_at: now_iso8601_utc(),
+        title,
         prompt,
         branch,
         base,
