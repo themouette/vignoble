@@ -1,4 +1,3 @@
-use crate::agent::BuiltInAgent;
 use cli_core::{
     config::{discover_cascading_paths, load_toml_file, resolve_repo_name},
     Result as CliResult,
@@ -11,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub const APP_NAME: &str = "vignoble";
 pub const DEFAULT_PROFILE: &str = "pi";
 pub const DEFAULT_BRANCH_TEMPLATE: &str = "saisonnier/{run_id}";
+pub const DEFAULTS_TOML: &str = include_str!("defaults.toml");
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     discover_cascading_paths(APP_NAME, cwd, main_repo_root)
@@ -26,9 +26,11 @@ pub enum CommandSpec {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PartialProfileConfig {
+    pub display_name: Option<String>,
     pub run: Option<CommandSpec>,
     pub interactive: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
+    pub session_file: Option<String>,
     #[serde(alias = "default_model")]
     pub model: Option<String>,
     #[serde(default)]
@@ -37,16 +39,34 @@ pub struct PartialProfileConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileConfig {
+    pub display_name: Option<String>,
     pub run: Option<CommandSpec>,
     pub interactive: Option<CommandSpec>,
     pub resume: Option<CommandSpec>,
+    pub session_file: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
 
 impl ProfileConfig {
+    pub fn display_name<'a>(&'a self, fallback_slug: &'a str) -> &'a str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_slug)
+    }
+
     fn apply(&mut self, partial: PartialProfileConfig) {
+        if let Some(display_name) = partial.display_name {
+            let trimmed = display_name.trim();
+            self.display_name = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
         if let Some(run) = partial.run {
             self.run = Some(run);
         }
@@ -55,6 +75,14 @@ impl ProfileConfig {
         }
         if let Some(resume) = partial.resume {
             self.resume = Some(resume);
+        }
+        if let Some(session_file) = partial.session_file {
+            let trimmed = session_file.trim();
+            self.session_file = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
         }
         if let Some(model) = partial.model {
             let trimmed = model.trim();
@@ -98,7 +126,7 @@ pub struct PartialSaisonnierSection {
     pub branch_template: Option<String>,
     #[serde(alias = "base_ref")]
     pub base: Option<String>,
-    pub profiles: HashMap<String, PartialProfileConfig>,
+    pub profiles: BTreeMap<String, PartialProfileConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,26 +154,24 @@ pub struct EffectiveConfig {
     pub branch_template: String,
     pub base: Option<String>,
     pub cep_base_ref: Option<String>,
-    pub profiles: HashMap<String, ProfileConfig>,
+    pub profiles: BTreeMap<String, ProfileConfig>,
     pub parcelles: HashMap<String, ParcelleConfig>,
 }
 
 impl Default for EffectiveConfig {
     fn default() -> Self {
-        let mut profiles = HashMap::new();
-        for &agent in BuiltInAgent::ALL {
-            profiles.insert(agent.slug().to_string(), agent.default_profile());
-        }
-
-        Self {
+        let base_cfg = Self {
             default_profile: DEFAULT_PROFILE.to_string(),
             default_model: None,
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_string(),
             base: None,
             cep_base_ref: None,
-            profiles,
+            profiles: BTreeMap::new(),
             parcelles: HashMap::new(),
-        }
+        };
+        let defaults_partial: PartialConfig =
+            toml::from_str(DEFAULTS_TOML).expect("Built-in defaults.toml must be valid TOML");
+        base_cfg.apply_partial_for_repo(defaults_partial, None)
     }
 }
 
@@ -295,18 +321,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_config_contains_pi_and_claude_profiles() {
+    fn test_default_config_contains_all_four_builtin_profiles() {
         let cfg = EffectiveConfig::default();
         assert_eq!(cfg.default_profile, "pi");
         assert_eq!(cfg.branch_template, "saisonnier/{run_id}");
-        assert!(cfg.profiles.contains_key("pi"));
-        assert!(cfg.profiles.contains_key("claude"));
-        assert!(cfg.profiles["pi"].run.is_some());
-        assert!(cfg.profiles["pi"].interactive.is_some());
-        assert!(cfg.profiles["pi"].resume.is_some());
-        assert!(cfg.profiles["claude"].run.is_some());
-        assert!(cfg.profiles["claude"].interactive.is_some());
-        assert!(cfg.profiles["claude"].resume.is_some());
+
+        let keys: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["claude", "codex", "opencode", "pi"]);
+
+        for (slug, expected_name) in [
+            ("pi", "Pi"),
+            ("claude", "Claude Code"),
+            ("codex", "Codex"),
+            ("opencode", "OpenCode"),
+        ] {
+            let p = &cfg.profiles[slug];
+            assert_eq!(p.display_name.as_deref(), Some(expected_name));
+            assert_eq!(p.display_name(slug), expected_name);
+            assert!(p.run.is_some(), "{} missing run", slug);
+            assert!(p.interactive.is_some(), "{} missing interactive", slug);
+            assert!(p.resume.is_some(), "{} missing resume", slug);
+            assert!(p.session_file.is_some(), "{} missing session_file", slug);
+        }
     }
 
     #[test]

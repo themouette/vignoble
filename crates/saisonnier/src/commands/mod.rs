@@ -68,8 +68,25 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
 
     for mut receipt in ctx.store.list_receipts()? {
+        let mut session_id_updated = false;
+        if let Some(session_path) = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        {
+            if let Ok(raw) = std::fs::read_to_string(&session_path) {
+                if let Some(minted_id) = crate::agent::extract_session_id_from_jsonl(&raw) {
+                    if receipt.session_id != minted_id {
+                        receipt.session_id = minted_id;
+                        session_id_updated = true;
+                    }
+                }
+            }
+        }
+
         if receipt.status != RunStatus::Running {
-            if reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)? {
+            let branch_updated = reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)?;
+            if session_id_updated && !branch_updated {
+                ctx.store.write_receipt(&receipt)?;
+            }
+            if branch_updated || session_id_updated {
                 reconciled += 1;
             }
             continue;
@@ -88,6 +105,8 @@ pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
             ctx.store.write_receipt(&receipt)?;
             reconcile_crashed_worktree(ctx, &worktrees, &receipt);
             reconciled += 1;
+        } else if session_id_updated {
+            ctx.store.write_receipt(&receipt)?;
         }
     }
     Ok(reconciled)

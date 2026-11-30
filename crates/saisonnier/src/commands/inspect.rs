@@ -67,7 +67,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
             ctx.store.mark_receipt_seen(&mut receipt);
             let prompt = fs::read_to_string(&receipt.prompt_file).ok();
-            let log_tail = logs::read_inspect_log_tail(&receipt, args.lines);
+            let log_tail = logs::read_inspect_log_tail(&ctx.config, &receipt, args.lines);
 
             if args.json {
                 let output = InspectOutput::Run {
@@ -122,7 +122,7 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 println!("  Summary:     {}", summary);
             }
             println!("  Log:         {}", receipt.log_path.display());
-            let display_session_path = logs::resolve_session_jsonl_path(&receipt)
+            let display_session_path = logs::resolve_session_jsonl_path(&ctx.config, &receipt)
                 .unwrap_or_else(|| receipt.session_path.clone());
             println!(
                 "  Session:     {} ({})",

@@ -1148,7 +1148,7 @@ fn collect_run_detail(
         .unwrap_or_else(|| "-".to_string());
 
     let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
-    let log = logs::read_effective_log_content(&receipt).unwrap_or_default();
+    let log = logs::read_effective_log_content(&ctx.config, &receipt).unwrap_or_default();
 
     let held_wt = worktrees
         .iter()

@@ -1,17 +1,21 @@
-pub use crate::agent::{format_session_jsonl_line, resolve_session_jsonl_path};
+pub use crate::agent::{
+    extract_session_id_from_jsonl, format_session_jsonl_line, resolve_session_jsonl_path,
+    resolve_session_jsonl_path_with_context,
+};
 use crate::{
-    agent::{default_claude_projects_dir, format_session_jsonl, resolve_session_jsonl_path_in},
+    agent::{format_session_jsonl, profile_redirects_stdout_to_session},
     commands::{
         is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
         resolve_run_target, ExecutionContext,
     },
+    config::EffectiveConfig,
     parcelle,
     store::{now_iso8601_utc, RunReceipt, RunStatus, VignobleStore},
     tmux,
 };
 use anyhow::{Context, Result};
 use clap::Args;
-use cli_core::ui::render_markdown;
+use cli_core::{config::PathExpandContext, ui::render_markdown};
 use git_core::worktree::list_worktrees;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -69,6 +73,7 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
     let mut stdout = io::stdout();
     let stream_res = stream_run_logs(
         &ctx.store,
+        &ctx.config,
         &receipt,
         args,
         &mut stdout,
@@ -91,28 +96,33 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
 
 pub fn stream_run_logs<W: Write>(
     store: &VignobleStore,
+    config: &EffectiveConfig,
     receipt: &RunReceipt,
     args: &LogsArgs,
     out: &mut W,
     poll_interval: Duration,
 ) -> Result<()> {
-    stream_run_logs_with_claude_dir(
+    let expand_ctx =
+        PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
+    stream_run_logs_with_context(
         store,
+        config,
         receipt,
         args,
         out,
         poll_interval,
-        default_claude_projects_dir().as_deref(),
+        &expand_ctx,
     )
 }
 
-pub fn stream_run_logs_with_claude_dir<W: Write>(
+pub fn stream_run_logs_with_context<W: Write>(
     store: &VignobleStore,
+    config: &EffectiveConfig,
     receipt: &RunReceipt,
     args: &LogsArgs,
     out: &mut W,
     poll_interval: Duration,
-    claude_projects_dir: Option<&Path>,
+    expand_ctx: &PathExpandContext,
 ) -> Result<()> {
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
@@ -124,15 +134,22 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
 
     let mut session_offset = 0u64;
     let mut session_line_buf = String::new();
-    let allow_session = log_content.trim().is_empty() || receipt.status == RunStatus::Running;
+    let mut session_id_synced = false;
+    let allow_session = log_content.trim().is_empty()
+        || receipt.status == RunStatus::Running
+        || profile_redirects_stdout_to_session(config, &receipt.profile);
     let mut resolved_session_path = if allow_session {
-        resolve_session_jsonl_path_in(receipt, claude_projects_dir)
+        resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
     } else {
         None
     };
 
     let session_initial = if let Some(ref session_path) = resolved_session_path {
         read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
+        if !session_id_synced {
+            session_id_synced =
+                sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+        }
         if args.follow && receipt.status == RunStatus::Running {
             drain_complete_session_lines(&mut session_line_buf)
         } else {
@@ -179,10 +196,15 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
     loop {
         if allow_session {
             if resolved_session_path.is_none() {
-                resolved_session_path = resolve_session_jsonl_path_in(receipt, claude_projects_dir);
+                resolved_session_path =
+                    resolve_session_jsonl_path_with_context(config, receipt, expand_ctx);
             }
             if let Some(ref session_path) = resolved_session_path {
                 read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
+                if !session_id_synced {
+                    session_id_synced =
+                        sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+                }
                 let new_session = drain_complete_session_lines(&mut session_line_buf);
                 if !new_session.is_empty() {
                     using_session = true;
@@ -241,10 +263,15 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
             if allow_session {
                 if resolved_session_path.is_none() {
                     resolved_session_path =
-                        resolve_session_jsonl_path_in(receipt, claude_projects_dir);
+                        resolve_session_jsonl_path_with_context(config, &current, expand_ctx);
                 }
                 if let Some(ref session_path) = resolved_session_path {
                     read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
+                    if !session_id_synced {
+                        let _ =
+                            sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+                    }
+                    current = store.read_receipt(&receipt.run_id).unwrap_or(current);
                 }
                 let final_session = drain_all_session_lines(&mut session_line_buf);
                 if !final_session.is_empty() {
@@ -282,13 +309,32 @@ pub fn stream_run_logs_with_claude_dir<W: Write>(
     Ok(())
 }
 
-pub fn read_effective_log_content(receipt: &RunReceipt) -> Result<String> {
-    read_effective_log_content_in(receipt, default_claude_projects_dir().as_deref())
+fn sync_session_id_from_chunk(store: &VignobleStore, run_id: &str, chunk: &str) -> bool {
+    let Some(minted_id) = extract_session_id_from_jsonl(chunk) else {
+        return false;
+    };
+    if let Ok(mut current) = store.read_receipt(run_id) {
+        if current.session_id != minted_id {
+            current.session_id = minted_id;
+            let _ = store.write_receipt(&current);
+        }
+    }
+    true
 }
 
-pub fn read_effective_log_content_in(
+pub fn read_effective_log_content(
+    config: &EffectiveConfig,
     receipt: &RunReceipt,
-    claude_projects_dir: Option<&Path>,
+) -> Result<String> {
+    let expand_ctx =
+        PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
+    read_effective_log_content_with_context(config, receipt, &expand_ctx)
+}
+
+pub fn read_effective_log_content_with_context(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    expand_ctx: &PathExpandContext,
 ) -> Result<String> {
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
@@ -297,8 +343,13 @@ pub fn read_effective_log_content_in(
         String::new()
     };
 
-    if log_content.trim().is_empty() || receipt.status == RunStatus::Running {
-        if let Some(session_path) = resolve_session_jsonl_path_in(receipt, claude_projects_dir) {
+    if log_content.trim().is_empty()
+        || receipt.status == RunStatus::Running
+        || profile_redirects_stdout_to_session(config, &receipt.profile)
+    {
+        if let Some(session_path) =
+            resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
+        {
             if let Ok(session_raw) = fs::read_to_string(&session_path) {
                 let formatted = format_session_jsonl(&session_raw);
                 if !formatted.trim().is_empty() {
@@ -331,22 +382,30 @@ pub fn read_effective_log_content_in(
     Ok(log_content)
 }
 
-pub fn read_inspect_log_tail(receipt: &RunReceipt, max_lines: usize) -> Option<String> {
-    read_inspect_log_tail_in(receipt, max_lines, default_claude_projects_dir().as_deref())
-}
-
-pub fn read_inspect_log_tail_in(
+pub fn read_inspect_log_tail(
+    config: &EffectiveConfig,
     receipt: &RunReceipt,
     max_lines: usize,
-    claude_projects_dir: Option<&Path>,
+) -> Option<String> {
+    let expand_ctx =
+        PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
+    read_inspect_log_tail_with_context(config, receipt, max_lines, &expand_ctx)
+}
+
+pub fn read_inspect_log_tail_with_context(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    max_lines: usize,
+    expand_ctx: &PathExpandContext,
 ) -> Option<String> {
     let has_log_file = receipt.log_path.is_file();
-    let has_session_file = resolve_session_jsonl_path_in(receipt, claude_projects_dir).is_some();
+    let has_session_file =
+        resolve_session_jsonl_path_with_context(config, receipt, expand_ctx).is_some();
     let can_capture_tmux = receipt.status == RunStatus::Running && !receipt.tmux_session.is_empty();
     if !has_log_file && !has_session_file && !can_capture_tmux {
         return None;
     }
-    let content = read_effective_log_content_in(receipt, claude_projects_dir).ok()?;
+    let content = read_effective_log_content_with_context(config, receipt, expand_ctx).ok()?;
     if !has_log_file && !has_session_file && content.trim().is_empty() {
         return None;
     }
@@ -641,6 +700,8 @@ not valid json line
         .unwrap();
         store.write_receipt(&receipt).unwrap();
 
+        let config = EffectiveConfig::default();
+
         // `--lines 2` returns only the last two lines of formatted session output.
         let args = LogsArgs {
             run_id: run_id.to_string(),
@@ -650,14 +711,22 @@ not valid json line
             parcelle: None,
         };
         let mut out = Vec::new();
-        stream_run_logs(&store, &receipt, &args, &mut out, Duration::from_millis(10)).unwrap();
+        stream_run_logs(
+            &store,
+            &config,
+            &receipt,
+            &args,
+            &mut out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "[edit] src/lib.rs\nFinished editing src/lib.rs\n"
         );
 
         // `read_inspect_log_tail` reads from `.session.jsonl` while `.log` is empty.
-        let inspect_tail = read_inspect_log_tail(&receipt, 3).unwrap();
+        let inspect_tail = read_inspect_log_tail(&config, &receipt, 3).unwrap();
         assert_eq!(
             inspect_tail,
             "[read] src/lib.rs\n[edit] src/lib.rs\nFinished editing src/lib.rs"
@@ -668,7 +737,7 @@ not valid json line
         completed.status = RunStatus::Completed;
         fs::write(&completed.log_path, "Final stdout summary\n").unwrap();
         assert_eq!(
-            read_effective_log_content(&completed).unwrap(),
+            read_effective_log_content(&config, &completed).unwrap(),
             "Final stdout summary\n"
         );
     }
@@ -678,6 +747,7 @@ not valid json line
         let tmp = TestDir::new();
         let store = VignobleStore::from_git_common_dir(tmp.path());
         store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
 
         let run_id = "20261129-010001-follow";
         let receipt = sample_receipt(&store, run_id, RunStatus::Running);
@@ -739,7 +809,15 @@ not valid json line
             parcelle: None,
         };
         let mut out = Vec::new();
-        stream_run_logs(&store, &receipt, &args, &mut out, Duration::from_millis(10)).unwrap();
+        stream_run_logs(
+            &store,
+            &config,
+            &receipt,
+            &args,
+            &mut out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
         writer.join().unwrap();
 
         let output = String::from_utf8(out).unwrap();
@@ -755,22 +833,34 @@ not valid json line
     }
 
     #[test]
-    fn test_resolve_session_jsonl_path_prefers_receipt_session_path_and_falls_back_to_claude_projects(
+    fn test_resolve_session_jsonl_path_prefers_receipt_session_path_and_resolves_session_file_globs(
     ) {
         let tmp = TestDir::new();
         let store = VignobleStore::from_git_common_dir(tmp.path());
         store.ensure_dirs().unwrap();
 
-        let claude_projects = tmp.path().join("claude-projects");
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let claude_projects = tmp.path().join(".claude").join("projects");
         let slug_dir = claude_projects.join("-Users-test-Projects-repo-syrah");
         fs::create_dir_all(&slug_dir).unwrap();
+
+        let mut config = EffectiveConfig::default();
+        let custom_profile = crate::config::ProfileConfig {
+            session_file: Some(
+                "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/{session_id}.jsonl".to_string(),
+            ),
+            ..Default::default()
+        };
+        config
+            .profiles
+            .insert("custom-claude".to_string(), custom_profile);
 
         let mut receipt = sample_receipt(&store, "20261129-010002-claude01", RunStatus::Running);
         receipt.profile = "claude".to_string();
 
         // Neither session file exists yet.
         assert_eq!(
-            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &receipt, &expand_ctx),
             None
         );
 
@@ -778,7 +868,7 @@ not valid json line
         let claude_jsonl = slug_dir.join(format!("{}.jsonl", receipt.session_id));
         fs::write(&claude_jsonl, "{}\n").unwrap();
         assert_eq!(
-            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &receipt, &expand_ctx),
             Some(claude_jsonl.clone())
         );
 
@@ -786,23 +876,23 @@ not valid json line
         let mut empty_sid = receipt.clone();
         empty_sid.session_id = "   ".to_string();
         assert_eq!(
-            resolve_session_jsonl_path_in(&empty_sid, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &empty_sid, &expand_ctx),
             None
         );
 
-        // When `receipt.profile` is `"pi"`, it does not fall back to `claude_projects`.
+        // When `receipt.profile` is `"pi"`, it uses `{session_path}` and does not fall back to `claude_projects`.
         let mut pi_receipt = receipt.clone();
         pi_receipt.profile = "pi".to_string();
         assert_eq!(
-            resolve_session_jsonl_path_in(&pi_receipt, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &pi_receipt, &expand_ctx),
             None
         );
 
-        // Custom profile names fall back to `claude_projects` when `receipt.session_path` is absent.
+        // Custom profile configured with `session_file` pattern resolves via the glob.
         let mut custom_receipt = receipt.clone();
         custom_receipt.profile = "custom-claude".to_string();
         assert_eq!(
-            resolve_session_jsonl_path_in(&custom_receipt, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &custom_receipt, &expand_ctx),
             Some(claude_jsonl.clone())
         );
 
@@ -810,14 +900,32 @@ not valid json line
         let mut bad_sid = receipt.clone();
         bad_sid.session_id = "../outside".to_string();
         assert_eq!(
-            resolve_session_jsonl_path_in(&bad_sid, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &bad_sid, &expand_ctx),
+            None
+        );
+
+        // Recursive `**` and multi-segment `*/*` patterns are rejected.
+        assert_eq!(
+            crate::agent::resolve_session_pattern(
+                "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/**/{session_id}.jsonl",
+                &receipt,
+                &expand_ctx,
+            ),
+            None
+        );
+        assert_eq!(
+            crate::agent::resolve_session_pattern(
+                "${CLAUDE_CONFIG_DIR:-~/.claude}/*/*/{session_id}.jsonl",
+                &receipt,
+                &expand_ctx,
+            ),
             None
         );
 
         // When `receipt.session_path` exists on disk, it takes precedence.
         fs::write(&receipt.session_path, "{}\n").unwrap();
         assert_eq!(
-            resolve_session_jsonl_path_in(&receipt, Some(&claude_projects)),
+            resolve_session_jsonl_path_with_context(&config, &receipt, &expand_ctx),
             Some(receipt.session_path.clone())
         );
     }
@@ -827,9 +935,14 @@ not valid json line
         let tmp = TestDir::new();
         let store = VignobleStore::from_git_common_dir(tmp.path());
         store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
 
-        let claude_projects = tmp.path().join("claude-projects");
-        let slug_dir = claude_projects.join("-Users-test-Projects-repo-syrah");
+        let claude_config_dir = tmp.path().join("custom-claude");
+        let expand_ctx = PathExpandContext::for_home(tmp.path())
+            .with_env("CLAUDE_CONFIG_DIR", claude_config_dir.to_string_lossy());
+        let slug_dir = claude_config_dir
+            .join("projects")
+            .join("-Users-test-Projects-repo-syrah");
 
         let run_id = "20261129-010003-claude-follow";
         let mut receipt = sample_receipt(&store, run_id, RunStatus::Running);
@@ -882,13 +995,14 @@ not valid json line
             parcelle: None,
         };
         let mut out = Vec::new();
-        stream_run_logs_with_claude_dir(
+        stream_run_logs_with_context(
             &store,
+            &config,
             &receipt,
             &args,
             &mut out,
             Duration::from_millis(10),
-            Some(&claude_projects),
+            &expand_ctx,
         )
         .unwrap();
         writer.join().unwrap();
@@ -898,7 +1012,7 @@ not valid json line
             "[Bash] cargo check\nClaude check finished.\n"
         );
         assert_eq!(
-            read_inspect_log_tail_in(&receipt, 2, Some(&claude_projects)).unwrap(),
+            read_inspect_log_tail_with_context(&config, &receipt, 2, &expand_ctx).unwrap(),
             "[Bash] cargo check\nClaude check finished."
         );
     }
@@ -908,6 +1022,7 @@ not valid json line
         let tmp = TestDir::new();
         let store = VignobleStore::from_git_common_dir(tmp.path());
         store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
 
         // 1. Crashed tmux session during `--follow` flushes remaining lines, marks receipt `Crashed`, and exits.
         let tmux_run_id = "20261129-010004-crashed-tmux";
@@ -933,6 +1048,7 @@ not valid json line
         let mut out = Vec::new();
         stream_run_logs(
             &store,
+            &config,
             &tmux_receipt,
             &args,
             &mut out,
@@ -976,6 +1092,7 @@ not valid json line
         let mut pid_out = Vec::new();
         stream_run_logs(
             &store,
+            &config,
             &pid_receipt,
             &pid_args,
             &mut pid_out,
@@ -1006,6 +1123,107 @@ not valid json line
         assert_eq!(
             diff_scrollback_suffix("line 1\n\n", "line 1\nline 2\n"),
             "line 2\n"
+        );
+    }
+
+    #[test]
+    fn test_codex_and_opencode_logs_sync_minted_session_id_and_read_post_completion_session_jsonl()
+    {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
+
+        // 1. Codex run where stdout was redirected to `.session.jsonl` and `.log` contains stderr warnings.
+        let codex_run_id = "20261129-020000-codex01";
+        let mut codex_receipt = sample_receipt(&store, codex_run_id, RunStatus::Completed);
+        codex_receipt.profile = "codex".to_string();
+        fs::write(&codex_receipt.log_path, "WARN: MCP server stderr warning\n").unwrap();
+        fs::write(
+            &codex_receipt.session_path,
+            concat!(
+                r#"{"type":"thread.started","thread_id":"019c9999-1111-7000-8000-000000000042"}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cargo check","exit_code":0}}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Codex run finished."}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&codex_receipt).unwrap();
+
+        let args = LogsArgs {
+            run_id: codex_run_id.to_string(),
+            follow: false,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let mut out = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &codex_receipt,
+            &args,
+            &mut out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[bash] cargo check\nCodex run finished.\n"
+        );
+        assert_eq!(
+            store.read_receipt(codex_run_id).unwrap().session_id,
+            "019c9999-1111-7000-8000-000000000042"
+        );
+        assert_eq!(
+            read_effective_log_content(&config, &codex_receipt).unwrap(),
+            "[bash] cargo check\nCodex run finished.\n"
+        );
+
+        // 2. OpenCode run with `sessionID` in JSONL (later sub-agent `sessionID` does not overwrite primary).
+        let opencode_run_id = "20261129-020001-opencode01";
+        let mut opencode_receipt = sample_receipt(&store, opencode_run_id, RunStatus::Completed);
+        opencode_receipt.profile = "opencode".to_string();
+        fs::write(&opencode_receipt.log_path, "stderr info line\n").unwrap();
+        fs::write(
+            &opencode_receipt.session_path,
+            concat!(
+                r#"{"type":"tool_use","sessionID":"ses_opencode_777","part":{"type":"tool","tool":"bash","state":{"input":{"command":"cargo test"}}}}"#,
+                "\n",
+                r#"{"type":"text","sessionID":"ses_subagent_999","part":{"type":"text","text":"OpenCode run finished."}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&opencode_receipt).unwrap();
+
+        let oc_args = LogsArgs {
+            run_id: opencode_run_id.to_string(),
+            follow: false,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let mut oc_out = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &opencode_receipt,
+            &oc_args,
+            &mut oc_out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(oc_out).unwrap(),
+            "[bash] cargo test\nOpenCode run finished.\n"
+        );
+        assert_eq!(
+            store.read_receipt(opencode_run_id).unwrap().session_id,
+            "ses_opencode_777"
         );
     }
 }

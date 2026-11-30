@@ -262,7 +262,26 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
 
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
     let dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
-    let summary = extract_log_summary(&receipt.log_path).or_else(|| receipt.summary.take());
+
+    let session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        .and_then(|p| fs::read_to_string(p).ok());
+    if let Some(ref raw) = session_raw {
+        if let Some(minted_id) = crate::agent::extract_session_id_from_jsonl(raw) {
+            receipt.session_id = minted_id;
+        }
+    }
+
+    let session_summary = session_raw.as_deref().and_then(|raw| {
+        let formatted = crate::agent::format_session_jsonl(raw);
+        extract_summary_from_str(&formatted)
+    });
+    let summary =
+        if crate::agent::profile_redirects_stdout_to_session(&ctx.config, &receipt.profile) {
+            session_summary.or_else(|| extract_log_summary(&receipt.log_path))
+        } else {
+            extract_log_summary(&receipt.log_path).or(session_summary)
+        }
+        .or_else(|| receipt.summary.take());
 
     receipt.finished_at = Some(now_iso8601_utc());
     receipt.exit_code = Some(exit_code);
@@ -343,6 +362,10 @@ fn tee_stream<R: Read>(mut reader: R, log: Arc<Mutex<File>>, is_stderr: bool) {
 
 pub fn extract_log_summary(log_path: &Path) -> Option<String> {
     let content = fs::read_to_string(log_path).ok()?;
+    extract_summary_from_str(&content)
+}
+
+pub fn extract_summary_from_str(content: &str) -> Option<String> {
     let last_line = content
         .lines()
         .rev()
