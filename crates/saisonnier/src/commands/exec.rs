@@ -3,7 +3,8 @@ use crate::{
         tick::{self, TickArgs},
         ExecutionContext,
     },
-    store::{format_labels_env, now_iso8601_utc, RunStatus},
+    config::CommandSpec,
+    store::{format_labels_env, now_iso8601_utc, RunReceipt, RunStatus},
     template::{build_command, is_valid_env_var_name, render_placeholders, TemplateVars},
     tmux,
 };
@@ -13,9 +14,9 @@ use git_core::worktree::{
     clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees, set_agent_marker,
     unlock_worktree, worktree_head_sha,
 };
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -136,123 +137,187 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         receipt.model.as_deref(),
         args.model.as_deref(),
     );
-    let labels_env = format_labels_env(&receipt.labels);
-
-    let vars = TemplateVars {
-        run_id: &receipt.run_id,
-        prompt_file: &receipt.prompt_file,
-        branch: &receipt.branch,
-        cep: &receipt.cep,
-        path: &cep.path,
-        session_path: &receipt.session_path,
-        session_id: &receipt.session_id,
-        model: resolved_model.as_deref().unwrap_or(""),
-        labels: &labels_env,
-    };
-
-    let mut cmd = build_command(cmd_spec, &vars)?;
-    for (key, val) in &profile.env {
-        if !is_valid_env_var_name(key) {
-            bail!("Invalid environment variable name '{}' in profile env", key);
-        }
-        cmd.env(key, render_placeholders(val, &vars));
-    }
-    cmd.env("VIGNOBLE_SAISONNIER", "1")
-        .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
-        .env("SAISONNIER_RUN_ID", &receipt.run_id)
-        .env("SAISONNIER_PROMPT", &prompt)
-        .env("SAISONNIER_PROMPT_FILE", &receipt.prompt_file)
-        .env("SAISONNIER_SESSION_PATH", &receipt.session_path)
-        .env("SAISONNIER_SESSION_ID", &receipt.session_id)
-        .env("SAISONNIER_CEP", &receipt.cep)
-        .env("SAISONNIER_BRANCH", &receipt.branch)
-        .env("SAISONNIER_LABELS", &labels_env);
-    if let Some(ref model) = resolved_model {
-        cmd.env("SAISONNIER_MODEL", model);
-    } else {
-        cmd.env_remove("SAISONNIER_MODEL");
-    }
 
     let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
         .and_then(|p| fs::read_to_string(p).ok());
 
-    let exit_code = if args.resume || is_interactive {
-        if !receipt.tmux_session.is_empty() {
-            tmux::configure_session(&receipt.tmux_session, &receipt.cep, &receipt.branch);
+    let pre_run_failed_code = if let Some(ref spec) = ctx.config.hooks.pre_run {
+        match execute_hook(
+            ctx,
+            "pre_run",
+            spec,
+            &receipt,
+            &cep.path,
+            resolved_model.as_deref(),
+            inline,
+        ) {
+            Ok(0) => {
+                if let Ok(latest) = ctx.store.read_receipt(run_id) {
+                    if latest.status == RunStatus::Cancelled {
+                        return Ok(());
+                    }
+                    receipt.title = latest.title;
+                    receipt.labels = latest.labels;
+                    receipt.seen = receipt.seen || latest.seen;
+                }
+                None
+            }
+            Ok(code) => {
+                let msg = format!(
+                    "Error: lifecycle hook 'pre_run' for run '{}' exited with code {}\n",
+                    receipt.run_id, code
+                );
+                eprint!("{}", msg);
+                append_to_log_file(&receipt.log_path, msg.as_bytes());
+                Some(code)
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Error: lifecycle hook 'pre_run' for run '{}' failed to execute: {}\n",
+                    receipt.run_id, err
+                );
+                eprint!("{}", msg);
+                append_to_log_file(&receipt.log_path, msg.as_bytes());
+                Some(127)
+            }
         }
-        cmd.stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        let code = match cmd.status() {
-            Ok(status) => status.code().unwrap_or(-1),
-            Err(_) => 127,
+    } else {
+        None
+    };
+
+    let exit_code = if let Some(failed_code) = pre_run_failed_code {
+        failed_code
+    } else {
+        let labels_env = format_labels_env(&receipt.labels);
+        let exit_code_str = receipt.exit_code.map(|c| c.to_string()).unwrap_or_default();
+        let end_sha_str = receipt.end_sha.as_deref().unwrap_or("");
+        let vars = TemplateVars {
+            run_id: &receipt.run_id,
+            task_id: &receipt.task_id,
+            status: receipt.status.as_str(),
+            prompt_file: &receipt.prompt_file,
+            log_path: &receipt.log_path,
+            branch: &receipt.branch,
+            cep: &receipt.cep,
+            path: &cep.path,
+            start_sha: &receipt.start_sha,
+            end_sha: end_sha_str,
+            exit_code: &exit_code_str,
+            session_path: &receipt.session_path,
+            session_id: &receipt.session_id,
+            model: resolved_model.as_deref().unwrap_or(""),
+            labels: &labels_env,
         };
-        if !receipt.tmux_session.is_empty() {
-            let has_non_empty_print_log = !is_interactive
-                && fs::read_to_string(&receipt.log_path)
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-            if !has_non_empty_print_log {
-                if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
-                    if !captured.trim().is_empty() {
-                        if let Some(parent) = receipt.log_path.parent() {
-                            let _ = fs::create_dir_all(parent);
+
+        let mut cmd = build_command(cmd_spec, &vars)?;
+        for (key, val) in &profile.env {
+            if !is_valid_env_var_name(key) {
+                bail!("Invalid environment variable name '{}' in profile env", key);
+            }
+            cmd.env(key, render_placeholders(val, &vars));
+        }
+        cmd.env("VIGNOBLE_SAISONNIER", "1")
+            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env("SAISONNIER_RUN_ID", &receipt.run_id)
+            .env("SAISONNIER_TASK_ID", &receipt.task_id)
+            .env("SAISONNIER_STATUS", receipt.status.as_str())
+            .env("SAISONNIER_PROMPT", &prompt)
+            .env("SAISONNIER_PROMPT_FILE", &receipt.prompt_file)
+            .env("SAISONNIER_LOG_PATH", &receipt.log_path)
+            .env("SAISONNIER_SESSION_PATH", &receipt.session_path)
+            .env("SAISONNIER_SESSION_ID", &receipt.session_id)
+            .env("SAISONNIER_CEP", &receipt.cep)
+            .env("SAISONNIER_WORKTREE_PATH", &cep.path)
+            .env("SAISONNIER_BRANCH", &receipt.branch)
+            .env("SAISONNIER_START_SHA", &receipt.start_sha)
+            .env("SAISONNIER_END_SHA", end_sha_str)
+            .env("SAISONNIER_EXIT_CODE", &exit_code_str)
+            .env("SAISONNIER_LABELS", &labels_env);
+        if let Some(ref model) = resolved_model {
+            cmd.env("SAISONNIER_MODEL", model);
+        } else {
+            cmd.env_remove("SAISONNIER_MODEL");
+        }
+
+        if args.resume || is_interactive {
+            if !receipt.tmux_session.is_empty() {
+                tmux::configure_session(&receipt.tmux_session, &receipt.cep, &receipt.branch);
+            }
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let code = match cmd.status() {
+                Ok(status) => status.code().unwrap_or(-1),
+                Err(_) => 127,
+            };
+            if !receipt.tmux_session.is_empty() {
+                let has_non_empty_print_log = !is_interactive
+                    && fs::read_to_string(&receipt.log_path)
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                if !has_non_empty_print_log {
+                    if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                        if !captured.trim().is_empty() {
+                            if let Some(parent) = receipt.log_path.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let _ = fs::write(&receipt.log_path, captured);
                         }
-                        let _ = fs::write(&receipt.log_path, captured);
                     }
                 }
             }
-        }
-        code
-    } else {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            code
+        } else {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
-        if let Some(parent) = receipt.log_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let log_file = File::create(&receipt.log_path)
-            .with_context(|| format!("Failed to create log file {}", receipt.log_path.display()))?;
-        let shared_log = Arc::new(Mutex::new(log_file));
-
-        let spawn_result = cmd.spawn();
-        let code = match spawn_result {
-            Ok(mut child) => {
-                let stdout_pipe = child.stdout.take();
-                let stderr_pipe = child.stderr.take();
-
-                let log_out = Arc::clone(&shared_log);
-                let out_handle =
-                    stdout_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_out, false)));
-
-                let log_err = Arc::clone(&shared_log);
-                let err_handle =
-                    stderr_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, log_err, true)));
-
-                let status = child
-                    .wait()
-                    .context("Failed while waiting for agent child process")?;
-
-                if let Some(h) = out_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_handle {
-                    let _ = h.join();
-                }
-
-                status.code().unwrap_or(-1)
+            if let Some(parent) = receipt.log_path.parent() {
+                fs::create_dir_all(parent)?;
             }
-            Err(err) => {
-                if let Ok(mut f) = shared_log.lock() {
-                    let _ = writeln!(f, "Failed to spawn agent process: {}", err);
-                }
-                127
-            }
-        };
+            let log_file = File::create(&receipt.log_path).with_context(|| {
+                format!("Failed to create log file {}", receipt.log_path.display())
+            })?;
+            let shared_log = Arc::new(Mutex::new(log_file));
 
-        drop(shared_log);
-        code
+            let spawn_result = cmd.spawn();
+            let code = match spawn_result {
+                Ok(mut child) => {
+                    let stdout_pipe = child.stdout.take();
+                    let stderr_pipe = child.stderr.take();
+
+                    let log_out = Arc::clone(&shared_log);
+                    let out_handle = stdout_pipe
+                        .map(|pipe| thread::spawn(move || tee_stream(pipe, log_out, false)));
+
+                    let log_err = Arc::clone(&shared_log);
+                    let err_handle = stderr_pipe
+                        .map(|pipe| thread::spawn(move || tee_stream(pipe, log_err, true)));
+
+                    let status = child
+                        .wait()
+                        .context("Failed while waiting for agent child process")?;
+
+                    if let Some(h) = out_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_handle {
+                        let _ = h.join();
+                    }
+
+                    status.code().unwrap_or(-1)
+                }
+                Err(err) => {
+                    if let Ok(mut f) = shared_log.lock() {
+                        let _ = writeln!(f, "Failed to spawn agent process: {}", err);
+                    }
+                    127
+                }
+            };
+
+            drop(shared_log);
+            code
+        }
     };
 
     if let Ok(latest) = ctx.store.read_receipt(run_id) {
@@ -317,26 +382,46 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         unlock_worktree(&ctx.git, &cep.path)?;
         clear_agent_marker(&ctx.git, &receipt.cep)?;
 
-        if args.resume || is_interactive || !inline {
-            tick::execute(
-                ctx,
-                &TickArgs {
-                    model: None,
-                    parcelle: None,
-                    inline: false,
-                },
-            )?;
-        }
+        run_terminal_hooks(
+            ctx,
+            &mut receipt,
+            &cep.path,
+            resolved_model.as_deref(),
+            inline,
+        );
+
+        tick::execute(
+            ctx,
+            &TickArgs {
+                model: None,
+                parcelle: None,
+                inline,
+            },
+        )?;
         Ok(())
     } else if exit_code == 0 {
         receipt.status = RunStatus::Dirty;
         ctx.store.write_receipt(&receipt)?;
         set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
+        run_terminal_hooks(
+            ctx,
+            &mut receipt,
+            &cep.path,
+            resolved_model.as_deref(),
+            inline,
+        );
         Ok(())
     } else {
         receipt.status = RunStatus::Failed;
         ctx.store.write_receipt(&receipt)?;
         set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
+        run_terminal_hooks(
+            ctx,
+            &mut receipt,
+            &cep.path,
+            resolved_model.as_deref(),
+            inline,
+        );
         if inline && !args.resume {
             Ok(())
         } else {
@@ -346,6 +431,239 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 exit_code
             );
         }
+    }
+}
+
+fn append_to_log_file(log_path: &Path, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = file.write_all(bytes);
+        let _ = file.flush();
+    }
+}
+
+fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut RunReceipt) {
+    if let Ok(latest) = ctx.store.read_receipt(&receipt.run_id) {
+        receipt.title = latest.title;
+        receipt.labels = latest.labels;
+        receipt.seen = receipt.seen || latest.seen;
+    }
+}
+
+fn prepend_suite_bin_dirs_to_path() -> Option<std::ffi::OsString> {
+    let current_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
+    let mut candidate_dirs = Vec::new();
+    if let Some(arg0) = std::env::args_os().next() {
+        let p = PathBuf::from(arg0);
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let abs = if parent.is_absolute() {
+                parent.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(parent))
+                    .unwrap_or_else(|_| parent.to_path_buf())
+            };
+            candidate_dirs.push(abs);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidate_dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in candidate_dirs.into_iter().rev() {
+        if !paths.iter().any(|p| p == &dir) {
+            paths.insert(0, dir);
+        }
+    }
+    std::env::join_paths(paths).ok()
+}
+
+pub fn execute_hook(
+    ctx: &ExecutionContext,
+    hook_name: &str,
+    spec: &CommandSpec,
+    receipt: &RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+) -> Result<i32> {
+    let append_output_to_log = hook_name != "pre_run";
+    let labels_env = format_labels_env(&receipt.labels);
+    let exit_code_str = receipt.exit_code.map(|c| c.to_string()).unwrap_or_default();
+    let end_sha_str = receipt.end_sha.as_deref().unwrap_or("");
+    let model_str = model.or(receipt.model.as_deref()).unwrap_or("");
+
+    let vars = TemplateVars {
+        run_id: &receipt.run_id,
+        task_id: &receipt.task_id,
+        status: receipt.status.as_str(),
+        prompt_file: &receipt.prompt_file,
+        log_path: &receipt.log_path,
+        branch: &receipt.branch,
+        cep: &receipt.cep,
+        path: worktree_path,
+        start_sha: &receipt.start_sha,
+        end_sha: end_sha_str,
+        exit_code: &exit_code_str,
+        session_path: &receipt.session_path,
+        session_id: &receipt.session_id,
+        model: model_str,
+        labels: &labels_env,
+    };
+
+    let mut cmd = build_command(spec, &vars)?;
+    let hook_cwd = if worktree_path.is_dir() {
+        worktree_path
+    } else {
+        &ctx.main_repo_root
+    };
+    cmd.current_dir(hook_cwd);
+
+    if let Some(profile) = ctx.config.profiles.get(&receipt.profile) {
+        for (key, val) in &profile.env {
+            if is_valid_env_var_name(key) {
+                cmd.env(key, render_placeholders(val, &vars));
+            }
+        }
+    }
+
+    if let Some(updated_path) = prepend_suite_bin_dirs_to_path() {
+        cmd.env("PATH", updated_path);
+    }
+
+    cmd.env("VIGNOBLE_SAISONNIER", "1")
+        .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+        .env("SAISONNIER_HOOK", hook_name)
+        .env("SAISONNIER_RUN_ID", &receipt.run_id)
+        .env("SAISONNIER_TASK_ID", &receipt.task_id)
+        .env("SAISONNIER_STATUS", receipt.status.as_str())
+        .env("SAISONNIER_CEP", &receipt.cep)
+        .env("SAISONNIER_WORKTREE_PATH", worktree_path)
+        .env("SAISONNIER_BRANCH", &receipt.branch)
+        .env("SAISONNIER_START_SHA", &receipt.start_sha)
+        .env("SAISONNIER_END_SHA", end_sha_str)
+        .env("SAISONNIER_EXIT_CODE", &exit_code_str)
+        .env("SAISONNIER_LABELS", &labels_env)
+        .env("SAISONNIER_PROMPT_FILE", &receipt.prompt_file)
+        .env("SAISONNIER_SESSION_PATH", &receipt.session_path)
+        .env("SAISONNIER_SESSION_ID", &receipt.session_id)
+        .env("SAISONNIER_LOG_PATH", &receipt.log_path);
+
+    if !model_str.is_empty() {
+        cmd.env("SAISONNIER_MODEL", model_str);
+    } else {
+        cmd.env_remove("SAISONNIER_MODEL");
+    }
+
+    if inline {
+        cmd.env("SAISONNIER_RUNNER", "inline");
+    }
+
+    let output = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("Failed to spawn hook '{}'", hook_name))?;
+
+    let code = output.status.code().unwrap_or(1);
+    if !output.stdout.is_empty() {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(&output.stdout);
+        let _ = stdout.flush();
+    }
+    if !output.stderr.is_empty() {
+        let mut stderr = io::stderr();
+        let _ = stderr.write_all(&output.stderr);
+        let _ = stderr.flush();
+    }
+    if append_output_to_log || code != 0 {
+        append_to_log_file(&receipt.log_path, &output.stdout);
+        append_to_log_file(&receipt.log_path, &output.stderr);
+    }
+
+    Ok(code)
+}
+
+pub fn run_warning_hook(
+    ctx: &ExecutionContext,
+    hook_name: &str,
+    spec: &CommandSpec,
+    receipt: &RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+) {
+    match execute_hook(ctx, hook_name, spec, receipt, worktree_path, model, inline) {
+        Ok(0) => {}
+        Ok(code) => {
+            let msg = format!(
+                "Warning: lifecycle hook '{}' for run '{}' exited with code {}\n",
+                hook_name, receipt.run_id, code
+            );
+            eprint!("{}", msg);
+            append_to_log_file(&receipt.log_path, msg.as_bytes());
+        }
+        Err(err) => {
+            let msg = format!(
+                "Warning: lifecycle hook '{}' for run '{}' failed to execute: {}\n",
+                hook_name, receipt.run_id, err
+            );
+            eprint!("{}", msg);
+            append_to_log_file(&receipt.log_path, msg.as_bytes());
+        }
+    }
+}
+
+pub fn run_terminal_hooks(
+    ctx: &ExecutionContext,
+    receipt: &mut RunReceipt,
+    worktree_path: &Path,
+    model: Option<&str>,
+    inline: bool,
+) {
+    match receipt.status {
+        RunStatus::Completed => {
+            if let Some(ref spec) = ctx.config.hooks.on_completed {
+                run_warning_hook(
+                    ctx,
+                    "on_completed",
+                    spec,
+                    receipt,
+                    worktree_path,
+                    model,
+                    inline,
+                );
+                refresh_receipt_metadata(ctx, receipt);
+            }
+        }
+        RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed => {
+            if let Some(ref spec) = ctx.config.hooks.on_failed {
+                run_warning_hook(
+                    ctx,
+                    "on_failed",
+                    spec,
+                    receipt,
+                    worktree_path,
+                    model,
+                    inline,
+                );
+                refresh_receipt_metadata(ctx, receipt);
+            }
+        }
+        RunStatus::NoChanges | RunStatus::Running | RunStatus::Cancelled => {}
+    }
+
+    if let Some(ref spec) = ctx.config.hooks.post_run {
+        run_warning_hook(ctx, "post_run", spec, receipt, worktree_path, model, inline);
+        refresh_receipt_metadata(ctx, receipt);
     }
 }
 

@@ -118,4 +118,8 @@ git show origin/preprod:.gitlab-ci.yml | awk -F': ' '/CURRENT_STAGING/ {print $2
 default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile (prompted on first run if unset)
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
+
+[saisonnier.hooks]
+on_completed = 'saisonnier unhold --no-tick -l "depends-on:$SAISONNIER_RUN_ID" || true'
+post_run = "echo Finished {run_id} ({status})"
 ```

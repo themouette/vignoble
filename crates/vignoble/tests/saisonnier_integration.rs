@@ -5287,3 +5287,345 @@ git commit -m "Commit in repo-b"
     );
     assert!(env.store().list_receipts().unwrap().is_empty());
 }
+
+#[test]
+fn test_lifecycle_hooks_on_completed_and_post_run_unhold_dependent_task_before_tick() {
+    let env = TestEnv::setup(&["syrah"]);
+    let hooks_log = env._tmp.path().join("hooks-events.log");
+    let env_dump = env._tmp.path().join("completed-env.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.hooks]
+pre_run = '''
+printf 'pre_run:%s:%s:%s\n' "$SAISONNIER_HOOK" "$SAISONNIER_STATUS" "{{status}}" >> "{hooks_log}"
+'''
+on_completed = '''
+set -eu
+printf 'on_completed:%s:%s:%s\n' "$SAISONNIER_HOOK" "$SAISONNIER_STATUS" "{{status}}" >> "{hooks_log}"
+if [ ! -f "{env_dump}" ]; then
+  printf 'VIGNOBLE_SAISONNIER=%s\n' "$VIGNOBLE_SAISONNIER" > "{env_dump}"
+  printf 'HOOK=%s\n' "$SAISONNIER_HOOK" >> "{env_dump}"
+  printf 'RUN_ID=%s|%s\n' "$SAISONNIER_RUN_ID" "{{run_id}}" >> "{env_dump}"
+  printf 'TASK_ID=%s|%s\n' "$SAISONNIER_TASK_ID" "{{task_id}}" >> "{env_dump}"
+  printf 'STATUS=%s|%s\n' "$SAISONNIER_STATUS" "{{status}}" >> "{env_dump}"
+  printf 'CEP=%s|%s\n' "$SAISONNIER_CEP" "{{cep}}" >> "{env_dump}"
+  printf 'PATH=%s|%s|%s\n' "$SAISONNIER_WORKTREE_PATH" "{{path}}" "$(pwd -P)" >> "{env_dump}"
+  printf 'BRANCH=%s|%s\n' "$SAISONNIER_BRANCH" "{{branch}}" >> "{env_dump}"
+  printf 'START_SHA=%s|%s\n' "$SAISONNIER_START_SHA" "{{start_sha}}" >> "{env_dump}"
+  printf 'END_SHA=%s|%s\n' "$SAISONNIER_END_SHA" "{{end_sha}}" >> "{env_dump}"
+  printf 'EXIT_CODE=%s|%s\n' "$SAISONNIER_EXIT_CODE" "{{exit_code}}" >> "{env_dump}"
+  printf 'LABELS=%s|%s\n' "$SAISONNIER_LABELS" "{{labels}}" >> "{env_dump}"
+  printf 'PROMPT_FILE=%s|%s\n' "$SAISONNIER_PROMPT_FILE" "{{prompt_file}}" >> "{env_dump}"
+  printf 'SESSION_PATH=%s|%s\n' "$SAISONNIER_SESSION_PATH" "{{session_path}}" >> "{env_dump}"
+  printf 'SESSION_ID=%s|%s\n' "$SAISONNIER_SESSION_ID" "{{session_id}}" >> "{env_dump}"
+  printf 'LOG_PATH=%s|%s\n' "$SAISONNIER_LOG_PATH" "{{log_path}}" >> "{env_dump}"
+fi
+case "$SAISONNIER_LABELS" in
+  *step:1*)
+    saisonnier unhold --no-tick -l depends-on:1
+    ;;
+esac
+'''
+post_run = ["sh", "-c", "printf 'post_run:%s:%s:%s\\n' \"$SAISONNIER_HOOK\" \"$SAISONNIER_STATUS\" \"{{exit_code}}\" >> \"{hooks_log}\""]
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "work for $SAISONNIER_RUN_ID" > "step-$SAISONNIER_RUN_ID.txt"
+git add "step-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit $SAISONNIER_RUN_ID"
+'''
+"#,
+        hooks_log = hooks_log.display(),
+        env_dump = env_dump.display(),
+    ));
+
+    // Enqueue step 1 (ready) and step 2 (held with depends-on:1) without ticking yet.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/step-1",
+            "-l",
+            "feature:hooks",
+            "-l",
+            "step:1",
+            "Implement step 1",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--hold",
+            "-b",
+            "feat/step-2",
+            "-l",
+            "feature:hooks",
+            "-l",
+            "step:2",
+            "-l",
+            "depends-on:1",
+            "Implement step 2",
+        ])
+        .assert()
+        .success();
+
+    // Run a single inline tick: step 1 completes, its on_completed hook unholds step 2 with --no-tick,
+    // and the post-run tick immediately drains step 2 onto syrah.
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "step 2 must be drained by the post-run tick after on_completed unholds it"
+    );
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 2);
+    let step1 = receipts.iter().find(|r| r.branch == "feat/step-1").unwrap();
+    let step2 = receipts.iter().find(|r| r.branch == "feat/step-2").unwrap();
+    assert_eq!(step1.status, RunStatus::Completed);
+    assert_eq!(step2.status, RunStatus::Completed);
+
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "pre_run:pre_run:running:running",
+            "on_completed:on_completed:completed:completed",
+            "post_run:post_run:completed:0",
+            "pre_run:pre_run:running:running",
+            "on_completed:on_completed:completed:completed",
+            "post_run:post_run:completed:0",
+        ]
+    );
+
+    let dump = fs::read_to_string(&env_dump).unwrap();
+    let syrah_canon = env.cep_path("syrah").canonicalize().unwrap();
+    assert!(dump.contains("VIGNOBLE_SAISONNIER=1\n"));
+    assert!(dump.contains("HOOK=on_completed\n"));
+    assert!(dump.contains(&format!("RUN_ID={0}|{0}\n", step1.run_id)));
+    assert!(dump.contains(&format!("TASK_ID={0}|{0}\n", step1.task_id)));
+    assert!(dump.contains("STATUS=completed|completed\n"));
+    assert!(dump.contains("CEP=syrah|syrah\n"));
+    assert!(dump.contains(&format!("PATH={0}|{0}|{0}\n", syrah_canon.display())));
+    assert!(dump.contains("BRANCH=feat/step-1|feat/step-1\n"));
+    assert!(dump.contains(&format!("START_SHA={0}|{0}\n", step1.start_sha)));
+    assert!(dump.contains(&format!(
+        "END_SHA={0}|{0}\n",
+        step1.end_sha.as_deref().unwrap()
+    )));
+    assert!(dump.contains("EXIT_CODE=0|0\n"));
+    assert!(dump.contains("LABELS=feature:hooks,step:1|feature:hooks,step:1\n"));
+    assert!(dump.contains(&format!(
+        "PROMPT_FILE={0}|{0}\n",
+        step1.prompt_file.display()
+    )));
+    assert!(dump.contains(&format!(
+        "SESSION_PATH={0}|{0}\n",
+        step1.session_path.display()
+    )));
+    assert!(dump.contains(&format!("SESSION_ID={0}|{0}\n", step1.session_id)));
+    assert!(dump.contains(&format!("LOG_PATH={0}|{0}\n", step1.log_path.display())));
+}
+
+#[test]
+fn test_lifecycle_hooks_pre_run_nonzero_exit_fails_run_without_spawning_agent() {
+    let env = TestEnv::setup(&["syrah"]);
+    let agent_marker_file = env._tmp.path().join("agent-ran.txt");
+    let hooks_log = env._tmp.path().join("pre-run-fail-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.hooks]
+pre_run = '''
+printf 'pre_run:%s:%s\n' "$SAISONNIER_HOOK" "$SAISONNIER_STATUS" >> "{hooks_log}"
+echo "pre-flight check failed" >&2
+exit 42
+'''
+on_failed = '''
+printf 'on_failed:%s:%s:%s\n' "$SAISONNIER_HOOK" "$SAISONNIER_STATUS" "$SAISONNIER_EXIT_CODE" >> "{hooks_log}"
+'''
+post_run = '''
+printf 'post_run:%s:%s:%s\n' "$SAISONNIER_HOOK" "$SAISONNIER_STATUS" "$SAISONNIER_EXIT_CODE" >> "{hooks_log}"
+'''
+
+[saisonnier.profiles.worker]
+run = '''
+echo "agent should never run" > "{agent_marker_file}"
+'''
+"#,
+        hooks_log = hooks_log.display(),
+        agent_marker_file = agent_marker_file.display(),
+    ));
+
+    env.cmd()
+        .args(["enqueue", "--inline", "Task blocked by pre_run"])
+        .assert()
+        .success();
+
+    assert!(
+        !agent_marker_file.exists(),
+        "agent command must not execute when pre_run exits non-zero"
+    );
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let receipt = &receipts[0];
+    assert_eq!(receipt.status, RunStatus::Failed);
+    assert_eq!(receipt.exit_code, Some(42));
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+    let log_content = fs::read_to_string(&receipt.log_path).unwrap();
+    assert!(log_content.contains("pre-flight check failed"));
+
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "pre_run:pre_run:running",
+            "on_failed:on_failed:failed:42",
+            "post_run:post_run:failed:42",
+        ]
+    );
+}
+
+#[test]
+fn test_lifecycle_hooks_on_failed_dirty_no_changes_and_non_fatal_hook_errors() {
+    let env = TestEnv::setup(&["syrah", "merlot", "pinot"]);
+    let hooks_log = env._tmp.path().join("status-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "fail_worker"
+
+[saisonnier.hooks]
+on_completed = '''
+printf 'on_completed:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" >> "{hooks_log}"
+exit 9
+'''
+on_failed = '''
+printf 'on_failed:%s:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" "$SAISONNIER_EXIT_CODE" >> "{hooks_log}"
+exit 7
+'''
+post_run = '''
+printf 'post_run:%s:%s:%s\n' "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" "$SAISONNIER_EXIT_CODE" >> "{hooks_log}"
+exit 8
+'''
+
+[saisonnier.profiles.fail_worker]
+run = "exit 3"
+
+[saisonnier.profiles.dirty_worker]
+run = "echo uncommitted > dirty.txt"
+
+[saisonnier.profiles.noop_worker]
+run = "echo nothing changed"
+"#,
+        hooks_log = hooks_log.display(),
+    ));
+
+    // 1. Failed run triggers `on_failed` and `post_run`; hook failures log warnings without corrupting status.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "--profile",
+            "fail_worker",
+            "-b",
+            "feat/failed-run",
+            "Fail task",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: lifecycle hook 'on_failed'",
+        ))
+        .stderr(predicate::str::contains(
+            "Warning: lifecycle hook 'post_run'",
+        ));
+
+    // 2. Dirty run triggers `on_failed` and `post_run` and preserves `Dirty` status despite non-zero hook exit.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "--profile",
+            "dirty_worker",
+            "-b",
+            "feat/dirty-run",
+            "Dirty task",
+        ])
+        .assert()
+        .success();
+
+    // 3. NoChanges run skips `on_completed` and `on_failed`, runs `post_run`, and preserves `NoChanges` status.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "--profile",
+            "noop_worker",
+            "-b",
+            "feat/noop-run",
+            "Noop task",
+        ])
+        .assert()
+        .success();
+
+    let receipts = env.store().list_receipts().unwrap();
+    let failed_r = receipts
+        .iter()
+        .find(|r| r.branch == "feat/failed-run")
+        .unwrap();
+    let dirty_r = receipts
+        .iter()
+        .find(|r| r.branch == "feat/dirty-run")
+        .unwrap();
+    let noop_r = receipts
+        .iter()
+        .find(|r| r.branch == "feat/noop-run")
+        .unwrap();
+
+    assert_eq!(failed_r.status, RunStatus::Failed);
+    assert_eq!(dirty_r.status, RunStatus::Dirty);
+    assert_eq!(noop_r.status, RunStatus::NoChanges);
+
+    let failed_log = fs::read_to_string(&failed_r.log_path).unwrap();
+    assert!(failed_log.contains("Warning: lifecycle hook 'on_failed'"));
+    assert!(failed_log.contains("Warning: lifecycle hook 'post_run'"));
+
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "on_failed:feat/failed-run:failed:3",
+            "post_run:feat/failed-run:failed:3",
+            "on_failed:feat/dirty-run:dirty:0",
+            "post_run:feat/dirty-run:dirty:0",
+            "post_run:feat/noop-run:no_changes:0",
+        ]
+    );
+}

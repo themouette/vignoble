@@ -102,6 +102,12 @@ default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
 
+[saisonnier.hooks]
+pre_run = "echo Starting {run_id} on {cep}"
+on_completed = 'saisonnier unhold --no-tick -l "depends-on:$SAISONNIER_RUN_ID" || true'
+on_failed = ["notify-send", "Saisonnier failed", "{run_id} ({status})"]
+post_run = "echo Finished {run_id} ({status})"
+
 [saisonnier.profiles.pi]
 model = "opus"
 

@@ -464,6 +464,41 @@ impl ProfileConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct PartialHooksConfig {
+    pub pre_run: Option<CommandSpec>,
+    pub post_run: Option<CommandSpec>,
+    pub on_completed: Option<CommandSpec>,
+    pub on_failed: Option<CommandSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub pre_run: Option<CommandSpec>,
+    pub post_run: Option<CommandSpec>,
+    pub on_completed: Option<CommandSpec>,
+    pub on_failed: Option<CommandSpec>,
+}
+
+impl HooksConfig {
+    pub fn apply(&mut self, partial: PartialHooksConfig) {
+        if let Some(pre_run) = partial.pre_run {
+            self.pre_run = pre_run.is_non_empty().then_some(pre_run);
+        }
+        if let Some(post_run) = partial.post_run {
+            self.post_run = post_run.is_non_empty().then_some(post_run);
+        }
+        if let Some(on_completed) = partial.on_completed {
+            self.on_completed = on_completed.is_non_empty().then_some(on_completed);
+        }
+        if let Some(on_failed) = partial.on_failed {
+            self.on_failed = on_failed.is_non_empty().then_some(on_failed);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct PartialCepBaseSection {
     pub base_ref: Option<String>,
 }
@@ -477,6 +512,7 @@ pub struct PartialSaisonnierSection {
     pub branch_template: Option<String>,
     #[serde(alias = "base_ref")]
     pub base: Option<String>,
+    pub hooks: Option<PartialHooksConfig>,
     pub profiles: BTreeMap<String, PartialProfileConfig>,
 }
 
@@ -505,6 +541,7 @@ pub struct EffectiveConfig {
     pub branch_template: String,
     pub base: Option<String>,
     pub cep_base_ref: Option<String>,
+    pub hooks: HooksConfig,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub parcelles: BTreeMap<String, ParcelleConfig>,
 }
@@ -532,6 +569,7 @@ impl Default for EffectiveConfig {
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_string(),
             base: None,
             cep_base_ref: None,
+            hooks: HooksConfig::default(),
             profiles: BTreeMap::new(),
             parcelles: BTreeMap::new(),
         };
@@ -564,6 +602,9 @@ impl EffectiveConfig {
         }
         if let Some(base) = section.base {
             self.base = Some(base);
+        }
+        if let Some(hooks) = section.hooks {
+            self.hooks.apply(hooks);
         }
         for (name, partial_profile) in section.profiles {
             self.profiles
@@ -1646,6 +1687,90 @@ stages = ["prod", "staging"]
         assert_eq!(
             profile_binary_name("custom", &env_wrapped),
             "my-custom-agent"
+        );
+    }
+
+    #[test]
+    fn test_hooks_config_cascading_and_merging_across_global_repo_parcelle_and_local() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join(".config/vignoble");
+        let repos_dir = cfg_dir.join("repos");
+        std::fs::create_dir_all(&repos_dir).unwrap();
+
+        // 1. Global config defines all 4 hooks (mix of shell string and argv array).
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[saisonnier.hooks]
+pre_run = "echo global-pre {run_id}"
+post_run = ["notify-send", "global-post", "{status}"]
+on_completed = "echo global-completed"
+on_failed = "echo global-failed"
+
+[repos."web-ui".saisonnier.hooks]
+on_completed = "echo inline-repo-completed"
+
+[repos."work/web-ui".saisonnier.hooks]
+on_failed = ["alert", "parcelle-failed", "{exit_code}"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            cfg_dir.join("parcelles.toml"),
+            r#"
+[parcelle."work/web-ui"]
+path = "~/work/web-ui"
+"#,
+        )
+        .unwrap();
+
+        // 2. Centralized repo drop-in overrides `pre_run`.
+        std::fs::write(
+            repos_dir.join("web-ui.toml"),
+            r#"
+[saisonnier.hooks]
+pre_run = ["check-env", "{cep}"]
+"#,
+        )
+        .unwrap();
+
+        // 3. Local `.vignoble.toml` in repository root overrides `post_run`.
+        let work_repo = tmp.path().join("work/web-ui");
+        std::fs::create_dir_all(&work_repo).unwrap();
+        std::fs::write(
+            work_repo.join(".vignoble.toml"),
+            r#"
+[saisonnier.hooks]
+post_run = "echo local-post {branch}"
+"#,
+        )
+        .unwrap();
+
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let loaded = EffectiveConfig::load_with_context(
+            &work_repo,
+            Some(&work_repo),
+            Some("work/web-ui"),
+            Some(&expand_ctx),
+        )
+        .unwrap();
+
+        assert_eq!(
+            loaded.hooks,
+            HooksConfig {
+                pre_run: Some(CommandSpec::Argv(vec![
+                    "check-env".to_string(),
+                    "{cep}".to_string()
+                ])),
+                post_run: Some(CommandSpec::Shell("echo local-post {branch}".to_string())),
+                on_completed: Some(CommandSpec::Shell("echo inline-repo-completed".to_string())),
+                on_failed: Some(CommandSpec::Argv(vec![
+                    "alert".to_string(),
+                    "parcelle-failed".to_string(),
+                    "{exit_code}".to_string(),
+                ])),
+            }
         );
     }
 }
