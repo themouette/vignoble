@@ -234,8 +234,8 @@ version: {version}
 - **Inspect a task or run receipt:** `saisonnier inspect <cep|branch|task-or-run-id>`
 - **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [-b <branch>] [--recreate-branch] [--detach] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
 - **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
-- **Cancel a queued task or active worker:** `saisonnier cancel <cep|branch|task-or-run-id>`
-- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [--all]`
+- **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-l <label-filter>]` (alias: `saisonnier stop`)
+- **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [-l <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
 "#,
         working = AGENT_WORKING_SYMBOL,
         blocked = AGENT_BLOCKED_SYMBOL,

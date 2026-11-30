@@ -56,8 +56,8 @@ saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labe
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
 saisonnier label <id> +env:staging -old       # Add or remove key:value labels on a queued task or run receipt
 saisonnier edit <task-id>                     # Edit a queued task in $EDITOR (or via -p/-b/--base/--profile/-m/-l/--hold/--unhold)
-saisonnier cancel <cep|branch|id>             # Remove a queued task or stop an active worker
-saisonnier clean [<run-id>...]                # Remove reviewed run receipts and release held ceps
+saisonnier cancel [<cep|branch|id>...] [-l <filter>] # Remove queued tasks or stop active workers
+saisonnier clean [<run-id>...] [-a] [-l <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
 
 # Worker & Run Execution
 saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)

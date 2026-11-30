@@ -173,9 +173,9 @@ fn colored_after_help() -> String {
          \x20 {bin_name} resume [<cep|branch|run-id>]\n\
          \x20 {bin_name} attach [<cep|branch|run-id>]\n\
          \x20 {bin_name} detach\n\n\
-         \x20 # Cancel a queued task, stop a running worker, or clean finished runs\n\
-         \x20 {bin_name} cancel <cep|branch|task-or-run-id>\n\
-         \x20 {bin_name} clean <run-id>\n\n\
+         \x20 # Cancel queued tasks, stop running workers, or clean finished runs\n\
+         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-l <filter>]\n\
+         \x20 {bin_name} clean [<run-id>...] [-a] [-l <filter>]\n\n\
          {}",
         status_format_and_symbols_help_section(),
         config_help_section(),
@@ -628,6 +628,46 @@ mod tests {
                 assert_eq!(args.timeout, Some(15));
             }
             other => panic!("expected Wait, got {:?}", other),
+        }
+
+        let rm_label_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "rm",
+            "-a",
+            "-l",
+            "feature:auth",
+            "-l",
+            "-env:prod",
+        ])
+        .unwrap();
+        match rm_label_cmd.command {
+            Some(Commands::Clean(args)) => {
+                assert!(args.all);
+                assert!(args.ids.is_empty());
+                assert_eq!(args.label, vec!["feature:auth", "-env:prod"]);
+            }
+            other => panic!("expected Clean via rm alias, got {:?}", other),
+        }
+
+        let cancel_label_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "stop",
+            "syrah",
+            "merlot",
+            "-l",
+            "feature:auth",
+            "-l",
+            "-env:prod",
+            "--release",
+        ])
+        .unwrap();
+        match cancel_label_cmd.command {
+            Some(Commands::Cancel(args)) => {
+                assert_eq!(args.targets, vec!["syrah", "merlot"]);
+                assert_eq!(args.label, vec!["feature:auth", "-env:prod"]);
+                assert!(args.release);
+            }
+            other => panic!("expected Cancel via stop alias, got {:?}", other),
         }
     }
 }

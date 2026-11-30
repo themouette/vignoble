@@ -5,7 +5,7 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{RunReceipt, RunStatus},
+    store::{matches_label_filters, parse_label_filters, LabelFilter, RunReceipt, RunStatus},
 };
 use anyhow::{anyhow, bail, Result};
 use clap::Args;
@@ -31,12 +31,23 @@ pub struct CleanArgs {
     #[arg(short = 'f', long = "force")]
     pub force: bool,
 
+    /// Filter finished runs by label (e.g. key:value, key, -key, -key:value)
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub label: Vec<String>,
+
     /// Target remote parcelle configured under [parcelle.<name>]
     #[arg(long = "parcelle")]
     pub parcelle: Option<String>,
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
+    let label_filters = parse_label_filters(&args.label)?;
+
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["clean".to_string()];
         if args.completed {
@@ -48,7 +59,14 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         if args.force {
             forwarded.push("--force".to_string());
         }
-        forwarded.extend(args.ids.iter().cloned());
+        for filter in &args.label {
+            forwarded.push("--label".to_string());
+            forwarded.push(filter.clone());
+        }
+        if !args.ids.is_empty() {
+            forwarded.push("--".to_string());
+            forwarded.extend(args.ids.iter().cloned());
+        }
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
@@ -57,8 +75,29 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?;
     }
 
-    let targets = resolve_targets(ctx, args)?;
+    let targets = resolve_targets(ctx, args, &label_filters)?;
     if targets.is_empty() {
+        if !label_filters.is_empty() {
+            let matching_queued = ctx
+                .store
+                .list_tasks()?
+                .iter()
+                .filter(|t| matches_label_filters(&t.labels, &label_filters))
+                .count();
+            if matching_queued > 0 {
+                let label_args = args
+                    .label
+                    .iter()
+                    .map(|l| format!("-l {}", l))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "No matching finished runs to clean ({} queued task(s) match. Remove them with 'saisonnier cancel {}').",
+                    matching_queued, label_args
+                );
+                return Ok(());
+            }
+        }
         println!("No matching finished runs to clean.");
         return Ok(());
     }
@@ -84,7 +123,11 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_targets(ctx: &ExecutionContext, args: &CleanArgs) -> Result<Vec<RunReceipt>> {
+fn resolve_targets(
+    ctx: &ExecutionContext,
+    args: &CleanArgs,
+    label_filters: &[LabelFilter],
+) -> Result<Vec<RunReceipt>> {
     if !args.ids.is_empty() {
         let mut selected = Vec::new();
         for id in &args.ids {
@@ -98,6 +141,9 @@ fn resolve_targets(ctx: &ExecutionContext, args: &CleanArgs) -> Result<Vec<RunRe
                     receipt.run_id,
                     receipt.run_id
                 );
+            }
+            if !matches_label_filters(&receipt.labels, label_filters) {
+                continue;
             }
             if !selected
                 .iter()
@@ -114,6 +160,9 @@ fn resolve_targets(ctx: &ExecutionContext, args: &CleanArgs) -> Result<Vec<RunRe
         .into_iter()
         .filter(|r| {
             if r.status == RunStatus::Running {
+                return false;
+            }
+            if !matches_label_filters(&r.labels, label_filters) {
                 return false;
             }
             if args.all {

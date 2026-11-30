@@ -297,6 +297,8 @@ struct CleanRequest {
     all: bool,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    label: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -774,7 +776,8 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             cancel::execute(
                 &ctx,
                 &CancelArgs {
-                    id: (*task_id).to_string(),
+                    targets: vec![(*task_id).to_string()],
+                    label: Vec::new(),
                     release: false,
                     parcelle: None,
                 },
@@ -846,7 +849,8 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             cancel::execute(
                 &ctx,
                 &CancelArgs {
-                    id: (*run_id).to_string(),
+                    targets: vec![(*run_id).to_string()],
+                    label: Vec::new(),
                     release: body.release,
                     parcelle: None,
                 },
@@ -880,6 +884,7 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
                     completed: body.ids.is_empty() && !body.all,
                     all: body.all,
                     force: body.force,
+                    label: body.label.clone(),
                     parcelle: None,
                 },
             )?;
