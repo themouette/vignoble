@@ -1,8 +1,9 @@
-use crate::{config::EffectiveConfig, template::shell_quote};
-use anyhow::{bail, Context, Result};
-use cli_core::parcelle::resolve_parcelle;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use crate::config::EffectiveConfig;
+use anyhow::{bail, Result};
+use cli_core::{
+    parcelle::resolve_parcelle,
+    ssh::{run_ssh_interactive, shell_quote},
+};
 
 pub fn relay_command(
     config: &EffectiveConfig,
@@ -26,45 +27,18 @@ pub fn relay_command(
     };
 
     let remote_cmd = build_remote_command(&parcelle.path, saisonnier_args);
-
-    let mut cmd = Command::new("ssh");
-    if allocate_tty {
-        cmd.arg("-t");
-    }
-    cmd.arg(host).arg(&remote_cmd);
-
-    if let Some(payload) = stdin_payload {
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn ssh to '{}'", host))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(payload.as_bytes())?;
-        }
-        let status = child.wait()?;
-        if !status.success() {
-            bail!(
-                "Remote saisonnier on parcelle '{}' exited with {}",
-                resolved_name,
-                status
-            );
-        }
-    } else {
-        let status = cmd
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| format!("Failed to execute ssh to '{}'", host))?;
-        if !status.success() {
-            bail!(
-                "Remote saisonnier on parcelle '{}' exited with {}",
-                resolved_name,
-                status
-            );
-        }
+    let status = run_ssh_interactive(
+        host,
+        &remote_cmd,
+        stdin_payload.map(str::as_bytes),
+        allocate_tty,
+    )?;
+    if !status.success() {
+        bail!(
+            "Remote saisonnier on parcelle '{}' exited with {}",
+            resolved_name,
+            status
+        );
     }
 
     Ok(())

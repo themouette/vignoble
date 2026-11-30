@@ -4183,15 +4183,23 @@ path = "/work/repo"
     let lines: Vec<&str> = ssh_calls.lines().collect();
     assert_eq!(lines.len(), 2);
     assert!(
-        lines[0].starts_with("ARGS=-t devbox ")
-            && lines[0].contains("'--prompt' 'Hello interactive parcelle'")
+        lines[0].starts_with(
+            "ARGS=-t -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=/tmp/vignoble-ssh-"
+        ) && lines[0].contains(" devbox /bin/sh -c ")
+            && lines[0].contains("PATH=")
+            && lines[0].contains("--prompt")
+            && lines[0].contains("Hello interactive parcelle")
             && lines[0].ends_with("|STDIN="),
         "expected interactive run --parcelle to allocate ssh -t and pass --prompt, got: {}",
         lines[0]
     );
     assert!(
-        lines[1].starts_with("ARGS=devbox ")
-            && lines[1].contains("'--file' '-' '--detach'")
+        lines[1].starts_with(
+            "ARGS=-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=/tmp/vignoble-ssh-"
+        ) && lines[1].contains(" devbox /bin/sh -c ")
+            && lines[1].contains("PATH=")
+            && lines[1].contains("--file")
+            && lines[1].contains("--detach")
             && lines[1].ends_with("|STDIN=Hello detached parcelle"),
         "expected detached run -d --parcelle to omit -t and pass prompt via stdin, got: {}",
         lines[1]
