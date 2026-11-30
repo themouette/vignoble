@@ -1,6 +1,15 @@
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use cli_core::{config::resolve_repo_name, ui::color_str};
+use cli_core::{
+    config::{resolve_repo_name, PathExpandContext},
+    parcelle::ParcelleConfig,
+    ssh::{
+        is_ssh_auth_failure, run_ssh_background, shell_quote, HostConcurrencyLimiter,
+        SshCommandBuilder, SshError, SshMode, SshOutput,
+    },
+    ui::color_str,
+    version::{compare_remote_version, is_legacy_api_stderr, VersionDrift, API_VERSION},
+};
 use git_core::{
     refs::collect_branches_status_for,
     worktree::{list_agent_markers, list_worktrees},
@@ -35,9 +44,9 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     thread,
@@ -66,6 +75,23 @@ pub struct UiArgs {
     pub debug: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+pub struct ApiArgs {
+    /// Target repository path (defaults to current working directory)
+    #[arg(long = "cwd")]
+    pub cwd: Option<PathBuf>,
+
+    /// Print debug output for git commands
+    #[arg(short = 'd', long = "debug")]
+    pub debug: bool,
+
+    /// HTTP method (GET, POST, PUT, PATCH, DELETE)
+    pub method: String,
+
+    /// API endpoint path (for example /api/state or state)
+    pub endpoint: String,
+}
+
 #[derive(Clone)]
 struct ServerState {
     cwd: PathBuf,
@@ -73,6 +99,7 @@ struct ServerState {
     auth_token: String,
     port: u16,
     tmux_program: PathBuf,
+    parcelle_name: Option<String>,
 }
 
 impl ServerState {
@@ -83,6 +110,7 @@ impl ServerState {
             auth_token,
             port,
             tmux_program: PathBuf::from("tmux"),
+            parcelle_name: None,
         }
     }
 
@@ -94,7 +122,11 @@ impl ServerState {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
         let common_dir = git.git_common_dir()?;
-        let config = SaisonnierConfig::load(&self.cwd, Some(&main_repo_root))?;
+        let config = SaisonnierConfig::load_with_parcelle(
+            &self.cwd,
+            Some(&main_repo_root),
+            self.parcelle_name.as_deref(),
+        )?;
         let repo_name = resolve_repo_name(&self.cwd, Some(&main_repo_root))
             .unwrap_or_else(|| "repo".to_string());
         let store = VignobleStore::from_git_common_dir(&common_dir);
@@ -178,6 +210,7 @@ struct AppStateResponse {
     repo_name: String,
     main_repo_root: String,
     version: String,
+    api_version: u32,
     config: ConfigView,
     queued: Vec<QueuedTaskView>,
     active: Vec<RunView>,
@@ -351,6 +384,426 @@ pub fn execute(args: &UiArgs) -> Result<()> {
     let listener = TcpListener::bind(&bind_addr)
         .with_context(|| format!("Failed to bind local UI server on {}", bind_addr))?;
     serve_with_listener(listener, cwd, auth_token, args.debug, !args.no_open)
+}
+
+/// Execute the `vignoble api` subcommand and print the JSON response to stdout.
+pub fn execute_api(args: &ApiArgs) -> Result<()> {
+    match execute_api_inner(args) {
+        Ok(payload) => {
+            println!("{}", serde_json::to_string(&payload)?);
+            Ok(())
+        }
+        Err(err) => {
+            let err_payload = json!({
+                "error": err.to_string(),
+                "version": crate::VERSION,
+                "api_version": API_VERSION,
+            });
+            if let Ok(serialized) = serde_json::to_string(&err_payload) {
+                println!("{}", serialized);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn execute_api_inner(args: &ApiArgs) -> Result<Value> {
+    let cwd = match &args.cwd {
+        Some(path) => path.clone(),
+        None => env::current_dir().context("Could not determine current working directory")?,
+    };
+    let method_upper = args.method.trim().to_ascii_uppercase();
+    let body = if !std::io::stdin().is_terminal()
+        && !matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE")
+    {
+        read_stdin_bounded(MAX_REQUEST_BODY_BYTES)?
+    } else {
+        Vec::new()
+    };
+    let _guard = StdoutToStderrGuard::redirect();
+    dispatch_api_oneshot(&cwd, args.debug, &args.method, &args.endpoint, &body)
+}
+
+struct StdoutToStderrGuard {
+    #[cfg(unix)]
+    saved_stdout_fd: Option<i32>,
+}
+
+impl StdoutToStderrGuard {
+    fn redirect() -> Self {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn dup(oldfd: i32) -> i32;
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            let _ = std::io::stdout().flush();
+            unsafe {
+                let saved = dup(1);
+                if saved >= 0 {
+                    if dup2(2, 1) >= 0 {
+                        return Self {
+                            saved_stdout_fd: Some(saved),
+                        };
+                    }
+                    let _ = close(saved);
+                }
+            }
+            Self {
+                saved_stdout_fd: None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for StdoutToStderrGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = self.saved_stdout_fd.take() {
+            extern "C" {
+                fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            let _ = std::io::stdout().flush();
+            unsafe {
+                let _ = dup2(saved, 1);
+                let _ = close(saved);
+            }
+        }
+    }
+}
+
+/// Execute one API request against `cwd` and attach `version` and `api_version` fields.
+pub fn dispatch_api_oneshot(
+    cwd: &Path,
+    debug: bool,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<Value> {
+    let state = ServerState::new(cwd.to_path_buf(), debug, String::new(), 0);
+    dispatch_api_oneshot_with_state(&state, method, endpoint, body)
+}
+
+/// Execute an API request in-process for a local parcelle or over SSH for a remote parcelle.
+pub fn dispatch_parcelle_api(
+    parcelle: &ParcelleConfig,
+    parcelle_name: &str,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+    debug: bool,
+) -> Result<Value> {
+    dispatch_parcelle_api_with_ssh(
+        parcelle,
+        parcelle_name,
+        method,
+        endpoint,
+        body,
+        debug,
+        None,
+        None,
+    )
+}
+
+/// Execute a parcelle API request with optional SSH binary and control directory overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_parcelle_api_with_ssh(
+    parcelle: &ParcelleConfig,
+    parcelle_name: &str,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+    debug: bool,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> Result<Value> {
+    if let Some(host) = parcelle
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if body.len() > MAX_REQUEST_BODY_BYTES {
+            bail!(
+                "Request body too large ({} bytes exceeds {} byte limit)",
+                body.len(),
+                MAX_REQUEST_BODY_BYTES
+            );
+        }
+        let remote_path = parcelle.path.trim();
+        if remote_path.is_empty() {
+            bail!("Parcelle '{}' has an empty remote path", parcelle_name);
+        }
+        let normalized_method = method.trim().to_ascii_uppercase();
+        if normalized_method.is_empty() {
+            bail!("API method cannot be empty");
+        }
+        let trimmed_endpoint = endpoint.trim();
+        let _ = parse_oneshot_endpoint(trimmed_endpoint)?;
+
+        let mut remote_cmd = String::from("vignoble api");
+        if debug {
+            remote_cmd.push_str(" --debug");
+        }
+        remote_cmd.push_str(" --cwd ");
+        remote_cmd.push_str(&shell_quote(remote_path));
+        remote_cmd.push_str(" -- ");
+        remote_cmd.push_str(&shell_quote(&normalized_method));
+        remote_cmd.push(' ');
+        remote_cmd.push_str(&shell_quote(trimmed_endpoint));
+
+        let stdin_data = if body.is_empty() { None } else { Some(body) };
+        let output = run_parcelle_ssh_background(
+            host,
+            parcelle_name,
+            &remote_cmd,
+            stdin_data,
+            ssh_program,
+            control_dir,
+        )?;
+
+        if !output.status.success() {
+            let stderr = output.stderr_lossy();
+            let stdout = output.stdout_lossy();
+            if is_legacy_api_stderr(&stderr) || is_legacy_api_stderr(&stdout) {
+                if let Some(msg) = VersionDrift::LegacyRemote.error_message(parcelle_name) {
+                    bail!("{}", msg);
+                }
+            }
+            for candidate in [stdout.trim(), stderr.trim()] {
+                if let Ok(err_json) = serde_json::from_str::<Value>(candidate) {
+                    if let Some(err_msg) = err_json.get("error").and_then(Value::as_str) {
+                        if !err_msg.trim().is_empty() {
+                            bail!("{}", err_msg.trim());
+                        }
+                    }
+                }
+            }
+            let detail = if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            };
+            return Err(SshError::CommandFailed {
+                host: host.to_string(),
+                exit_code: output.status.code(),
+                stderr: detail,
+            }
+            .into());
+        }
+
+        let mut payload: Value = serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "Invalid JSON response from remote parcelle '{}' on host '{}'",
+                parcelle_name, host
+            )
+        })?;
+        let remote_version = payload.get("version").and_then(Value::as_str);
+        let remote_api = payload
+            .get("api_version")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let drift = compare_remote_version(crate::VERSION, API_VERSION, remote_version, remote_api);
+        if !drift.is_compatible() {
+            if let Some(msg) = drift.error_message(parcelle_name) {
+                bail!("{}", msg);
+            }
+            bail!(
+                "Incompatible remote vignoble version on parcelle '{}'",
+                parcelle_name
+            );
+        }
+        if let Some(badge) = drift.drift_badge() {
+            if let Value::Object(ref mut map) = payload {
+                map.insert("version_drift".to_string(), json!(badge.clone()));
+                if let Some(Value::Object(ref mut state_map)) = map.get_mut("state") {
+                    state_map.insert("version_drift".to_string(), json!(badge));
+                }
+            }
+        }
+        return Ok(payload);
+    }
+
+    let raw_path = parcelle.path.trim();
+    if raw_path.is_empty() {
+        bail!("Parcelle '{}' has an empty repository path", parcelle_name);
+    }
+    let local_path = PathExpandContext::from_env()
+        .map(|ctx| ctx.expand_path(raw_path))
+        .unwrap_or_else(|_| PathBuf::from(raw_path));
+    let mut state = ServerState::new(local_path, debug, String::new(), 0);
+    if !parcelle_name.trim().is_empty() {
+        state.parcelle_name = Some(parcelle_name.trim().to_string());
+    }
+    dispatch_api_oneshot_with_state(&state, method, endpoint, body)
+}
+
+fn run_parcelle_ssh_background(
+    host: &str,
+    parcelle_name: &str,
+    remote_cmd: &str,
+    stdin_data: Option<&[u8]>,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> std::result::Result<SshOutput, SshError> {
+    if ssh_program.is_none() && control_dir.is_none() {
+        return run_ssh_background(host, Some(parcelle_name), remote_cmd, stdin_data);
+    }
+
+    let mut builder = SshCommandBuilder::new(host, remote_cmd).mode(SshMode::Background);
+    if let Some(prog) = ssh_program {
+        builder = builder.ssh_program(prog);
+    }
+    if let Some(dir) = control_dir {
+        builder = builder.control_dir(dir);
+    }
+
+    let mut cmd = builder.build_command()?;
+    let _permit = HostConcurrencyLimiter::global().acquire(&builder.host);
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    let mut child = cmd.spawn().map_err(|source| SshError::Io {
+        host: builder.host.clone(),
+        source,
+    })?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(data) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SshError::Io {
+                        host: builder.host.clone(),
+                        source: e,
+                    });
+                }
+            }
+        }
+    }
+
+    let output = child.wait_with_output().map_err(|source| SshError::Io {
+        host: builder.host.clone(),
+        source,
+    })?;
+
+    if !output.status.success() {
+        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if is_ssh_auth_failure(output.status.code(), &stderr_str) {
+            return Err(SshError::AuthRequired {
+                host: builder.host.clone(),
+                parcelle_name: Some(parcelle_name.to_string()),
+                stderr: stderr_str,
+            });
+        }
+    }
+
+    Ok(SshOutput {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+fn dispatch_api_oneshot_with_state(
+    state: &ServerState,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+) -> Result<Value> {
+    if body.len() > MAX_REQUEST_BODY_BYTES {
+        bail!(
+            "Request body too large ({} bytes exceeds {} byte limit)",
+            body.len(),
+            MAX_REQUEST_BODY_BYTES
+        );
+    }
+    let normalized_method = method.trim().to_ascii_uppercase();
+    if normalized_method.is_empty() {
+        bail!("API method cannot be empty");
+    }
+    let (canonical_path, owned_segments, query) = parse_oneshot_endpoint(endpoint)?;
+    let segment_refs: Vec<&str> = owned_segments.iter().map(String::as_str).collect();
+    let req = HttpRequest {
+        method: normalized_method,
+        path: canonical_path,
+        query,
+        headers: HashMap::new(),
+        body: body.to_vec(),
+    };
+    let mut payload = dispatch_api(&req, &segment_refs, state)?;
+    inject_version_envelope(&mut payload);
+    Ok(payload)
+}
+
+fn parse_oneshot_endpoint(
+    endpoint: &str,
+) -> Result<(String, Vec<String>, HashMap<String, String>)> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        bail!("API endpoint cannot be empty");
+    }
+    let (raw_path, raw_query) = match trimmed.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (trimmed, None),
+    };
+    let decoded_path = percent_decode(raw_path);
+    let query = raw_query.map(parse_query_string).unwrap_or_default();
+
+    let mut segments: Vec<String> = decoded_path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if segments.first().map(String::as_str) == Some("api") {
+        segments.remove(0);
+    }
+    let canonical_path = if segments.is_empty() {
+        "/api".to_string()
+    } else {
+        format!("/api/{}", segments.join("/"))
+    };
+    Ok((canonical_path, segments, query))
+}
+
+fn inject_version_envelope(payload: &mut Value) {
+    if let Value::Object(ref mut map) = payload {
+        map.insert("version".to_string(), json!(crate::VERSION));
+        map.insert("api_version".to_string(), json!(API_VERSION));
+    }
+}
+
+fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .context("Failed to read request body from stdin")?;
+    if buf.len() > max_bytes {
+        bail!(
+            "Request body too large ({} bytes exceeds {} byte limit)",
+            buf.len(),
+            max_bytes
+        );
+    }
+    if buf.iter().all(|b| b.is_ascii_whitespace()) {
+        buf.clear();
+    }
+    Ok(buf)
 }
 
 pub fn serve_with_listener(
@@ -1135,6 +1588,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
         repo_name: ctx.repo_name.clone(),
         main_repo_root: ctx.main_repo_root.display().to_string(),
         version: crate::VERSION.to_string(),
+        api_version: API_VERSION,
         config: config_view,
         queued,
         active,
@@ -2953,5 +3407,317 @@ git commit -m "Held worker commit"
             .collect();
         assert!(branches.contains(&"feat/ui-held"));
         assert!(branches.contains(&"feat/ui-held-2"));
+    }
+
+    #[test]
+    fn test_dispatch_api_oneshot_state_and_enqueue_with_version_envelope() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("oneshot-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+        let state_payload =
+            dispatch_api_oneshot(&repo_dir, false, "GET", "/api/state", &[]).unwrap();
+        assert_eq!(state_payload["version"], json!(crate::VERSION));
+        assert_eq!(state_payload["api_version"], json!(API_VERSION));
+        assert_eq!(state_payload["repo_name"], json!("oneshot-repo"));
+        assert!(state_payload["worktrees"].is_array());
+        assert_eq!(state_payload["queued"], json!([]));
+        assert_eq!(state_payload["active"], json!([]));
+        assert_eq!(state_payload["recent"], json!([]));
+
+        let stripped_state = dispatch_api_oneshot(&repo_dir, false, "get", "state", &[]).unwrap();
+        assert_eq!(stripped_state["version"], json!(crate::VERSION));
+        assert_eq!(stripped_state["api_version"], json!(API_VERSION));
+        assert_eq!(stripped_state["repo_name"], json!("oneshot-repo"));
+
+        let body = serde_json::to_vec(&json!({
+            "title": "Oneshot Task",
+            "prompt": "Implement oneshot test",
+            "branch": "feat/oneshot",
+            "no_tick": true
+        }))
+        .unwrap();
+        let enq_payload =
+            dispatch_api_oneshot(&repo_dir, false, "POST", "/api/tasks", &body).unwrap();
+        assert_eq!(enq_payload["ok"], json!(true));
+        assert_eq!(enq_payload["version"], json!(crate::VERSION));
+        assert_eq!(enq_payload["api_version"], json!(API_VERSION));
+        assert_eq!(enq_payload["state"]["version"], json!(crate::VERSION));
+        assert_eq!(enq_payload["state"]["api_version"], json!(API_VERSION));
+        assert_eq!(enq_payload["state"]["queued"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            enq_payload["state"]["queued"][0]["title"],
+            json!("Oneshot Task")
+        );
+        assert_eq!(
+            enq_payload["state"]["queued"][0]["branch"],
+            json!("feat/oneshot")
+        );
+    }
+
+    #[test]
+    fn test_dispatch_parcelle_api_local_executes_in_process() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("local-parcelle-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+        let parcelle = ParcelleConfig::local(repo_dir.display().to_string());
+        let state = dispatch_parcelle_api(
+            &parcelle,
+            "local-parcelle-repo",
+            "GET",
+            "/api/state",
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(state["version"], json!(crate::VERSION));
+        assert_eq!(state["api_version"], json!(API_VERSION));
+        assert_eq!(state["repo_name"], json!("local-parcelle-repo"));
+
+        let body = serde_json::to_vec(&json!({
+            "title": "Local Parcelle Task",
+            "prompt": "Enqueue in-process",
+            "branch": "feat/local-parcelle",
+            "no_tick": true
+        }))
+        .unwrap();
+        let enq = dispatch_parcelle_api(
+            &parcelle,
+            "local-parcelle-repo",
+            "POST",
+            "/api/tasks",
+            &body,
+            false,
+        )
+        .unwrap();
+        assert_eq!(enq["ok"], json!(true));
+        assert_eq!(
+            enq["state"]["queued"][0]["branch"],
+            json!("feat/local-parcelle")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dispatch_parcelle_api_remote_healthy_drift_legacy_and_incompatible_api() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let control_dir = tmp.path().join("ssh-ctrl");
+        fs::create_dir_all(&control_dir).unwrap();
+        fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ssh_log = tmp.path().join("ssh-calls.txt");
+        let write_fake_ssh = |name: &str, body: &str| -> PathBuf {
+            let path = tmp.path().join(name);
+            fs::write(&path, body).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        // (a) Healthy remote `vignoble api` (plus compatible RemoteBehind version drift badge and stdin forwarding).
+        let healthy_ssh = write_fake_ssh(
+            "fake-ssh-healthy",
+            &format!(
+                "#!/bin/sh\nbody=\"$(cat)\"\nprintf 'ARGS=%s|STDIN=%s\\n' \"$*\" \"$body\" >> '{}'\nprintf '{{\"ok\":true,\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-web-ui\",\"state\":{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-web-ui\",\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}}}\\n'\n",
+                ssh_log.display(),
+                API_VERSION,
+                API_VERSION
+            ),
+        );
+
+        let parcelle = ParcelleConfig::remote("devbox", "/work/web-ui");
+        let payload = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "POST",
+            "/api/tasks",
+            b"{\"prompt\":\"Remote task\"}",
+            false,
+            Some(&healthy_ssh),
+            Some(&control_dir),
+        )
+        .unwrap();
+
+        let expected_badge = format!(
+            "v0.0.1 → v{} available",
+            crate::VERSION.trim_start_matches('v')
+        );
+        assert_eq!(payload["version"], json!("0.0.1"));
+        assert_eq!(payload["api_version"], json!(API_VERSION));
+        assert_eq!(payload["repo_name"], json!("remote-web-ui"));
+        assert_eq!(payload["version_drift"], json!(expected_badge));
+        assert_eq!(payload["state"]["version_drift"], json!(expected_badge));
+
+        let logged = fs::read_to_string(&ssh_log).unwrap();
+        assert!(logged.contains("-o ControlMaster=auto"));
+        assert!(logged.contains("-o BatchMode=yes"));
+        assert!(logged.contains("devbox /bin/sh -c "));
+        assert!(logged.contains("vignoble api --cwd"));
+        assert!(logged.contains("/work/web-ui"));
+        assert!(logged.contains(" -- "));
+        assert!(logged.contains("POST"));
+        assert!(logged.contains("/api/tasks"));
+        assert!(logged.contains("|STDIN={\"prompt\":\"Remote task\"}"));
+
+        // (b) Legacy remote binary without `api` subcommand.
+        let legacy_ssh = write_fake_ssh(
+            "fake-ssh-legacy",
+            "#!/bin/sh\necho \"Error: Unknown command 'api'. Available suite tools: sarment, cep, saisonnier\" >&2\nexit 1\n",
+        );
+        let legacy_err = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "GET",
+            "/api/state",
+            &[],
+            false,
+            Some(&legacy_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            legacy_err.to_string(),
+            "Remote vignoble is outdated — run 'vignoble update --parcelle devbox/web-ui'"
+        );
+
+        // (c1) Incompatible older remote `api_version`.
+        let older_api_ssh = write_fake_ssh(
+            "fake-ssh-older-api",
+            "#!/bin/sh\nprintf '{\"version\":\"0.1.0\",\"api_version\":0,\"repo_name\":\"remote-web-ui\"}\\n'\n",
+        );
+        let older_api_err = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "GET",
+            "/api/state",
+            &[],
+            false,
+            Some(&older_api_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            older_api_err.to_string(),
+            format!(
+                "Incompatible remote vignoble api_version 0 (local: {}) — run 'vignoble update --parcelle devbox/web-ui'",
+                API_VERSION
+            )
+        );
+
+        // (c2) Incompatible newer remote `api_version`.
+        let newer_api_ssh = write_fake_ssh(
+            "fake-ssh-newer-api",
+            &format!(
+                "#!/bin/sh\nprintf '{{\"version\":\"99.0.0\",\"api_version\":{},\"repo_name\":\"remote-web-ui\"}}\\n'\n",
+                API_VERSION + 1
+            ),
+        );
+        let newer_api_err = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "GET",
+            "/api/state",
+            &[],
+            false,
+            Some(&newer_api_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            newer_api_err.to_string(),
+            format!(
+                "Remote vignoble api_version {} is newer than local ({}) — run 'vignoble update'",
+                API_VERSION + 1,
+                API_VERSION
+            )
+        );
+
+        // (d) SSH BatchMode authentication failure.
+        let auth_fail_ssh = write_fake_ssh(
+            "fake-ssh-auth-fail",
+            "#!/bin/sh\necho 'user@devbox: Permission denied (publickey).' >&2\nexit 255\n",
+        );
+        let auth_err = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "GET",
+            "/api/state",
+            &[],
+            false,
+            Some(&auth_fail_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            auth_err.to_string(),
+            "🔒 SSH auth required — run 'parcelle visit devbox/web-ui'"
+        );
+
+        // (e) Remote JSON error envelope on non-zero exit (matching `execute_api` stdout output).
+        let json_err_ssh = write_fake_ssh(
+            "fake-ssh-json-err",
+            r#"#!/bin/sh
+cat <<'EOF'
+{"error":"No run receipt found matching 'run-999'","version":"0.4.0","api_version":1}
+EOF
+echo "Error: No run receipt found matching 'run-999'" >&2
+exit 1
+"#,
+        );
+        let json_err = dispatch_parcelle_api_with_ssh(
+            &parcelle,
+            "devbox/web-ui",
+            "GET",
+            "/api/runs/run-999",
+            &[],
+            false,
+            Some(&json_err_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err();
+        assert_eq!(
+            json_err.to_string(),
+            "No run receipt found matching 'run-999'"
+        );
     }
 }

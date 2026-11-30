@@ -186,6 +186,10 @@ enum Commands {
         command: AgentStateCommand,
     },
 
+    /// Dispatch one-shot JSON RPC calls for local and remote parcelles
+    #[command(hide = true)]
+    Api(ui::ApiArgs),
+
     /// Run sarment branch stage commands directly via vignoble
     #[command(external_subcommand)]
     External(Vec<OsString>),
@@ -249,6 +253,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Plugin { ref command } => plugin::execute(command, VERSION),
         Commands::Ui(ref args) => ui::execute(args),
         Commands::AgentState { ref command } => agent_state::execute(command),
+        Commands::Api(ref args) => ui::execute_api(args),
         Commands::External(ext_args) => {
             let Some((subtool, rest)) = ext_args.split_first() else {
                 anyhow::bail!("Unknown subcommand");
