@@ -1,0 +1,1007 @@
+use crate::config::{
+    atomic_write_file, discover_global_config_paths, load_toml_file, PathExpandContext,
+};
+use crate::error::{CliError, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
+
+pub const VIGNOBLE_APP_NAME: &str = "vignoble";
+pub const PARCELLES_FILE_NAME: &str = "parcelles.toml";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ParcelleConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub path: String,
+}
+
+impl ParcelleConfig {
+    pub fn local(path: impl Into<String>) -> Self {
+        Self {
+            host: None,
+            path: path.into(),
+        }
+    }
+
+    pub fn remote(host: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            host: Some(host.into()),
+            path: path.into(),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.host.as_deref().is_some_and(|h| !h.trim().is_empty())
+    }
+
+    pub fn is_local(&self) -> bool {
+        !self.is_remote()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PartialParcelleConfig {
+    pub host: Option<String>,
+    pub path: Option<String>,
+}
+
+/// Reject empty tokens, tokens that start with `-`, and tokens with whitespace or control characters.
+pub fn validate_parcelle_token(token: &str, kind: &str) -> Result<()> {
+    if token.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Invalid {kind}: value cannot be empty."
+        )));
+    }
+    if token.starts_with('-') {
+        return Err(CliError::Parcelle(format!(
+            "Invalid {kind} '{token}': value cannot start with '-'."
+        )));
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CliError::Parcelle(format!(
+            "Invalid {kind} '{token}': value cannot contain whitespace or control characters."
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an SSH host token such as `devbox` or `user@devbox.example.com`.
+pub fn validate_ssh_host(host: &str) -> Result<()> {
+    validate_parcelle_token(host, "SSH host")?;
+    if host.contains('/') || host.contains('\\') {
+        return Err(CliError::Parcelle(format!(
+            "Invalid SSH host '{host}': value cannot contain path separators."
+        )));
+    }
+    if let Some((user, hostname)) = host.rsplit_once('@') {
+        if user.is_empty() || hostname.is_empty() {
+            return Err(CliError::Parcelle(format!(
+                "Invalid SSH host '{host}': user and hostname must be non-empty."
+            )));
+        }
+        validate_parcelle_token(user, "SSH user")?;
+        validate_parcelle_token(hostname, "SSH hostname")?;
+    }
+    Ok(())
+}
+
+/// Validate a parcelle name for safe use in `<parcelle>:<cep>` specs and config paths.
+pub fn validate_parcelle_name(name: &str) -> Result<()> {
+    validate_parcelle_token(name, "parcelle name")?;
+    if name.contains(':') {
+        return Err(CliError::Parcelle(format!(
+            "Invalid parcelle name '{name}': value cannot contain ':'."
+        )));
+    }
+    if name.contains('\\') {
+        return Err(CliError::Parcelle(format!(
+            "Invalid parcelle name '{name}': value cannot contain '\\'."
+        )));
+    }
+    if name.starts_with('/') || name.ends_with('/') {
+        return Err(CliError::Parcelle(format!(
+            "Invalid parcelle name '{name}': value cannot start or end with '/'."
+        )));
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() {
+            return Err(CliError::Parcelle(format!(
+                "Invalid parcelle name '{name}': value cannot contain empty '/' segments."
+            )));
+        }
+        if segment.starts_with('-') {
+            return Err(CliError::Parcelle(format!(
+                "Invalid parcelle name '{name}': segment '{segment}' cannot start with '-'."
+            )));
+        }
+        if segment == "." || segment == ".." {
+            return Err(CliError::Parcelle(format!(
+                "Invalid parcelle name '{name}': value cannot contain '.' or '..' segments."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Extract the short host label from an SSH host string.
+/// Keep IPv4 and IPv6 literals intact.
+pub fn short_host_label(ssh_host: &str) -> &str {
+    let trimmed = ssh_host.trim();
+    let host = trimmed.rsplit_once('@').map_or(trimmed, |(_, h)| h);
+    if host.is_empty() {
+        return host;
+    }
+    let is_ipv6_or_bracketed = host.contains(':') || host.starts_with('[');
+    let is_ipv4 = host.contains('.')
+        && host
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()));
+    if is_ipv6_or_bracketed || is_ipv4 {
+        return host;
+    }
+    match host.split_once('.') {
+        Some((short, _)) if !short.is_empty() => short,
+        _ => host,
+    }
+}
+
+fn is_same_local_parcelle(existing: Option<&ParcelleConfig>, repo_root: &Path) -> bool {
+    match existing {
+        None => true,
+        Some(cfg) => cfg.is_local() && Path::new(&cfg.path) == repo_root,
+    }
+}
+
+/// Derive a deterministic name (`<repo>` or `<parent>/<repo>`) for a local repository root.
+pub fn derive_local_parcelle_name(
+    repo_root: &Path,
+    existing: &BTreeMap<String, ParcelleConfig>,
+) -> Result<String> {
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CliError::Parcelle(format!(
+                "Cannot derive parcelle name from path '{}'.",
+                repo_root.display()
+            ))
+        })?;
+    validate_parcelle_name(repo_name)?;
+
+    if is_same_local_parcelle(existing.get(repo_name), repo_root) {
+        return Ok(repo_name.to_string());
+    }
+
+    if let Some(parent_name) = repo_root
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        let fallback = format!("{parent_name}/{repo_name}");
+        validate_parcelle_name(&fallback)?;
+        if is_same_local_parcelle(existing.get(&fallback), repo_root) {
+            return Ok(fallback);
+        }
+        return Err(CliError::Parcelle(format!(
+            "Parcelle names '{repo_name}' and '{fallback}' are already in use. Pass '--name <name>' to choose a unique parcelle name."
+        )));
+    }
+
+    Err(CliError::Parcelle(format!(
+        "Parcelle name '{repo_name}' is already in use. Pass '--name <name>' to choose a unique parcelle name."
+    )))
+}
+
+/// Derive `<short-host>/<repo>` from an SSH host and remote repository path.
+pub fn derive_remote_parcelle_name(ssh_host: &str, remote_repo_path: &str) -> Result<String> {
+    validate_ssh_host(ssh_host)?;
+    let short_host = short_host_label(ssh_host);
+    validate_parcelle_token(short_host, "SSH host label")?;
+
+    let trimmed_path = remote_repo_path.trim().trim_end_matches('/');
+    let repo_name = trimmed_path.rsplit('/').next().unwrap_or("");
+    if repo_name.is_empty() || repo_name == "~" || repo_name == "." || repo_name == ".." {
+        return Err(CliError::Parcelle(format!(
+            "Cannot derive repository name from remote path '{remote_repo_path}'."
+        )));
+    }
+
+    let candidate = format!("{short_host}/{repo_name}");
+    validate_parcelle_name(&candidate)?;
+    Ok(candidate)
+}
+
+/// Resolve a parcelle query across four steps: exact match, unique repository suffix match, unique host prefix match, or error.
+pub fn resolve_parcelle<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(CliError::Parcelle(
+            "Parcelle name cannot be empty.".to_string(),
+        ));
+    }
+
+    if let Some((name, cfg)) = parcelles.get_key_value(query) {
+        return Ok((name.as_str(), cfg));
+    }
+
+    let suffix_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+        .iter()
+        .filter(|(name, _)| {
+            name.rsplit_once('/')
+                .is_some_and(|(prefix, repo)| !prefix.is_empty() && repo == query)
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect();
+    if suffix_matches.len() == 1 {
+        return Ok(suffix_matches[0]);
+    }
+    if suffix_matches.len() > 1 {
+        let names: Vec<&str> = suffix_matches.iter().map(|(n, _)| *n).collect();
+        return Err(CliError::Parcelle(format!(
+            "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+            names.join(", ")
+        )));
+    }
+
+    let prefix_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+        .iter()
+        .filter(|(name, _)| {
+            name.split_once('/')
+                .is_some_and(|(host, suffix)| host == query && !suffix.is_empty())
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect();
+    if prefix_matches.len() == 1 {
+        return Ok(prefix_matches[0]);
+    }
+    if prefix_matches.len() > 1 {
+        let names: Vec<&str> = prefix_matches.iter().map(|(n, _)| *n).collect();
+        return Err(CliError::Parcelle(format!(
+            "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+            names.join(", ")
+        )));
+    }
+
+    if parcelles.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Unknown parcelle '{query}'. Configure [parcelle.{query}] with 'host' and 'path' in ~/.config/vignoble/config.toml."
+        )));
+    }
+
+    let names: Vec<&str> = parcelles.keys().map(String::as_str).collect();
+    Err(CliError::Parcelle(format!(
+        "Unknown parcelle '{query}'. Configured parcelles: {}",
+        names.join(", ")
+    )))
+}
+
+/// Alias for `resolve_parcelle`.
+pub fn resolve_parcelle_name<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    resolve_parcelle(parcelles, query)
+}
+
+/// Split a `<parcelle>[:<cep>]` target into the parcelle query and optional cep name.
+pub fn parse_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once(':') {
+        Some((parcelle, cep)) => {
+            let cep = cep.trim();
+            (
+                parcelle.trim(),
+                if cep.is_empty() { None } else { Some(cep) },
+            )
+        }
+        None => (target.trim(), None),
+    }
+}
+
+/// Alias for `parse_parcelle_cep_target`.
+pub fn split_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
+    parse_parcelle_cep_target(target)
+}
+
+/// Return the default path to `parcelles.toml` under `XDG_CONFIG_HOME` or `~/.config/vignoble`.
+pub fn default_parcelles_toml_path(expand_ctx: &PathExpandContext) -> PathBuf {
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        return xdg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME);
+    }
+    expand_ctx
+        .home_dir
+        .join(".config")
+        .join(VIGNOBLE_APP_NAME)
+        .join(PARCELLES_FILE_NAME)
+}
+
+/// Return existing `parcelles.toml` paths from lowest to highest precedence.
+pub fn discover_parcelles_toml_paths(expand_ctx: &PathExpandContext) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    candidates.push(
+        expand_ctx
+            .home_dir
+            .join(".config")
+            .join(VIGNOBLE_APP_NAME)
+            .join(PARCELLES_FILE_NAME),
+    );
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        candidates.push(xdg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME));
+    }
+    if dirs::home_dir().as_ref() == Some(&expand_ctx.home_dir) {
+        if let Some(os_cfg) = dirs::config_dir() {
+            candidates.push(os_cfg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut existing = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.insert(canonical) {
+                existing.push(path);
+            }
+        }
+    }
+    existing
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ParcelleFileSection {
+    parcelle: BTreeMap<String, PartialParcelleConfig>,
+}
+
+/// Merge partial parcelle definitions into the target map.
+pub fn apply_partial_parcelles(
+    target: &mut BTreeMap<String, ParcelleConfig>,
+    partial: BTreeMap<String, PartialParcelleConfig>,
+    expand_ctx: &PathExpandContext,
+) {
+    for (name, p) in partial {
+        if let Some(existing) = target.get_mut(&name) {
+            if let Some(host_raw) = p.host {
+                let trimmed = host_raw.trim();
+                existing.host = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if let Some(path_raw) = p.path {
+                let trimmed = path_raw.trim();
+                if !trimmed.is_empty() {
+                    existing.path = if existing.is_remote() {
+                        trimmed.to_string()
+                    } else {
+                        expand_ctx.expand_str(trimmed)
+                    };
+                }
+            } else if !existing.is_remote() {
+                existing.path = expand_ctx.expand_str(&existing.path);
+            }
+            continue;
+        }
+
+        let Some(path_raw) = p
+            .path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let host = p
+            .host
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        let resolved_path = if host.is_some() {
+            path_raw
+        } else {
+            expand_ctx.expand_str(&path_raw)
+        };
+        target.insert(
+            name,
+            ParcelleConfig {
+                host,
+                path: resolved_path,
+            },
+        );
+    }
+}
+
+/// Load parcelle definitions from a single TOML file.
+pub fn load_parcelles_from_toml_file(
+    path: &Path,
+    expand_ctx: &PathExpandContext,
+) -> Result<BTreeMap<String, ParcelleConfig>> {
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed: ParcelleFileSection = load_toml_file(path)?;
+    let mut parcelles = BTreeMap::new();
+    apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+    Ok(parcelles)
+}
+
+/// Load and merge registered parcelles from global config files and `parcelles.toml`.
+pub fn load_registered_parcelles(
+    expand_ctx: &PathExpandContext,
+) -> Result<BTreeMap<String, ParcelleConfig>> {
+    let mut parcelles = BTreeMap::new();
+    for path in discover_global_config_paths(VIGNOBLE_APP_NAME, expand_ctx) {
+        let parsed: ParcelleFileSection = load_toml_file(&path)?;
+        apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+    }
+    for path in discover_parcelles_toml_paths(expand_ctx) {
+        let parsed: ParcelleFileSection = load_toml_file(&path)?;
+        apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+    }
+    Ok(parcelles)
+}
+
+fn quoted_toml_key(name: &str) -> Key {
+    let quoted = TomlValue::from(name).to_string();
+    quoted.parse::<Key>().unwrap_or_else(|_| Key::new(name))
+}
+
+/// Insert or update a parcelle entry in a TOML file with a quoted table key.
+pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfig) -> Result<()> {
+    validate_parcelle_name(name)?;
+    let host_trimmed = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    if let Some(host) = host_trimmed {
+        validate_ssh_host(host)?;
+    }
+    let path_trimmed = cfg.path.trim();
+    if path_trimmed.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Invalid parcelle '{name}': path cannot be empty."
+        )));
+    }
+
+    let mut doc = if path.exists() {
+        let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        raw.parse::<DocumentMut>()
+            .map_err(|e| CliError::ConfigLoad {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })?
+    } else {
+        DocumentMut::new()
+    };
+
+    if !doc.contains_key("parcelle") {
+        let mut parent = Table::new();
+        parent.set_implicit(true);
+        doc.insert("parcelle", Item::Table(parent));
+    }
+    let Some(parent_table) = doc["parcelle"].as_table_mut() else {
+        return Err(CliError::ConfigWrite {
+            path: path.display().to_string(),
+            error: "'parcelle' key in TOML document is not a table".to_string(),
+        });
+    };
+    parent_table.set_implicit(true);
+
+    if let Some(existing_table) = parent_table.get_mut(name).and_then(Item::as_table_mut) {
+        existing_table.set_implicit(false);
+        match host_trimmed {
+            Some(host) => {
+                existing_table["host"] = value(host);
+            }
+            None => {
+                existing_table.remove("host");
+            }
+        }
+        existing_table["path"] = value(path_trimmed);
+    } else {
+        let mut entry_table = Table::new();
+        entry_table.set_implicit(false);
+        if let Some(host) = host_trimmed {
+            entry_table["host"] = value(host);
+        }
+        entry_table["path"] = value(path_trimmed);
+        let key = quoted_toml_key(name);
+        parent_table.insert_formatted(&key, Item::Table(entry_table));
+    }
+
+    atomic_write_file(path, doc.to_string().as_bytes())
+}
+
+/// Remove a parcelle entry from a TOML file and return true when the entry existed.
+pub fn remove_parcelle_from_toml_file(path: &Path, name: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+
+    let Some(parent_table) = doc.get_mut("parcelle").and_then(Item::as_table_mut) else {
+        return Ok(false);
+    };
+    if parent_table.remove(name).is_none() {
+        return Ok(false);
+    }
+    parent_table.set_implicit(true);
+
+    atomic_write_file(path, doc.to_string().as_bytes())?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parcelle_config_local_and_remote_predicates() {
+        let local = ParcelleConfig::local("/Users/dev/web-ui");
+        assert!(local.is_local());
+        assert!(!local.is_remote());
+
+        let remote = ParcelleConfig::remote("user@devbox", "/home/user/web-ui");
+        assert!(remote.is_remote());
+        assert!(!remote.is_local());
+    }
+
+    #[test]
+    fn test_short_host_label_strips_user_and_domain_but_preserves_ip_literals() {
+        assert_eq!(short_host_label("user@devbox.corp.example.com"), "devbox");
+        assert_eq!(short_host_label("devbox.local"), "devbox");
+        assert_eq!(short_host_label("devbox"), "devbox");
+        assert_eq!(short_host_label("ubuntu@192.168.1.50"), "192.168.1.50");
+        assert_eq!(short_host_label("10.0.0.1"), "10.0.0.1");
+        assert_eq!(short_host_label("user@[::1]"), "[::1]");
+    }
+
+    #[test]
+    fn test_derive_local_parcelle_name_handles_idempotent_replant_and_collision_fallback() {
+        let mut existing = BTreeMap::new();
+        let first_path = Path::new("/Users/dev/work/web-ui");
+
+        let name1 = derive_local_parcelle_name(first_path, &existing).unwrap();
+        assert_eq!(name1, "web-ui");
+        existing.insert(name1, ParcelleConfig::local(first_path.to_string_lossy()));
+
+        assert_eq!(
+            derive_local_parcelle_name(first_path, &existing).unwrap(),
+            "web-ui"
+        );
+
+        let second_path = Path::new("/Users/dev/personal/web-ui");
+        let name2 = derive_local_parcelle_name(second_path, &existing).unwrap();
+        assert_eq!(name2, "personal/web-ui");
+        existing.insert(name2, ParcelleConfig::local(second_path.to_string_lossy()));
+
+        assert_eq!(
+            derive_local_parcelle_name(second_path, &existing).unwrap(),
+            "personal/web-ui"
+        );
+
+        let third_path = Path::new("/Volumes/archive/personal/web-ui");
+        let err = derive_local_parcelle_name(third_path, &existing).unwrap_err();
+        assert!(
+            err.to_string().contains("--name <name>"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_derive_remote_parcelle_name_formats_short_host_and_repo() {
+        assert_eq!(
+            derive_remote_parcelle_name("user@devbox.corp.example.com", "/home/user/web-ui")
+                .unwrap(),
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            derive_remote_parcelle_name("user@devbox.corp.example.com", "/home/user/web-ui/")
+                .unwrap(),
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            derive_remote_parcelle_name("devbox", "~/projects/web-ui").unwrap(),
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            derive_remote_parcelle_name("ubuntu@192.168.1.50", "/srv/repos/api").unwrap(),
+            "192.168.1.50/api"
+        );
+    }
+
+    #[test]
+    fn test_validate_tokens_reject_leading_dash_and_unsafe_characters() {
+        assert!(validate_parcelle_token("-oProxyCommand=evil", "SSH host").is_err());
+        assert!(validate_ssh_host("-oProxyCommand=evil").is_err());
+        assert!(validate_ssh_host("user@-badhost").is_err());
+        assert!(validate_ssh_host("user@").is_err());
+        assert!(validate_ssh_host("@host").is_err());
+        assert!(validate_ssh_host("host with space").is_err());
+
+        assert!(validate_parcelle_name("-leading-dash").is_err());
+        assert!(validate_parcelle_name("devbox/-repo").is_err());
+        assert!(validate_parcelle_name("devbox:web-ui").is_err());
+        assert!(validate_parcelle_name("../evil").is_err());
+        assert!(validate_parcelle_name("devbox/..").is_err());
+        assert!(validate_parcelle_name("devbox//web-ui").is_err());
+        assert!(validate_parcelle_name("/web-ui").is_err());
+        assert!(validate_parcelle_name("web-ui/").is_err());
+        assert!(validate_parcelle_name("web\nui").is_err());
+
+        assert!(validate_parcelle_name("web-ui").is_ok());
+        assert!(validate_parcelle_name("devbox/web-ui").is_ok());
+        assert!(validate_parcelle_name("devbox.1/web-ui.next").is_ok());
+    }
+
+    #[test]
+    fn test_resolve_parcelle_follows_four_step_precedence_and_reports_ambiguity() {
+        let empty = BTreeMap::new();
+        let empty_err = resolve_parcelle(&empty, "prod").unwrap_err();
+        assert_eq!(
+            empty_err.to_string(),
+            "Unknown parcelle 'prod'. Configure [parcelle.prod] with 'host' and 'path' in ~/.config/vignoble/config.toml."
+        );
+
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+        );
+
+        assert_eq!(
+            resolve_parcelle(&parcelles, "web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox").unwrap().0,
+            "devbox/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox/web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+
+        parcelles.insert(
+            "web-ui".to_string(),
+            ParcelleConfig::local("/Users/dev/web-ui"),
+        );
+        assert_eq!(resolve_parcelle(&parcelles, "web-ui").unwrap().0, "web-ui");
+        assert_eq!(
+            resolve_parcelle(&parcelles, "devbox/web-ui").unwrap().0,
+            "devbox/web-ui"
+        );
+
+        parcelles.remove("web-ui");
+        parcelles.insert(
+            "staging/web-ui".to_string(),
+            ParcelleConfig::remote("user@staging", "/home/user/web-ui"),
+        );
+        let ambig_repo = resolve_parcelle(&parcelles, "web-ui").unwrap_err();
+        assert!(
+            ambig_repo
+                .to_string()
+                .contains("Ambiguous parcelle 'web-ui'")
+                && ambig_repo
+                    .to_string()
+                    .contains("devbox/web-ui, staging/web-ui"),
+            "unexpected error: {ambig_repo}"
+        );
+
+        parcelles.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/home/user/api"),
+        );
+        let ambig_host = resolve_parcelle(&parcelles, "devbox").unwrap_err();
+        assert!(
+            ambig_host
+                .to_string()
+                .contains("Ambiguous parcelle 'devbox'")
+                && ambig_host.to_string().contains("devbox/api, devbox/web-ui"),
+            "unexpected error: {ambig_host}"
+        );
+
+        let unknown = resolve_parcelle(&parcelles, "nonexistent").unwrap_err();
+        assert_eq!(
+            unknown.to_string(),
+            "Unknown parcelle 'nonexistent'. Configured parcelles: devbox/api, devbox/web-ui, staging/web-ui"
+        );
+    }
+
+    #[test]
+    fn test_parse_parcelle_cep_target_splits_parcelle_and_optional_cep() {
+        assert_eq!(parse_parcelle_cep_target("web-ui"), ("web-ui", None));
+        assert_eq!(
+            parse_parcelle_cep_target("devbox/web-ui:syrah"),
+            ("devbox/web-ui", Some("syrah"))
+        );
+        assert_eq!(
+            parse_parcelle_cep_target("web-ui:grenache"),
+            ("web-ui", Some("grenache"))
+        );
+        assert_eq!(parse_parcelle_cep_target("web-ui:"), ("web-ui", None));
+        assert_eq!(
+            split_parcelle_cep_target("devbox:merlot"),
+            ("devbox", Some("merlot"))
+        );
+    }
+
+    #[test]
+    fn test_default_parcelles_toml_path_respects_xdg_config_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        assert_eq!(
+            default_parcelles_toml_path(&ctx),
+            tmp.path().join(".config/vignoble/parcelles.toml")
+        );
+
+        let xdg_ctx = ctx.with_env("XDG_CONFIG_HOME", "~/custom-config");
+        assert_eq!(
+            default_parcelles_toml_path(&xdg_ctx),
+            tmp.path().join("custom-config/vignoble/parcelles.toml")
+        );
+    }
+
+    #[test]
+    fn test_toml_edit_round_trip_quotes_slash_and_dot_keys_and_preserves_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let toml_path = default_parcelles_toml_path(&ctx);
+        fs::create_dir_all(toml_path.parent().unwrap()).unwrap();
+        fs::write(
+            &toml_path,
+            "# Managed parcelles registry\n[parcelle.\"local-repo\"]\n# Keep local comment\npath = \"~/repos/local-repo\"\n",
+        )
+        .unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "devbox.1/web-ui.next",
+            &ParcelleConfig::remote("user@devbox.1.example.com", "/home/user/web-ui.next"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "web-ui",
+            &ParcelleConfig::local("/Users/dev/web-ui"),
+        )
+        .unwrap();
+
+        let written = fs::read_to_string(&toml_path).unwrap();
+        assert!(
+            written.contains("# Managed parcelles registry"),
+            "expected top comment in:\n{written}"
+        );
+        assert!(
+            written.contains("# Keep local comment"),
+            "expected table comment in:\n{written}"
+        );
+        assert!(
+            written.contains("[parcelle.\"devbox.1/web-ui.next\"]"),
+            "expected quoted slash/dot key in:\n{written}"
+        );
+        assert!(
+            written.contains("[parcelle.\"web-ui\"]"),
+            "expected quoted simple key in:\n{written}"
+        );
+        assert!(
+            !written.lines().any(|line| line.trim() == "[parcelle]"),
+            "expected implicit parent table without bare [parcelle] header in:\n{written}"
+        );
+
+        let loaded = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded.get("local-repo"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("repos/local-repo").to_string_lossy()
+            ))
+        );
+        assert_eq!(
+            loaded.get("devbox.1/web-ui.next"),
+            Some(&ParcelleConfig::remote(
+                "user@devbox.1.example.com",
+                "/home/user/web-ui.next"
+            ))
+        );
+        assert_eq!(
+            loaded.get("web-ui"),
+            Some(&ParcelleConfig::local("/Users/dev/web-ui"))
+        );
+
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "devbox.1/web-ui.next",
+            &ParcelleConfig::local("/Users/dev/web-ui.next"),
+        )
+        .unwrap();
+        let after_update = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert_eq!(
+            after_update.get("devbox.1/web-ui.next"),
+            Some(&ParcelleConfig::local("/Users/dev/web-ui.next"))
+        );
+
+        assert!(remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
+        assert!(!remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
+
+        let after_remove = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert!(!after_remove.contains_key("devbox.1/web-ui.next"));
+        assert!(after_remove.contains_key("local-repo"));
+        assert!(after_remove.contains_key("web-ui"));
+    }
+
+    #[test]
+    fn test_load_registered_parcelles_merges_parcelles_toml_over_static_config_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let cfg_dir = tmp.path().join(".config/vignoble");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[parcelle.static-box]
+host = "user@static-box"
+path = "~/remote/static-repo"
+
+[parcelle."shared/repo"]
+host = "user@old-host"
+path = "/srv/old-path"
+"#,
+        )
+        .unwrap();
+
+        let parcelles_path = default_parcelles_toml_path(&ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "shared/repo",
+            &ParcelleConfig::remote("user@new-host", "/srv/new-path"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "local-only",
+            &ParcelleConfig::local("~/local-only"),
+        )
+        .unwrap();
+
+        let merged = load_registered_parcelles(&ctx).unwrap();
+        assert_eq!(
+            merged.get("static-box"),
+            Some(&ParcelleConfig::remote(
+                "user@static-box",
+                "~/remote/static-repo"
+            ))
+        );
+        assert_eq!(
+            merged.get("shared/repo"),
+            Some(&ParcelleConfig::remote("user@new-host", "/srv/new-path"))
+        );
+        assert_eq!(
+            merged.get("local-only"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("local-only").to_string_lossy()
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_upsert_parcelle_preserves_symlinked_parcelles_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dotfiles_target = tmp.path().join("dotfiles/parcelles.toml");
+        fs::create_dir_all(dotfiles_target.parent().unwrap()).unwrap();
+        fs::write(&dotfiles_target, "# Dotfiles header\n").unwrap();
+
+        let symlink_path = tmp.path().join(".config/vignoble/parcelles.toml");
+        fs::create_dir_all(symlink_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfiles_target, &symlink_path).unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &symlink_path,
+            "devbox/web-ui",
+            &ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "expected symlink to remain a symlink after upsert"
+        );
+        let target_contents = fs::read_to_string(&dotfiles_target).unwrap();
+        assert!(target_contents.contains("# Dotfiles header"));
+        assert!(target_contents.contains("[parcelle.\"devbox/web-ui\"]"));
+
+        let dangling_target = tmp.path().join("dotfiles/dangling-parcelles.toml");
+        let dangling_symlink = tmp.path().join(".config/vignoble/dangling.toml");
+        std::os::unix::fs::symlink("../../dotfiles/dangling-parcelles.toml", &dangling_symlink)
+            .unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &dangling_symlink,
+            "web-ui",
+            &ParcelleConfig::local("/Users/dev/web-ui"),
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling_symlink)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "expected dangling symlink to remain a symlink after first upsert"
+        );
+        assert!(fs::read_to_string(&dangling_target)
+            .unwrap()
+            .contains("[parcelle.\"web-ui\"]"));
+    }
+
+    #[test]
+    fn test_apply_partial_parcelles_handles_field_level_overrides_and_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "~/remote-repo"),
+        );
+
+        let mut partial = BTreeMap::new();
+        partial.insert(
+            "devbox/web-ui".to_string(),
+            PartialParcelleConfig {
+                host: Some(String::new()),
+                path: None,
+            },
+        );
+        partial.insert(
+            "incomplete".to_string(),
+            PartialParcelleConfig {
+                host: Some("user@host".to_string()),
+                path: None,
+            },
+        );
+
+        apply_partial_parcelles(&mut parcelles, partial, &ctx);
+
+        assert_eq!(
+            parcelles.get("devbox/web-ui"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("remote-repo").to_string_lossy()
+            ))
+        );
+        assert!(!parcelles.contains_key("incomplete"));
+    }
+}

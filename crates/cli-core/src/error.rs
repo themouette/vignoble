@@ -7,6 +7,12 @@ pub enum CliError {
     #[error("Failed to load config from {path}: {error}")]
     ConfigLoad { path: String, error: String },
 
+    #[error("Failed to write config to {path}: {error}")]
+    ConfigWrite { path: String, error: String },
+
+    #[error("{0}")]
+    Parcelle(String),
+
     #[error("Update error: {0}")]
     UpdateError(String),
 
