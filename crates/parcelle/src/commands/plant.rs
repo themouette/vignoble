@@ -7,16 +7,20 @@ use cli_core::{
         default_parcelles_toml_path, derive_local_parcelle_name, derive_remote_parcelle_name,
         discover_parcelles_toml_paths, load_registered_parcelles, upsert_parcelle_in_toml_file,
         validate_parcelle_name, validate_parcelle_token, validate_ssh_host, ParcelleConfig,
+        VIGNOBLE_APP_NAME,
     },
     ssh::{run_ssh_background, shell_quote, SshError},
-    ui::{color_str, GREEN_TICK_SYMBOL},
+    ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
 };
 use git_core::GitRunner;
 use std::{
     collections::BTreeMap,
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
+
+pub const REMOTE_BOOTSTRAP_COMMAND: &str =
+    "curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash && vignoble plugin install all";
 
 #[derive(Args, Debug, Clone)]
 pub struct PlantArgs {
@@ -27,6 +31,14 @@ pub struct PlantArgs {
     /// Custom parcelle name (defaults to '<repo>', '<parent>/<repo>', or '<short-host>/<repo>')
     #[arg(long, short = 'n')]
     pub name: Option<String>,
+
+    /// Push local ~/.config/vignoble/repos/<repo>.toml to the remote host
+    #[arg(long)]
+    pub sync_config: bool,
+
+    /// Automatically confirm interactive prompts (remote tool bootstrap and --sync-config overwrite)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,12 +258,314 @@ fn probe_remote_repo(
     parse_remote_probe_output(&output.stdout_lossy(), host, remote_path)
 }
 
+fn extract_remote_repo_basename(canonical_remote_root: &str) -> Result<&str> {
+    let trimmed = canonical_remote_root.trim().trim_end_matches('/');
+    let repo = trimmed.rsplit('/').next().unwrap_or("");
+    if repo.is_empty() || repo == "~" || repo == "." || repo == ".." {
+        return Err(CliError::Parcelle(format!(
+            "Cannot derive repository name from remote path '{canonical_remote_root}'."
+        ))
+        .into());
+    }
+    validate_parcelle_token(repo, "repository name")?;
+    validate_parcelle_name(repo)?;
+    Ok(repo)
+}
+
+fn locate_local_repo_config_path(expand_ctx: &PathExpandContext, repo: &str) -> Result<PathBuf> {
+    let file_name = format!("{repo}.toml");
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        let xdg_path = xdg.join(VIGNOBLE_APP_NAME).join("repos").join(&file_name);
+        if xdg_path.is_file() {
+            return Ok(xdg_path);
+        }
+    }
+
+    let primary = expand_ctx
+        .home_dir
+        .join(".config")
+        .join(VIGNOBLE_APP_NAME)
+        .join("repos")
+        .join(&file_name);
+    if primary.is_file() {
+        return Ok(primary);
+    }
+
+    Err(CliError::Parcelle(format!(
+        "Local repository configuration file '~/.config/vignoble/repos/{file_name}' does not exist."
+    ))
+    .into())
+}
+
+/// Build the remote `/bin/sh` script that reads `$HOME/.config/vignoble/repos/<repo>.toml` when present.
+pub fn build_remote_read_repo_config_script(repo: &str) -> String {
+    let quoted_file = shell_quote(&format!("{repo}.toml"));
+    format!(
+        "remote_file=\"$HOME/.config/vignoble/repos/\"{quoted_file}\n\
+         if [ -f \"$remote_file\" ]; then\n\
+           printf 'EXISTS\\n'\n\
+           cat \"$remote_file\"\n\
+         else\n\
+           printf 'MISSING\\n'\n\
+         fi"
+    )
+}
+
+/// Build the remote `/bin/sh` script that writes `$HOME/.config/vignoble/repos/<repo>.toml` atomically from stdin.
+pub fn build_remote_write_repo_config_script(repo: &str) -> String {
+    let quoted_tmp_prefix = shell_quote(&format!(".{repo}.toml.tmp."));
+    let quoted_file = shell_quote(&format!("{repo}.toml"));
+    format!(
+        "mkdir -p \"$HOME/.config/vignoble/repos\" && tmp=\"$HOME/.config/vignoble/repos/\"{quoted_tmp_prefix}\"$$\" && cat > \"$tmp\" && mv \"$tmp\" \"$HOME/.config/vignoble/repos/\"{quoted_file}"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Render a unified diff between `old_text` and `new_text` with the given file header labels.
+pub fn render_unified_diff(
+    old_label: &str,
+    new_label: &str,
+    old_text: &str,
+    new_text: &str,
+) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let m = old_lines.len();
+    let n = new_lines.len();
+
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            if old_lines[i] == new_lines[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut ops = Vec::with_capacity(m + n);
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if old_lines[i] == new_lines[j] {
+            ops.push(DiffOp::Equal(old_lines[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(DiffOp::Delete(old_lines[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new_lines[j]));
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push(DiffOp::Delete(old_lines[i]));
+        i += 1;
+    }
+    while j < n {
+        ops.push(DiffOp::Insert(new_lines[j]));
+        j += 1;
+    }
+
+    if ops.iter().all(|op| matches!(op, DiffOp::Equal(_))) && old_text != new_text {
+        ops.clear();
+        for line in &old_lines {
+            ops.push(DiffOp::Delete(line));
+        }
+        for line in &new_lines {
+            ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    let old_start = if m == 0 { 0 } else { 1 };
+    let new_start = if n == 0 { 0 } else { 1 };
+    let mut out =
+        format!("--- {old_label}\n+++ {new_label}\n@@ -{old_start},{m} +{new_start},{n} @@\n");
+    for op in ops {
+        match op {
+            DiffOp::Equal(line) => {
+                out.push(' ');
+                out.push_str(line);
+                out.push('\n');
+            }
+            DiffOp::Delete(line) => {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+            DiffOp::Insert(line) => {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn check_and_bootstrap_remote_tools(
+    args: &PlantArgs,
+    host: &str,
+    parcelle_name: &str,
+    probe: &RemoteProbeResult,
+) -> Result<()> {
+    if !probe.has_tmux {
+        eprintln!(
+            "Warning: 'tmux' was not found on '{host}'. Install tmux on '{host}' to use interactive remote sessions."
+        );
+    }
+
+    if !probe.has_vignoble {
+        let confirmed = if args.yes {
+            true
+        } else {
+            prompt_yes_no(&format!(
+                "'vignoble' is not installed on '{host}'. Install vignoble via install.sh and run 'vignoble plugin install all' on '{host}' now?"
+            ))?
+        };
+
+        if confirmed {
+            let output =
+                run_ssh_background(host, Some(parcelle_name), REMOTE_BOOTSTRAP_COMMAND, None)?;
+            if !output.status.success() {
+                let stderr = output.stderr_lossy().trim().to_string();
+                return Err(CliError::Parcelle(format!(
+                    "Failed to install vignoble on '{host}'{}: {}",
+                    output
+                        .status
+                        .code()
+                        .map(|c| format!(" (exit code {c})"))
+                        .unwrap_or_default(),
+                    if stderr.is_empty() {
+                        "remote bootstrap command failed"
+                    } else {
+                        &stderr
+                    }
+                ))
+                .into());
+            }
+            println!(
+                "{}Installed vignoble and agent plugins on {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                host
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn sync_repo_config_to_remote(
+    args: &PlantArgs,
+    host: &str,
+    parcelle_name: &str,
+    repo: &str,
+    local_bytes: &[u8],
+) -> Result<()> {
+    let read_script = build_remote_read_repo_config_script(repo);
+    let read_out = run_ssh_background(host, Some(parcelle_name), &read_script, None)?;
+    if !read_out.status.success() {
+        return Err(SshError::CommandFailed {
+            host: host.to_string(),
+            exit_code: read_out.status.code(),
+            stderr: read_out.stderr_lossy(),
+        }
+        .into());
+    }
+
+    let remote_existing: Option<&[u8]> =
+        if let Some(rest) = read_out.stdout.strip_prefix(b"EXISTS\n") {
+            Some(rest)
+        } else if read_out.stdout.starts_with(b"MISSING") {
+            None
+        } else {
+            return Err(CliError::Parcelle(format!(
+            "Unexpected response while inspecting ~/.config/vignoble/repos/{repo}.toml on '{host}'."
+        ))
+            .into());
+        };
+
+    if let Some(remote_bytes) = remote_existing {
+        if remote_bytes == local_bytes {
+            println!(
+                "{}Remote ~/.config/vignoble/repos/{repo}.toml on {host} is already up to date",
+                color_str(GREEN_TICK_SYMBOL, "green")
+            );
+            return Ok(());
+        }
+
+        let remote_text = String::from_utf8_lossy(remote_bytes);
+        let local_text = String::from_utf8_lossy(local_bytes);
+        let diff = render_unified_diff(
+            &format!("{host}:~/.config/vignoble/repos/{repo}.toml"),
+            &format!("local:~/.config/vignoble/repos/{repo}.toml"),
+            &remote_text,
+            &local_text,
+        );
+        print!("{diff}");
+
+        let confirmed = if args.yes {
+            true
+        } else {
+            prompt_yes_no(&format!(
+                "Remote ~/.config/vignoble/repos/{repo}.toml on '{host}' differs. Overwrite it?"
+            ))?
+        };
+        if !confirmed {
+            return Err(CliError::Parcelle(format!(
+                "Aborted overwriting ~/.config/vignoble/repos/{repo}.toml on '{host}'."
+            ))
+            .into());
+        }
+    }
+
+    let write_script = build_remote_write_repo_config_script(repo);
+    let write_out =
+        run_ssh_background(host, Some(parcelle_name), &write_script, Some(local_bytes))?;
+    if !write_out.status.success() {
+        return Err(SshError::CommandFailed {
+            host: host.to_string(),
+            exit_code: write_out.status.code(),
+            stderr: write_out.stderr_lossy(),
+        }
+        .into());
+    }
+
+    println!(
+        "{}Synced ~/.config/vignoble/repos/{repo}.toml to {}",
+        color_str(GREEN_TICK_SYMBOL, "green"),
+        host
+    );
+
+    Ok(())
+}
+
 fn execute_local(
     args: &PlantArgs,
     local_path: &Path,
     expand_ctx: &PathExpandContext,
     debug: bool,
 ) -> Result<()> {
+    if args.sync_config {
+        return Err(CliError::Parcelle(
+            "--sync-config is only supported when planting a remote SSH parcelle.".to_string(),
+        )
+        .into());
+    }
+
     if !local_path.exists() {
         bail!("Path '{}' does not exist.", local_path.display());
     }
@@ -305,7 +619,7 @@ fn execute_remote(
     };
 
     let probe = probe_remote_repo(host, remote_path, custom_name.as_deref())?;
-    let canonical_remote_root = probe.repo_root;
+    let canonical_remote_root = probe.repo_root.clone();
 
     let name = match custom_name {
         Some(custom) => custom,
@@ -322,6 +636,24 @@ fn execute_remote(
             ))
             .into());
         }
+    }
+
+    let local_sync_payload = if args.sync_config {
+        let repo = extract_remote_repo_basename(&canonical_remote_root)?.to_string();
+        let local_cfg_path = locate_local_repo_config_path(expand_ctx, &repo)?;
+        let bytes = fs::read(&local_cfg_path).map_err(|e| CliError::ConfigLoad {
+            path: local_cfg_path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        Some((repo, bytes))
+    } else {
+        None
+    };
+
+    check_and_bootstrap_remote_tools(args, host, &name, &probe)?;
+
+    if let Some((repo, local_bytes)) = local_sync_payload {
+        sync_repo_config_to_remote(args, host, &name, &repo, &local_bytes)?;
     }
 
     let parcelles_path = target_parcelles_toml_path(expand_ctx);
@@ -454,5 +786,41 @@ mod tests {
             "~/projects/web-ui"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_render_unified_diff_and_locate_local_repo_config() {
+        let diff = render_unified_diff(
+            "user@devbox:~/.config/vignoble/repos/web-ui.toml",
+            "local:~/.config/vignoble/repos/web-ui.toml",
+            "[saisonnier]\ndefault_model = \"sonnet\"\n",
+            "[saisonnier]\ndefault_model = \"opus\"\n",
+        );
+        assert!(diff.contains("--- user@devbox:~/.config/vignoble/repos/web-ui.toml\n"));
+        assert!(diff.contains("+++ local:~/.config/vignoble/repos/web-ui.toml\n"));
+        assert!(diff.contains("-default_model = \"sonnet\"\n"));
+        assert!(diff.contains("+default_model = \"opus\"\n"));
+
+        let tmp = tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        assert!(locate_local_repo_config_path(&ctx, "web-ui").is_err());
+
+        let repo_cfg = tmp.path().join(".config/vignoble/repos/web-ui.toml");
+        fs::create_dir_all(repo_cfg.parent().unwrap()).unwrap();
+        fs::write(&repo_cfg, "[saisonnier]\n").unwrap();
+        assert_eq!(
+            locate_local_repo_config_path(&ctx, "web-ui").unwrap(),
+            repo_cfg
+        );
+
+        let xdg_dir = tmp.path().join("custom-xdg");
+        let xdg_cfg = xdg_dir.join("vignoble/repos/web-ui.toml");
+        fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+        fs::write(&xdg_cfg, "[saisonnier]\ndefault_model = \"opus\"\n").unwrap();
+        let ctx_with_xdg = ctx.with_env("XDG_CONFIG_HOME", xdg_dir.to_string_lossy().into_owned());
+        assert_eq!(
+            locate_local_repo_config_path(&ctx_with_xdg, "web-ui").unwrap(),
+            xdg_cfg
+        );
     }
 }

@@ -242,7 +242,7 @@ version: {version}
 ## Multi-Repository Registry & Inventory (`parcelle`)
 
 - **List ceps and worker status across local and remote parcelles:** `parcelle` (or `parcelle list [<parcelle>] [--json]`; alias: `parcelle ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
-- **Plant a local repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [<path>]` (resolves the canonical main repository root even when invoked inside a linked `cep` worktree and disambiguates duplicate basenames as `<parent>/<repo>`).
+- **Plant a local or remote repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (resolves the canonical main repository root locally or over SSH even when invoked on a linked `cep` worktree, disambiguates duplicate local basenames as `<parent>/<repo>` or derives `<short-host>/<repo>` for remote parcelles, checks remote `vignoble` / `tmux` availability with optional bootstrap, and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `parcelle uproot <parcelle>` (alias: `parcelle rm <parcelle>`; supports 4-step short-name resolution).
 - **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).
 "#,
@@ -1071,6 +1071,7 @@ mod tests {
             assert!(skill_md.contains("saisonnier run"));
             assert!(skill_md.contains("/detach"));
             assert!(skill_md.contains("saisonnier detach"));
+            assert!(skill_md.contains("--sync-config"));
         }
 
         // Verify Pi extension content

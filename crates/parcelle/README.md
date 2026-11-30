@@ -31,6 +31,14 @@ parcelle plant ~/personal/web-ui
 # Register a local repository with an explicit name
 parcelle plant --name work/web-ui ~/work/web-ui
 
+# Register a remote SSH repository (expands '~' on the remote host, resolves the main repo root,
+# and checks remote 'vignoble' / 'tmux' availability with optional install.sh bootstrap)
+parcelle plant user@devbox.example.com:~/projects/web-ui
+
+# Register a remote SSH repository and push local ~/.config/vignoble/repos/<repo>.toml
+# (shows a unified diff and prompts before overwriting if the remote file differs; pass -y/--yes to auto-confirm)
+parcelle plant --sync-config user@devbox:projects/web-ui
+
 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml (supports short-name resolution)
 parcelle uproot web-ui
 parcelle rm personal/web-ui

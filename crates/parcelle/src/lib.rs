@@ -79,6 +79,8 @@ fn colored_after_help() -> String {
          \x20 {bin_name} plant .\n\n\
          \x20 # Register a repository under a custom parcelle name\n\
          \x20 {bin_name} plant --name work/web-ui ~/work/web-ui\n\n\
+         \x20 # Register a remote SSH repository and push ~/.config/vignoble/repos/<repo>.toml\n\
+         \x20 {bin_name} plant --sync-config user@devbox:~/projects/web-ui\n\n\
          \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} uproot web-ui\n\n\
          {}",
@@ -203,17 +205,28 @@ mod tests {
             Some(Commands::Plant(args)) => {
                 assert_eq!(args.target, ".");
                 assert_eq!(args.name, None);
+                assert!(!args.sync_config);
+                assert!(!args.yes);
             }
             other => panic!("expected Plant, got {:?}", other),
         }
 
-        let plant_named =
-            Cli::try_parse_from(["parcelle", "plant", "--name", "work/web-ui", "/tmp/web-ui"])
-                .unwrap();
+        let plant_named = Cli::try_parse_from([
+            "parcelle",
+            "plant",
+            "--name",
+            "work/web-ui",
+            "--sync-config",
+            "-y",
+            "user@devbox:repos/web-ui",
+        ])
+        .unwrap();
         match plant_named.command {
             Some(Commands::Plant(args)) => {
-                assert_eq!(args.target, "/tmp/web-ui");
+                assert_eq!(args.target, "user@devbox:repos/web-ui");
                 assert_eq!(args.name.as_deref(), Some("work/web-ui"));
+                assert!(args.sync_config);
+                assert!(args.yes);
             }
             other => panic!("expected Plant, got {:?}", other),
         }
