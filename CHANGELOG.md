@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `saisonnier`: Add `-l` / `--label <FILTER>` batch filtering to `saisonnier clean` (`rm`, `prune`) and support multiple targets plus `-l` / `--label <FILTER>` on `saisonnier cancel` (`stop`).
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
