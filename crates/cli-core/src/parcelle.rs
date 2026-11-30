@@ -839,6 +839,18 @@ mod tests {
             Some(&ParcelleConfig::local("/Users/dev/web-ui"))
         );
 
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "devbox.1/web-ui.next",
+            &ParcelleConfig::local("/Users/dev/web-ui.next"),
+        )
+        .unwrap();
+        let after_update = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert_eq!(
+            after_update.get("devbox.1/web-ui.next"),
+            Some(&ParcelleConfig::local("/Users/dev/web-ui.next"))
+        );
+
         assert!(remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
         assert!(!remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
 
@@ -932,5 +944,64 @@ path = "/srv/old-path"
         let target_contents = fs::read_to_string(&dotfiles_target).unwrap();
         assert!(target_contents.contains("# Dotfiles header"));
         assert!(target_contents.contains("[parcelle.\"devbox/web-ui\"]"));
+
+        let dangling_target = tmp.path().join("dotfiles/dangling-parcelles.toml");
+        let dangling_symlink = tmp.path().join(".config/vignoble/dangling.toml");
+        std::os::unix::fs::symlink("../../dotfiles/dangling-parcelles.toml", &dangling_symlink)
+            .unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &dangling_symlink,
+            "web-ui",
+            &ParcelleConfig::local("/Users/dev/web-ui"),
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling_symlink)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "expected dangling symlink to remain a symlink after first upsert"
+        );
+        assert!(fs::read_to_string(&dangling_target)
+            .unwrap()
+            .contains("[parcelle.\"web-ui\"]"));
+    }
+
+    #[test]
+    fn test_apply_partial_parcelles_handles_field_level_overrides_and_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "~/remote-repo"),
+        );
+
+        let mut partial = BTreeMap::new();
+        partial.insert(
+            "devbox/web-ui".to_string(),
+            PartialParcelleConfig {
+                host: Some(String::new()),
+                path: None,
+            },
+        );
+        partial.insert(
+            "incomplete".to_string(),
+            PartialParcelleConfig {
+                host: Some("user@host".to_string()),
+                path: None,
+            },
+        );
+
+        apply_partial_parcelles(&mut parcelles, partial, &ctx);
+
+        assert_eq!(
+            parcelles.get("devbox/web-ui"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("remote-repo").to_string_lossy()
+            ))
+        );
+        assert!(!parcelles.contains_key("incomplete"));
     }
 }
