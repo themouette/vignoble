@@ -1,7 +1,15 @@
+use crate::config::{
+    atomic_write_file, discover_global_config_paths, load_toml_file, PathExpandContext,
+};
 use crate::error::{CliError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
+
+pub const VIGNOBLE_APP_NAME: &str = "vignoble";
+pub const PARCELLES_FILE_NAME: &str = "parcelles.toml";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -304,6 +312,254 @@ pub fn split_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
     parse_parcelle_cep_target(target)
 }
 
+/// Return the default path to `parcelles.toml` under `XDG_CONFIG_HOME` or `~/.config/vignoble`.
+pub fn default_parcelles_toml_path(expand_ctx: &PathExpandContext) -> PathBuf {
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        return xdg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME);
+    }
+    expand_ctx
+        .home_dir
+        .join(".config")
+        .join(VIGNOBLE_APP_NAME)
+        .join(PARCELLES_FILE_NAME)
+}
+
+/// Return existing `parcelles.toml` paths from lowest to highest precedence.
+pub fn discover_parcelles_toml_paths(expand_ctx: &PathExpandContext) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    candidates.push(
+        expand_ctx
+            .home_dir
+            .join(".config")
+            .join(VIGNOBLE_APP_NAME)
+            .join(PARCELLES_FILE_NAME),
+    );
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        candidates.push(xdg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME));
+    }
+    if dirs::home_dir().as_ref() == Some(&expand_ctx.home_dir) {
+        if let Some(os_cfg) = dirs::config_dir() {
+            candidates.push(os_cfg.join(VIGNOBLE_APP_NAME).join(PARCELLES_FILE_NAME));
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut existing = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.insert(canonical) {
+                existing.push(path);
+            }
+        }
+    }
+    existing
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ParcelleFileSection {
+    parcelle: BTreeMap<String, PartialParcelleConfig>,
+}
+
+/// Merge partial parcelle definitions into the target map.
+pub fn apply_partial_parcelles(
+    target: &mut BTreeMap<String, ParcelleConfig>,
+    partial: BTreeMap<String, PartialParcelleConfig>,
+    expand_ctx: &PathExpandContext,
+) {
+    for (name, p) in partial {
+        if let Some(existing) = target.get_mut(&name) {
+            if let Some(host_raw) = p.host {
+                let trimmed = host_raw.trim();
+                existing.host = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if let Some(path_raw) = p.path {
+                let trimmed = path_raw.trim();
+                if !trimmed.is_empty() {
+                    existing.path = if existing.is_remote() {
+                        trimmed.to_string()
+                    } else {
+                        expand_ctx.expand_str(trimmed)
+                    };
+                }
+            }
+            continue;
+        }
+
+        let Some(path_raw) = p
+            .path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let host = p
+            .host
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        let resolved_path = if host.is_some() {
+            path_raw
+        } else {
+            expand_ctx.expand_str(&path_raw)
+        };
+        target.insert(
+            name,
+            ParcelleConfig {
+                host,
+                path: resolved_path,
+            },
+        );
+    }
+}
+
+/// Load parcelle definitions from a single TOML file.
+pub fn load_parcelles_from_toml_file(
+    path: &Path,
+    expand_ctx: &PathExpandContext,
+) -> Result<BTreeMap<String, ParcelleConfig>> {
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let parsed: ParcelleFileSection = load_toml_file(path)?;
+    let mut parcelles = BTreeMap::new();
+    apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+    Ok(parcelles)
+}
+
+/// Load and merge registered parcelles from global config files and `parcelles.toml`.
+pub fn load_registered_parcelles(
+    expand_ctx: &PathExpandContext,
+) -> Result<BTreeMap<String, ParcelleConfig>> {
+    let mut parcelles = BTreeMap::new();
+    for path in discover_global_config_paths(VIGNOBLE_APP_NAME, expand_ctx) {
+        if let Ok(parsed) = load_toml_file::<ParcelleFileSection>(&path) {
+            apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+        }
+    }
+    for path in discover_parcelles_toml_paths(expand_ctx) {
+        let parsed: ParcelleFileSection = load_toml_file(&path)?;
+        apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+    }
+    Ok(parcelles)
+}
+
+fn quoted_toml_key(name: &str) -> Key {
+    let quoted = TomlValue::from(name).to_string();
+    quoted.parse::<Key>().unwrap_or_else(|_| Key::new(name))
+}
+
+/// Insert or update a parcelle entry in a TOML file with a quoted table key.
+pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfig) -> Result<()> {
+    validate_parcelle_name(name)?;
+    let host_trimmed = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty());
+    if let Some(host) = host_trimmed {
+        validate_ssh_host(host)?;
+    }
+    let path_trimmed = cfg.path.trim();
+    if path_trimmed.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Invalid parcelle '{name}': path cannot be empty."
+        )));
+    }
+
+    let mut doc = if path.exists() {
+        let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        raw.parse::<DocumentMut>()
+            .map_err(|e| CliError::ConfigLoad {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })?
+    } else {
+        DocumentMut::new()
+    };
+
+    if !doc.contains_key("parcelle") {
+        let mut parent = Table::new();
+        parent.set_implicit(true);
+        doc.insert("parcelle", Item::Table(parent));
+    }
+    let Some(parent_table) = doc["parcelle"].as_table_mut() else {
+        return Err(CliError::ConfigWrite {
+            path: path.display().to_string(),
+            error: "'parcelle' key in TOML document is not a table".to_string(),
+        });
+    };
+    parent_table.set_implicit(true);
+
+    if let Some(existing_table) = parent_table.get_mut(name).and_then(Item::as_table_mut) {
+        existing_table.set_implicit(false);
+        match host_trimmed {
+            Some(host) => {
+                existing_table["host"] = value(host);
+            }
+            None => {
+                existing_table.remove("host");
+            }
+        }
+        existing_table["path"] = value(path_trimmed);
+    } else {
+        let mut entry_table = Table::new();
+        entry_table.set_implicit(false);
+        if let Some(host) = host_trimmed {
+            entry_table["host"] = value(host);
+        }
+        entry_table["path"] = value(path_trimmed);
+        let key = quoted_toml_key(name);
+        parent_table.insert_formatted(&key, Item::Table(entry_table));
+    }
+
+    atomic_write_file(path, doc.to_string().as_bytes())
+}
+
+/// Remove a parcelle entry from a TOML file and return true when the entry existed.
+pub fn remove_parcelle_from_toml_file(path: &Path, name: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+        path: path.display().to_string(),
+        error: e.to_string(),
+    })?;
+    let mut doc = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+
+    let Some(parent_table) = doc.get_mut("parcelle").and_then(Item::as_table_mut) else {
+        return Ok(false);
+    };
+    if parent_table.remove(name).is_none() {
+        return Ok(false);
+    }
+    parent_table.set_implicit(true);
+
+    atomic_write_file(path, doc.to_string().as_bytes())?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,5 +753,183 @@ mod tests {
             split_parcelle_cep_target("devbox:merlot"),
             ("devbox", Some("merlot"))
         );
+    }
+
+    #[test]
+    fn test_default_parcelles_toml_path_respects_xdg_config_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        assert_eq!(
+            default_parcelles_toml_path(&ctx),
+            tmp.path().join(".config/vignoble/parcelles.toml")
+        );
+
+        let xdg_ctx = ctx.with_env("XDG_CONFIG_HOME", "~/custom-config");
+        assert_eq!(
+            default_parcelles_toml_path(&xdg_ctx),
+            tmp.path().join("custom-config/vignoble/parcelles.toml")
+        );
+    }
+
+    #[test]
+    fn test_toml_edit_round_trip_quotes_slash_and_dot_keys_and_preserves_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let toml_path = default_parcelles_toml_path(&ctx);
+        fs::create_dir_all(toml_path.parent().unwrap()).unwrap();
+        fs::write(
+            &toml_path,
+            "# Managed parcelles registry\n[parcelle.\"local-repo\"]\n# Keep local comment\npath = \"~/repos/local-repo\"\n",
+        )
+        .unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "devbox.1/web-ui.next",
+            &ParcelleConfig::remote("user@devbox.1.example.com", "/home/user/web-ui.next"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &toml_path,
+            "web-ui",
+            &ParcelleConfig::local("/Users/dev/web-ui"),
+        )
+        .unwrap();
+
+        let written = fs::read_to_string(&toml_path).unwrap();
+        assert!(
+            written.contains("# Managed parcelles registry"),
+            "expected top comment in:\n{written}"
+        );
+        assert!(
+            written.contains("# Keep local comment"),
+            "expected table comment in:\n{written}"
+        );
+        assert!(
+            written.contains("[parcelle.\"devbox.1/web-ui.next\"]"),
+            "expected quoted slash/dot key in:\n{written}"
+        );
+        assert!(
+            written.contains("[parcelle.\"web-ui\"]"),
+            "expected quoted simple key in:\n{written}"
+        );
+        assert!(
+            !written.lines().any(|line| line.trim() == "[parcelle]"),
+            "expected implicit parent table without bare [parcelle] header in:\n{written}"
+        );
+
+        let loaded = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            loaded.get("local-repo"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("repos/local-repo").to_string_lossy()
+            ))
+        );
+        assert_eq!(
+            loaded.get("devbox.1/web-ui.next"),
+            Some(&ParcelleConfig::remote(
+                "user@devbox.1.example.com",
+                "/home/user/web-ui.next"
+            ))
+        );
+        assert_eq!(
+            loaded.get("web-ui"),
+            Some(&ParcelleConfig::local("/Users/dev/web-ui"))
+        );
+
+        assert!(remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
+        assert!(!remove_parcelle_from_toml_file(&toml_path, "devbox.1/web-ui.next").unwrap());
+
+        let after_remove = load_parcelles_from_toml_file(&toml_path, &ctx).unwrap();
+        assert!(!after_remove.contains_key("devbox.1/web-ui.next"));
+        assert!(after_remove.contains_key("local-repo"));
+        assert!(after_remove.contains_key("web-ui"));
+    }
+
+    #[test]
+    fn test_load_registered_parcelles_merges_parcelles_toml_over_static_config_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        let cfg_dir = tmp.path().join(".config/vignoble");
+        fs::create_dir_all(&cfg_dir).unwrap();
+
+        fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[parcelle.static-box]
+host = "user@static-box"
+path = "~/remote/static-repo"
+
+[parcelle."shared/repo"]
+host = "user@old-host"
+path = "/srv/old-path"
+"#,
+        )
+        .unwrap();
+
+        let parcelles_path = default_parcelles_toml_path(&ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "shared/repo",
+            &ParcelleConfig::remote("user@new-host", "/srv/new-path"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "local-only",
+            &ParcelleConfig::local("~/local-only"),
+        )
+        .unwrap();
+
+        let merged = load_registered_parcelles(&ctx).unwrap();
+        assert_eq!(
+            merged.get("static-box"),
+            Some(&ParcelleConfig::remote(
+                "user@static-box",
+                "~/remote/static-repo"
+            ))
+        );
+        assert_eq!(
+            merged.get("shared/repo"),
+            Some(&ParcelleConfig::remote("user@new-host", "/srv/new-path"))
+        );
+        assert_eq!(
+            merged.get("local-only"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("local-only").to_string_lossy()
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_upsert_parcelle_preserves_symlinked_parcelles_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dotfiles_target = tmp.path().join("dotfiles/parcelles.toml");
+        fs::create_dir_all(dotfiles_target.parent().unwrap()).unwrap();
+        fs::write(&dotfiles_target, "# Dotfiles header\n").unwrap();
+
+        let symlink_path = tmp.path().join(".config/vignoble/parcelles.toml");
+        fs::create_dir_all(symlink_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfiles_target, &symlink_path).unwrap();
+
+        upsert_parcelle_in_toml_file(
+            &symlink_path,
+            "devbox/web-ui",
+            &ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&symlink_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "expected symlink to remain a symlink after upsert"
+        );
+        let target_contents = fs::read_to_string(&dotfiles_target).unwrap();
+        assert!(target_contents.contains("# Dotfiles header"));
+        assert!(target_contents.contains("[parcelle.\"devbox/web-ui\"]"));
     }
 }

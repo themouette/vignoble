@@ -97,13 +97,21 @@ impl PathExpandContext {
 }
 
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path
+    let target_path = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
     let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
 
@@ -119,7 +127,7 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
         return Err(CliError::Io(err));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = fs::rename(&tmp_path, &target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(CliError::Io(err));
     }
