@@ -197,6 +197,78 @@ fn push_global_config_candidates(
     candidates.push(home.join(&dot_toml_name));
 }
 
+fn push_parcelles_config_candidates(
+    app_name: &str,
+    expand_ctx: &PathExpandContext,
+    candidates: &mut Vec<PathBuf>,
+) {
+    let home = &expand_ctx.home_dir;
+    let xdg_config = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v));
+    let os_config = dirs::home_dir()
+        .filter(|h| h == home)
+        .and_then(|_| dirs::config_dir());
+
+    candidates.push(
+        home.join(".config")
+            .join(app_name)
+            .join(crate::parcelle::PARCELLES_FILE_NAME),
+    );
+    if let Some(ref xdg) = xdg_config {
+        candidates.push(
+            xdg.join(app_name)
+                .join(crate::parcelle::PARCELLES_FILE_NAME),
+        );
+    }
+    if let Some(ref os_cfg) = os_config {
+        candidates.push(
+            os_cfg
+                .join(app_name)
+                .join(crate::parcelle::PARCELLES_FILE_NAME),
+        );
+    }
+}
+
+fn push_repo_config_candidates(
+    app_name: &str,
+    repo_key: &str,
+    expand_ctx: Option<&PathExpandContext>,
+    candidates: &mut Vec<PathBuf>,
+) {
+    let repo_toml = format!("{}.toml", repo_key);
+    if let Some(ctx) = expand_ctx {
+        let repos_dir = ctx.home_dir.join(".config").join(app_name).join("repos");
+        candidates.push(repos_dir.join(&repo_toml));
+        candidates.push(repos_dir.join(repo_key));
+        if let Some(xdg) = ctx
+            .env_overrides
+            .get("XDG_CONFIG_HOME")
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .map(|v| ctx.expand_path(v))
+        {
+            let xdg_repos = xdg.join(app_name).join("repos");
+            candidates.push(xdg_repos.join(&repo_toml));
+            candidates.push(xdg_repos.join(repo_key));
+        }
+        if dirs::home_dir().as_ref() == Some(&ctx.home_dir) {
+            if let Some(os_config) = dirs::config_dir() {
+                let repos_dir = os_config.join(app_name).join("repos");
+                candidates.push(repos_dir.join(&repo_toml));
+                candidates.push(repos_dir.join(repo_key));
+            }
+        }
+    } else if let Some(os_config) = dirs::config_dir() {
+        let repos_dir = os_config.join(app_name).join("repos");
+        candidates.push(repos_dir.join(&repo_toml));
+        candidates.push(repos_dir.join(repo_key));
+    }
+}
+
 /// Return ordered global/user config file paths (under `expand_ctx.home_dir` / `XDG_CONFIG_HOME`)
 /// from lowest precedence to highest precedence, excluding any repo-local or ancestor directories.
 pub fn discover_global_config_paths(
@@ -227,47 +299,57 @@ pub fn discover_global_config_paths(
 /// 2. `~/.config/<app_name>.toml`, `$XDG_CONFIG_HOME/<app_name>.toml`, and `dirs::config_dir()/<app_name>.toml`
 /// 3. `~/.config/<app_name>` (when it is a regular file)
 /// 4. `~/.<app_name>` and `~/.<app_name>.toml`
-/// 5. `~/.config/<app_name>/repos/<repo>.toml`, `$XDG_CONFIG_HOME/<app_name>/repos/<repo>.toml`, `dirs::config_dir()/<app_name>/repos/<repo>.toml`, and `~/.config/<app_name>/repos/<repo>`
-/// 6. `<parent>/.<app_name>` and `<parent>/.<app_name>.toml` walking down from `/` to parent of `cwd`
-/// 7. `<main_repo_root>/.<app_name>` and `<main_repo_root>/.<app_name>.toml`
-/// 8. `<cwd>/.<app_name>` and `<cwd>/.<app_name>.toml`
+/// 5. `~/.config/<app_name>/parcelles.toml`, `$XDG_CONFIG_HOME/<app_name>/parcelles.toml`, and `dirs::config_dir()/<app_name>/parcelles.toml`
+/// 6. `~/.config/<app_name>/repos/<repo>.toml`, `$XDG_CONFIG_HOME/<app_name>/repos/<repo>.toml`, `dirs::config_dir()/<app_name>/repos/<repo>.toml`, and `~/.config/<app_name>/repos/<repo>` (followed by `<parcelle_name>` when provided)
+/// 7. `<parent>/.<app_name>` and `<parent>/.<app_name>.toml` walking down from `/` to parent of `cwd`
+/// 8. `<main_repo_root>/.<app_name>` and `<main_repo_root>/.<app_name>.toml`
+/// 9. `<cwd>/.<app_name>` and `<cwd>/.<app_name>.toml`
 pub fn discover_cascading_paths(
     app_name: &str,
     cwd: &Path,
     main_repo_root: Option<&Path>,
 ) -> Vec<PathBuf> {
+    discover_cascading_paths_with_parcelle(app_name, cwd, main_repo_root, None)
+}
+
+/// Return ordered config file paths from lowest to highest precedence, including optional parcelle-specific repo overrides.
+pub fn discover_cascading_paths_with_parcelle(
+    app_name: &str,
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    parcelle_name: Option<&str>,
+) -> Vec<PathBuf> {
+    let expand_ctx = PathExpandContext::from_env().ok();
+    discover_cascading_paths_with_context(
+        app_name,
+        cwd,
+        main_repo_root,
+        parcelle_name,
+        expand_ctx.as_ref(),
+    )
+}
+
+pub fn discover_cascading_paths_with_context(
+    app_name: &str,
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    parcelle_name: Option<&str>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Vec<PathBuf> {
     let dot_name = format!(".{}", app_name);
     let dot_toml_name = format!(".{}.toml", app_name);
     let mut candidates = Vec::new();
 
-    let expand_ctx = PathExpandContext::from_env().ok();
-    if let Some(ref ctx) = expand_ctx {
+    if let Some(ctx) = expand_ctx {
         push_global_config_candidates(app_name, ctx, &mut candidates);
+        push_parcelles_config_candidates(app_name, ctx, &mut candidates);
     }
 
     if let Some(repo_name) = resolve_repo_name(cwd, main_repo_root) {
-        let repo_toml = format!("{}.toml", repo_name);
-        if let Some(ref ctx) = expand_ctx {
-            let repos_dir = ctx.home_dir.join(".config").join(app_name).join("repos");
-            candidates.push(repos_dir.join(&repo_toml));
-            candidates.push(repos_dir.join(&repo_name));
-            if let Some(xdg) = ctx
-                .env_overrides
-                .get("XDG_CONFIG_HOME")
-                .map(String::as_str)
-                .filter(|v| !v.is_empty())
-                .map(|v| ctx.expand_path(v))
-            {
-                let xdg_repos = xdg.join(app_name).join("repos");
-                candidates.push(xdg_repos.join(&repo_toml));
-                candidates.push(xdg_repos.join(&repo_name));
-            }
-        }
-        if let Some(os_config) = dirs::config_dir() {
-            let repos_dir = os_config.join(app_name).join("repos");
-            candidates.push(repos_dir.join(&repo_toml));
-            candidates.push(repos_dir.join(&repo_name));
-        }
+        push_repo_config_candidates(app_name, &repo_name, expand_ctx, &mut candidates);
+    }
+    if let Some(p_name) = parcelle_name.map(str::trim).filter(|s| !s.is_empty()) {
+        push_repo_config_candidates(app_name, p_name, expand_ctx, &mut candidates);
     }
 
     let mut ancestors: Vec<&Path> = cwd.ancestors().collect();
@@ -363,6 +445,48 @@ mod tests {
         let main_idx = found.iter().position(|p| p == &main_cfg).unwrap();
         let wt_idx = found.iter().position(|p| p == &wt_cfg).unwrap();
         assert!(main_idx < wt_idx);
+    }
+
+    #[test]
+    fn test_discover_cascading_paths_includes_parcelles_toml_and_parcelle_repo_dropin() {
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("work").join("web-ui");
+        fs::create_dir_all(&repo).unwrap();
+
+        let cfg_dir = home.join(".config").join("vignoble");
+        let global_cfg = cfg_dir.join("config.toml");
+        let parcelles_cfg = cfg_dir.join("parcelles.toml");
+        let basename_dropin = cfg_dir.join("repos").join("web-ui.toml");
+        let parcelle_dropin = cfg_dir.join("repos").join("work").join("web-ui.toml");
+        let local_cfg = repo.join(".vignoble.toml");
+
+        fs::create_dir_all(parcelle_dropin.parent().unwrap()).unwrap();
+        fs::write(&global_cfg, "[saisonnier]\ndefault_profile = 'pi'\n").unwrap();
+        fs::write(&parcelles_cfg, "[parcelle.\"work/web-ui\"]\n").unwrap();
+        fs::write(&basename_dropin, "[saisonnier]\nbase = 'origin/main'\n").unwrap();
+        fs::write(&parcelle_dropin, "[saisonnier]\nbase = 'origin/prod'\n").unwrap();
+        fs::write(&local_cfg, "[saisonnier]\ndefault_model = 'opus'\n").unwrap();
+
+        let ctx = PathExpandContext::for_home(&home);
+        let found = discover_cascading_paths_with_context(
+            "vignoble",
+            &repo,
+            Some(&repo),
+            Some("work/web-ui"),
+            Some(&ctx),
+        );
+
+        let g_idx = found.iter().position(|p| p == &global_cfg).unwrap();
+        let p_idx = found.iter().position(|p| p == &parcelles_cfg).unwrap();
+        let b_idx = found.iter().position(|p| p == &basename_dropin).unwrap();
+        let pd_idx = found.iter().position(|p| p == &parcelle_dropin).unwrap();
+        let l_idx = found.iter().position(|p| p == &local_cfg).unwrap();
+
+        assert!(g_idx < p_idx);
+        assert!(p_idx < b_idx);
+        assert!(b_idx < pd_idx);
+        assert!(pd_idx < l_idx);
     }
 
     #[test]

@@ -5157,3 +5157,116 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         RunStatus::Cancelled
     );
 }
+
+#[test]
+fn test_local_parcelle_rerooting_and_config_isolation() {
+    let env = TestEnv::setup(&["syrah"]);
+    let repo_a = &env.repo_dir;
+
+    let remote_b = env._tmp.path().join("remote-b.git");
+    let repo_b = env._tmp.path().join("repo-b");
+    fs::create_dir_all(&remote_b).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    run_git(&remote_b, &["init", "--bare", "--initial-branch=main"]);
+    run_git(&repo_b, &["init", "--initial-branch=main"]);
+    run_git(&repo_b, &["config", "user.name", "Test User"]);
+    run_git(&repo_b, &["config", "user.email", "test@example.com"]);
+    run_git(
+        &repo_b,
+        &["remote", "add", "origin", remote_b.to_str().unwrap()],
+    );
+    fs::write(repo_b.join("README.md"), "repo-b initial\n").unwrap();
+    run_git(&repo_b, &["add", "README.md"]);
+    run_git(&repo_b, &["commit", "-m", "Initial commit in repo-b"]);
+    run_git(&repo_b, &["push", "-u", "origin", "main"]);
+
+    let git_b = GitRunner::new(&repo_b, false);
+    let pool_b = env._tmp.path().join("repo-b-worktrees");
+    fs::create_dir_all(&pool_b).unwrap();
+    add_worktree_detached(&git_b, &pool_b.join("syrah"), Some("origin/main")).unwrap();
+
+    fs::write(
+        repo_a.join(".vignoble.toml"),
+        r#"
+[saisonnier]
+default_profile = "worker-a"
+branch_template = "from-a/{run_id}"
+
+[saisonnier.profiles.worker-a]
+run = "exit 1"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo_b.join(".vignoble.toml"),
+        r#"
+[saisonnier]
+default_profile = "worker-b"
+branch_template = "from-b/{run_id}"
+
+[saisonnier.profiles.worker-b]
+run = '''
+echo "ran in repo-b: $SAISONNIER_PROMPT" > b_output.txt
+git add b_output.txt
+git commit -m "Commit in repo-b"
+'''
+"#,
+    )
+    .unwrap();
+
+    let cfg_dir = env._tmp.path().join(".config").join("vignoble");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("parcelles.toml"),
+        format!(
+            "[parcelle.\"local/repo-b\"]\npath = \"{}\"\n",
+            repo_b.display()
+        ),
+    )
+    .unwrap();
+
+    // Run `saisonnier enqueue -P repo-b --hold "task"` from inside `repo-a`.
+    env.cmd_in(repo_a)
+        .args(["enqueue", "-P", "repo-b", "--hold", "task for repo-b"])
+        .assert()
+        .success();
+
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "repo-a store must remain empty"
+    );
+
+    let store_b = VignobleStore::from_git_common_dir(&git_b.git_common_dir().unwrap());
+    let tasks_b = store_b.list_tasks().unwrap();
+    assert_eq!(tasks_b.len(), 1);
+    assert_eq!(tasks_b[0].prompt, "task for repo-b");
+    assert!(tasks_b[0].hold);
+    let task_id = tasks_b[0].task_id.clone();
+
+    // Run `saisonnier list -P repo-b --json` from a non-Git directory.
+    env.cmd_in(env._tmp.path())
+        .args(["list", "-P", "repo-b", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("task for repo-b"));
+
+    // Unhold the task in `repo-b` from inside `repo-a` and run inline.
+    env.cmd_in(repo_a)
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["unhold", "-P", "repo-b", &task_id])
+        .assert()
+        .success();
+
+    let receipts_b = store_b.list_receipts().unwrap();
+    assert_eq!(receipts_b.len(), 1);
+    assert_eq!(receipts_b[0].status, RunStatus::Completed);
+    assert_eq!(receipts_b[0].profile, "worker-b");
+    assert!(
+        receipts_b[0].branch.starts_with("from-b/"),
+        "expected branch from repo-b template, got: {}",
+        receipts_b[0].branch
+    );
+    assert!(env.store().list_receipts().unwrap().is_empty());
+}

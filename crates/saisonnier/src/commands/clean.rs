@@ -40,8 +40,8 @@ pub struct CleanArgs {
     )]
     pub label: Vec<String>,
 
-    /// Target remote parcelle configured under [parcelle.<name>]
-    #[arg(long = "parcelle")]
+    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 }
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `saisonnier`: Add `-l` / `--label <FILTER>` batch filtering to `saisonnier clean` (`rm`, `prune`) and support multiple targets plus `-l` / `--label <FILTER>` on `saisonnier cancel` (`stop`).
+- `cli-core` / `saisonnier`: Load `~/.config/vignoble/parcelles.toml` alongside global configuration, add `-P` (`--parcelle`) with 4-step short-name resolution across all `saisonnier` subcommands, execute local parcelles (`host = None`) in-process with isolated target repository configuration, and give `[repos."<parcelle-name>"]` and `repos/<parcelle-name>.toml` precedence over `[repos."<repo-basename>"]`.
 
 ## [0.4.0] - 2026-11-30
 

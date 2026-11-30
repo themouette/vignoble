@@ -25,8 +25,8 @@ pub struct TickArgs {
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 
-    /// Target remote parcelle configured under [parcelle.<name>]
-    #[arg(long = "parcelle")]
+    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 
     /// Execute claimed tasks inline instead of spawning detached tmux sessions

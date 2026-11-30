@@ -1,5 +1,6 @@
 use crate::{config::EffectiveConfig, template::shell_quote};
 use anyhow::{bail, Context, Result};
+use cli_core::parcelle::resolve_parcelle;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -10,20 +11,17 @@ pub fn relay_command(
     stdin_payload: Option<&str>,
     allocate_tty: bool,
 ) -> Result<()> {
-    let Some(parcelle) = config.parcelles.get(parcelle_name) else {
-        if config.parcelles.is_empty() {
-            bail!(
-                "Unknown parcelle '{}'. Configure [parcelle.{}] with 'host' and 'path' in ~/.config/vignoble/config.toml.",
-                parcelle_name,
-                parcelle_name
-            );
-        }
-        let mut names: Vec<&str> = config.parcelles.keys().map(String::as_str).collect();
-        names.sort();
+    let (resolved_name, parcelle) = resolve_parcelle(&config.parcelles, parcelle_name)?;
+
+    let Some(host) = parcelle
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    else {
         bail!(
-            "Unknown parcelle '{}'. Configured parcelles: {}",
-            parcelle_name,
-            names.join(", ")
+            "Parcelle '{}' is a local parcelle and cannot be relayed over SSH.",
+            resolved_name
         );
     };
 
@@ -33,7 +31,7 @@ pub fn relay_command(
     if allocate_tty {
         cmd.arg("-t");
     }
-    cmd.arg(&parcelle.host).arg(&remote_cmd);
+    cmd.arg(host).arg(&remote_cmd);
 
     if let Some(payload) = stdin_payload {
         cmd.stdin(Stdio::piped())
@@ -41,7 +39,7 @@ pub fn relay_command(
             .stderr(Stdio::inherit());
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn ssh to '{}'", parcelle.host))?;
+            .with_context(|| format!("Failed to spawn ssh to '{}'", host))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(payload.as_bytes())?;
         }
@@ -49,7 +47,7 @@ pub fn relay_command(
         if !status.success() {
             bail!(
                 "Remote saisonnier on parcelle '{}' exited with {}",
-                parcelle_name,
+                resolved_name,
                 status
             );
         }
@@ -59,11 +57,11 @@ pub fn relay_command(
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
-            .with_context(|| format!("Failed to execute ssh to '{}'", parcelle.host))?;
+            .with_context(|| format!("Failed to execute ssh to '{}'", host))?;
         if !status.success() {
             bail!(
                 "Remote saisonnier on parcelle '{}' exited with {}",
-                parcelle_name,
+                resolved_name,
                 status
             );
         }
@@ -99,17 +97,11 @@ mod tests {
         let mut cfg = EffectiveConfig::default();
         cfg.parcelles.insert(
             "staging".to_string(),
-            ParcelleConfig {
-                host: "dev@staging".to_string(),
-                path: "/srv/repo".to_string(),
-            },
+            ParcelleConfig::remote("dev@staging", "/srv/repo"),
         );
         cfg.parcelles.insert(
             "devbox".to_string(),
-            ParcelleConfig {
-                host: "dev@box".to_string(),
-                path: "/home/dev/repo".to_string(),
-            },
+            ParcelleConfig::remote("dev@box", "/home/dev/repo"),
         );
         let err_configured = relay_command(&cfg, "prod", &["list".to_string()], None, false)
             .unwrap_err()
@@ -118,6 +110,15 @@ mod tests {
             err_configured,
             "Unknown parcelle 'prod'. Configured parcelles: devbox, staging"
         );
+
+        cfg.parcelles.insert(
+            "local-web".to_string(),
+            ParcelleConfig::local("/Users/dev/web-ui"),
+        );
+        let err_local = relay_command(&cfg, "local-web", &["list".to_string()], None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err_local.contains("local parcelle"));
     }
 
     #[test]

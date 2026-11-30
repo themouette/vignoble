@@ -67,6 +67,7 @@ saisonnier wait [<target>]                    # Wait until an active worker need
 saisonnier logs -f <cep|branch|run-id>        # View or follow (-f) output logs (pass --raw to disable Markdown)
 saisonnier inspect <cep|branch|id>            # Inspect a queued task or run receipt, prompt, and log tail
 saisonnier tick                               # Claim available ceps for queued tasks and reconcile crashed runs
+saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
 ```
 
 ### `vignoble` — Suite & Agent Plugin Management

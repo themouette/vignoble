@@ -236,6 +236,7 @@ version: {version}
 - **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
 - **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-l <label-filter>]` (alias: `saisonnier stop`)
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [-l <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
+- **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 "#,
         working = AGENT_WORKING_SYMBOL,
         blocked = AGENT_BLOCKED_SYMBOL,
