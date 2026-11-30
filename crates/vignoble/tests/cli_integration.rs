@@ -19,6 +19,7 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
 
     Command::new(&vignoble_dst)
         .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
         .args(["postinstall", "--yes"])
         .assert()
         .success()

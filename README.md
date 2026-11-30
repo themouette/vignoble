@@ -75,7 +75,7 @@ saisonnier tick                               # Claim available ceps for queued 
 vignoble ui                       # Start the web UI on a random port and open the browser
 vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
 vignoble postinstall              # Ensure cep, sarment, and saisonnier links exist next to vignoble
-vignoble plugin install [agents]  # Install skill & hooks for Pi / Claude Code (interactive menu when omitted)
+vignoble plugin install [agents]  # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe (interactive menu when omitted)
 vignoble plugin uninstall [agents]# Remove skill & hooks (interactive menu when omitted)
 vignoble plugin upgrade           # Upgrade already-installed agent plugins to match current version
 vignoble plugin status            # Check installed agent plugin status
@@ -104,7 +104,7 @@ git show origin/preprod:.gitlab-ci.yml | awk -F': ' '/CURRENT_STAGING/ {print $2
 '''
 
 [saisonnier]
-default_profile = "pi"
+default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile (prompted on first run if unset)
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 ```

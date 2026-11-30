@@ -437,7 +437,7 @@ export function App(): React.ReactElement {
           t.task_id,
           t.prompt,
           t.branch,
-          t.effective_profile,
+          (t.effective_profile ?? "").toLowerCase(),
           t.effective_model,
           t.hold ? "held" : "ready",
         ],
@@ -671,7 +671,7 @@ export function App(): React.ReactElement {
             <span className="status-badge badge-orange">⏸ held</span>
           )}
           <span className="profile-tag">
-            {task.effective_profile}
+            {task.effective_profile ?? "(unset)"}
             {task.effective_model ? `:${task.effective_model}` : ""}
           </span>
         </div>
@@ -1869,8 +1869,10 @@ function QueuedTaskInspector({
               value={profile}
               onChange={(e) => setProfile(e.target.value)}
             >
-              <option value="">
-                Default ({state.config.default_profile})
+              <option value="" disabled={!state.config.default_profile}>
+                {state.config.default_profile
+                  ? `Default (${state.config.default_profile})`
+                  : "Default (unset)"}
               </option>
               {state.config.profiles.map((p) => (
                 <option key={p.name} value={p.name}>
@@ -3079,7 +3081,11 @@ function EnqueueModal({
   const [prompt, setPrompt] = useState<string>("");
   const [branch, setBranch] = useState<string>("");
   const [base, setBase] = useState<string>("");
-  const [profile, setProfile] = useState<string>("");
+  const [profile, setProfile] = useState<string>(() =>
+    state.config.default_profile
+      ? ""
+      : state.config.profiles[0]?.name ?? ""
+  );
   const [model, setModel] = useState<string>("");
   const [labels, setLabels] = useState<Record<string, string>>(
     initialLabels ?? {}
@@ -3207,9 +3213,11 @@ function EnqueueModal({
                 value={profile}
                 onChange={(e) => setProfile(e.target.value)}
               >
-                <option value="">
-                  Default ({state.config.default_profile})
-                </option>
+                {state.config.default_profile && (
+                  <option value="">
+                    Default ({state.config.default_profile})
+                  </option>
+                )}
                 {state.config.profiles.map((p) => (
                   <option key={p.name} value={p.name}>
                     {p.name}

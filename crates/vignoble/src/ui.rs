@@ -129,7 +129,7 @@ struct ProfileView {
 
 #[derive(Debug, Serialize)]
 struct ConfigView {
-    default_profile: String,
+    default_profile: Option<String>,
     default_model: Option<String>,
     branch_template: String,
     base: Option<String>,
@@ -141,7 +141,7 @@ struct ConfigView {
 struct QueuedTaskView {
     #[serde(flatten)]
     task: QueuedTask,
-    effective_profile: String,
+    effective_profile: Option<String>,
     effective_model: Option<String>,
 }
 
@@ -705,8 +705,8 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
         ("POST", ["tasks"]) => {
             let body: EnqueueRequest =
                 serde_json::from_slice(&req.body).context("Invalid JSON body for enqueue")?;
-            let ctx = state.build_saisonnier_context()?;
-            handle_enqueue(&ctx, body, tmux_bin)
+            let mut ctx = state.build_saisonnier_context()?;
+            handle_enqueue(&mut ctx, body, tmux_bin)
         }
         ("PUT", ["tasks", task_id]) | ("PATCH", ["tasks", task_id]) => {
             let body: UpdateTaskRequest =
@@ -845,8 +845,8 @@ fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -
             } else {
                 serde_json::from_slice(&req.body).unwrap_or_default()
             };
-            let ctx = state.build_saisonnier_context()?;
-            handle_resume_run(&ctx, run_id, body, tmux_bin)
+            let mut ctx = state.build_saisonnier_context()?;
+            handle_resume_run(&mut ctx, run_id, body, tmux_bin)
         }
         ("POST", ["clean"]) => {
             let body: CleanRequest = if req.body.is_empty() {
@@ -996,10 +996,17 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
             let effective_profile = task
                 .profile
                 .clone()
-                .unwrap_or_else(|| ctx.config.default_profile.clone());
-            let effective_model =
-                ctx.config
-                    .resolve_model(&effective_profile, task.model.as_deref(), None);
+                .or_else(|| ctx.config.default_profile.clone());
+            let effective_model = effective_profile
+                .as_deref()
+                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
+                .or_else(|| {
+                    task.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
             QueuedTaskView {
                 task,
                 effective_profile,
@@ -1294,7 +1301,7 @@ fn truncate_diff_utf8(diff: &mut String, max_bytes: usize) {
 }
 
 fn handle_enqueue(
-    ctx: &SaisonnierContext,
+    ctx: &mut SaisonnierContext,
     body: EnqueueRequest,
     tmux_bin: &OsStr,
 ) -> Result<Value> {
@@ -1302,6 +1309,10 @@ fn handle_enqueue(
     let base = validate_safe_token_opt("base", body.base)?;
     let profile = validate_safe_token_opt("profile", body.profile)?;
     let model = validate_safe_token_opt("model", body.model)?;
+
+    if profile.is_none() {
+        ctx.config.default_profile_or_err()?;
+    }
 
     let mut label_specs = Vec::new();
     if let Some(ref map) = body.labels {
@@ -1540,7 +1551,7 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
 }
 
 fn handle_resume_run(
-    ctx: &SaisonnierContext,
+    ctx: &mut SaisonnierContext,
     run_id: &str,
     body: ResumeRequest,
     tmux_bin: &OsStr,

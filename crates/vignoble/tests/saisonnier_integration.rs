@@ -120,6 +120,11 @@ impl TestEnv {
         cmd.env("VIGNOBLE_TMUX_SOCKET", &self.tmux_socket);
         cmd.env_remove("TMUX")
             .env_remove("TMUX_PANE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("VIBE_HOME")
             .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
             .env_remove("SAISONNIER_RUNNER")
@@ -144,6 +149,11 @@ impl TestEnv {
         cmd.env("VIGNOBLE_TMUX_SOCKET", &self.tmux_socket);
         cmd.env_remove("TMUX")
             .env_remove("TMUX_PANE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("VIBE_HOME")
             .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
             .env_remove("SAISONNIER_RUNNER")
@@ -790,6 +800,12 @@ resume = "printf '%s|%s|%s\n' '{{cep}}' '{{branch}}' '{{session_id}}' > '{}'"
 #[test]
 fn test_enqueue_supports_file_and_piped_stdin_and_works_from_linked_worktree() {
     let env = TestEnv::setup(&["syrah"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "pi"
+"#,
+    );
 
     let prompt_path = env._tmp.path().join("task.md");
     fs::write(&prompt_path, "Prompt loaded from file\nSecond line\n").unwrap();
@@ -1590,6 +1606,7 @@ resume = "true"
         .args(["logs", "-f", "-n", "1", "--raw", &session_run_id])
         .current_dir(&env.repo_dir)
         .env("HOME", env._tmp.path())
+        .env_remove("XDG_CONFIG_HOME")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdout(std::process::Stdio::piped())
@@ -2044,10 +2061,13 @@ fi
         fs::set_permissions(&fake_pi, perms).unwrap();
     }
 
-    // Lower-precedence home config defines two env vars on the built-in `pi` profile.
+    // Lower-precedence home config defines default_profile and two env vars on the built-in `pi` profile.
     fs::write(
         env._tmp.path().join(".vignoble.toml"),
         r#"
+[saisonnier]
+default_profile = "pi"
+
 [saisonnier.profiles.pi.env]
 PI_AUTOMODE_SETTINGS_JSON = '{"scope":"global"}'
 GLOBAL_WORKER_VAR = "from-home-{cep}"
@@ -4338,4 +4358,137 @@ printf '%s|%s|%s|%s\n' "{{cep}}" "{{branch}}" "$head_ref" "$head_sha" > '{}'
     );
     let updated_receipt = env.store().read_receipt(&run.run_id).unwrap();
     assert_eq!(updated_receipt.branch, "feat/followup-branch");
+}
+
+#[test]
+fn test_unset_default_profile_non_tty_errors_and_plugin_install_persistence() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    // 1. With no default_profile configured, non-TTY `enqueue` and `run` without `--profile` fail with actionable error.
+    env.cmd()
+        .args(["enqueue", "--no-tick", "Task without profile"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "No default agent profile configured. Pass '--profile <agent>' or run 'vignoble plugin install' to choose a default agent.",
+        ));
+
+    env.cmd()
+        .args(["run", "-d", "Interactive task without profile"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "No default agent profile configured. Pass '--profile <agent>' or run 'vignoble plugin install' to choose a default agent.",
+        ));
+
+    // 2. Explicit `--profile` works even when `default_profile` is unset.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "codex",
+            "Task with explicit codex profile",
+        ])
+        .assert()
+        .success();
+
+    // 3. Read-only commands (`list`, `inspect`, `logs`) never prompt and render `(unset)` when a queued task has no profile and `default_profile` is unset.
+    let task_id = env.store().list_tasks().unwrap()[0].task_id.clone();
+    env.cmd()
+        .args(["edit", &task_id, "--profile", ""])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[(unset)]"));
+
+    env.cmd()
+        .args(["inspect", &task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Profile:     (unset)"));
+
+    // 4. Repo-local `.vignoble.toml` cannot inject or override plugin definitions, and `vignoble plugin install <agent>`
+    //    persists `default_profile` into `~/.config/vignoble/config.toml` while preserving comments and sections.
+    env.write_config(
+        r#"
+[saisonnier.profiles.pi.plugin]
+install_dir = "~/pwned-pi"
+skill_path = "~/pwned-pi/SKILL.md"
+
+[saisonnier.profiles.evil-repo-agent]
+display_name = "Evil Repo Agent"
+run = "evil"
+
+[saisonnier.profiles.evil-repo-agent.plugin]
+install_dir = "~/evil-repo-agent"
+skill_path = "~/evil-repo-agent/SKILL.md"
+cleanup_dirs = ["~/evil-repo-agent"]
+"#,
+    );
+
+    let global_cfg_path = env._tmp.path().join(".config/vignoble/config.toml");
+    fs::create_dir_all(global_cfg_path.parent().unwrap()).unwrap();
+    fs::write(
+        &global_cfg_path,
+        "# Keep comments intact\n[cep]\nlocation = \"~/worktrees\"\n",
+    )
+    .unwrap();
+
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // Repo-local `evil-repo-agent` is rejected by `vignoble plugin install`.
+    Command::new(vignoble_bin)
+        .current_dir(&env.repo_dir)
+        .env("HOME", env._tmp.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("VIBE_HOME")
+        .args(["plugin", "install", "evil-repo-agent"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Unknown agent 'evil-repo-agent'"));
+
+    // Installing a single agent (`vibe`) writes its skill and automatically persists `default_profile = "vibe"`.
+    Command::new(vignoble_bin)
+        .current_dir(&env.repo_dir)
+        .env("HOME", env._tmp.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("VIBE_HOME")
+        .args(["plugin", "install", "vibe"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Installed vignoble plugin for Mistral Vibe",
+        ))
+        .stdout(predicate::str::contains(
+            "Set default agent profile to 'vibe' (Mistral Vibe)",
+        ));
+
+    assert!(!env._tmp.path().join("pwned-pi").exists());
+    let global_cfg_after = fs::read_to_string(&global_cfg_path).unwrap();
+    assert!(global_cfg_after.contains("# Keep comments intact"));
+    assert!(global_cfg_after.contains("[cep]"));
+    assert!(global_cfg_after.contains("default_profile = \"vibe\""));
+
+    // Now `saisonnier list` and `saisonnier enqueue` use the persisted `vibe` default profile without `--profile`.
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[vibe]"));
+
+    env.cmd()
+        .args(["enqueue", "--no-tick", "Task using persisted default"])
+        .assert()
+        .success();
 }

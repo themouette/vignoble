@@ -7,8 +7,9 @@ use cli_core::{
         GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL, RUN_UNREAD_SYMBOL,
     },
 };
-use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect};
+use dialoguer::{console::Term, theme::ColorfulTheme, MultiSelect, Select};
 use saisonnier::config::{
+    global_config_file_path, persist_default_profile, preselect_default_profile_index,
     EffectiveConfig, JsonPatchOp, JsonPatchSpec, PluginConfig, ProfileConfig, TomlPatchOp,
     TomlPatchSpec,
 };
@@ -279,7 +280,120 @@ fn render_json_value(value: &Value, version: &str, install_dir: &Path) -> Value 
 pub fn execute(cmd: &PluginCommand, version: &str) -> Result<()> {
     let expand_ctx = PathExpandContext::from_env()?;
     let config = EffectiveConfig::load_global_only(&expand_ctx)?;
-    execute_with_profiles(cmd, &config.profiles, &expand_ctx, version)
+    execute_with_config(cmd, &config, &expand_ctx, version)
+}
+
+pub fn execute_with_config(
+    cmd: &PluginCommand,
+    config: &EffectiveConfig,
+    expand_ctx: &PathExpandContext,
+    version: &str,
+) -> Result<()> {
+    let profiles = &config.profiles;
+    match cmd {
+        PluginCommand::Install { agents, agent } => {
+            let selected = resolve_agents_or_pick(
+                agents,
+                agent.as_deref(),
+                profiles,
+                expand_ctx,
+                "Select agents to install (Space to toggle, Enter to confirm)",
+                "vignoble plugin install claude pi",
+            )?;
+            for slug in &selected {
+                install_agent(slug, profiles, expand_ctx, version)?;
+                let display_name = profiles
+                    .get(slug)
+                    .map(|p| p.display_name(slug))
+                    .unwrap_or(slug);
+                let install_dir = agent_install_dir(slug, profiles, expand_ctx)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                println!(
+                    "{}Installed vignoble plugin for {} ({})",
+                    color_str(GREEN_TICK_SYMBOL, "green"),
+                    display_name,
+                    install_dir.display()
+                );
+            }
+            if config.default_profile.is_none() && !selected.is_empty() {
+                configure_default_profile_after_install(&selected, profiles, expand_ctx)?;
+            }
+            Ok(())
+        }
+        _ => execute_with_profiles(cmd, profiles, expand_ctx, version),
+    }
+}
+
+fn configure_default_profile_after_install(
+    installed_slugs: &[String],
+    profiles: &BTreeMap<String, ProfileConfig>,
+    expand_ctx: &PathExpandContext,
+) -> Result<()> {
+    let config_path = global_config_file_path(expand_ctx);
+    match installed_slugs {
+        [only] => {
+            persist_default_profile(&config_path, only)?;
+            let display_name = profiles
+                .get(only)
+                .map(|p| p.display_name(only))
+                .unwrap_or(only);
+            println!(
+                "{}Set default agent profile to '{}' ({}) in {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                only,
+                display_name,
+                config_path.display()
+            );
+        }
+        many if !many.is_empty() => {
+            if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+                let default_idx = preselect_default_profile_index(profiles, many, expand_ctx);
+                let items: Vec<String> = many
+                    .iter()
+                    .map(|slug| {
+                        let display = profiles
+                            .get(slug)
+                            .map(|p| p.display_name(slug))
+                            .unwrap_or(slug);
+                        if display == slug {
+                            slug.clone()
+                        } else {
+                            format!("{} ({})", display, slug)
+                        }
+                    })
+                    .collect();
+                if let Some(idx) = Select::with_theme(&ColorfulTheme::default())
+                    .with_prompt("Select default coding agent for saisonnier")
+                    .items(&items)
+                    .default(default_idx)
+                    .interact_on_opt(&Term::stderr())
+                    .context("Failed to display default agent picker")?
+                {
+                    let chosen = &many[idx];
+                    persist_default_profile(&config_path, chosen)?;
+                    let display_name = profiles
+                        .get(chosen)
+                        .map(|p| p.display_name(chosen))
+                        .unwrap_or(chosen);
+                    println!(
+                        "{}Set default agent profile to '{}' ({}) in {}",
+                        color_str(GREEN_TICK_SYMBOL, "green"),
+                        chosen,
+                        display_name,
+                        config_path.display()
+                    );
+                }
+            } else {
+                println!(
+                    "Tip: Set `default_profile = \"{}\"` under `[saisonnier]` in {} to choose a default agent.",
+                    many[0],
+                    config_path.display()
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub fn execute_with_profiles(

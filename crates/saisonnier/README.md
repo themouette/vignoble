@@ -84,33 +84,34 @@ saisonnier tick
 
 ## Configuration
 
+`saisonnier` ships with built-in profiles for **Pi** (`pi`), **Claude Code** (`claude`), **Codex** (`codex`), **OpenCode** (`opencode`), and **Mistral Vibe** (`vibe`). On first interactive run (when `default_profile` is not yet configured in `~/.config/vignoble/config.toml` or `.vignoble.toml`), `saisonnier` and `vignoble plugin install` prompt you to select your default coding agent and persist `default_profile` under `[saisonnier]` in `~/.config/vignoble/config.toml`.
+
 `saisonnier` shares the unified `vignoble` TOML configuration files (`~/.config/vignoble/config.toml`, `~/.config/vignoble/repos/<repo>.toml`, or `.vignoble.toml`):
 
 ```toml
 [saisonnier]
-default_profile = "pi"
+default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
 
 [saisonnier.profiles.pi]
 model = "opus"
-run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
-interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 
 [saisonnier.profiles.pi.env]
 PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}"}'
 
-[saisonnier.profiles.claude]
-run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
-interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
+[saisonnier.profiles.custom-agent]
+display_name = "Custom Agent"
+run = 'custom-agent --headless ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
+interactive = 'custom-agent ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'custom-agent --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"}'
+session_file = "{session_path}"
 
 [parcelle.devbox]
 host = "user@devbox"
 path = "projects/my-repo"
 ```
 
-`[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `resume`, or `model` settings. Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`.
+`[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `interactive`, `resume`, `session_file`, or `model` settings. Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`.
 

@@ -112,7 +112,7 @@ fn resolve_prompt(args: &EnqueueArgs) -> Result<String> {
     bail!("No prompt provided. Pass a prompt argument, --prompt, --file, or pipe via stdin.")
 }
 
-pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
+pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
     let prompt = resolve_prompt(args)?;
     let mut labels = BTreeMap::new();
     apply_label_specs(&mut labels, &args.label)?;
@@ -157,13 +157,32 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         );
     }
 
-    if let Some(ref profile_name) = args.profile {
-        if !ctx.config.profiles.contains_key(profile_name) {
-            bail!(
-                "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
-                profile_name,
-                profile_name
-            );
+    let explicit_profile = args
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    match explicit_profile.as_deref() {
+        Some(profile_name) => {
+            if !ctx.config.profiles.contains_key(profile_name) {
+                bail!(
+                    "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
+                    profile_name,
+                    profile_name
+                );
+            }
+        }
+        None => {
+            let expand_ctx = cli_core::config::PathExpandContext::from_env()?;
+            let default_name = ctx.config.resolve_or_prompt_default_profile(&expand_ctx)?;
+            if !ctx.config.profiles.contains_key(&default_name) {
+                bail!(
+                    "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
+                    default_name,
+                    default_name
+                );
+            }
         }
     }
 
@@ -174,7 +193,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         prompt,
         branch: args.branch.clone(),
         base: args.base.clone(),
-        profile: args.profile.clone(),
+        profile: explicit_profile,
         model: args
             .model
             .as_deref()

@@ -120,7 +120,7 @@ fn resolve_optional_prompt(args: &RunArgs) -> Result<String> {
     Ok(String::new())
 }
 
-pub fn execute(ctx: &ExecutionContext, args: &RunArgs) -> Result<()> {
+pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
     if args.print {
         return enqueue::execute(
             ctx,
@@ -201,11 +201,20 @@ pub fn execute(ctx: &ExecutionContext, args: &RunArgs) -> Result<()> {
         );
     }
 
-    let profile_name = args
+    let explicit_profile = args
         .profile
         .as_deref()
-        .unwrap_or(ctx.config.default_profile.as_str());
-    let Some(profile) = ctx.config.profiles.get(profile_name) else {
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let profile_name = match explicit_profile.clone() {
+        Some(explicit) => explicit,
+        None => {
+            let expand_ctx = cli_core::config::PathExpandContext::from_env()?;
+            ctx.config.resolve_or_prompt_default_profile(&expand_ctx)?
+        }
+    };
+    let Some(profile) = ctx.config.profiles.get(&profile_name) else {
         bail!(
             "Unknown profile '{}'. Configure [saisonnier.profiles.{}] in .vignoble.toml.",
             profile_name,
@@ -229,7 +238,7 @@ pub fn execute(ctx: &ExecutionContext, args: &RunArgs) -> Result<()> {
         prompt,
         branch: args.branch.clone(),
         base: args.base.clone(),
-        profile: args.profile.clone(),
+        profile: explicit_profile,
         model: args
             .model
             .as_deref()

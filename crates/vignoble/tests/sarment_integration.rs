@@ -84,6 +84,7 @@ impl TestGitEnv {
         let mut cmd = Command::new(&self.sarment_bin);
         cmd.current_dir(&self.local_dir);
         cmd.env("HOME", self._tmp.path());
+        cmd.env_remove("XDG_CONFIG_HOME");
         cmd
     }
 }
