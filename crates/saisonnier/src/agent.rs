@@ -8,38 +8,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum BuiltInAgent {
-    Pi,
-    Claude,
-}
-
-impl BuiltInAgent {
-    pub const ALL: &'static [BuiltInAgent] = &[Self::Pi, Self::Claude];
-
-    pub fn slug(self) -> &'static str {
-        match self {
-            Self::Pi => "pi",
-            Self::Claude => "claude",
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Pi => "Pi",
-            Self::Claude => "Claude Code",
-        }
-    }
-
-    pub fn from_slug(slug: &str) -> Option<Self> {
-        match slug.trim().to_ascii_lowercase().as_str() {
-            "pi" => Some(Self::Pi),
-            "claude" => Some(Self::Claude),
-            _ => None,
-        }
-    }
-}
-
 pub fn is_safe_session_id(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty()
@@ -574,21 +542,6 @@ fn summarize_arg_str(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_builtin_agent_slug_roundtrip() {
-        assert_eq!(BuiltInAgent::from_slug("pi"), Some(BuiltInAgent::Pi));
-        assert_eq!(
-            BuiltInAgent::from_slug("CLAUDE"),
-            Some(BuiltInAgent::Claude)
-        );
-        assert_eq!(BuiltInAgent::from_slug("custom"), None);
-
-        for &agent in BuiltInAgent::ALL {
-            assert_eq!(BuiltInAgent::from_slug(agent.slug()), Some(agent));
-            assert!(!agent.display_name().is_empty());
-        }
-    }
 
     #[test]
     fn test_extract_session_id_from_jsonl_supports_codex_and_opencode_and_rejects_traversal() {

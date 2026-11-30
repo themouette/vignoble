@@ -5,12 +5,193 @@ interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$S
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 session_file = "{session_path}"
 
+[saisonnier.profiles.pi.plugin]
+install_dir = "${PI_CODING_AGENT_DIR:-~/.pi/agent}"
+skill_path = "${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills/vignoble/SKILL.md"
+cleanup_dirs = ["${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills/vignoble"]
+
+[[saisonnier.profiles.pi.plugin.files]]
+path = "${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/vignoble.ts"
+content = '''
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("agent_start", async (_event, ctx) => {
+    try {
+      await pi.exec("vignoble", ["agent-state", "set", "{{working_symbol}}"], { cwd: ctx.cwd });
+    } catch {
+      // Ignore errors outside git repositories
+    }
+  });
+
+  pi.on("ui_prompt_start", async (_event, ctx) => {
+    try {
+      await pi.exec("vignoble", ["agent-state", "set", "{{blocked_symbol}}"], { cwd: ctx.cwd });
+    } catch {
+      // Ignore errors outside git repositories
+    }
+  });
+
+  pi.on("ui_prompt_end", async (_event, ctx) => {
+    try {
+      await pi.exec("vignoble", ["agent-state", "set", "{{working_symbol}}"], { cwd: ctx.cwd });
+    } catch {
+      // Ignore errors outside git repositories
+    }
+  });
+
+  pi.on("agent_settled", async (_event, ctx) => {
+    try {
+      await pi.exec("vignoble", ["agent-state", "set", "{{waiting_symbol}}"], { cwd: ctx.cwd });
+    } catch {
+      // Ignore errors outside git repositories
+    }
+  });
+
+  pi.on("session_shutdown", async (_event, ctx) => {
+    try {
+      await pi.exec("vignoble", ["agent-state", "clear"], { cwd: ctx.cwd });
+    } catch {
+      // Ignore errors outside git repositories
+    }
+  });
+
+  if (process.env.VIGNOBLE_SAISONNIER === "1") {
+    pi.registerCommand("detach", {
+      description: "Detach from the current saisonnier tmux session (keep worker running)",
+      handler: async (_args, ctx) => {
+        try {
+          await pi.exec("saisonnier", ["detach"], { cwd: ctx.cwd });
+        } catch {
+          const socket = process.env.VIGNOBLE_TMUX_SOCKET?.trim() || "vignoble";
+          const tmuxSocket = process.env.TMUX?.split(",")[0]?.trim().split("/").pop();
+          if (!tmuxSocket || tmuxSocket === socket) {
+            await pi.exec("tmux", ["-L", socket, "detach-client"], { cwd: ctx.cwd });
+          }
+        }
+      },
+    });
+  }
+}
+'''
+
 [saisonnier.profiles.claude]
 display_name = "Claude Code"
 run = 'claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"'
 interactive = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
 session_file = "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/{session_id}.jsonl"
+
+[saisonnier.profiles.claude.plugin]
+install_dir = "~/.local/share/vignoble/claude-plugin"
+skill_path = "~/.local/share/vignoble/claude-plugin/skills/vignoble/SKILL.md"
+cleanup_dirs = ["~/.local/share/vignoble/claude-plugin"]
+
+[[saisonnier.profiles.claude.plugin.files]]
+path = "~/.local/share/vignoble/claude-plugin/.claude-plugin/marketplace.json"
+content = '''
+{
+  "description": "Local marketplace for vignoble git workflow suite",
+  "name": "vignoble-local",
+  "plugins": [
+    {
+      "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration",
+      "name": "vignoble",
+      "source": ".",
+      "version": "{{version}}"
+    }
+  ],
+  "version": "{{version}}"
+}'''
+
+[[saisonnier.profiles.claude.plugin.files]]
+path = "~/.local/share/vignoble/claude-plugin/.claude-plugin/plugin.json"
+content = '''
+{
+  "description": "Vignoble (cep, sarment & saisonnier) worktree, branch, and autonomous worker workflow integration",
+  "name": "vignoble",
+  "version": "{{version}}"
+}'''
+
+[[saisonnier.profiles.claude.plugin.files]]
+path = "~/.local/share/vignoble/claude-plugin/commands/detach.md"
+content = '''
+---
+description: Detach from the current attached saisonnier tmux session while keeping the worker running
+---
+
+Run `!saisonnier detach` (or press `Ctrl-\`) to detach from the current `saisonnier` `tmux` session without stopping the agent.
+'''
+
+[[saisonnier.profiles.claude.plugin.files]]
+path = "~/.local/share/vignoble/claude-plugin/hooks/hooks.json"
+content = '''
+{
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "command": "vignoble agent-state set \"{{blocked_symbol}}\" || true",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "command": "vignoble agent-state set \"{{blocked_symbol}}\" || true",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "vignoble agent-state clear || true",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "vignoble agent-state set \"{{waiting_symbol}}\" || true",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "vignoble agent-state set \"{{working_symbol}}\" || true",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}'''
+
+[[saisonnier.profiles.claude.plugin.json_patches]]
+path = "${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json"
+op = "set_key"
+pointer = ["enabledPlugins", "vignoble@vignoble-local"]
+value = true
+
+[[saisonnier.profiles.claude.plugin.json_patches]]
+path = "${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json"
+op = "set_key"
+pointer = ["extraKnownMarketplaces", "vignoble-local"]
+value = { source = { source = "directory", path = "{{install_dir}}" } }
 
 [saisonnier.profiles.codex]
 display_name = "Codex"
@@ -19,9 +200,114 @@ interactive = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNI
 resume = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} resume "$SAISONNIER_SESSION_ID"'
 session_file = "{session_path}"
 
+[saisonnier.profiles.codex.plugin]
+install_dir = "${CODEX_HOME:-~/.codex}"
+skill_path = "${CODEX_HOME:-~/.codex}/skills/vignoble/SKILL.md"
+cleanup_dirs = ["${CODEX_HOME:-~/.codex}/skills/vignoble"]
+
+[[saisonnier.profiles.codex.plugin.json_patches]]
+path = "${CODEX_HOME:-~/.codex}/hooks.json"
+op = "upsert_array_by_substring"
+pointer = ["hooks", "UserPromptSubmit"]
+match_substring = "vignoble agent-state"
+value = { hooks = [{ type = "command", command = "vignoble agent-state set \"{{working_symbol}}\" || true" }] }
+
+[[saisonnier.profiles.codex.plugin.json_patches]]
+path = "${CODEX_HOME:-~/.codex}/hooks.json"
+op = "upsert_array_by_substring"
+pointer = ["hooks", "Notification"]
+match_substring = "vignoble agent-state"
+value = { hooks = [{ type = "command", command = "vignoble agent-state set \"{{blocked_symbol}}\" || true" }] }
+
+[[saisonnier.profiles.codex.plugin.json_patches]]
+path = "${CODEX_HOME:-~/.codex}/hooks.json"
+op = "upsert_array_by_substring"
+pointer = ["hooks", "Stop"]
+match_substring = "vignoble agent-state"
+value = { hooks = [{ type = "command", command = "vignoble agent-state set \"{{waiting_symbol}}\" || true" }] }
+
+[[saisonnier.profiles.codex.plugin.json_patches]]
+path = "${CODEX_HOME:-~/.codex}/hooks.json"
+op = "upsert_array_by_substring"
+pointer = ["hooks", "SessionEnd"]
+match_substring = "vignoble agent-state"
+value = { hooks = [{ type = "command", command = "vignoble agent-state clear || true" }] }
+
 [saisonnier.profiles.opencode]
 display_name = "OpenCode"
 run = 'opencode run --format json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
 interactive = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+--prompt "$SAISONNIER_PROMPT"}'
 resume = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_ID"'
 session_file = "{session_path}"
+
+[saisonnier.profiles.opencode.plugin]
+install_dir = "~/.config/opencode"
+skill_path = "~/.config/opencode/skills/vignoble/SKILL.md"
+cleanup_dirs = ["~/.config/opencode/skills/vignoble"]
+
+[[saisonnier.profiles.opencode.plugin.files]]
+path = "~/.config/opencode/plugins/vignoble.mjs"
+content = '''
+import { execFile } from "node:child_process";
+
+function runAgentState(args, cwd) {
+  return new Promise((resolve) => {
+    execFile("vignoble", ["agent-state", ...args], { cwd }, () => resolve());
+  });
+}
+
+export const VignoblePlugin = async ({ directory }) => {
+  return {
+    event: async ({ event }) => {
+      const type = event?.type;
+      if (
+        type === "session.status" ||
+        type === "permission.replied" ||
+        type === "question.replied" ||
+        type === "question.rejected"
+      ) {
+        await runAgentState(["set", "{{working_symbol}}"], directory);
+      } else if (
+        type === "permission.asked" ||
+        type === "permission.updated" ||
+        type === "question.asked"
+      ) {
+        await runAgentState(["set", "{{blocked_symbol}}"], directory);
+      } else if (type === "session.idle") {
+        await runAgentState(["set", "{{waiting_symbol}}"], directory);
+      } else if (
+        type === "server.instance.disposed" ||
+        type === "global.disposed"
+      ) {
+        await runAgentState(["clear"], directory);
+      }
+    },
+  };
+};
+
+export default VignoblePlugin;
+'''
+
+[saisonnier.profiles.vibe]
+display_name = "Mistral Vibe"
+run = 'vibe -p "$SAISONNIER_PROMPT" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --output streaming > "$SAISONNIER_SESSION_PATH"'
+interactive = 'vibe ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
+resume = 'vibe --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"}'
+session_file = "{session_path}"
+
+[saisonnier.profiles.vibe.plugin]
+install_dir = "${VIBE_HOME:-~/.vibe}"
+skill_path = "${VIBE_HOME:-~/.vibe}/skills/vignoble/SKILL.md"
+cleanup_dirs = ["${VIBE_HOME:-~/.vibe}/skills/vignoble"]
+
+[[saisonnier.profiles.vibe.plugin.toml_patches]]
+path = "${VIBE_HOME:-~/.vibe}/hooks.toml"
+op = "upsert_array_of_tables_by_substring"
+key = "hooks"
+match_substring = "vignoble agent-state"
+entries = [
+  { event = "pre_agent", command = 'vignoble agent-state set "{{working_symbol}}" || true' },
+  { event = "notification", command = 'vignoble agent-state set "{{blocked_symbol}}" || true' },
+  { event = "post_agent", command = 'vignoble agent-state set "{{waiting_symbol}}" || true' },
+  { event = "session_end", command = 'vignoble agent-state clear || true' },
+]

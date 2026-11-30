@@ -138,14 +138,78 @@ pub fn resolve_repo_name(cwd: &Path, main_repo_root: Option<&Path>) -> Option<St
         .map(String::from)
 }
 
+fn push_global_config_candidates(
+    app_name: &str,
+    expand_ctx: &PathExpandContext,
+    candidates: &mut Vec<PathBuf>,
+) {
+    let dot_name = format!(".{}", app_name);
+    let dot_toml_name = format!(".{}.toml", app_name);
+    let app_toml_name = format!("{}.toml", app_name);
+
+    let home = &expand_ctx.home_dir;
+    let xdg_config = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v));
+    let os_config = dirs::home_dir()
+        .filter(|h| h == home)
+        .and_then(|_| dirs::config_dir());
+
+    candidates.push(home.join(".config").join(app_name).join("config.toml"));
+    if let Some(ref xdg) = xdg_config {
+        candidates.push(xdg.join(app_name).join("config.toml"));
+    }
+    if let Some(ref os_cfg) = os_config {
+        candidates.push(os_cfg.join(app_name).join("config.toml"));
+    }
+
+    candidates.push(home.join(".config").join(&app_toml_name));
+    if let Some(ref xdg) = xdg_config {
+        candidates.push(xdg.join(&app_toml_name));
+    }
+    if let Some(ref os_cfg) = os_config {
+        candidates.push(os_cfg.join(&app_toml_name));
+    }
+
+    candidates.push(home.join(".config").join(app_name));
+    candidates.push(home.join(&dot_name));
+    candidates.push(home.join(&dot_toml_name));
+}
+
+/// Return ordered global/user config file paths (under `expand_ctx.home_dir` / `XDG_CONFIG_HOME`)
+/// from lowest precedence to highest precedence, excluding any repo-local or ancestor directories.
+pub fn discover_global_config_paths(
+    app_name: &str,
+    expand_ctx: &PathExpandContext,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    push_global_config_candidates(app_name, expand_ctx, &mut candidates);
+
+    let mut seen = HashSet::new();
+    let mut existing = Vec::new();
+    for path in candidates {
+        if path.is_file() {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if seen.insert(canonical) {
+                existing.push(path);
+            }
+        }
+    }
+
+    existing
+}
+
 /// Return ordered config file paths from lowest precedence to highest precedence.
 ///
 /// Order:
-/// 1. `~/.config/<app_name>/config.toml` and `dirs::config_dir()/<app_name>/config.toml`
-/// 2. `~/.config/<app_name>.toml` and `dirs::config_dir()/<app_name>.toml`
+/// 1. `~/.config/<app_name>/config.toml`, `$XDG_CONFIG_HOME/<app_name>/config.toml`, and `dirs::config_dir()/<app_name>/config.toml`
+/// 2. `~/.config/<app_name>.toml`, `$XDG_CONFIG_HOME/<app_name>.toml`, and `dirs::config_dir()/<app_name>.toml`
 /// 3. `~/.config/<app_name>` (when it is a regular file)
 /// 4. `~/.<app_name>` and `~/.<app_name>.toml`
-/// 5. `~/.config/<app_name>/repos/<repo>.toml`, `dirs::config_dir()/<app_name>/repos/<repo>.toml`, and `~/.config/<app_name>/repos/<repo>`
+/// 5. `~/.config/<app_name>/repos/<repo>.toml`, `$XDG_CONFIG_HOME/<app_name>/repos/<repo>.toml`, `dirs::config_dir()/<app_name>/repos/<repo>.toml`, and `~/.config/<app_name>/repos/<repo>`
 /// 6. `<parent>/.<app_name>` and `<parent>/.<app_name>.toml` walking down from `/` to parent of `cwd`
 /// 7. `<main_repo_root>/.<app_name>` and `<main_repo_root>/.<app_name>.toml`
 /// 8. `<cwd>/.<app_name>` and `<cwd>/.<app_name>.toml`
@@ -156,40 +220,30 @@ pub fn discover_cascading_paths(
 ) -> Vec<PathBuf> {
     let dot_name = format!(".{}", app_name);
     let dot_toml_name = format!(".{}.toml", app_name);
-    let app_toml_name = format!("{}.toml", app_name);
     let mut candidates = Vec::new();
 
-    let home_dir = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-
-    if let Some(ref home) = home_dir {
-        candidates.push(home.join(".config").join(app_name).join("config.toml"));
-    }
-    if let Some(os_config) = dirs::config_dir() {
-        candidates.push(os_config.join(app_name).join("config.toml"));
-    }
-
-    if let Some(ref home) = home_dir {
-        candidates.push(home.join(".config").join(&app_toml_name));
-    }
-    if let Some(os_config) = dirs::config_dir() {
-        candidates.push(os_config.join(&app_toml_name));
-    }
-
-    if let Some(ref home) = home_dir {
-        candidates.push(home.join(".config").join(app_name));
-        candidates.push(home.join(&dot_name));
-        candidates.push(home.join(&dot_toml_name));
+    let expand_ctx = PathExpandContext::from_env().ok();
+    if let Some(ref ctx) = expand_ctx {
+        push_global_config_candidates(app_name, ctx, &mut candidates);
     }
 
     if let Some(repo_name) = resolve_repo_name(cwd, main_repo_root) {
         let repo_toml = format!("{}.toml", repo_name);
-        if let Some(ref home) = home_dir {
-            let repos_dir = home.join(".config").join(app_name).join("repos");
+        if let Some(ref ctx) = expand_ctx {
+            let repos_dir = ctx.home_dir.join(".config").join(app_name).join("repos");
             candidates.push(repos_dir.join(&repo_toml));
             candidates.push(repos_dir.join(&repo_name));
+            if let Some(xdg) = ctx
+                .env_overrides
+                .get("XDG_CONFIG_HOME")
+                .map(String::as_str)
+                .filter(|v| !v.is_empty())
+                .map(|v| ctx.expand_path(v))
+            {
+                let xdg_repos = xdg.join(app_name).join("repos");
+                candidates.push(xdg_repos.join(&repo_toml));
+                candidates.push(xdg_repos.join(&repo_name));
+            }
         }
         if let Some(os_config) = dirs::config_dir() {
             let repos_dir = os_config.join(app_name).join("repos");
