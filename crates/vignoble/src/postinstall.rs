@@ -7,46 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const SUITE_SUBTOOLS: &[&str] = &["sarment", "cep", "saisonnier"];
+pub use cli_core::version::{BuildFlavor, SUITE_SUBTOOLS};
 pub const RETIRED_SUBTOOLS: &[&str] = &["parcelle"];
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BuildFlavor {
-    Release,
-    Dev,
-    Debug,
-}
-
-impl BuildFlavor {
-    /// Infer build flavor from the executable path:
-    /// - `.../target/release/vignoble` -> `BuildFlavor::Dev` (`-dev`)
-    /// - `.../target/debug/vignoble`   -> `BuildFlavor::Debug` (`-debug`)
-    /// - any other path                -> `BuildFlavor::Release` (no suffix)
-    pub fn from_exe_path(exe_path: &Path) -> Self {
-        let Some(parent) = exe_path.parent() else {
-            return Self::Release;
-        };
-        let Some(grandparent) = parent.parent() else {
-            return Self::Release;
-        };
-        if grandparent.file_name().and_then(|s| s.to_str()) != Some("target") {
-            return Self::Release;
-        }
-        match parent.file_name().and_then(|s| s.to_str()) {
-            Some("release") => Self::Dev,
-            Some("debug") => Self::Debug,
-            _ => Self::Release,
-        }
-    }
-
-    pub fn suffix(self) -> &'static str {
-        match self {
-            Self::Release => "",
-            Self::Dev => "-dev",
-            Self::Debug => "-debug",
-        }
-    }
-}
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct PostinstallArgs {

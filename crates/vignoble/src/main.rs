@@ -396,21 +396,7 @@ pub enum Commands {
     External(Vec<OsString>),
 }
 
-/// Extract the invoked binary stem from `argv[0]`, stripping `.exe` and `-dev` / `-debug` suffixes
-/// (for example `"cep"` from `"/usr/local/bin/cep-dev"` or `"sarment"` from `"sarment-debug"`).
-pub fn invoked_tool_name(arg0: &Path) -> Option<&str> {
-    let raw = arg0.to_str()?;
-    let file_name = raw.rsplit(['/', '\\']).next()?;
-    if file_name.is_empty() {
-        return None;
-    }
-    let no_ext = file_name.strip_suffix(".exe").unwrap_or(file_name);
-    let base = no_ext
-        .strip_suffix("-dev")
-        .or_else(|| no_ext.strip_suffix("-debug"))
-        .unwrap_or(no_ext);
-    Some(base)
-}
+pub use cli_core::version::invoked_tool_name;
 
 fn exit_retired_parcelle() -> ! {
     eprintln!(

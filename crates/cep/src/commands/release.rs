@@ -159,81 +159,13 @@ pub fn resolve_saisonnier_tick_command(
     current_exe: Option<&Path>,
     arg0: Option<&Path>,
 ) -> (PathBuf, Vec<String>) {
-    let flavor_suffix = arg0
-        .and_then(extract_flavor_suffix)
-        .or_else(|| current_exe.and_then(extract_flavor_suffix))
-        .unwrap_or("");
-
-    if let Some(exe) = current_exe {
-        if let Some(stem) = file_stem_without_exe(exe) {
-            let base = strip_flavor_suffix(stem);
-            if base == "vignoble" {
-                return (
-                    exe.to_path_buf(),
-                    vec!["saisonnier".to_string(), "tick".to_string()],
-                );
-            }
-        }
-
-        if let Some(parent) = exe.parent() {
-            let saisonnier_sibling = parent.join(format!(
-                "saisonnier{}{}",
-                flavor_suffix,
-                std::env::consts::EXE_SUFFIX
-            ));
-            if saisonnier_sibling.is_file() {
-                return (saisonnier_sibling, vec!["tick".to_string()]);
-            }
-
-            let vignoble_sibling = parent.join(format!(
-                "vignoble{}{}",
-                flavor_suffix,
-                std::env::consts::EXE_SUFFIX
-            ));
-            if vignoble_sibling.is_file() {
-                return (
-                    vignoble_sibling,
-                    vec!["saisonnier".to_string(), "tick".to_string()],
-                );
-            }
-        }
-    }
-
-    (
-        PathBuf::from(format!("saisonnier{}", flavor_suffix)),
-        vec!["tick".to_string()],
-    )
-}
-
-fn file_stem_without_exe(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?;
-    Some(name.strip_suffix(".exe").unwrap_or(name))
-}
-
-fn extract_flavor_suffix(path: &Path) -> Option<&'static str> {
-    let stem = file_stem_without_exe(path)?;
-    if stem.ends_with("-dev") {
-        return Some("-dev");
-    }
-    if stem.ends_with("-debug") {
-        return Some("-debug");
-    }
-    if let Some(parent) = path.parent() {
-        if parent.parent().and_then(|g| g.file_name()) == Some(std::ffi::OsStr::new("target")) {
-            match parent.file_name().and_then(|s| s.to_str()) {
-                Some("release") => return Some("-dev"),
-                Some("debug") => return Some("-debug"),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn strip_flavor_suffix(stem: &str) -> &str {
-    stem.strip_suffix("-dev")
-        .or_else(|| stem.strip_suffix("-debug"))
-        .unwrap_or(stem)
+    let exe = cli_core::version::resolve_suite_subtool_exe(current_exe, arg0, "saisonnier");
+    let args = if cli_core::version::invoked_tool_name(&exe) == Some("saisonnier") {
+        vec!["tick".to_string()]
+    } else {
+        vec!["saisonnier".to_string(), "tick".to_string()]
+    };
+    (exe, args)
 }
 
 fn read_saisonnier_receipt_raw(git: &GitRunner, run_id: &str) -> Option<String> {
