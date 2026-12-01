@@ -46,6 +46,13 @@ impl GitRunner {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
+    pub fn git_no_optional_locks(&self, args: &[&str]) -> Result<String> {
+        let mut full_args = Vec::with_capacity(args.len() + 1);
+        full_args.push("--no-optional-locks");
+        full_args.extend_from_slice(args);
+        self.git(&full_args)
+    }
+
     /// Run `git <args>` inheriting stdout and stderr (used for `git fetch`).
     pub fn call_git_interactive(&self, args: &[&str]) -> Result<()> {
         if self.debug {
