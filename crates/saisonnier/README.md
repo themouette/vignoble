@@ -115,7 +115,7 @@ post_run = "echo Finished {run_id} ({status})"
 model = "opus"
 
 [saisonnier.profiles.pi.env]
-PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}"}'
+PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}","base":"{base}"}'
 
 [saisonnier.profiles.custom-agent]
 display_name = "Custom Agent"
@@ -132,5 +132,5 @@ host = "user@devbox"
 path = "projects/web-ui"
 ```
 
-`[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `interactive`, `resume`, `session_file`, or `model` settings. Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`.
+`[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `interactive`, `resume`, `session_file`, or `model` settings. Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{base}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`.
 

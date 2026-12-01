@@ -50,7 +50,7 @@ pub struct EditArgs {
     #[arg(short = 'b', long = "branch")]
     pub branch: Option<String>,
 
-    /// Update base ref (pass "" to reset to default base ref)
+    /// Update base ref (pass "" to reset to default base ref; exported as SAISONNIER_BASE)
     #[arg(long = "base")]
     pub base: Option<String>,
 

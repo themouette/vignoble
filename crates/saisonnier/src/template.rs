@@ -11,6 +11,7 @@ pub struct TemplateVars<'a> {
     pub prompt_file: &'a Path,
     pub log_path: &'a Path,
     pub branch: &'a str,
+    pub base: &'a str,
     pub cep: &'a str,
     pub path: &'a Path,
     pub start_sha: &'a str,
@@ -119,6 +120,7 @@ pub fn render_placeholders(input: &str, vars: &TemplateVars<'_>) -> String {
         .replace("{prompt_file}", &vars.prompt_file.to_string_lossy())
         .replace("{log_path}", &vars.log_path.to_string_lossy())
         .replace("{branch}", vars.branch)
+        .replace("{base}", vars.base)
         .replace("{cep}", vars.cep)
         .replace("{path}", &vars.path.to_string_lossy())
         .replace("{start_sha}", vars.start_sha)
@@ -224,6 +226,7 @@ pub fn render_tmux_shell_command(
         format!("SAISONNIER_SESSION_ID={}", shell_quote(vars.session_id)),
         format!("SAISONNIER_CEP={}", shell_quote(vars.cep)),
         format!("SAISONNIER_BRANCH={}", shell_quote(vars.branch)),
+        format!("SAISONNIER_BASE={}", shell_quote(vars.base)),
         format!("SAISONNIER_LABELS={}", shell_quote(vars.labels)),
     ]);
     if !vars.model.is_empty() {
@@ -274,6 +277,7 @@ mod tests {
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
             log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
+            base: "origin/main",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
             start_sha: "1111111",
@@ -285,12 +289,12 @@ mod tests {
             labels: "env=staging,feature=auth",
         };
         let rendered = render_placeholders(
-            "run --id {run_id} --task {task_id} --status {status} --prompt {prompt_file} --log {log_path} --branch {branch} --cep {cep} --path {path} --start {start_sha} --end {end_sha} --exit {exit_code} --session {session_path} --sid {session_id} --model {model} --labels {labels}",
+            "run --id {run_id} --task {task_id} --status {status} --prompt {prompt_file} --log {log_path} --branch {branch} --base {base} --cep {cep} --path {path} --start {start_sha} --end {end_sha} --exit {exit_code} --session {session_path} --sid {session_id} --model {model} --labels {labels}",
             &vars,
         );
         assert_eq!(
             rendered,
-            "run --id r1 --task t1 --status completed --prompt /repo/.git/vignoble/runs/r1.prompt.md --log /repo/.git/vignoble/runs/r1.log --branch saisonnier/r1 --cep syrah --path /wt/syrah --start 1111111 --end 2222222 --exit 0 --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high --labels env=staging,feature=auth"
+            "run --id r1 --task t1 --status completed --prompt /repo/.git/vignoble/runs/r1.prompt.md --log /repo/.git/vignoble/runs/r1.log --branch saisonnier/r1 --base origin/main --cep syrah --path /wt/syrah --start 1111111 --end 2222222 --exit 0 --session /repo/.git/vignoble/runs/r1.session.jsonl --sid 00000000-0000-4000-8000-000000000001 --model sonnet:high --labels env=staging,feature=auth"
         );
     }
 
@@ -311,6 +315,7 @@ mod tests {
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
             log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
+            base: "origin/main",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
             start_sha: "1111111",
@@ -326,6 +331,7 @@ mod tests {
         // prints the expanded argument list after evaluating the exported variables.
         let raw_pi_cmd =
             render_tmux_shell_command(pi_resume, &vars_with_model, &empty_env).unwrap();
+        assert!(raw_pi_cmd.contains("SAISONNIER_BASE='origin/main'"));
         assert!(raw_pi_cmd.contains("SAISONNIER_LABELS='env=staging,feature=auth'"));
         let pi_cmd = raw_pi_cmd.replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_out = Command::new("/bin/sh")
@@ -481,6 +487,7 @@ mod tests {
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
             log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
+            base: "origin/main",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
             start_sha: "1111111",
@@ -494,7 +501,7 @@ mod tests {
         let mut profile_env = BTreeMap::new();
         profile_env.insert(
             "PI_AUTOMODE_SETTINGS_JSON".to_string(),
-            r#"{"cep":"{cep}","quote":"it's"}"#.to_string(),
+            r#"{"cep":"{cep}","base":"{base}","quote":"it's"}"#.to_string(),
         );
         let spec = CommandSpec::Shell(
             r#"pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH""#
@@ -503,9 +510,11 @@ mod tests {
 
         let cmd = render_tmux_shell_command(&spec, &vars, &profile_env).unwrap();
         assert!(cmd.starts_with(
-            "export PI_AUTOMODE_SETTINGS_JSON='{\"cep\":\"syrah\",\"quote\":\"it'\\''s\"}' SAISONNIER_RUN_ID='r1'"
+            "export PI_AUTOMODE_SETTINGS_JSON='{\"cep\":\"syrah\",\"base\":\"origin/main\",\"quote\":\"it'\\''s\"}' SAISONNIER_RUN_ID='r1'"
         ));
-        assert!(cmd.contains("SAISONNIER_LABELS='feature=auth' SAISONNIER_MODEL='opus'; pi "));
+        assert!(cmd.contains(
+            "SAISONNIER_BRANCH='saisonnier/r1' SAISONNIER_BASE='origin/main' SAISONNIER_LABELS='feature=auth' SAISONNIER_MODEL='opus'; pi "
+        ));
 
         let mut invalid_env = BTreeMap::new();
         invalid_env.insert("BAD-NAME".to_string(), "1".to_string());
@@ -532,6 +541,7 @@ mod tests {
             prompt_file: Path::new("/repo/.git/vignoble/runs/r1.prompt.md"),
             log_path: Path::new("/repo/.git/vignoble/runs/r1.log"),
             branch: "saisonnier/r1",
+            base: "origin/main",
             cep: "syrah",
             path: Path::new("/wt/syrah"),
             start_sha: "1111111",
@@ -642,6 +652,7 @@ mod tests {
                 prompt_file: &prompt_file,
                 log_path: &log_path,
                 branch: "saisonnier/parity",
+                base: "origin/main",
                 cep: "syrah",
                 path: tmp.path(),
                 start_sha: "1111111",

@@ -47,7 +47,7 @@ pub struct RunArgs {
     #[arg(short = 'b', long = "branch")]
     pub branch: Option<String>,
 
-    /// Base ref to branch from when creating a new branch
+    /// Base ref to branch from when creating a new branch (exported as SAISONNIER_BASE)
     #[arg(long = "base")]
     pub base: Option<String>,
 

@@ -2065,11 +2065,11 @@ fn test_profile_env_passed_to_builtin_pi_profile_without_redefining_run() {
             r#"#!/bin/sh
 set -eu
 if [ "${{1:-}}" = "-p" ]; then
-  printf 'automode=%s\nglobal=%s\ncep=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" > env-report.txt
+  printf 'automode=%s\nglobal=%s\ncep=%s\nbase=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > env-report.txt
   git add env-report.txt
   git commit -m "Record profile env"
 else
-  printf 'automode=%s|global=%s|cep=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" > '{}'
+  printf 'automode=%s|global=%s|cep=%s|base=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > '{}'
 fi
 "#,
             resume_env_out.display()
@@ -2103,8 +2103,9 @@ GLOBAL_WORKER_VAR = "from-home-{cep}"
     env.write_config(
         r#"
 [saisonnier.profiles.pi.env]
-PI_AUTOMODE_SETTINGS_JSON = '{"cep":"{cep}","branch":"{branch}"}'
+PI_AUTOMODE_SETTINGS_JSON = '{"cep":"{cep}","branch":"{branch}","base":"{base}"}'
 SAISONNIER_CEP = "spoofed-cep"
+SAISONNIER_BASE = "spoofed-base"
 "#,
     );
 
@@ -2139,7 +2140,7 @@ SAISONNIER_CEP = "spoofed-cep"
     let log_content = run_git(&env.repo_dir, &["show", "feat/profile-env:env-report.txt"]);
     assert_eq!(
         log_content,
-        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\"}\nglobal=from-home-syrah\ncep=syrah"
+        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}\nglobal=from-home-syrah\ncep=syrah\nbase=origin/main"
     );
 
     env.cmd()
@@ -2151,7 +2152,7 @@ SAISONNIER_CEP = "spoofed-cep"
     let resume_content = fs::read_to_string(&resume_env_out).unwrap();
     assert_eq!(
         resume_content.trim(),
-        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\"}|global=from-home-syrah|cep=syrah"
+        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}|global=from-home-syrah|cep=syrah|base=origin/main"
     );
 }
 
@@ -5464,6 +5465,7 @@ if [ ! -f "{env_dump}" ]; then
   printf 'CEP=%s|%s\n' "$SAISONNIER_CEP" "{{cep}}" >> "{env_dump}"
   printf 'PATH=%s|%s|%s\n' "$SAISONNIER_WORKTREE_PATH" "{{path}}" "$(pwd -P)" >> "{env_dump}"
   printf 'BRANCH=%s|%s\n' "$SAISONNIER_BRANCH" "{{branch}}" >> "{env_dump}"
+  printf 'BASE=%s|%s\n' "$SAISONNIER_BASE" "{{base}}" >> "{env_dump}"
   printf 'START_SHA=%s|%s\n' "$SAISONNIER_START_SHA" "{{start_sha}}" >> "{env_dump}"
   printf 'END_SHA=%s|%s\n' "$SAISONNIER_END_SHA" "{{end_sha}}" >> "{env_dump}"
   printf 'EXIT_CODE=%s|%s\n' "$SAISONNIER_EXIT_CODE" "{{exit_code}}" >> "{env_dump}"
@@ -5484,7 +5486,7 @@ post_run = ["sh", "-c", "printf 'post_run:%s:%s:%s\\n' \"$SAISONNIER_HOOK\" \"$S
 [saisonnier.profiles.worker]
 run = '''
 set -eu
-echo "work for $SAISONNIER_RUN_ID" > "step-$SAISONNIER_RUN_ID.txt"
+printf 'work for %s (%s|%s)\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_BASE" "{{base}}" > "step-$SAISONNIER_RUN_ID.txt"
 git add "step-$SAISONNIER_RUN_ID.txt"
 git commit -m "Commit $SAISONNIER_RUN_ID"
 '''
@@ -5570,6 +5572,7 @@ git commit -m "Commit $SAISONNIER_RUN_ID"
     assert!(dump.contains("CEP=syrah|syrah\n"));
     assert!(dump.contains(&format!("PATH={0}|{0}|{0}\n", syrah_canon.display())));
     assert!(dump.contains("BRANCH=feat/step-1|feat/step-1\n"));
+    assert!(dump.contains("BASE=origin/main|origin/main\n"));
     assert!(dump.contains(&format!("START_SHA={0}|{0}\n", step1.start_sha)));
     assert!(dump.contains(&format!(
         "END_SHA={0}|{0}\n",
@@ -5587,6 +5590,14 @@ git commit -m "Commit $SAISONNIER_RUN_ID"
     )));
     assert!(dump.contains(&format!("SESSION_ID={0}|{0}\n", step1.session_id)));
     assert!(dump.contains(&format!("LOG_PATH={0}|{0}\n", step1.log_path.display())));
+    let step1_file = run_git(
+        &env.repo_dir,
+        &["show", &format!("feat/step-1:step-{}.txt", step1.run_id)],
+    );
+    assert_eq!(
+        step1_file.trim(),
+        format!("work for {} (origin/main|origin/main)", step1.run_id)
+    );
 }
 
 #[test]
@@ -5809,6 +5820,7 @@ if [ "$SAISONNIER_STATUS" = "crashed" ] && [ ! -f "{crash_env_dump}" ]; then
   printf 'CEP=%s|%s\n' "$SAISONNIER_CEP" "{{cep}}" >> "{crash_env_dump}"
   printf 'PATH=%s|%s|%s\n' "$SAISONNIER_WORKTREE_PATH" "{{path}}" "$(pwd -P)" >> "{crash_env_dump}"
   printf 'BRANCH=%s|%s\n' "$SAISONNIER_BRANCH" "{{branch}}" >> "{crash_env_dump}"
+  printf 'BASE=%s|%s\n' "$SAISONNIER_BASE" "{{base}}" >> "{crash_env_dump}"
   printf 'START_SHA=%s|%s\n' "$SAISONNIER_START_SHA" "{{start_sha}}" >> "{crash_env_dump}"
   printf 'END_SHA=%s|%s\n' "$SAISONNIER_END_SHA" "{{end_sha}}" >> "{crash_env_dump}"
   printf 'EXIT_CODE=%s|%s\n' "$SAISONNIER_EXIT_CODE" "{{exit_code}}" >> "{crash_env_dump}"
@@ -5958,6 +5970,7 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
     assert!(dump.contains("CEP=syrah|syrah\n"));
     assert!(dump.contains(&format!("PATH={0}|{0}|{0}\n", syrah_canon.display())));
     assert!(dump.contains("BRANCH=feat/crashed-step-1|feat/crashed-step-1\n"));
+    assert!(dump.contains("BASE=origin/main|origin/main\n"));
     assert!(dump.contains(&format!("START_SHA={0}|{0}\n", start_sha)));
     assert!(dump.contains(&format!("END_SHA={0}|{0}\n", crash_head_sha)));
     assert!(dump.contains("EXIT_CODE=|\n"));
