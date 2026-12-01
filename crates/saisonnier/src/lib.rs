@@ -88,7 +88,7 @@ fn grouped_commands_help() -> String {
          {}\n\
          \x20 {:<10} View or follow (-f) output logs for an active or past run\n\
          \x20 {:<10} Inspect a queued task or run receipt, prompt, and trailing log output\n\
-         \x20 {:<10} Resume a past run or attach to an active run interactively [alias: attach]\n\
+         \x20 {:<10} Resume a past run or attach to an active run (follows logs for one-shot runs) [alias: attach]\n\
          \x20 {:<10} Detach from the current interactive saisonnier tmux session\n\
          \x20 {:<10} Send a prompt to a running interactive saisonnier session [alias: prompt]\n\
          \x20 {:<10} Wait for a running saisonnier to finish or request input\n\
@@ -259,7 +259,7 @@ pub enum Commands {
     /// Inspect a queued task or run receipt, prompt, and trailing log output
     Inspect(InspectArgs),
 
-    /// Resume a past run or attach to an active run interactively on an available cep
+    /// Resume a past run or attach to an active run (follows live logs for active one-shot runs)
     #[command(visible_alias = "attach")]
     Resume(ResumeArgs),
 

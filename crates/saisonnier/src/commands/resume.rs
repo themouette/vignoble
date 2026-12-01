@@ -94,6 +94,21 @@ pub fn execute_with_options(
     execute_with_options_and_program(ctx, args, branch_opts, OsStr::new("tmux"))
 }
 
+fn is_running_session_interactive(git: &GitRunner, receipt: &RunReceipt) -> bool {
+    if receipt.interactive {
+        return true;
+    }
+    let Ok(worktrees) = list_worktrees(git) else {
+        return false;
+    };
+    worktrees
+        .iter()
+        .find(|wt| is_worktree_owned_by_run(wt, &receipt.run_id))
+        .and_then(|wt| wt.locked.as_deref())
+        .map(|reason| reason.trim().starts_with("saisonnier:resume:"))
+        .unwrap_or(false)
+}
+
 pub fn execute_with_options_and_program(
     ctx: &ExecutionContext,
     args: &ResumeArgs,
@@ -130,7 +145,7 @@ pub fn execute_with_options_and_program(
 
     let force_inline = args.inline || (!args.tmux && ExecutionContext::should_run_inline(false));
     let use_tmux = !force_inline && tmux::is_tmux_program_available(tmux_bin);
-    let (receipt, prev_receipt, cep, attach_session, was_already_owned) = {
+    let (receipt, prev_receipt, cep, attach_session, was_already_owned, follow_oneshot_logs) = {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
 
@@ -139,7 +154,13 @@ pub fn execute_with_options_and_program(
             None => resolve_default_resume_target(ctx)?,
         };
         if receipt.status == RunStatus::Running {
-            if !args.no_attach
+            if !args.no_attach && !is_running_session_interactive(&ctx.git, &receipt) {
+                if !receipt.seen {
+                    receipt.seen = true;
+                    ctx.store.write_receipt(&receipt)?;
+                }
+                (receipt, None, None, None, false, true)
+            } else if !args.no_attach
                 && !receipt.tmux_session.is_empty()
                 && tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session)
             {
@@ -148,7 +169,7 @@ pub fn execute_with_options_and_program(
                     ctx.store.write_receipt(&receipt)?;
                 }
                 let session = receipt.tmux_session.clone();
-                (receipt, None, None, Some(session), false)
+                (receipt, None, None, Some(session), false, false)
             } else {
                 bail!(
                     "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}' or stop it with 'saisonnier cancel {}'.",
@@ -198,9 +219,29 @@ pub fn execute_with_options_and_program(
                 Some(cep),
                 None,
                 was_already_owned,
+                false,
             )
         }
     };
+
+    if follow_oneshot_logs {
+        eprintln!(
+            "{}Following live logs for one-shot run {} in worktree {} (Ctrl-C to stop following)",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(&receipt.run_id, "cyan"),
+            color_str(&receipt.cep, "green")
+        );
+        return crate::commands::logs::execute(
+            ctx,
+            &crate::commands::logs::LogsArgs {
+                run_id: receipt.run_id,
+                follow: true,
+                lines: None,
+                raw: false,
+                parcelle: None,
+            },
+        );
+    }
 
     if let Some(session) = attach_session {
         eprintln!(
@@ -274,6 +315,9 @@ pub fn rollback_failed_resume_spawn(
     if !was_already_owned {
         let _ = detach_worktree_head(&ctx.git, &cep.path);
         let _ = unlock_worktree(&ctx.git, &cep.path);
+    } else if let Some(ref prev_lock) = cep.locked {
+        let _ = unlock_worktree(&ctx.git, &cep.path);
+        let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));
     }
 }
 
@@ -603,11 +647,17 @@ pub fn select_or_claim_cep_for_resume(
         )
     };
 
-    if !was_already_owned {
-        let reason = format!(
-            "saisonnier:resume:{} ({})",
-            receipt.run_id, effective_branch
-        );
+    let prior_lock_reason = orig.locked.clone();
+    let reason = format!(
+        "saisonnier:resume:{} ({})",
+        receipt.run_id, effective_branch
+    );
+    if was_already_owned {
+        if prior_lock_reason.as_deref() != Some(reason.as_str()) {
+            let _ = unlock_worktree(&ctx.git, &orig.path);
+            lock_worktree(&ctx.git, &orig.path, Some(&reason))?;
+        }
+    } else {
         lock_worktree(&ctx.git, &orig.path, Some(&reason))?;
     }
 
@@ -637,8 +687,11 @@ pub fn select_or_claim_cep_for_resume(
     })();
 
     if let Err(err) = checkout_res {
-        if !was_already_owned {
-            let _ = unlock_worktree(&ctx.git, &orig.path);
+        let _ = unlock_worktree(&ctx.git, &orig.path);
+        if was_already_owned {
+            if let Some(ref prev_reason) = prior_lock_reason {
+                let _ = lock_worktree(&ctx.git, &orig.path, Some(prev_reason));
+            }
         }
         return Err(err);
     }

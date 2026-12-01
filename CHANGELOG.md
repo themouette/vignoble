@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `saisonnier`: make `saisonnier attach` and `saisonnier resume` automatically stream live logs (`logs -f`) when targeting an active non-interactive one-shot (`enqueue` / `run -p`) run instead of attaching to a blank `tmux` pane.
+
 ### Fixed
 - `saisonnier` / `cep`: disable `tmux-continuum` / `tmux-resurrect` auto-restore on the `vignoble` tmux socket, replace stale duplicate tmux sessions when resuming finished runs, and ignore dead or resurrected panes when checking session liveness.
 - `vignoble` / `cep` / `saisonnier`: pass `--no-optional-locks` to read-only `git status` and working-tree `git diff` queries, retry transient `index.lock` contention during worktree branch and detached checkouts, and wait for in-flight `vignoble ui` polls to finish before scheduling the next poll.
