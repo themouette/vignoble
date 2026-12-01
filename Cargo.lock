@@ -1465,7 +1465,11 @@ dependencies = [
  "anyhow",
  "clap",
  "cli-core",
+ "console 0.15.11",
  "git-core",
+ "saisonnier",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

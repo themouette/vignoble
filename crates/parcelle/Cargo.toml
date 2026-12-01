@@ -11,7 +11,11 @@ description = "Manage local and remote repositories across your vignoble workspa
 anyhow.workspace = true
 clap.workspace = true
 cli-core = { path = "../cli-core" }
+console.workspace = true
 git-core = { path = "../git-core" }
+saisonnier = { path = "../saisonnier" }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

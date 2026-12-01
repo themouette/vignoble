@@ -239,8 +239,9 @@ version: {version}
 - **Lifecycle hooks (`[saisonnier.hooks]`):** Configure `pre_run`, `on_completed`, `on_failed`, and `post_run` commands in `.vignoble.toml` or `~/.config/vignoble/config.toml` (with `SAISONNIER_HOOK`, `SAISONNIER_RUN_ID`, `SAISONNIER_TASK_ID`, `SAISONNIER_STATUS`, `SAISONNIER_CEP`, `SAISONNIER_WORKTREE_PATH`, `SAISONNIER_BRANCH`, `SAISONNIER_START_SHA`, `SAISONNIER_END_SHA`, `SAISONNIER_EXIT_CODE`, `SAISONNIER_LABELS`, `SAISONNIER_PROMPT_FILE`, `SAISONNIER_SESSION_PATH`, `SAISONNIER_SESSION_ID`, `SAISONNIER_LOG_PATH`, and `{{...}}` placeholders).
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 
-## Multi-Repository Registry (`parcelle`)
+## Multi-Repository Registry & Inventory (`parcelle`)
 
+- **List ceps and worker status across local and remote parcelles:** `parcelle` (or `parcelle list [<parcelle>] [--json]`; alias: `parcelle ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
 - **Plant a local repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [<path>]` (resolves the canonical main repository root even when invoked inside a linked `cep` worktree and disambiguates duplicate basenames as `<parent>/<repo>`).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `parcelle uproot <parcelle>` (alias: `parcelle rm <parcelle>`; supports 4-step short-name resolution).
 - **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).

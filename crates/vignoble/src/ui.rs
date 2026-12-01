@@ -8,8 +8,8 @@ use cli_core::{
         validate_parcelle_name, ParcelleConfig,
     },
     ssh::{
-        is_ssh_auth_failure, run_ssh_background, shell_quote, HostConcurrencyLimiter,
-        SshCommandBuilder, SshError, SshMode, SshOutput,
+        run_ssh_background, run_ssh_background_with_builder, shell_quote, SshCommandBuilder,
+        SshError, SshMode, SshOutput,
     },
     ui::color_str,
     version::{compare_remote_version, is_legacy_api_stderr, VersionDrift, API_VERSION},
@@ -708,56 +708,7 @@ fn run_parcelle_ssh_background(
         builder = builder.control_dir(dir);
     }
 
-    let mut cmd = builder.build_command()?;
-    let _permit = HostConcurrencyLimiter::global().acquire(&builder.host);
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    let mut child = cmd.spawn().map_err(|source| SshError::Io {
-        host: builder.host.clone(),
-        source,
-    })?;
-    if let Some(data) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(e) = stdin.write_all(data) {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(SshError::Io {
-                        host: builder.host.clone(),
-                        source: e,
-                    });
-                }
-            }
-        }
-    }
-
-    let output = child.wait_with_output().map_err(|source| SshError::Io {
-        host: builder.host.clone(),
-        source,
-    })?;
-
-    if !output.status.success() {
-        let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if is_ssh_auth_failure(output.status.code(), &stderr_str) {
-            return Err(SshError::AuthRequired {
-                host: builder.host.clone(),
-                parcelle_name: Some(parcelle_name.to_string()),
-                stderr: stderr_str,
-            });
-        }
-    }
-
-    Ok(SshOutput {
-        status: output.status,
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
+    run_ssh_background_with_builder(&builder, Some(parcelle_name), stdin_data)
 }
 
 fn dispatch_api_oneshot_with_state(

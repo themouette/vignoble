@@ -1,9 +1,14 @@
 use assert_cmd::Command;
 use cli_core::{
     config::PathExpandContext,
-    parcelle::{default_parcelles_toml_path, load_parcelles_from_toml_file, ParcelleConfig},
+    parcelle::{
+        default_parcelles_toml_path, load_parcelles_from_toml_file, upsert_parcelle_in_toml_file,
+        ParcelleConfig,
+    },
+    version::API_VERSION,
 };
 use predicates::prelude::*;
+use serde_json::Value;
 use std::{fs, path::Path, process::Command as StdCommand};
 use tempfile::tempdir;
 
@@ -297,4 +302,391 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
         .args(["parcelle", "plant", plain_dir.to_str().unwrap()])
         .assert()
         .failure();
+}
+
+#[test]
+fn test_parcelle_list_inside_unplanted_repo_shows_implicit_current_parcelle() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let repo_dir = tmp.path().join("unplanted-app");
+    init_git_repo(&repo_dir);
+
+    let linked_wt = tmp.path().join("worktrees").join("syrah");
+    fs::create_dir_all(linked_wt.parent().unwrap()).unwrap();
+    let add_wt = StdCommand::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/implicit",
+            linked_wt.to_str().unwrap(),
+            "HEAD",
+        ])
+        .current_dir(&repo_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(add_wt.status.success());
+
+    let lock_wt = StdCommand::new("git")
+        .args([
+            "worktree",
+            "lock",
+            "--reason",
+            "fixing bug",
+            linked_wt.to_str().unwrap(),
+        ])
+        .current_dir(&repo_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(lock_wt.status.success());
+
+    let set_marker = StdCommand::new("git")
+        .args(["config", "cep.state.syrah.marker", "🤖"])
+        .current_dir(&repo_dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(set_marker.status.success());
+
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // Default `parcelle` command inside the linked worktree of an unplanted repository.
+    Command::new(vignoble_bin)
+        .current_dir(&linked_wt)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["parcelle"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unplanted-app"))
+        .stdout(predicate::str::contains("(current, unplanted)"))
+        .stdout(predicate::str::contains("unplanted-app:unplanted-app"))
+        .stdout(predicate::str::contains("unplanted-app:syrah"))
+        .stdout(predicate::str::contains("feat/implicit"))
+        .stdout(predicate::str::contains("🔒 claimed (fixing bug)"))
+        .stdout(predicate::str::contains("🤖"));
+
+    // Verify `--json` output marks `planted: false`, `is_current: true`, and marks only `syrah` as current worktree.
+    let out = Command::new(vignoble_bin)
+        .current_dir(&linked_wt)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["parcelle", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["api_version"], Value::from(API_VERSION));
+    assert!(parsed["version"]
+        .as_str()
+        .is_some_and(|v| !v.trim().is_empty()));
+
+    let parcelles = parsed["parcelles"].as_array().unwrap();
+    assert_eq!(parcelles.len(), 1);
+    assert_eq!(parcelles[0]["name"], "unplanted-app");
+    assert_eq!(parcelles[0]["planted"], false);
+    assert_eq!(parcelles[0]["is_current"], true);
+
+    let wts = parcelles[0]["worktrees"].as_array().unwrap();
+    assert_eq!(wts.len(), 2);
+    let main_wt = wts
+        .iter()
+        .find(|w| w["short_name"] == "unplanted-app")
+        .unwrap();
+    assert_eq!(main_wt["target"], "unplanted-app:unplanted-app");
+    assert_eq!(main_wt["is_current"], false);
+
+    let syrah_wt = wts.iter().find(|w| w["short_name"] == "syrah").unwrap();
+    assert_eq!(syrah_wt["target"], "unplanted-app:syrah");
+    assert_eq!(syrah_wt["is_current"], true);
+    assert_eq!(syrah_wt["locked"], "fixing bug");
+    assert_eq!(syrah_wt["marker"], "🤖");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_parcelle_list_displays_local_and_remote_parcelles_drift_and_ssh_auth_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let local_repo = tmp.path().join("work").join("web-ui");
+    init_git_repo(&local_repo);
+    let canonical_local = local_repo.canonicalize().unwrap();
+
+    let syrah_wt = tmp.path().join("worktrees").join("syrah");
+    fs::create_dir_all(syrah_wt.parent().unwrap()).unwrap();
+    let add_wt = StdCommand::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/login",
+            syrah_wt.to_str().unwrap(),
+            "HEAD",
+        ])
+        .current_dir(&local_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(add_wt.status.success());
+
+    let lock_wt = StdCommand::new("git")
+        .args([
+            "worktree",
+            "lock",
+            "--reason",
+            "working on login",
+            syrah_wt.to_str().unwrap(),
+        ])
+        .current_dir(&local_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(lock_wt.status.success());
+
+    let set_marker = StdCommand::new("git")
+        .args(["config", "cep.state.syrah.marker", "💬"])
+        .current_dir(&local_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(set_marker.status.success());
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "web-ui",
+        &ParcelleConfig::local(canonical_local.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/api",
+        &ParcelleConfig::remote("user@devbox", "/srv/api"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "authbox/secret",
+        &ParcelleConfig::remote("user@authbox", "/srv/secret"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "legacybox/old",
+        &ParcelleConfig::remote("user@legacybox", "/srv/old"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "futurebox/next",
+        &ParcelleConfig::remote("user@futurebox", "/srv/next"),
+    )
+    .unwrap();
+
+    let fake_bin = tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_ssh = fake_bin.join("ssh");
+    fs::write(
+        &fake_ssh,
+        r#"#!/bin/sh
+case "$*" in
+  *user@authbox*)
+    echo "user@authbox: Permission denied (publickey)." >&2
+    exit 255
+    ;;
+  *user@legacybox*)
+    echo "error: unrecognized subcommand 'api'" >&2
+    exit 2
+    ;;
+  *user@futurebox*)
+    cat <<'EOF'
+{
+  "repo_name": "next",
+  "main_repo_root": "/srv/next",
+  "version": "9.9.9",
+  "api_version": 99,
+  "worktrees": []
+}
+EOF
+    exit 0
+    ;;
+  *user@devbox*)
+    cat <<'EOF'
+{
+  "repo_name": "api",
+  "main_repo_root": "/srv/api",
+  "version": "0.3.0",
+  "api_version": 1,
+  "worktrees": [
+    {
+      "short_name": "api",
+      "path": "/srv/api",
+      "head_sha": "1111111",
+      "branch": "main",
+      "sync_status": "up_to_date",
+      "is_detached": false,
+      "is_main": true,
+      "is_current": true,
+      "locked": null,
+      "marker": null,
+      "dirty": false,
+      "attached": false
+    },
+    {
+      "short_name": "merlot",
+      "path": "/srv/worktrees/api/merlot",
+      "head_sha": "2222222",
+      "branch": "saisonnier/20261130-0001",
+      "sync_status": "need_push",
+      "is_detached": false,
+      "is_main": false,
+      "is_current": false,
+      "locked": "saisonnier:20261130-0001",
+      "marker": "❓",
+      "dirty": true,
+      "attached": true
+    }
+  ],
+  "active": [
+    {
+      "run_id": "20261130-0001",
+      "task_id": "task-1",
+      "title": "Add rate limiting",
+      "cep": "merlot",
+      "branch": "saisonnier/20261130-0001",
+      "profile": "pi",
+      "model": "sonnet",
+      "tmux_session": "vignoble-api-merlot",
+      "marker": "❓",
+      "elapsed_secs": 42,
+      "duration_label": "42s",
+      "attached": true
+    }
+  ],
+  "queued": [
+    {
+      "task_id": "task-2",
+      "title": "Follow-up task",
+      "prompt": "Write docs",
+      "branch": "feat/docs",
+      "hold": false,
+      "effective_profile": "pi",
+      "effective_model": "sonnet"
+    }
+  ]
+}
+EOF
+    exit 0
+    ;;
+  *)
+    echo "Unexpected ssh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_ssh, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    Command::new(vignoble_bin)
+        .current_dir(&local_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PATH", &path_env)
+        .args(["parcelle", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("web-ui:web-ui"))
+        .stdout(predicate::str::contains("web-ui:syrah"))
+        .stdout(predicate::str::contains("feat/login"))
+        .stdout(predicate::str::contains("🔒 claimed (working on login)"))
+        .stdout(predicate::str::contains("💬"))
+        .stdout(predicate::str::contains("devbox/api:api"))
+        .stdout(predicate::str::contains("devbox/api:merlot"))
+        .stdout(predicate::str::contains("[1 active, 1 queued]"))
+        .stdout(predicate::str::contains(
+            "🔒 claimed (saisonnier:20261130-0001)",
+        ))
+        .stdout(predicate::str::contains("❓"))
+        .stdout(predicate::str::contains("[pi:sonnet]"))
+        .stdout(predicate::str::contains("👀 attached"))
+        .stdout(predicate::str::contains("v0.3.0 → v"))
+        .stdout(predicate::str::contains("available"))
+        .stdout(predicate::str::contains(
+            "🔒 SSH auth required — run 'parcelle visit authbox/secret'",
+        ))
+        .stdout(predicate::str::contains(
+            "Remote vignoble is outdated — run 'vignoble update --parcelle legacybox/old'",
+        ))
+        .stdout(predicate::str::contains(
+            "Remote vignoble api_version 99 is newer than local (1) — run 'vignoble update'",
+        ));
+
+    // Filter by short name `api` with `--json` and verify envelope fields.
+    let json_out = Command::new(vignoble_bin)
+        .current_dir(&local_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PATH", &path_env)
+        .args(["parcelle", "ls", "api", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let envelope: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(envelope["api_version"], Value::from(API_VERSION));
+    let local_version = envelope["version"].as_str().unwrap();
+    assert!(!local_version.is_empty());
+
+    let parcelles = envelope["parcelles"].as_array().unwrap();
+    assert_eq!(parcelles.len(), 1);
+    let api_parcelle = &parcelles[0];
+    assert_eq!(api_parcelle["name"], "devbox/api");
+    assert_eq!(api_parcelle["host"], "user@devbox");
+    assert_eq!(api_parcelle["path"], "/srv/api");
+    assert_eq!(api_parcelle["planted"], true);
+    assert_eq!(api_parcelle["is_current"], false);
+    assert_eq!(api_parcelle["version"], "0.3.0");
+    assert_eq!(api_parcelle["api_version"], Value::from(API_VERSION));
+    assert_eq!(
+        api_parcelle["version_drift"],
+        format!(
+            "v0.3.0 → v{} available",
+            local_version.trim_start_matches('v')
+        )
+    );
+    assert_eq!(api_parcelle["auth_required"], false);
+    assert_eq!(api_parcelle["active_count"], 1);
+    assert_eq!(api_parcelle["queued_count"], 1);
+
+    let remote_wts = api_parcelle["worktrees"].as_array().unwrap();
+    assert_eq!(remote_wts.len(), 2);
+    assert_eq!(remote_wts[0]["target"], "devbox/api:api");
+    assert_eq!(remote_wts[0]["is_current"], false);
+    assert_eq!(remote_wts[1]["target"], "devbox/api:merlot");
+    assert_eq!(remote_wts[1]["marker"], "❓");
+    assert_eq!(remote_wts[1]["attached"], true);
 }
