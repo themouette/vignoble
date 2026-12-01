@@ -53,11 +53,7 @@ pub fn is_tmux_program_available(program: &OsStr) -> bool {
         .unwrap_or(false)
 }
 
-pub fn is_session_alive(session: &str) -> bool {
-    is_session_alive_with_program(OsStr::new("tmux"), session)
-}
-
-pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
+pub fn has_tmux_session_with_program(program: &OsStr, session: &str) -> bool {
     if session.is_empty() {
         return false;
     }
@@ -72,6 +68,46 @@ pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+pub fn is_pane_dead_or_resurrected_output(output: &str) -> bool {
+    cli_core::is_tmux_pane_dead_or_resurrected_output(output)
+}
+
+pub fn is_session_alive(session: &str) -> bool {
+    is_session_alive_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn is_session_alive_with_program(program: &OsStr, session: &str) -> bool {
+    if !has_tmux_session_with_program(program, session) {
+        return false;
+    }
+    let socket = socket_name();
+    let target = format!("={}:", session);
+    let output = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "list-panes",
+            "-t",
+            &target,
+            "-F",
+            "#{pane_dead}\t#{pane_start_command}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if is_pane_dead_or_resurrected_output(&stdout) {
+                let _ = kill_session_with_program(program, session);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn parse_session_attachment_output(output: &str) -> HashMap<String, bool> {
@@ -141,9 +177,13 @@ pub fn is_session_attached_with_program(program: &OsStr, session: &str) -> bool 
 }
 
 pub fn kill_session(session: &str) -> Result<()> {
+    kill_session_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn kill_session_with_program(program: &OsStr, session: &str) -> Result<()> {
     let socket = socket_name();
     let exact = format!("={}", session);
-    let output = Command::new("tmux")
+    let output = Command::new(program)
         .env_remove("TMUX")
         .args(["-L", &socket, "kill-session", "-t", &exact])
         .output()
@@ -169,11 +209,27 @@ pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str,
     let status_text = status_bar_text(cep, branch);
 
     for (opt, val) in [
+        ("@continuum-restore", "off"),
+        ("@continuum-save-interval", "0"),
+        ("@workspaces-restore-state", "ready"),
+        ("@resurrect-dir", "/dev/null"),
+    ] {
+        let _ = Command::new(program)
+            .env_remove("TMUX")
+            .args(["-L", &socket, "set-option", "-g", opt, val])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    for (opt, val) in [
         ("status", "on"),
         ("status-left-length", "200"),
         ("status-left", status_text.as_str()),
         ("status-right", ""),
         ("alternate-screen", "off"),
+        ("remain-on-exit", "off"),
         ("prefix", "None"),
         ("prefix2", "None"),
     ] {
@@ -251,24 +307,33 @@ pub fn spawn_detached_interactive_exec(
 }
 
 fn spawn_detached_exec_command(session: &str, workdir: &Path, exec_cmd: &str) -> Result<()> {
+    spawn_detached_exec_command_with_program(OsStr::new("tmux"), session, workdir, exec_cmd)
+}
+
+fn spawn_detached_exec_command_with_program(
+    program: &OsStr,
+    session: &str,
+    workdir: &Path,
+    exec_cmd: &str,
+) -> Result<()> {
     let socket = socket_name();
-    let output = Command::new("tmux")
-        .current_dir(workdir)
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .args([
-            "-L",
-            &socket,
-            "new-session",
-            "-d",
-            "-s",
-            session,
-            "-c",
-            &workdir.to_string_lossy(),
-            exec_cmd,
-        ])
-        .output()
-        .context("Failed to execute tmux new-session")?;
+    let args = tmux_spawn_or_reuse_args(session, false, workdir, exec_cmd);
+    let run_new_session = || {
+        Command::new(program)
+            .current_dir(workdir)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", &socket])
+            .args(&args)
+            .output()
+            .context("Failed to execute tmux new-session")
+    };
+
+    let mut output = run_new_session()?;
+    if !output.status.success() && has_tmux_session_with_program(program, session) {
+        let _ = kill_session_with_program(program, session);
+        output = run_new_session()?;
+    }
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -284,7 +349,7 @@ fn spawn_detached_exec_command(session: &str, workdir: &Path, exec_cmd: &str) ->
     }
 
     let (cep, branch) = resolve_worktree_cep_and_branch(workdir);
-    configure_session(session, &cep, &branch);
+    configure_session_with_program(program, session, &cep, &branch);
     Ok(())
 }
 
@@ -559,22 +624,7 @@ pub fn spawn_or_reuse_detached_session_with_program(
     workdir: &Path,
     shell_cmd: &str,
 ) -> Result<()> {
-    let socket = socket_name();
-    let args = tmux_spawn_or_reuse_args(session, false, workdir, shell_cmd);
-    let status = Command::new(program)
-        .current_dir(workdir)
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .args(["-L", &socket])
-        .args(&args)
-        .status()
-        .context("Failed to start detached tmux session")?;
-    if !status.success() {
-        bail!("tmux new-session '{}' failed with {}", session, status);
-    }
-    let (cep, branch) = resolve_worktree_cep_and_branch(workdir);
-    configure_session_with_program(program, session, &cep, &branch);
-    Ok(())
+    spawn_detached_exec_command_with_program(program, session, workdir, shell_cmd)
 }
 
 pub fn is_inside_socket_tmux(tmux_env: Option<&str>, socket: &str) -> bool {
@@ -826,5 +876,23 @@ mod tests {
             status_bar_text("syrah", "feat/auth"),
             "🍇 saisonnier: syrah (feat/auth) │ /detach or Ctrl-\\ to detach (keep running) │ /exit to finish & release cep"
         );
+    }
+
+    #[test]
+    fn test_is_pane_dead_or_resurrected_output() {
+        assert!(!is_pane_dead_or_resurrected_output(""));
+        assert!(!is_pane_dead_or_resurrected_output("   \n  "));
+        assert!(!is_pane_dead_or_resurrected_output(
+            "0\t'/usr/local/bin/vignoble' saisonnier exec 'run-1'\n"
+        ));
+        assert!(!is_pane_dead_or_resurrected_output(
+            "1\t'/usr/local/bin/vignoble' saisonnier exec 'run-1'\n0\t'/usr/local/bin/vignoble' saisonnier exec 'run-1'\n"
+        ));
+        assert!(is_pane_dead_or_resurrected_output(
+            "1\t'/usr/local/bin/vignoble' saisonnier exec 'run-1'\n"
+        ));
+        assert!(is_pane_dead_or_resurrected_output(
+            "0\t\"sh -c cat\\ /home/bits/.local/share/tmux/servers/0006/resurrect/restore.VxmcCi/pane_contents/pane-saisonnier-20261201:1.0\\ \\&\\&\\ printf\\ done; exec /usr/bin/zsh\"\n"
+        ));
     }
 }
