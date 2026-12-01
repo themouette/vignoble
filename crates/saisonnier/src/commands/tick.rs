@@ -12,8 +12,9 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, detach_worktree_head, get_agent_marker, is_worktree_dirty,
-        list_worktrees, lock_worktree, unlock_worktree, worktree_head_sha,
+        checkout_branch_in_worktree, detach_worktree_head, get_agent_marker,
+        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree, unlock_worktree,
+        worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
 };
@@ -140,12 +141,13 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
     let mut detached = Vec::new();
     let mut other = Vec::new();
     let mut main_candidate = None;
+    let main_pooled = is_main_worktree_pooled(&ctx.git);
     for wt in worktrees {
         if wt.locked.is_some() {
             continue;
         }
         if wt.is_main {
-            if ctx.config.use_main_worktree {
+            if main_pooled {
                 main_candidate = Some(wt);
             }
             continue;

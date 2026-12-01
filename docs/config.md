@@ -55,6 +55,12 @@ base_ref = "origin/main"
 | `template` | `string` | `"{repo}-worktrees/{name}"` | Path template for each worktree. If `template` expands to an absolute path (or starts with `~/...`), it is used directly; otherwise it is joined onto `location`. |
 | `base_ref` | `string` (optional) | Inferred (`origin/HEAD` → `origin/{main,master,prod}` → `{main,master,prod}` → `HEAD`) | Default Git ref used when creating a detached worktree (`cep create`) or starting a new branch on claim (`cep claim -b <new-branch>`). Overridden by `--base`. |
 
+### Per-Clone Git Configuration (`<git-common-dir>/config`)
+
+| Git Config Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `cep.use-main-worktree` | `bool` | `false` (unset) | Allow `cep claim` (when no `<cep>` target is given) and `saisonnier tick` to claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, provided the main checkout is unlocked, has no uncommitted changes, and has no active agent marker. Managed via `cep main [--enable \| --disable] [-P <parcelle>]`, `vignoble plant [--use-main \| --no-use-main]`, or the `vignoble ui` Worktree Pool drawer toggle. |
+
 ### Template Placeholders
 
 Both `location` and `template` support:
@@ -265,7 +271,6 @@ default_profile = "pi"
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
-use_main_worktree = false
 
 [saisonnier.hooks]
 pre_run = "echo Starting {run_id} on {cep}"
@@ -300,7 +305,6 @@ path = "projects/my-repo"
 | `default_model` *(alias `model`)* | `string` (optional) | — | Default model name or pattern when neither `--model` nor `profiles.<name>.model` is set. When omitted, the agent CLI uses its own default model. |
 | `branch_template` | `string` | `"saisonnier/{run_id}"` | Branch name template used when `--branch` is omitted. Supports `{run_id}`, `{slug}`, and `{user}`. |
 | `base` | `string` (optional) | Falls back to `[cep].base_ref` / inferred default | Default base ref when creating a branch for a task. |
-| `use_main_worktree` | `bool` | `false` | Allow `saisonnier` to claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, provided the main checkout is unlocked, has no uncommitted changes, and has no active agent marker. |
 | `hooks.pre_run` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed in the worktree right before spawning the agent. If `pre_run` exits non-zero, the run fails cleanly (`status = "failed"`) without running the agent. |
 | `hooks.on_completed` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed after a `completed` run writes its receipt and releases its `cep`, and **before** the post-run `saisonnier tick` drains the queue. Non-zero exit logs a warning without changing the receipt status. |
 | `hooks.on_failed` | `string` or `array of strings` (optional) | — | Lifecycle hook command executed after a `dirty`, `failed`, or reconciled `crashed` run writes its receipt. Non-zero exit logs a warning without changing the receipt status. |
@@ -353,7 +357,7 @@ PI_AUTOMODE_SETTINGS_JSON = '''
 
 ### Storage & Lifecycle Artifacts (`<git-common-dir>/vignoble/`)
 
-- `main.locked` — Atomic lock file recording the claim reason when the main repository checkout is claimed via `saisonnier` (`use_main_worktree = true`) or `cep claim main` / `cep claim <main_short_name>`.
+- `main.locked` — Atomic lock file recording the claim reason when the main repository checkout is claimed via `saisonnier` (`cep.use-main-worktree = true`) or `cep claim` / `cep claim main` / `cep claim <main_short_name>`.
 - `queue/<task-id>.json` — Queued tasks created by `saisonnier enqueue` or `saisonnier run`, editable via `saisonnier edit [<task-id>] [-f <filter>]`, holdable via `saisonnier hold` / `unhold`, or removable via `saisonnier cancel [<cep|branch|task-id>...] [-f <filter>]`.
 - `runs/<run-id>.json` — Run receipt (`running`, `completed`, `no_changes`, `dirty`, `failed`, `crashed`, `cancelled`, plus `seen` unread/reviewed tracking), inspected via `saisonnier inspect <cep|branch|run-id>` and removed via `saisonnier clean [<run-id>...] [-a] [--force] [-f <filter>]`.
 - `runs/<run-id>.log` — Combined stdout/stderr or unwrapped `tmux capture-pane -p -J` pane output captured during execution, viewable or streamable via `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`.

@@ -312,7 +312,7 @@ fn colored_after_help() -> String {
          \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} plant .\n\n\
          \x20 # Register a remote SSH repository and push ~/.config/vignoble/repos/<repo>.toml\n\
-         \x20 {bin_name} plant --sync-config user@devbox:~/projects/web-ui\n\n\
+         \x20 {bin_name} plant --use-main --sync-config user@devbox:~/projects/web-ui\n\n\
          \x20 # Visit a local or remote parcelle or cep (requires `eval \"$({bin_name} shell-init)\"`)\n\
          \x20 {bin_name} visit web-ui:syrah\n\
          \x20 {bin_name} visit --claim --create devbox/web-ui\n\n\

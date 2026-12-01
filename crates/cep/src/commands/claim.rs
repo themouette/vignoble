@@ -6,8 +6,9 @@ use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, checkout_detached_in_worktree, is_worktree_dirty,
-        list_worktrees, lock_worktree, resolve_worktree_target, set_history_path, unlock_worktree,
+        checkout_branch_in_worktree, checkout_detached_in_worktree, get_agent_marker,
+        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree,
+        resolve_worktree_target, set_history_path, unlock_worktree,
     },
     WorktreeHead,
 };
@@ -141,6 +142,18 @@ pub fn claim_worktree_in_context(
                     worktrees
                         .iter()
                         .find(|wt| !wt.is_main && wt.locked.is_none())
+                })
+                .or_else(|| {
+                    if !is_main_worktree_pooled(&ctx.git) {
+                        return None;
+                    }
+                    worktrees
+                        .iter()
+                        .find(|wt| wt.is_main && wt.locked.is_none())
+                        .filter(|wt| {
+                            !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true)
+                                && get_agent_marker(&ctx.git, &wt.short_name).is_none()
+                        })
                 });
 
             if let Some(wt) = candidate {
@@ -151,12 +164,13 @@ pub fn claim_worktree_in_context(
                 (new_name, new_path, true)
             } else if let Some(parcelle_name) = spec.parcelle_label {
                 bail!(
-                    "No unclaimed worktree available in parcelle '{}'. Pass '--create' to create one.",
+                    "No unclaimed worktree available in parcelle '{}'. Pass '--create' or run 'cep main -P {} --enable'.",
+                    parcelle_name,
                     parcelle_name
                 );
             } else {
                 bail!(
-                    "No unclaimed worktree available in the pool. Run 'cep create' or pass '--create'."
+                    "No unclaimed worktree available in the pool. Run 'cep create', pass '--create', or run 'cep main --enable'."
                 );
             }
         }

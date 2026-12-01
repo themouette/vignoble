@@ -3,6 +3,7 @@ pub mod claim;
 pub mod create;
 pub mod detach;
 pub mod list;
+pub mod main_wt;
 pub mod release;
 pub mod remove;
 

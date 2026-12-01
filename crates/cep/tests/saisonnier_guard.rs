@@ -151,6 +151,8 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             vec!["cep", "detach", "devbox/remote:syrah"],
             vec!["cep", "release", "-P", "nonexistent-parcelle", "syrah"],
             vec!["cep", "release", "devbox/remote:syrah"],
+            vec!["cep", "main", "--enable"],
+            vec!["cep", "main", "-P", "nonexistent-parcelle", "--disable"],
         ] {
             let cli = <cep::Cli as clap::Parser>::try_parse_from(&args).unwrap();
             let err = cep::run(cli).unwrap_err().to_string();

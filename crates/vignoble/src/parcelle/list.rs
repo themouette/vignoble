@@ -74,6 +74,8 @@ pub struct CepView {
     pub sync_status: Option<String>,
     pub is_detached: bool,
     pub is_main: bool,
+    #[serde(default)]
+    pub is_main_pooled: bool,
     pub is_current: bool,
     pub locked: Option<String>,
     pub marker: Option<String>,
@@ -127,6 +129,12 @@ pub struct QueuedTaskSummary {
 }
 
 #[derive(Debug, Deserialize, Default)]
+pub(crate) struct StateConfigPayload {
+    #[serde(default)]
+    pub use_main_worktree: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
 pub(crate) struct StateInventoryPayload {
     #[serde(default)]
     pub main_repo_root: String,
@@ -134,6 +142,8 @@ pub(crate) struct StateInventoryPayload {
     pub version: Option<String>,
     #[serde(default)]
     pub api_version: Option<u32>,
+    #[serde(default)]
+    pub config: StateConfigPayload,
     #[serde(default)]
     pub worktrees: Vec<WorktreeView>,
     #[serde(default)]
@@ -181,6 +191,9 @@ impl From<AppStateResponse> for StateInventoryPayload {
             main_repo_root: state.main_repo_root,
             version: Some(state.version),
             api_version: Some(state.api_version),
+            config: StateConfigPayload {
+                use_main_worktree: state.config.use_main_worktree,
+            },
             worktrees: state.worktrees,
             active,
             queued,
@@ -262,6 +275,7 @@ fn project_state_to_inventory(
 ) -> ParcelleInventory {
     let active = state.active;
     let queued = state.queued;
+    let is_main_pooled = state.config.use_main_worktree;
     let worktrees: Vec<CepView> = state
         .worktrees
         .into_iter()
@@ -280,6 +294,7 @@ fn project_state_to_inventory(
                 sync_status: wt.sync_status,
                 is_detached: wt.is_detached,
                 is_main: wt.is_main,
+                is_main_pooled: wt.is_main && is_main_pooled,
                 is_current: is_local && wt.is_current,
                 locked: wt.locked,
                 marker,
@@ -447,6 +462,7 @@ fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
         sync_status: sync_status_from_label(cep.sync_status.as_deref()),
         is_detached: cep.is_detached,
         is_main: cep.is_main,
+        is_main_pooled: cep.is_main_pooled,
         locked: cep.locked.as_deref(),
         marker: effective_marker,
         attached: cep.attached || cep.active_run.as_ref().is_some_and(|r| r.attached),

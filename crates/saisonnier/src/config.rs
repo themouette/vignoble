@@ -178,8 +178,6 @@ pub struct CompleteBuiltInConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CompleteBuiltInSaisonnierSection {
-    #[serde(default)]
-    pub use_main_worktree: bool,
     pub profiles: BTreeMap<String, CompleteBuiltInProfile>,
 }
 
@@ -514,7 +512,6 @@ pub struct PartialSaisonnierSection {
     pub branch_template: Option<String>,
     #[serde(alias = "base_ref")]
     pub base: Option<String>,
-    pub use_main_worktree: Option<bool>,
     pub hooks: Option<PartialHooksConfig>,
     pub profiles: BTreeMap<String, PartialProfileConfig>,
 }
@@ -546,7 +543,6 @@ pub struct EffectiveConfig {
     pub branch_template: String,
     pub base: Option<String>,
     pub cep_base_ref: Option<String>,
-    pub use_main_worktree: bool,
     pub hooks: HooksConfig,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub parcelles: BTreeMap<String, ParcelleConfig>,
@@ -575,7 +571,6 @@ impl Default for EffectiveConfig {
             branch_template: DEFAULT_BRANCH_TEMPLATE.to_string(),
             base: None,
             cep_base_ref: None,
-            use_main_worktree: false,
             hooks: HooksConfig::default(),
             profiles: BTreeMap::new(),
             parcelles: BTreeMap::new(),
@@ -609,9 +604,6 @@ impl EffectiveConfig {
         }
         if let Some(base) = section.base {
             self.base = Some(base);
-        }
-        if let Some(use_main_worktree) = section.use_main_worktree {
-            self.use_main_worktree = use_main_worktree;
         }
         if let Some(hooks) = section.hooks {
             self.hooks.apply(hooks);
@@ -1217,7 +1209,6 @@ content = "// extension"
         assert_eq!(cfg.default_profile, None);
         assert!(cfg.default_profile_or_err().is_err());
         assert_eq!(cfg.branch_template, "saisonnier/{run_id}");
-        assert!(!cfg.use_main_worktree);
 
         let keys: Vec<&str> = cfg.profiles.keys().map(String::as_str).collect();
         assert_eq!(keys, BUILTIN_PROFILE_SLUGS);
@@ -1783,95 +1774,5 @@ post_run = "echo local-post {branch}"
                 ])),
             }
         );
-    }
-
-    #[test]
-    fn test_use_main_worktree_cascades_across_ancestor_repo_and_parcelle_configs() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg_dir = tmp.path().join(".config/vignoble");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-
-        let workspace_dir = tmp.path().join("workspace");
-        let work_repo = workspace_dir.join("work/web-ui");
-        std::fs::create_dir_all(&work_repo).unwrap();
-
-        let expand_ctx = PathExpandContext::for_home(tmp.path());
-
-        // 1. Default is false.
-        let default_cfg = EffectiveConfig::load_with_context(
-            &work_repo,
-            Some(&work_repo),
-            Some("work/web-ui"),
-            Some(&expand_ctx),
-        )
-        .unwrap();
-        assert!(!default_cfg.use_main_worktree);
-
-        // 2. Ancestor `.vignoble.toml` enables `use_main_worktree = true`.
-        std::fs::write(
-            workspace_dir.join(".vignoble.toml"),
-            "[saisonnier]\nuse_main_worktree = true\n",
-        )
-        .unwrap();
-        let ancestor_cfg = EffectiveConfig::load_with_context(
-            &work_repo,
-            Some(&work_repo),
-            Some("work/web-ui"),
-            Some(&expand_ctx),
-        )
-        .unwrap();
-        assert!(ancestor_cfg.use_main_worktree);
-
-        // 3. Repo / parcelle override in global config is overridden by later ancestor `.vignoble.toml`,
-        //    and repo-root `.vignoble.toml` overrides ancestor `.vignoble.toml`.
-        std::fs::write(
-            work_repo.join(".vignoble.toml"),
-            "[saisonnier]\nuse_main_worktree = false\n",
-        )
-        .unwrap();
-        let repo_root_override = EffectiveConfig::load_with_context(
-            &work_repo,
-            Some(&work_repo),
-            Some("work/web-ui"),
-            Some(&expand_ctx),
-        )
-        .unwrap();
-        assert!(!repo_root_override.use_main_worktree);
-
-        // 4. Inline `[repos."<repo>".saisonnier]` and `[repos."<parcelle>".saisonnier]` overrides.
-        std::fs::remove_file(workspace_dir.join(".vignoble.toml")).unwrap();
-        std::fs::remove_file(work_repo.join(".vignoble.toml")).unwrap();
-        std::fs::write(
-            cfg_dir.join("config.toml"),
-            r#"
-[saisonnier]
-use_main_worktree = false
-
-[repos."web-ui".saisonnier]
-use_main_worktree = true
-
-[repos."work/web-ui".saisonnier]
-use_main_worktree = false
-"#,
-        )
-        .unwrap();
-
-        let basename_match = EffectiveConfig::load_with_context(
-            &work_repo,
-            Some(&work_repo),
-            None,
-            Some(&expand_ctx),
-        )
-        .unwrap();
-        assert!(basename_match.use_main_worktree);
-
-        let parcelle_match = EffectiveConfig::load_with_context(
-            &work_repo,
-            Some(&work_repo),
-            Some("work/web-ui"),
-            Some(&expand_ctx),
-        )
-        .unwrap();
-        assert!(!parcelle_match.use_main_worktree);
     }
 }

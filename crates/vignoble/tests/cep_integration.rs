@@ -956,6 +956,19 @@ fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
         .success()
         .stdout(predicate::str::contains("Removed worktree syrah"))
         .stdout(predicate::str::contains("Removed worktree merlot"));
+
+    remote_cmd()
+        .args(["main", "-P", "devbox/api", "--enable"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Enabled main worktree pool fallback (cep.use-main-worktree = true)",
+        ));
+    remote_cmd()
+        .args(["list", "-P", "devbox/api"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(main, pooled)"));
 }
 
 #[test]
@@ -1026,4 +1039,81 @@ fn test_claim_and_release_main_worktree_via_main_locked() {
         run_git(&env.local_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "HEAD"
     );
+
+    // 7. By default, `cep main` reports disabled and zero-arg `cep claim` fails with the `cep main --enable` hint.
+    env.cmd()
+        .arg("main")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Main worktree pool fallback is disabled (cep.use-main-worktree = false). Run 'cep main --enable' to enable.",
+        ));
+    env.cmd()
+        .arg("claim")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cep main --enable"));
+
+    // 8. `cep main --enable` sets `cep.use-main-worktree = true`, `cep list` shows `(main, pooled)`,
+    //    and zero-arg `cep claim` falls back to `main` when no linked cep is free.
+    env.cmd()
+        .args(["main", "--enable"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Enabled main worktree pool fallback (cep.use-main-worktree = true)",
+        ));
+    env.cmd()
+        .arg("main")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Main worktree pool fallback is enabled (cep.use-main-worktree = true). Run 'cep main --disable' to disable.",
+        ));
+    env.cmd()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(main, pooled)"));
+
+    // Zero-arg `cep claim` skips `main` when `main` has uncommitted changes or an active agent marker.
+    fs::write(env.local_dir.join("dirty-pool.txt"), "uncommitted\n").unwrap();
+    env.cmd().arg("claim").assert().failure();
+    fs::remove_file(env.local_dir.join("dirty-pool.txt")).unwrap();
+
+    run_git(
+        &env.local_dir,
+        &["config", "cep.state.my-repo.marker", "🤖"],
+    );
+    env.cmd().arg("claim").assert().failure();
+    run_git(
+        &env.local_dir,
+        &["config", "--unset", "cep.state.my-repo.marker"],
+    );
+
+    env.cmd()
+        .args(["claim", "-b", "feat/pool-main", "-m", "pooled-main-claim"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Claimed worktree my-repo"));
+    assert!(lock_file.is_file());
+    env.cmd()
+        .args(["release", "--no-tick", "main"])
+        .assert()
+        .success();
+
+    // 9. `cep main --disable` sets `cep.use-main-worktree = false` and restores `(main)` in `cep list`.
+    env.cmd()
+        .args(["main", "--disable"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Disabled main worktree pool fallback (cep.use-main-worktree = false)",
+        ));
+    env.cmd()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(main)"))
+        .stdout(predicate::str::contains("(main, pooled)").not());
 }

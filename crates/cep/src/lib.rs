@@ -16,6 +16,7 @@ use commands::{
     detach::{self, DetachArgs},
     ensure_not_managed_saisonnier,
     list::{self, ListArgs},
+    main_wt::{self, MainArgs},
     release::{self, ReleaseArgs},
     remove::{self, RemoveArgs},
     ExecutionContext,
@@ -79,6 +80,9 @@ fn colored_after_help() -> String {
          \x20 # Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)\n\
          \x20 {bin_name} release syrah\n\
          \x20 {bin_name} release --no-tick devbox/web-ui:syrah\n\n\
+         \x20 # View, enable, or disable main worktree pool fallback (cep.use-main-worktree)\n\
+         \x20 {bin_name} main --enable\n\
+         \x20 {bin_name} main -P devbox/web-ui --enable\n\n\
          \x20 # Navigate between worktrees or parcelles (requires `eval \"$(vignoble shell-init)\"`)\n\
          \x20 {bin_name} cd syrah\n\
          \x20 {bin_name} cd web-ui:syrah\n\
@@ -128,6 +132,9 @@ pub enum Commands {
 
     /// Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
     Release(ReleaseArgs),
+
+    /// View, enable, or disable claiming the main worktree when no pooled cep is free
+    Main(MainArgs),
 
     /// Remove one or more worktrees by name, branch, path, or '<parcelle>:<cep>'
     #[command(visible_alias = "rm")]
@@ -261,6 +268,20 @@ pub fn run(cli: Cli) -> Result<()> {
             let ctx = build_current_repo_context(&cwd, cli.debug)?;
             release::execute(&ctx, &args)
         }
+        Commands::Main(args) => {
+            if args.enable || args.disable {
+                ensure_not_managed_saisonnier("main")?;
+            }
+            if args
+                .parcelle
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return parcelle::execute_parcelle_main(&args, &cwd, cli.debug);
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            main_wt::execute(&ctx, &args)
+        }
         Commands::Remove(args) => {
             let expand_ctx = match expand_ctx {
                 Some(ctx) => ctx,
@@ -338,6 +359,17 @@ mod tests {
                 assert!(args.create);
             }
             other => panic!("expected Claim, got {:?}", other),
+        }
+
+        let main_p =
+            Cli::try_parse_from(["cep", "main", "-P", "devbox/web-ui", "--enable"]).unwrap();
+        match main_p.command {
+            Some(Commands::Main(args)) => {
+                assert_eq!(args.parcelle.as_deref(), Some("devbox/web-ui"));
+                assert!(args.enable);
+                assert!(!args.disable);
+            }
+            other => panic!("expected Main, got {:?}", other),
         }
     }
 }

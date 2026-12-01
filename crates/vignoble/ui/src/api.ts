@@ -318,3 +318,13 @@ export async function releaseWorktree(
     body: JSON.stringify(payload ?? {}),
   });
 }
+
+export async function setMainWorktreePool(
+  enabled: boolean
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/worktrees/main-pool`, {
+    method: "POST",
+    body: JSON.stringify({ enabled }),
+  });
+}
+

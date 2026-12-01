@@ -12,10 +12,14 @@ use cli_core::{
     ssh::{quote_remote_target_dir, run_ssh_background, shell_quote, SshError},
     ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
 };
-use git_core::GitRunner;
+use git_core::{
+    worktree::{get_use_main_worktree_config, set_use_main_worktree_config},
+    GitRunner,
+};
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::IsTerminal,
     path::{Path, PathBuf},
 };
 
@@ -39,6 +43,14 @@ pub struct PlantArgs {
     /// Automatically confirm interactive prompts (remote tool bootstrap and --sync-config overwrite)
     #[arg(long, short = 'y')]
     pub yes: bool,
+
+    /// Allow claiming the main worktree when no pooled cep is free (sets cep.use-main-worktree=true)
+    #[arg(long = "use-main", conflicts_with = "no_use_main")]
+    pub use_main: bool,
+
+    /// Do not claim the main worktree from the pool (sets cep.use-main-worktree=false)
+    #[arg(long = "no-use-main", conflicts_with = "use_main")]
+    pub no_use_main: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +64,7 @@ pub struct RemoteProbeResult {
     pub repo_root: String,
     pub has_vignoble: bool,
     pub has_tmux: bool,
+    pub use_main_worktree: Option<bool>,
 }
 
 fn has_explicit_local_prefix(raw: &str) -> bool {
@@ -184,7 +197,8 @@ pub fn build_remote_probe_script(remote_path: &str) -> String {
          if command -v tmux >/dev/null 2>&1; then\n\
            has_tmux=1\n\
          fi\n\
-         printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=%s\\nHAS_TMUX=%s\\n' \"$repo_root\" \"$has_vignoble\" \"$has_tmux\""
+         use_main=$(git -C \"$repo_root\" config --bool --get cep.use-main-worktree 2>/dev/null || echo unset)\n\
+         printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=%s\\nHAS_TMUX=%s\\nUSE_MAIN=%s\\n' \"$repo_root\" \"$has_vignoble\" \"$has_tmux\" \"$use_main\""
     )
 }
 
@@ -196,6 +210,7 @@ fn parse_remote_probe_output(
     let mut repo_root: Option<String> = None;
     let mut has_vignoble = false;
     let mut has_tmux = false;
+    let mut use_main_worktree = None;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -208,6 +223,12 @@ fn parse_remote_probe_output(
             has_vignoble = val.trim() == "1";
         } else if let Some(val) = trimmed.strip_prefix("HAS_TMUX=") {
             has_tmux = val.trim() == "1";
+        } else if let Some(val) = trimmed.strip_prefix("USE_MAIN=") {
+            use_main_worktree = match val.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
         }
     }
 
@@ -223,6 +244,7 @@ fn parse_remote_probe_output(
         repo_root,
         has_vignoble,
         has_tmux,
+        use_main_worktree,
     })
 }
 
@@ -543,6 +565,43 @@ fn sync_repo_config_to_remote(
     Ok(())
 }
 
+fn resolve_desired_use_main_worktree(
+    args: &PlantArgs,
+    current: Option<bool>,
+) -> Result<Option<bool>> {
+    if args.use_main {
+        return Ok(Some(true));
+    }
+    if args.no_use_main {
+        return Ok(Some(false));
+    }
+    if current.is_none()
+        && !args.yes
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        let answer = prompt_yes_no("Allow claiming the main worktree when no pooled cep is free?")?;
+        return Ok(Some(answer));
+    }
+    Ok(None)
+}
+
+fn print_use_main_hint(parcelle_name: &str, enabled: bool) {
+    if enabled {
+        println!(
+            "{}Main worktree pool fallback enabled (change anytime with 'cep main -P {} --disable')",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            parcelle_name
+        );
+    } else {
+        println!(
+            "{}Main worktree pool fallback disabled (change anytime with 'cep main -P {} --enable')",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            parcelle_name
+        );
+    }
+}
+
 fn execute_local(
     args: &PlantArgs,
     local_path: &Path,
@@ -579,6 +638,12 @@ fn execute_local(
         None => derive_local_parcelle_name(&repo_root, &normalized_registered)?,
     };
 
+    let desired_use_main =
+        resolve_desired_use_main_worktree(args, get_use_main_worktree_config(&git))?;
+    if let Some(enabled) = desired_use_main {
+        set_use_main_worktree_config(&git, enabled)?;
+    }
+
     let parcelles_path = target_parcelles_toml_path(expand_ctx);
     let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
@@ -589,6 +654,9 @@ fn execute_local(
         color_str(&name, "cyan"),
         repo_root.display()
     );
+    if let Some(enabled) = desired_use_main {
+        print_use_main_hint(&name, enabled);
+    }
 
     Ok(())
 }
@@ -646,6 +714,25 @@ fn execute_remote(
         sync_repo_config_to_remote(args, host, &name, &repo, &local_bytes)?;
     }
 
+    let desired_use_main = resolve_desired_use_main_worktree(args, probe.use_main_worktree)?;
+    if let Some(enabled) = desired_use_main {
+        let val = if enabled { "true" } else { "false" };
+        let set_cmd = format!(
+            "git -C {} config cep.use-main-worktree {}",
+            shell_quote(&canonical_remote_root),
+            val
+        );
+        let set_out = run_ssh_background(host, Some(&name), &set_cmd, None)?;
+        if !set_out.status.success() {
+            return Err(SshError::CommandFailed {
+                host: host.to_string(),
+                exit_code: set_out.status.code(),
+                stderr: set_out.stderr_lossy(),
+            }
+            .into());
+        }
+    }
+
     let parcelles_path = target_parcelles_toml_path(expand_ctx);
     let cfg = ParcelleConfig::remote(host.to_string(), canonical_remote_root.clone());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
@@ -657,6 +744,9 @@ fn execute_remote(
         host,
         canonical_remote_root
     );
+    if let Some(enabled) = desired_use_main {
+        print_use_main_hint(&name, enabled);
+    }
 
     Ok(())
 }
@@ -755,7 +845,7 @@ mod tests {
         );
 
         let parsed = parse_remote_probe_output(
-            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=0\n",
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=0\nUSE_MAIN=unset\n",
             "user@devbox",
             "~/projects/web-ui",
         )
@@ -766,8 +856,25 @@ mod tests {
                 repo_root: "/home/user/projects/web-ui".to_string(),
                 has_vignoble: true,
                 has_tmux: false,
+                use_main_worktree: None,
             }
         );
+
+        let parsed_true = parse_remote_probe_output(
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=true\n",
+            "user@devbox",
+            "~/projects/web-ui",
+        )
+        .unwrap();
+        assert_eq!(parsed_true.use_main_worktree, Some(true));
+
+        let parsed_false = parse_remote_probe_output(
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=false\n",
+            "user@devbox",
+            "~/projects/web-ui",
+        )
+        .unwrap();
+        assert_eq!(parsed_false.use_main_worktree, Some(false));
 
         assert!(parse_remote_probe_output(
             "HAS_VIGNOBLE=1\nHAS_TMUX=1\n",

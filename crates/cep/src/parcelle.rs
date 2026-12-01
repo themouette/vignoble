@@ -6,6 +6,7 @@ use crate::{
         detach::{self, DetachArgs},
         ensure_not_managed_saisonnier,
         list::{self, ListArgs},
+        main_wt::{self, MainArgs},
         release::{self, ReleaseArgs},
         remove::{self, RemoveArgs},
         ExecutionContext,
@@ -802,6 +803,41 @@ pub fn execute_parcelle_list(args: &ListArgs, cwd: &Path, debug: bool) -> Result
         None,
         list::execute,
     )
+}
+
+pub fn execute_parcelle_main(args: &MainArgs, cwd: &Path, debug: bool) -> Result<()> {
+    if args.enable || args.disable {
+        ensure_not_managed_saisonnier("main")?;
+    }
+    let Some(ref p_query) = args.parcelle else {
+        unreachable!("execute_parcelle_main requires a parcelle query");
+    };
+    let mut cep_args = vec!["main".to_string()];
+    let fallback = if args.enable {
+        cep_args.push("--enable".to_string());
+        Some(format!(
+            "{}Enabled main worktree pool fallback (cep.use-main-worktree = true)\n",
+            color_str(GREEN_TICK_SYMBOL, "green")
+        ))
+    } else if args.disable {
+        cep_args.push("--disable".to_string());
+        Some(format!(
+            "{}Disabled main worktree pool fallback (cep.use-main-worktree = false)\n",
+            color_str(GREEN_TICK_SYMBOL, "green")
+        ))
+    } else {
+        None
+    };
+    dispatch_parcelle_cep(p_query, cwd, debug, cep_args, fallback, |ctx| {
+        main_wt::execute(
+            ctx,
+            &MainArgs {
+                parcelle: None,
+                enable: args.enable,
+                disable: args.disable,
+            },
+        )
+    })
 }
 
 pub fn execute_parcelle_create(
