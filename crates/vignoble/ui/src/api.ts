@@ -117,7 +117,7 @@ export async function enqueueTask(payload: {
   base?: string;
   profile?: string;
   model?: string;
-  labels?: Record<string, string>;
+  labels?: Record<string, string[]>;
   label?: string[];
   hold?: boolean;
   no_tick?: boolean;
@@ -138,7 +138,7 @@ export async function editTask(
     profile?: string;
     model?: string;
     hold?: boolean;
-    labels?: Record<string, string>;
+    labels?: Record<string, string[]>;
     label?: string[];
     no_tick?: boolean;
     tick?: boolean;
@@ -265,7 +265,7 @@ export async function updateRunTitle(
 export async function updateRunLabels(
   runId: string,
   payload: {
-    labels?: Record<string, string>;
+    labels?: Record<string, string[]>;
     specs?: string[];
   }
 ): Promise<{

@@ -18,8 +18,8 @@ pub mod wait;
 use crate::{
     config::EffectiveConfig,
     store::{
-        matches_label_filters, now_iso8601_utc, LabelFilter, QueuedTask, RunReceipt, RunStatus,
-        VignobleStore,
+        matches_label_filters, now_iso8601_utc, LabelFilter, Labels, QueuedTask, RunReceipt,
+        RunStatus, VignobleStore,
     },
     tmux,
 };
@@ -423,9 +423,8 @@ pub fn resolve_filtered_targets_in(
     targets: &[String],
     label_filters: &[LabelFilter],
 ) -> Result<ResolvedTargets> {
-    let matches_filters = |labels: &std::collections::BTreeMap<String, String>| {
-        label_filters.is_empty() || matches_label_filters(labels, label_filters)
-    };
+    let matches_filters =
+        |labels: &Labels| label_filters.is_empty() || matches_label_filters(labels, label_filters);
 
     if targets.is_empty() {
         let tasks = if matches!(scope, TargetScope::FinishedRuns { .. }) {
@@ -1065,17 +1064,17 @@ mod tests {
     #[test]
     fn test_resolve_filtered_targets_across_all_scopes() {
         use crate::store::parse_label_filters;
-        use std::collections::BTreeMap;
 
         let tmp = TestDir::new();
         let store = VignobleStore::from_git_common_dir(tmp.path());
         store.ensure_dirs().unwrap();
 
-        let make_labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                .collect()
+        let make_labels = |pairs: &[(&str, &str)]| -> Labels {
+            let mut labels = Labels::new();
+            for (k, v) in pairs {
+                crate::store::apply_label_spec(&mut labels, &format!("{}:{}", k, v)).unwrap();
+            }
+            labels
         };
 
         let t1 = QueuedTask {

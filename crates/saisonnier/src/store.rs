@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -13,6 +14,114 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SCHEMA_VERSION: u32 = 1;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Labels(pub BTreeMap<String, Vec<String>>);
+
+impl Labels {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn values_of(&self, key: &str) -> Option<&[String]> {
+        self.0.get(key).map(Vec::as_slice)
+    }
+}
+
+impl Deref for Labels {
+    type Target = BTreeMap<String, Vec<String>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Labels {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<BTreeMap<String, Vec<String>>> for Labels {
+    fn from(map: BTreeMap<String, Vec<String>>) -> Self {
+        Self(map)
+    }
+}
+
+impl<'a> IntoIterator for &'a Labels {
+    type Item = (&'a String, &'a Vec<String>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Vec<String>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for Labels {
+    type Item = (String, Vec<String>);
+    type IntoIter = std::collections::btree_map::IntoIter<String, Vec<String>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawLabelMapValue {
+    Many(Vec<String>),
+    Single(String),
+}
+
+impl<'de> Deserialize<'de> for Labels {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw_map = BTreeMap::<String, RawLabelMapValue>::deserialize(deserializer)?;
+        let mut labels = Labels::new();
+        for (raw_k, raw_v) in raw_map {
+            let k = raw_k.trim();
+            validate_label_key(k, &raw_k).map_err(serde::de::Error::custom)?;
+            match raw_v {
+                RawLabelMapValue::Many(items) => {
+                    let mut values = Vec::new();
+                    for item in items {
+                        let v = item.trim();
+                        let spec = format!("{}:{}", k, v);
+                        validate_label_value(v, &spec).map_err(serde::de::Error::custom)?;
+                        if !values.iter().any(|existing| existing == v) {
+                            values.push(v.to_string());
+                        }
+                    }
+                    if !values.is_empty() {
+                        labels.0.insert(k.to_string(), values);
+                    }
+                }
+                RawLabelMapValue::Single(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let full_spec = format!("{}:{}", k, trimmed);
+                    let mut values = Vec::new();
+                    for part in trimmed.split(',') {
+                        let v = part.trim();
+                        validate_label_value(v, &full_spec).map_err(serde::de::Error::custom)?;
+                        if !values.iter().any(|existing| existing == v) {
+                            values.push(v.to_string());
+                        }
+                    }
+                    if !values.is_empty() {
+                        labels.0.insert(k.to_string(), values);
+                    }
+                }
+            }
+        }
+        Ok(labels)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueuedTask {
@@ -30,7 +139,7 @@ pub struct QueuedTask {
     #[serde(default)]
     pub continue_from: Option<String>,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub labels: Labels,
     #[serde(default)]
     pub hold: bool,
     #[serde(default)]
@@ -113,7 +222,7 @@ pub struct RunReceipt {
     #[serde(default)]
     pub seen: bool,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub labels: Labels,
     #[serde(default)]
     pub interactive: bool,
     #[serde(default)]
@@ -128,30 +237,30 @@ pub fn normalize_title(raw: Option<&str>) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelOp {
-    Set { key: String, value: String },
+    Set { key: String, values: Vec<String> },
     RemoveKey { key: String },
-    RemoveKeyValue { key: String, value: String },
+    RemoveKeyValue { key: String, values: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelFilter {
     IncludeKey { key: String },
-    IncludeKeyValue { key: String, value: String },
+    IncludeKeyValue { key: String, values: Vec<String> },
     ExcludeKey { key: String },
-    ExcludeKeyValue { key: String, value: String },
+    ExcludeKeyValue { key: String, values: Vec<String> },
 }
 
 impl LabelFilter {
-    pub fn matches(&self, labels: &BTreeMap<String, String>) -> bool {
+    pub fn matches(&self, labels: &Labels) -> bool {
         match self {
-            Self::IncludeKey { key } => labels.contains_key(key),
-            Self::IncludeKeyValue { key, value } => labels
-                .get(key)
-                .is_some_and(|raw| raw.split(',').any(|v| v == value)),
-            Self::ExcludeKey { key } => !labels.contains_key(key),
-            Self::ExcludeKeyValue { key, value } => !labels
-                .get(key)
-                .is_some_and(|raw| raw.split(',').any(|v| v == value)),
+            Self::IncludeKey { key } => labels.get(key).is_some_and(|vals| !vals.is_empty()),
+            Self::IncludeKeyValue { key, values } => labels.get(key).is_some_and(|existing| {
+                values.iter().any(|want| existing.iter().any(|v| v == want))
+            }),
+            Self::ExcludeKey { key } => !labels.get(key).is_some_and(|vals| !vals.is_empty()),
+            Self::ExcludeKeyValue { key, values } => !labels.get(key).is_some_and(|existing| {
+                values.iter().any(|want| existing.iter().any(|v| v == want))
+            }),
         }
     }
 }
@@ -172,10 +281,10 @@ pub fn validate_label_key(key: &str, raw_spec: &str) -> Result<()> {
     }
     if key
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == ':' || c == '=')
+        .any(|c| c.is_whitespace() || c.is_control() || c == ':' || c == '=' || c == ',')
     {
         bail!(
-            "Invalid label spec '{}': label key '{}' cannot contain whitespace, ':', or '='",
+            "Invalid label spec '{}': label key '{}' cannot contain whitespace, ':', '=', or ','",
             raw_spec,
             key
         );
@@ -183,7 +292,7 @@ pub fn validate_label_key(key: &str, raw_spec: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_label_value(value: &str, raw_spec: &str) -> Result<()> {
+pub fn validate_label_value(value: &str, raw_spec: &str) -> Result<()> {
     if value.is_empty() {
         bail!(
             "Invalid label spec '{}': label value cannot be empty",
@@ -203,6 +312,21 @@ fn validate_label_value(value: &str, raw_spec: &str) -> Result<()> {
     Ok(())
 }
 
+fn parse_comma_separated_values(raw_values: &str, raw_spec: &str) -> Result<Vec<String>> {
+    if raw_values.is_empty() {
+        validate_label_value("", raw_spec)?;
+    }
+    let mut values = Vec::new();
+    for part in raw_values.split(',') {
+        let val = part.trim();
+        validate_label_value(val, raw_spec)?;
+        if !values.iter().any(|existing| existing == val) {
+            values.push(val.to_string());
+        }
+    }
+    Ok(values)
+}
+
 pub fn parse_label_spec(raw: &str) -> Result<LabelOp> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -219,18 +343,18 @@ pub fn parse_label_spec(raw: &str) -> Result<LabelOp> {
 
     if let Some(sep_idx) = rest.find([':', '=']) {
         let key = rest[..sep_idx].trim();
-        let value = rest[sep_idx + 1..].trim();
+        let raw_values = rest[sep_idx + 1..].trim();
         validate_label_key(key, raw)?;
-        validate_label_value(value, raw)?;
+        let values = parse_comma_separated_values(raw_values, raw)?;
         if is_remove {
             Ok(LabelOp::RemoveKeyValue {
                 key: key.to_string(),
-                value: value.to_string(),
+                values,
             })
         } else {
             Ok(LabelOp::Set {
                 key: key.to_string(),
-                value: value.to_string(),
+                values,
             })
         }
     } else {
@@ -249,48 +373,40 @@ pub fn parse_label_spec(raw: &str) -> Result<LabelOp> {
     }
 }
 
-pub fn apply_label_op(labels: &mut BTreeMap<String, String>, op: LabelOp) {
+pub fn apply_label_op(labels: &mut Labels, op: LabelOp) {
     match op {
-        LabelOp::Set { key, value } => {
-            if let Some(existing) = labels.get_mut(&key) {
-                if !existing.split(',').any(|v| v == value) {
-                    if existing.is_empty() {
-                        *existing = value;
-                    } else {
-                        existing.push(',');
-                        existing.push_str(&value);
-                    }
+        LabelOp::Set { key, values } => {
+            if values.is_empty() {
+                return;
+            }
+            let entry = labels.0.entry(key).or_default();
+            for value in values {
+                if !entry.iter().any(|v| v == &value) {
+                    entry.push(value);
                 }
-            } else {
-                labels.insert(key, value);
             }
         }
         LabelOp::RemoveKey { key } => {
-            labels.remove(&key);
+            labels.0.remove(&key);
         }
-        LabelOp::RemoveKeyValue { key, value } => {
-            if let Some(existing) = labels.get(&key) {
-                let remaining: Vec<&str> = existing
-                    .split(',')
-                    .filter(|v| !v.is_empty() && *v != value)
-                    .collect();
-                if remaining.is_empty() {
-                    labels.remove(&key);
-                } else {
-                    labels.insert(key, remaining.join(","));
+        LabelOp::RemoveKeyValue { key, values } => {
+            if let Some(existing) = labels.0.get_mut(&key) {
+                existing.retain(|v| !values.iter().any(|rem| rem == v));
+                if existing.is_empty() {
+                    labels.0.remove(&key);
                 }
             }
         }
     }
 }
 
-pub fn apply_label_spec(labels: &mut BTreeMap<String, String>, spec: &str) -> Result<()> {
+pub fn apply_label_spec(labels: &mut Labels, spec: &str) -> Result<()> {
     let op = parse_label_spec(spec)?;
     apply_label_op(labels, op);
     Ok(())
 }
 
-pub fn apply_label_specs<I, S>(labels: &mut BTreeMap<String, String>, specs: I) -> Result<()>
+pub fn apply_label_specs<I, S>(labels: &mut Labels, specs: I) -> Result<()>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -301,26 +417,52 @@ where
     Ok(())
 }
 
-pub fn validate_label_map(raw_map: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
-    let mut validated = BTreeMap::new();
-    for (raw_k, raw_v) in raw_map {
-        let k = raw_k.trim();
-        let full_spec = format!("{}:{}", k, raw_v.trim());
-        validate_label_key(k, &full_spec)?;
-        let parts: Vec<&str> = raw_v.split(',').map(str::trim).collect();
-        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-            validate_label_value("", &full_spec)?;
+pub fn split_label_spec_list(raw: &str) -> Vec<String> {
+    let mut specs: Vec<String> = Vec::new();
+    for part in raw.split(',').map(str::trim) {
+        if part.is_empty() {
+            if let Some(last) = specs.last_mut() {
+                last.push(',');
+            } else if !raw.trim().is_empty() {
+                specs.push(String::new());
+            }
+            continue;
         }
-        for part in parts {
-            let spec = format!("{}:{}", k, part);
-            parse_label_spec(&spec)?;
-            apply_label_op(
-                &mut validated,
-                LabelOp::Set {
-                    key: k.to_string(),
-                    value: part.to_string(),
-                },
-            );
+        let starts_new_spec = part.starts_with('+')
+            || part.starts_with('-')
+            || part.contains(':')
+            || part.contains('=');
+        let prev_has_sep = specs
+            .last()
+            .is_some_and(|prev| prev.contains(':') || prev.contains('='));
+        if !starts_new_spec && prev_has_sep {
+            if let Some(last) = specs.last_mut() {
+                last.push(',');
+                last.push_str(part);
+            }
+        } else {
+            specs.push(part.to_string());
+        }
+    }
+    specs
+}
+
+pub fn validate_label_map(raw_map: &Labels) -> Result<Labels> {
+    let mut validated = Labels::new();
+    for (raw_k, raw_vals) in &raw_map.0 {
+        let k = raw_k.trim();
+        validate_label_key(k, k)?;
+        let mut values = Vec::new();
+        for raw_v in raw_vals {
+            let v = raw_v.trim();
+            let spec = format!("{}:{}", k, v);
+            validate_label_value(v, &spec)?;
+            if !values.iter().any(|existing| existing == v) {
+                values.push(v.to_string());
+            }
+        }
+        if !values.is_empty() {
+            validated.0.insert(k.to_string(), values);
         }
     }
     Ok(validated)
@@ -342,18 +484,18 @@ pub fn parse_label_filter(raw: &str) -> Result<LabelFilter> {
 
     if let Some(sep_idx) = rest.find([':', '=']) {
         let key = rest[..sep_idx].trim();
-        let value = rest[sep_idx + 1..].trim();
+        let raw_values = rest[sep_idx + 1..].trim();
         validate_label_key(key, raw)?;
-        validate_label_value(value, raw)?;
+        let values = parse_comma_separated_values(raw_values, raw)?;
         if is_exclude {
             Ok(LabelFilter::ExcludeKeyValue {
                 key: key.to_string(),
-                value: value.to_string(),
+                values,
             })
         } else {
             Ok(LabelFilter::IncludeKeyValue {
                 key: key.to_string(),
-                value: value.to_string(),
+                values,
             })
         }
     } else {
@@ -382,16 +524,15 @@ where
         .collect()
 }
 
-pub fn matches_label_filters(labels: &BTreeMap<String, String>, filters: &[LabelFilter]) -> bool {
+pub fn matches_label_filters(labels: &Labels, filters: &[LabelFilter]) -> bool {
     filters.iter().all(|f| f.matches(labels))
 }
 
-pub fn format_labels_display(labels: &BTreeMap<String, String>) -> String {
+pub fn format_labels_display(labels: &Labels) -> String {
     labels
         .iter()
-        .flat_map(|(k, raw_v)| {
-            raw_v
-                .split(',')
+        .flat_map(|(k, vals)| {
+            vals.iter()
                 .filter(|v| !v.is_empty())
                 .map(move |v| format!("{}:{}", k, v))
         })
@@ -399,12 +540,11 @@ pub fn format_labels_display(labels: &BTreeMap<String, String>) -> String {
         .join(", ")
 }
 
-pub fn format_labels_env(labels: &BTreeMap<String, String>) -> String {
+pub fn format_labels_env(labels: &Labels) -> String {
     labels
         .iter()
-        .flat_map(|(k, raw_v)| {
-            raw_v
-                .split(',')
+        .flat_map(|(k, vals)| {
+            vals.iter()
                 .filter(|v| !v.is_empty())
                 .map(move |v| format!("{}:{}", k, v))
         })
@@ -1071,8 +1211,46 @@ mod tests {
     }
 
     #[test]
+    fn test_labels_serde_supports_vec_and_legacy_comma_separated_strings() {
+        let legacy_json = r#"{
+            "feature": "auth",
+            "depends-on": "3, 5, 3",
+            "empty_str": "   ",
+            "empty_arr": [],
+            "arr": ["v1", "v2", "v1"]
+        }"#;
+        let parsed: Labels = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.values_of("feature"), Some(&["auth".to_string()][..]));
+        assert_eq!(
+            parsed.values_of("depends-on"),
+            Some(&["3".to_string(), "5".to_string()][..])
+        );
+        assert_eq!(
+            parsed.values_of("arr"),
+            Some(&["v1".to_string(), "v2".to_string()][..])
+        );
+        assert!(!parsed.contains_key("empty_str"));
+        assert!(!parsed.contains_key("empty_arr"));
+
+        let serialized: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "arr": ["v1", "v2"],
+                "depends-on": ["3", "5"],
+                "feature": ["auth"]
+            })
+        );
+
+        assert!(serde_json::from_str::<Labels>(r#"{"bad key": "val"}"#).is_err());
+        assert!(serde_json::from_str::<Labels>(r#"{"feature": ["bad val"]}"#).is_err());
+        assert!(serde_json::from_str::<Labels>(r#"{"feature": [""]}"#).is_err());
+        assert!(serde_json::from_str::<Labels>(r#"{"feature": "a,,b"}"#).is_err());
+    }
+
+    #[test]
     fn test_parse_and_apply_label_specs() {
-        let mut labels = BTreeMap::new();
+        let mut labels = Labels::new();
         apply_label_specs(
             &mut labels,
             [
@@ -1082,16 +1260,16 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(labels.get("feature").map(String::as_str), Some("auth"));
-        assert_eq!(labels.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(labels.values_of("feature"), Some(&["auth".to_string()][..]));
+        assert_eq!(labels.values_of("env"), Some(&["staging".to_string()][..]));
         assert_eq!(
-            labels.get("url").map(String::as_str),
-            Some("https://example.com:8443/path?a=1")
+            labels.values_of("url"),
+            Some(&["https://example.com:8443/path?a=1".to_string()][..])
         );
 
         // Conditional removal with non-matching value leaves key intact.
         apply_label_spec(&mut labels, "-env:prod").unwrap();
-        assert_eq!(labels.get("env").map(String::as_str), Some("staging"));
+        assert_eq!(labels.values_of("env"), Some(&["staging".to_string()][..]));
 
         // Conditional removal with matching value removes key.
         apply_label_spec(&mut labels, "-env=staging").unwrap();
@@ -1101,19 +1279,47 @@ mod tests {
         apply_label_spec(&mut labels, "-feature").unwrap();
         assert!(!labels.contains_key("feature"));
 
-        // Repeating the same key accumulates distinct values and removes individual values.
+        // Repeating the same key or using comma-separated values accumulates distinct values
+        // and supports multi-value removal.
         apply_label_specs(
             &mut labels,
             ["depends-on:3", "depends-on:5", "depends-on:3"],
         )
         .unwrap();
-        assert_eq!(labels.get("depends-on").map(String::as_str), Some("3,5"));
+        assert_eq!(
+            labels.values_of("depends-on"),
+            Some(&["3".to_string(), "5".to_string()][..])
+        );
         assert!(format_labels_display(&labels).contains("depends-on:3, depends-on:5"));
         assert!(format_labels_env(&labels).contains("depends-on:3,depends-on:5"));
-        apply_label_spec(&mut labels, "-depends-on:3").unwrap();
-        assert_eq!(labels.get("depends-on").map(String::as_str), Some("5"));
-        apply_label_spec(&mut labels, "-depends-on:5").unwrap();
+
+        apply_label_spec(&mut labels, "+depends-on:5,7,9").unwrap();
+        assert_eq!(
+            labels.values_of("depends-on"),
+            Some(
+                &[
+                    "3".to_string(),
+                    "5".to_string(),
+                    "7".to_string(),
+                    "9".to_string()
+                ][..]
+            )
+        );
+        apply_label_spec(&mut labels, "-depends-on:3,7").unwrap();
+        assert_eq!(
+            labels.values_of("depends-on"),
+            Some(&["5".to_string(), "9".to_string()][..])
+        );
+        apply_label_spec(&mut labels, "-depends-on:5,9").unwrap();
         assert!(!labels.contains_key("depends-on"));
+
+        apply_label_spec(&mut labels, "tag:a,b,a").unwrap();
+        assert_eq!(
+            labels.values_of("tag"),
+            Some(&["a".to_string(), "b".to_string()][..])
+        );
+        apply_label_spec(&mut labels, "-tag").unwrap();
+        assert!(!labels.contains_key("tag"));
 
         // Invalid specs are rejected.
         assert!(parse_label_spec("").is_err());
@@ -1124,18 +1330,21 @@ mod tests {
         assert!(parse_label_spec("-+key").is_err());
         assert!(parse_label_spec("--key:val").is_err());
         assert!(parse_label_spec("bad key:val").is_err());
+        assert!(parse_label_spec("bad,key:val").is_err());
         assert!(parse_label_spec("key:").is_err());
         assert!(parse_label_spec("key=").is_err());
         assert!(parse_label_spec("-key:").is_err());
-        assert!(parse_label_spec("note:a,b").is_err());
+        assert!(parse_label_spec("note:a,,b").is_err());
+        assert!(parse_label_spec("note:a,").is_err());
+        assert!(parse_label_spec("note:,b").is_err());
         assert!(parse_label_spec("note:a b").is_err());
+        assert!(parse_label_spec("note:a,b c").is_err());
     }
 
     #[test]
-    fn test_label_filters_matching_and_conjunction() {
-        let mut labels = BTreeMap::new();
-        labels.insert("feature".to_string(), "auth".to_string());
-        labels.insert("env".to_string(), "staging".to_string());
+    fn test_label_filters_matching_conjunction_and_comma_or_syntax() {
+        let mut labels = Labels::new();
+        apply_label_specs(&mut labels, ["feature:auth", "env:staging"]).unwrap();
 
         let f1 = parse_label_filters(["feature:auth", "env", "-legacy", "-env:prod"]).unwrap();
         assert!(matches_label_filters(&labels, &f1));
@@ -1149,11 +1358,30 @@ mod tests {
         let f4 = parse_label_filters(["missing"]).unwrap();
         assert!(!matches_label_filters(&labels, &f4));
 
+        // Comma-separated filter values in a single -f are OR/IN; repeated -f flags are AND.
+        let f_or_match = parse_label_filters(["feature:billing,auth", "env:prod,staging"]).unwrap();
+        assert!(matches_label_filters(&labels, &f_or_match));
+
+        let f_or_miss = parse_label_filters(["feature:billing,payments"]).unwrap();
+        assert!(!matches_label_filters(&labels, &f_or_miss));
+
+        let f_excl_or_hit = parse_label_filters(["-env:prod,staging"]).unwrap();
+        assert!(!matches_label_filters(&labels, &f_excl_or_hit));
+
+        let f_excl_or_miss = parse_label_filters(["-env:prod,dev"]).unwrap();
+        assert!(matches_label_filters(&labels, &f_excl_or_miss));
+
         apply_label_specs(&mut labels, ["depends-on:3", "depends-on:5"]).unwrap();
         let f5 = parse_label_filters(["depends-on:3", "depends-on:5", "-depends-on:4"]).unwrap();
         assert!(matches_label_filters(&labels, &f5));
-        let f6 = parse_label_filters(["-depends-on:5"]).unwrap();
+        let f5_or = parse_label_filters(["depends-on:4,5"]).unwrap();
+        assert!(matches_label_filters(&labels, &f5_or));
+        let f6 = parse_label_filters(["-depends-on:4,5"]).unwrap();
         assert!(!matches_label_filters(&labels, &f6));
+
+        assert!(parse_label_filter("feature:a,,b").is_err());
+        assert!(parse_label_filter("feature:a,").is_err());
+        assert!(parse_label_filter("-feature:a,").is_err());
     }
 
     #[test]

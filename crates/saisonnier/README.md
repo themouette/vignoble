@@ -26,7 +26,7 @@ saisonnier run -d -b feat/token-tests --profile claude -m opus -l feature:auth -
 saisonnier enqueue "Add unit tests for token refresh"
 
 # Enqueue with explicit branch, agent profile, model, labels, or prompt file
-saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth -l env=staging -f task.md
+saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth -l depends-on:3,5 -f task.md
 
 # Enqueue a task on hold (skipped by tick until unheld)
 saisonnier enqueue --hold -b feat/staged-work "Prepare migration plan"
@@ -50,11 +50,12 @@ saisonnier edit -f feature:auth --base origin/develop
 saisonnier edit <task-id> --unhold
 
 # Add, update, or remove key:value labels on a queued task or run receipt (by target or -f filter)
-saisonnier label <cep|branch|task-or-run-id> +feature:ui -old
+saisonnier label <cep|branch|task-or-run-id> +feature:ui,api -old
 saisonnier label -f feature:auth +stage:review -wip
 
 # Filter queued tasks, active workers, and recent runs by label or hold state
-saisonnier list -f feature:auth -f -env:prod
+# (repeated -f flags combine with AND; comma-separated values -f key:v1,v2 match any with OR)
+saisonnier list -f feature:auth,ui -f -env:prod
 saisonnier list --held
 saisonnier list --ready
 

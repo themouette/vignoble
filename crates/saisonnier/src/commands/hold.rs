@@ -17,7 +17,7 @@ pub struct HoldArgs {
     #[arg(value_name = "TARGET")]
     pub targets: Vec<String>,
 
-    /// Match queued tasks by label filter (e.g. key:value, key, -key, -key:value)
+    /// Match queued tasks by label filter (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",
@@ -37,7 +37,7 @@ pub struct UnholdArgs {
     #[arg(value_name = "TARGET")]
     pub targets: Vec<String>,
 
-    /// Match queued tasks by label filter (e.g. key:value, key, -key, -key:value)
+    /// Match queued tasks by label filter (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",

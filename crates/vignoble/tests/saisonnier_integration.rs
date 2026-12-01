@@ -8,7 +8,7 @@ use git_core::{
 };
 use predicates::prelude::*;
 use saisonnier::store::{RunReceipt, RunStatus, VignobleStore, SCHEMA_VERSION};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
@@ -2197,14 +2197,17 @@ git commit -m "Commit with labels"
     assert_eq!(tasks.len(), 1);
     let task1_id = tasks[0].task_id.clone();
     assert_eq!(
-        tasks[0].labels.get("feature").map(String::as_str),
-        Some("auth")
+        tasks[0].labels.values_of("feature"),
+        Some(&["auth".to_string()][..])
     );
     assert_eq!(
-        tasks[0].labels.get("env").map(String::as_str),
-        Some("staging")
+        tasks[0].labels.values_of("env"),
+        Some(&["staging".to_string()][..])
     );
-    assert_eq!(tasks[0].labels.get("old").map(String::as_str), Some("val"));
+    assert_eq!(
+        tasks[0].labels.values_of("old"),
+        Some(&["val".to_string()][..])
+    );
 
     // 2. Edit labels on queued task 1 via `saisonnier edit -l +new:val -l -old:val`.
     env.cmd()
@@ -2214,8 +2217,8 @@ git commit -m "Commit with labels"
 
     let task1_after_edit = env.store().find_task(&task1_id).unwrap().unwrap();
     assert_eq!(
-        task1_after_edit.labels.get("new").map(String::as_str),
-        Some("val")
+        task1_after_edit.labels.values_of("new"),
+        Some(&["val".to_string()][..])
     );
     assert!(!task1_after_edit.labels.contains_key("old"));
 
@@ -2246,9 +2249,15 @@ git commit -m "Commit with labels"
         .stdout
         .clone();
     let inspect_task_json: Value = serde_json::from_slice(&inspect_task_out).unwrap();
-    assert_eq!(inspect_task_json["task"]["labels"]["feature"], "auth");
-    assert_eq!(inspect_task_json["task"]["labels"]["env"], "staging");
-    assert_eq!(inspect_task_json["task"]["labels"]["team"], "core");
+    assert_eq!(
+        inspect_task_json["task"]["labels"]["feature"],
+        json!(["auth"])
+    );
+    assert_eq!(
+        inspect_task_json["task"]["labels"]["env"],
+        json!(["staging"])
+    );
+    assert_eq!(inspect_task_json["task"]["labels"]["team"], json!(["core"]));
 
     // 4. Drain task 1 inline and verify labels propagate to RunReceipt and SAISONNIER_LABELS env var.
     env.cmd().args(["tick", "--inline"]).assert().success();
@@ -2257,9 +2266,18 @@ git commit -m "Commit with labels"
     assert_eq!(receipts.len(), 1);
     let run1 = &receipts[0];
     assert_eq!(run1.status, RunStatus::Completed);
-    assert_eq!(run1.labels.get("env").map(String::as_str), Some("staging"));
-    assert_eq!(run1.labels.get("feature").map(String::as_str), Some("auth"));
-    assert_eq!(run1.labels.get("team").map(String::as_str), Some("core"));
+    assert_eq!(
+        run1.labels.values_of("env"),
+        Some(&["staging".to_string()][..])
+    );
+    assert_eq!(
+        run1.labels.values_of("feature"),
+        Some(&["auth".to_string()][..])
+    );
+    assert_eq!(
+        run1.labels.values_of("team"),
+        Some(&["core".to_string()][..])
+    );
     let log1 = fs::read_to_string(&run1.log_path).unwrap();
     assert!(log1.contains("labels=env:staging,feature:auth,team:core"));
 
@@ -2281,8 +2299,8 @@ git commit -m "Commit with labels"
 
     let run1_updated = env.store().read_receipt(&run1.run_id).unwrap();
     assert_eq!(
-        run1_updated.labels.get("feature").map(String::as_str),
-        Some("ui")
+        run1_updated.labels.values_of("feature"),
+        Some(&["ui".to_string()][..])
     );
     assert!(!run1_updated.labels.contains_key("team"));
 
@@ -2303,10 +2321,16 @@ git commit -m "Commit with labels"
         .stdout
         .clone();
     let inspect_run_json: Value = serde_json::from_slice(&inspect_run_out).unwrap();
-    assert_eq!(inspect_run_json["receipt"]["labels"]["feature"], "ui");
-    assert_eq!(inspect_run_json["receipt"]["labels"]["env"], "staging");
+    assert_eq!(
+        inspect_run_json["receipt"]["labels"]["feature"],
+        json!(["ui"])
+    );
+    assert_eq!(
+        inspect_run_json["receipt"]["labels"]["env"],
+        json!(["staging"])
+    );
 
-    // 6. Enqueue two more tasks with different labels to test `saisonnier list` filtering.
+    // 6. Enqueue two more tasks with different labels (including comma-separated multi-value `-l`) to test `saisonnier list` filtering.
     env.cmd()
         .args([
             "enqueue",
@@ -2317,6 +2341,8 @@ git commit -m "Commit with labels"
             "feature:ui",
             "-l",
             "env:prod",
+            "-l",
+            "depends-on:3,5",
             "Queued UI prod task",
         ])
         .assert()
@@ -2342,9 +2368,36 @@ git commit -m "Commit with labels"
         .args(["list", "-f", "feature:ui"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("[env:prod, feature:ui]"))
+        .stdout(predicate::str::contains(
+            "[depends-on:3, depends-on:5, env:prod, feature:ui]",
+        ))
         .stdout(predicate::str::contains("[env:staging, feature:ui]"))
         .stdout(predicate::str::contains("feat/queued-backend").not());
+
+    // Comma-separated OR filter (`-f feature:ui,api`) and exclusion OR filter (`-f -env:prod,dev`).
+    let or_filtered_out = env
+        .cmd()
+        .args([
+            "list",
+            "--json",
+            "-f",
+            "feature:ui,api",
+            "-f",
+            "-env:prod,dev",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let or_filtered_json: Value = serde_json::from_slice(&or_filtered_out).unwrap();
+    assert_eq!(or_filtered_json["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        or_filtered_json["queued"][0]["branch"],
+        "feat/queued-backend"
+    );
+    assert_eq!(or_filtered_json["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(or_filtered_json["recent"][0]["run_id"], run1.run_id);
 
     // JSON `saisonnier list --json` with conjunction (`-f feature:ui -f -env:prod`).
     let filtered_out = env
@@ -2359,7 +2412,10 @@ git commit -m "Commit with labels"
     assert_eq!(filtered_json["queued"].as_array().unwrap().len(), 0);
     assert_eq!(filtered_json["recent"].as_array().unwrap().len(), 1);
     assert_eq!(filtered_json["recent"][0]["run_id"], run1.run_id);
-    assert_eq!(filtered_json["recent"][0]["labels"]["feature"], "ui");
+    assert_eq!(
+        filtered_json["recent"][0]["labels"]["feature"],
+        json!(["ui"])
+    );
 
     // Key-presence filter (`-f feature`) and key-exclusion filter (`-f -env:staging`).
     let prod_only_out = env
@@ -2390,9 +2446,8 @@ git commit -m "Commit with labels"
             .read_receipt(&run1.run_id)
             .unwrap()
             .labels
-            .get("reviewed")
-            .map(String::as_str),
-        Some("yes")
+            .values_of("reviewed"),
+        Some(&["yes".to_string()][..])
     );
     let ui_task_before = env
         .store()
@@ -2402,8 +2457,8 @@ git commit -m "Commit with labels"
         .find(|t| t.branch.as_deref() == Some("feat/queued-ui"))
         .unwrap();
     assert_eq!(
-        ui_task_before.labels.get("reviewed").map(String::as_str),
-        Some("yes")
+        ui_task_before.labels.values_of("reviewed"),
+        Some(&["yes".to_string()][..])
     );
 
     env.cmd()
@@ -2514,12 +2569,12 @@ git commit -m "Commit after midrun label"
         .unwrap();
     assert_eq!(midrun_receipt.status, RunStatus::Completed);
     assert_eq!(
-        midrun_receipt.labels.get("initial").map(String::as_str),
-        Some("yes")
+        midrun_receipt.labels.values_of("initial"),
+        Some(&["yes".to_string()][..])
     );
     assert_eq!(
-        midrun_receipt.labels.get("midrun").map(String::as_str),
-        Some("preserved")
+        midrun_receipt.labels.values_of("midrun"),
+        Some(&["preserved".to_string()][..])
     );
 }
 
@@ -4793,12 +4848,12 @@ git commit -m "Step: $SAISONNIER_PROMPT"
     assert_eq!(followup_task.profile.as_deref(), Some("session_worker"));
     assert_eq!(followup_task.model.as_deref(), Some("sonnet"));
     assert_eq!(
-        followup_task.labels.get("feature").map(String::as_str),
-        Some("followup")
+        followup_task.labels.values_of("feature"),
+        Some(&["followup".to_string()][..])
     );
     assert_eq!(
-        followup_task.labels.get("stage").map(String::as_str),
-        Some("second")
+        followup_task.labels.values_of("stage"),
+        Some(&["second".to_string()][..])
     );
     assert!(!followup_task.labels.contains_key("team"));
 
@@ -5206,8 +5261,8 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         Some(&format!("saisonnier:{} (feat/active-auth)", active_run_id)),
     )
     .unwrap();
-    let mut active_labels = std::collections::BTreeMap::new();
-    active_labels.insert("feature".to_string(), "auth".to_string());
+    let mut active_labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_spec(&mut active_labels, "feature:auth").unwrap();
     let active_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: active_run_id.clone(),
@@ -5808,9 +5863,9 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
     .unwrap();
     set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
 
-    let mut labels = std::collections::BTreeMap::new();
-    labels.insert("feature".to_string(), "reconcile-hooks".to_string());
-    labels.insert("step".to_string(), "crash-1".to_string());
+    let mut labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_specs(&mut labels, ["feature:reconcile-hooks", "step:crash-1"])
+        .unwrap();
 
     let crashed_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
@@ -5880,8 +5935,8 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         "reconcile_running_receipts must populate end_sha from worktree HEAD"
     );
     assert_eq!(
-        reconciled.labels.get("triaged").map(String::as_str),
-        Some("on_failed")
+        reconciled.labels.values_of("triaged"),
+        Some(&["on_failed".to_string()][..])
     );
     assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
 
@@ -6007,8 +6062,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
     .unwrap();
     set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
 
-    let mut list_labels = std::collections::BTreeMap::new();
-    list_labels.insert("phase".to_string(), "list".to_string());
+    let mut list_labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_spec(&mut list_labels, "phase:list").unwrap();
     let list_crash_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: list_crash_id.clone(),
@@ -6066,7 +6121,10 @@ git commit -m "Complete $SAISONNIER_BRANCH"
     assert_eq!(list_json["recent"][0]["run_id"], list_crash_id);
     assert_eq!(list_json["recent"][0]["status"], "crashed");
     assert_eq!(list_json["recent"][0]["end_sha"], syrah_sha);
-    assert_eq!(list_json["recent"][0]["labels"]["reconciled"], "yes");
+    assert_eq!(
+        list_json["recent"][0]["labels"]["reconciled"],
+        json!(["yes"])
+    );
 
     // Calling `saisonnier list` again does not re-trigger hooks, and `tick --inline` drains the unheld task.
     env.cmd().args(["list"]).assert().success();
@@ -6092,8 +6150,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
     .unwrap();
     set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
 
-    let mut clean_labels = std::collections::BTreeMap::new();
-    clean_labels.insert("phase".to_string(), "clean".to_string());
+    let mut clean_labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_spec(&mut clean_labels, "phase:clean").unwrap();
     let clean_crash_receipt = RunReceipt {
         schema_version: SCHEMA_VERSION,
         run_id: clean_crash_id.clone(),
