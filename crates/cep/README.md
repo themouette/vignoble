@@ -31,6 +31,7 @@ cep create syrah -b feat/login
 
 # Claim an available worktree from the pool (or --create one if none is free)
 cep claim -b feat/payment -m "working on payment"
+cep claim main -b feat/payment -m "working in main checkout"
 cep claim --create --print-path
 cep claim --create -b feat/payment -P devbox/web-ui
 

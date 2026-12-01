@@ -145,7 +145,7 @@ pub fn execute(ctx: &ExecutionContext, args: &SendArgs) -> Result<()> {
         let markers = list_agent_markers(&ctx.git);
         let target_cep = worktrees
             .iter()
-            .find(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id))
+            .find(|wt| is_worktree_owned_by_run(wt, &receipt.run_id))
             .map(|wt| wt.short_name.clone())
             .unwrap_or_else(|| receipt.cep.clone());
         let marker = wait::resolve_receipt_marker(&receipt, &worktrees, &markers);

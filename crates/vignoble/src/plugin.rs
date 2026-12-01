@@ -206,10 +206,10 @@ version: {version}
 
 - **List worktrees:** `cep` or `cep list [-P <parcelle>]` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
 - **Create a pooled worktree:** `cep create [name] [-P <parcelle>]` (defaults to detached `HEAD` and a random grape variety name).
-- **Claim an available worktree for exclusive work:** `cep claim [target] [-P <parcelle>] -b <branch> -m "<reason>" [--create]` (`target` also accepts `<parcelle>[:<cep>]`).
+- **Claim an available worktree for exclusive work:** `cep claim [target] [-P <parcelle>] -b <branch> -m "<reason>" [--create]` (`target` also accepts `<parcelle>[:<cep>]` or explicit `main` / `<main_short_name>` when unlocked and clean).
 - **Navigate to a worktree or parcelle:** `cep cd [target] [-P <parcelle>]` (`target` accepts a short name, branch, path, `-`, `main`, or `<parcelle>[:<cep>]`).
 - **Detach HEAD while keeping claim lock:** `cep detach [target] [-P <parcelle>]` (`target` also accepts `<parcelle>:<cep>`).
-- **Release worktree back to the pool:** `cep release [target] [-P <parcelle>] [--no-tick]` (detaches `HEAD`, unlocks the worktree, and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed; `target` also accepts `<parcelle>:<cep>`).
+- **Release worktree back to the pool:** `cep release [target] [-P <parcelle>] [--no-tick]` (detaches `HEAD`, unlocks the worktree—including `.git/vignoble/main.locked` when the main worktree is claimed—and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed; `target` also accepts `<parcelle>:<cep>`).
 - **Remove one or more worktrees:** `cep rm [-P <parcelle>] <target>...` (pass `-f` to force-remove claimed or dirty worktrees; `target` also accepts `<parcelle>:<cep>`).
 - **Target resolution precedence:** `1. <parcelle>[:<cep>]` > `2. short name` > `3. checked-out branch` > `4. filesystem path`.
 - **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, or `cep release`. `saisonnier` manages the worktree lifecycle automatically and blocks those commands.
@@ -238,6 +238,7 @@ version: {version}
 - **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-f <label-filter>]` (alias: `saisonnier stop`)
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [--force] [-f <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
 - **Lifecycle hooks (`[saisonnier.hooks]`):** Configure `pre_run`, `on_completed`, `on_failed`, and `post_run` commands in `.vignoble.toml` or `~/.config/vignoble/config.toml` (with `SAISONNIER_HOOK`, `SAISONNIER_RUN_ID`, `SAISONNIER_TASK_ID`, `SAISONNIER_STATUS`, `SAISONNIER_CEP`, `SAISONNIER_WORKTREE_PATH`, `SAISONNIER_BRANCH`, `SAISONNIER_BASE`, `SAISONNIER_START_SHA`, `SAISONNIER_END_SHA`, `SAISONNIER_EXIT_CODE`, `SAISONNIER_LABELS`, `SAISONNIER_PROMPT_FILE`, `SAISONNIER_SESSION_PATH`, `SAISONNIER_SESSION_ID`, `SAISONNIER_LOG_PATH`, and `{{...}}` placeholders).
+- **Main worktree fallback (`[saisonnier].use_main_worktree`):** Set `use_main_worktree = true` under `[saisonnier]` to let `saisonnier` claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, when the main checkout is unlocked, clean, and has no active agent marker.
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 
 ## Multi-Repository Parcelle Registry & Inventory (`vignoble`)

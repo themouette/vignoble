@@ -6255,3 +6255,143 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         ]
     );
 }
+
+#[test]
+fn test_use_main_worktree_claims_main_after_linked_ceps_and_supports_resume_inspect_clean() {
+    let env = TestEnv::setup(&["syrah"]);
+    let resume_out = env._tmp.path().join("main-resume-out.txt");
+
+    // 1. With default `use_main_worktree = false` and `syrah` locked, `tick` leaves the task queued.
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "work $SAISONNIER_BRANCH" > "work-$SAISONNIER_RUN_ID.txt"
+git add "work-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit $SAISONNIER_BRANCH"
+if [ "${{LEAVE_DIRTY:-0}}" = "1" ]; then
+  echo "uncommitted" > dirty-main.txt
+fi
+'''
+resume = '''
+set -eu
+printf '%s|%s|%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_CEP" "$SAISONNIER_BRANCH" >> "{resume_out}"
+rm -f dirty-main.txt
+'''
+"#,
+        resume_out = resume_out.display(),
+    ));
+
+    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("busy-syrah")).unwrap();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/main-fallback", "Task for main"])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+    assert!(env.store().list_receipts().unwrap().is_empty());
+
+    // 2. Enable `use_main_worktree = true`. Note that `write_config` writes `.vignoble.toml` in `repo_dir`,
+    //    so remove `.vignoble.toml` and write config to `~/.config/vignoble/config.toml` so `repo_dir` is clean.
+    fs::remove_file(env.repo_dir.join(".vignoble.toml")).unwrap();
+    let global_cfg_dir = env._tmp.path().join(".config/vignoble");
+    fs::create_dir_all(&global_cfg_dir).unwrap();
+    fs::write(
+        global_cfg_dir.join("config.toml"),
+        format!(
+            r#"
+[saisonnier]
+default_profile = "worker"
+use_main_worktree = true
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "work $SAISONNIER_BRANCH" > "work-$SAISONNIER_RUN_ID.txt"
+git add "work-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit $SAISONNIER_BRANCH"
+if [ "${{LEAVE_DIRTY:-0}}" = "1" ]; then
+  echo "uncommitted" > dirty-main.txt
+fi
+'''
+resume = '''
+set -eu
+printf '%s|%s|%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_CEP" "$SAISONNIER_BRANCH" >> "{resume_out}"
+rm -f dirty-main.txt
+'''
+"#,
+            resume_out = resume_out.display(),
+        ),
+    )
+    .unwrap();
+
+    // 3. When `my-repo` has an active agent marker or is dirty, `find_free_ceps` skips it.
+    set_agent_marker(&env.git(), "my-repo", "🤖").unwrap();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+    git_core::worktree::clear_agent_marker(&env.git(), "my-repo").unwrap();
+
+    fs::write(env.repo_dir.join("untracked.txt"), "dirty\n").unwrap();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+    fs::remove_file(env.repo_dir.join("untracked.txt")).unwrap();
+
+    // 4. When `syrah` is unlocked, a free linked cep is preferred before `my-repo`.
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path("syrah")).unwrap();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+    let first_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/main-fallback")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_receipt.cep, "syrah");
+    assert_eq!(first_receipt.status, RunStatus::Completed);
+
+    // 5. Lock `syrah` again and run a task that leaves `my-repo` dirty (so `.git/vignoble/main.locked` stays held).
+    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("busy-syrah")).unwrap();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .env("LEAVE_DIRTY", "1")
+        .args(["enqueue", "-b", "feat/in-main", "Run in main checkout"])
+        .assert()
+        .success();
+
+    let main_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/in-main")
+        .unwrap()
+        .unwrap();
+    assert_eq!(main_receipt.cep, "my-repo");
+    assert_eq!(main_receipt.status, RunStatus::Dirty);
+    assert!(env.repo_dir.join(".git/vignoble/main.locked").is_file());
+
+    // `saisonnier inspect main` and `saisonnier inspect my-repo` both resolve the held main checkout run.
+    env.cmd()
+        .args(["inspect", "main"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&main_receipt.run_id));
+    env.cmd()
+        .args(["inspect", "my-repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&main_receipt.run_id));
+
+    // `saisonnier resume main` (or zero-arg `saisonnier resume`) resumes the run in `my-repo`,
+    // cleans up `dirty-main.txt`, and releases `.git/vignoble/main.locked` on exit!
+    env.cmd()
+        .args(["resume", "--inline", "main"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_out).unwrap().trim(),
+        format!("{}|my-repo|feat/in-main", main_receipt.run_id)
+    );
+    assert!(!env.repo_dir.join(".git/vignoble/main.locked").exists());
+    let resumed_receipt = env.store().read_receipt(&main_receipt.run_id).unwrap();
+    assert_eq!(resumed_receipt.status, RunStatus::Completed);
+}

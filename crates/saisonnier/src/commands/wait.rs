@@ -219,7 +219,7 @@ pub fn resolve_receipt_marker(
 ) -> Option<String> {
     worktrees
         .iter()
-        .find(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id))
+        .find(|wt| is_worktree_owned_by_run(wt, &receipt.run_id))
         .and_then(|wt| markers.get(&wt.short_name))
         .or_else(|| markers.get(&receipt.cep))
         .cloned()

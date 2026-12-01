@@ -104,6 +104,7 @@ default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
+use_main_worktree = false # set true to let saisonnier claim the main checkout when all linked ceps are busy
 
 [saisonnier.hooks]
 pre_run = "echo Starting {run_id} on {cep}"

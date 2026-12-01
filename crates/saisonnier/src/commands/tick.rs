@@ -12,8 +12,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, detach_worktree_head, list_worktrees, lock_worktree,
-        unlock_worktree, worktree_head_sha,
+        checkout_branch_in_worktree, detach_worktree_head, get_agent_marker, is_worktree_dirty,
+        list_worktrees, lock_worktree, unlock_worktree, worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
 };
@@ -139,8 +139,15 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
     let worktrees = list_worktrees(&ctx.git)?;
     let mut detached = Vec::new();
     let mut other = Vec::new();
+    let mut main_candidate = None;
     for wt in worktrees {
-        if wt.is_main || wt.locked.is_some() {
+        if wt.locked.is_some() {
+            continue;
+        }
+        if wt.is_main {
+            if ctx.config.use_main_worktree {
+                main_candidate = Some(wt);
+            }
             continue;
         }
         if matches!(wt.head, WorktreeHead::Detached) {
@@ -150,6 +157,13 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
         }
     }
     detached.extend(other);
+    if let Some(main_wt) = main_candidate {
+        let is_clean = !is_worktree_dirty(&ctx.git, &main_wt.path).unwrap_or(true);
+        let has_no_marker = get_agent_marker(&ctx.git, &main_wt.short_name).is_none();
+        if is_clean && has_no_marker {
+            detached.push(main_wt);
+        }
+    }
     Ok(detached)
 }
 

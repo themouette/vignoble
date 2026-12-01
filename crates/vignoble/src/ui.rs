@@ -17,7 +17,7 @@ use cli_core::{
 };
 use git_core::{
     refs::collect_branches_status_for,
-    worktree::{list_agent_markers, list_worktrees, parse_porcelain_worktrees},
+    worktree::{list_agent_markers, list_worktrees, list_worktrees_with_current_root},
     GitRunner, WorktreeHead,
 };
 use saisonnier::{
@@ -183,6 +183,7 @@ pub(crate) struct ConfigView {
     pub default_model: Option<String>,
     pub branch_template: String,
     pub base: Option<String>,
+    pub use_main_worktree: bool,
     pub profiles: Vec<ProfileView>,
     pub tmux_available: bool,
 }
@@ -1874,11 +1875,9 @@ pub(crate) fn collect_app_state_with_current_root(
     let raw_tasks = ctx.store.list_tasks()?;
     let receipts = ctx.store.list_receipts()?;
     let worktrees = match current_worktree_root {
-        Some(cur_root) => ctx
-            .git
-            .git(&["worktree", "list", "--porcelain"])
-            .map(|raw| parse_porcelain_worktrees(&raw, Some(cur_root)))
-            .unwrap_or_default(),
+        Some(cur_root) => {
+            list_worktrees_with_current_root(&ctx.git, Some(cur_root)).unwrap_or_default()
+        }
         None => list_worktrees(&ctx.git).unwrap_or_default(),
     };
     let markers = list_agent_markers(&ctx.git);
@@ -1908,6 +1907,7 @@ pub(crate) fn collect_app_state_with_current_root(
         default_model: ctx.config.default_model.clone(),
         branch_template: ctx.config.branch_template.clone(),
         base: ctx.config.resolve_base_ref(&ctx.git, None),
+        use_main_worktree: ctx.config.use_main_worktree,
         profiles,
         tmux_available: tmux::is_tmux_program_available(tmux_bin),
     };

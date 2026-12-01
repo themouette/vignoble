@@ -78,7 +78,7 @@ pub fn claim_worktree_in_context(
     let (wt_name, wt_path, was_detached): (String, PathBuf, bool) = match spec.target {
         Some(target) => {
             if let Some(wt) = resolve_worktree_target(&ctx.git, &worktrees, target) {
-                if wt.is_main {
+                if wt.is_main && target != "main" && target != wt.short_name {
                     if let Some(parcelle_name) = spec.parcelle_label {
                         bail!(
                             "Cannot claim the main repository worktree in parcelle '{}'",
@@ -102,6 +102,19 @@ pub fn claim_worktree_in_context(
                         );
                     }
                     unlock_worktree(&ctx.git, &wt.path)?;
+                }
+                if wt.is_main && !spec.force && is_worktree_dirty(&ctx.git, &wt.path)? {
+                    if let Some(parcelle_name) = spec.parcelle_label {
+                        bail!(
+                            "Worktree '{}:{}' has uncommitted changes. Commit/stash them or pass '--force'.",
+                            parcelle_name,
+                            wt.short_name
+                        );
+                    }
+                    bail!(
+                        "Worktree '{}' has uncommitted changes. Commit/stash them or pass '--force'.",
+                        wt.short_name
+                    );
                 }
                 let detached = matches!(wt.head, WorktreeHead::Detached);
                 (wt.short_name, wt.path, detached)
@@ -154,7 +167,12 @@ pub fn claim_worktree_in_context(
 
     if let Some(branch) = spec.branch {
         let exists = ctx.git.branch_exists(branch, None);
-        checkout_branch_in_worktree(&ctx.git, &wt_path, branch, !exists, base_ref.as_deref())?;
+        if let Err(err) =
+            checkout_branch_in_worktree(&ctx.git, &wt_path, branch, !exists, base_ref.as_deref())
+        {
+            let _ = unlock_worktree(&ctx.git, &wt_path);
+            return Err(err.into());
+        }
     } else if was_detached {
         if let Some(base) = base_ref.as_deref() {
             if !is_worktree_dirty(&ctx.git, &wt_path).unwrap_or(true) {

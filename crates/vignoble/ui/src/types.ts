@@ -19,6 +19,7 @@ export interface ConfigView {
   default_model: string | null;
   branch_template: string;
   base: string | null;
+  use_main_worktree?: boolean;
   profiles: ProfileView[];
   tmux_available: boolean;
 }

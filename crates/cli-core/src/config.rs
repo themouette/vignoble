@@ -362,6 +362,14 @@ pub fn discover_cascading_paths_with_context(
     }
 
     if let Some(repo_root) = main_repo_root {
+        let mut repo_ancestors: Vec<&Path> = repo_root.ancestors().collect();
+        repo_ancestors.reverse();
+        for dir in repo_ancestors {
+            if dir != repo_root {
+                candidates.push(dir.join(&dot_name));
+                candidates.push(dir.join(&dot_toml_name));
+            }
+        }
         candidates.push(repo_root.join(&dot_name));
         candidates.push(repo_root.join(&dot_toml_name));
     }

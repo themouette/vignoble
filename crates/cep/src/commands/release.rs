@@ -52,7 +52,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
             .ok_or_else(|| anyhow!("Unable to determine current worktree"))?,
     };
 
-    if wt.is_main {
+    if wt.is_main && wt.locked.is_none() {
         bail!("Cannot release the main repository worktree");
     }
 

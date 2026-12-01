@@ -125,16 +125,19 @@ pub fn format_worktree_row(input: &WorktreeRowInput<'_>) -> FormattedWorktreeRow
         color_str("(bare)", "grey")
     };
 
-    let mut claim = if input.is_main {
-        color_str("(main)", "grey")
-    } else if let Some(reason) = input.locked {
+    let locked_badge = input.locked.map(|reason| {
         if reason.is_empty() || reason == "claimed" {
             color_str("🔒 claimed", "orange")
         } else {
             color_str(&format!("🔒 claimed ({})", reason), "orange")
         }
-    } else {
-        color_str("available", "green")
+    });
+
+    let mut claim = match (input.is_main, locked_badge) {
+        (true, Some(badge)) => format!("{} {}", color_str("(main)", "grey"), badge),
+        (true, None) => color_str("(main)", "grey"),
+        (false, Some(badge)) => badge,
+        (false, None) => color_str("available", "green"),
     };
 
     if let Some(marker) = input.marker.filter(|m| !m.is_empty()) {
@@ -290,5 +293,28 @@ mod tests {
         assert!(line2.contains("[pi:sonnet]"));
         assert!(line2.contains("👀 attached"));
         assert!(line2.contains("42s"));
+
+        let locked_main_row = format_worktree_row(&WorktreeRowInput {
+            is_current: true,
+            name: "web-ui",
+            head_sha: "1234567890",
+            branch: Some("saisonnier/run-main"),
+            sync_status: Some(SyncStatus::NoRemote),
+            is_detached: false,
+            is_main: true,
+            locked: Some("saisonnier:run-main (saisonnier/run-main)"),
+            marker: Some("🤖"),
+            attached: false,
+            has_active_run: false,
+            run_profile_label: None,
+            run_in_tmux: false,
+            run_duration_label: None,
+            path: "/Users/dev/web-ui",
+        });
+        assert!(locked_main_row.claim.contains("(main)"));
+        assert!(locked_main_row
+            .claim
+            .contains("🔒 claimed (saisonnier:run-main (saisonnier/run-main))"));
+        assert!(locked_main_row.claim.contains("🤖"));
     }
 }

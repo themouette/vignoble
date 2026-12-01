@@ -792,11 +792,19 @@ export function App(): React.ReactElement {
 
   const poolWorktrees = useMemo(() => {
     if (!state) return [];
-    return state.worktrees.filter((w) => !w.is_main);
+    return state.worktrees.filter(
+      (w) =>
+        !w.is_main ||
+        Boolean(state.config.use_main_worktree) ||
+        Boolean(w.locked)
+    );
   }, [state]);
 
   const availableCepsCount = useMemo(
-    () => poolWorktrees.filter((w) => !w.locked).length,
+    () =>
+      poolWorktrees.filter(
+        (w) => !w.locked && (!w.is_main || (!w.dirty && !w.marker))
+      ).length,
     [poolWorktrees]
   );
 
@@ -1223,6 +1231,9 @@ export function App(): React.ReactElement {
                       {wt.short_name}
                     </span>
                     <div className="wt-badges">
+                      {wt.is_main && (
+                        <span className="badge badge-grey">(main)</span>
+                      )}
                       {wt.attached && (
                         <span className="badge badge-cyan">👀 attached</span>
                       )}
@@ -1258,7 +1269,7 @@ export function App(): React.ReactElement {
                     <span className="wt-path" title={wt.path}>
                       {wt.path}
                     </span>
-                    {(wt.locked || !wt.is_detached) && (
+                    {(Boolean(wt.locked) || (!wt.is_main && !wt.is_detached)) && (
                       <button
                         type="button"
                         className="btn btn-ghost btn-xs"

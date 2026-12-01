@@ -957,3 +957,73 @@ fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
         .stdout(predicate::str::contains("Removed worktree syrah"))
         .stdout(predicate::str::contains("Removed worktree merlot"));
 }
+
+#[test]
+fn test_claim_and_release_main_worktree_via_main_locked() {
+    let env = TestGitEnv::setup();
+    let lock_file = env.local_dir.join(".git/vignoble/main.locked");
+
+    // 1. Releasing an unlocked main worktree is forbidden.
+    env.cmd()
+        .arg("release")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot release the main repository worktree",
+        ));
+
+    // 2. Dirty main worktree cannot be claimed without --force.
+    fs::write(env.local_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+    env.cmd()
+        .args(["claim", "main", "-b", "feat/main-work"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("has uncommitted changes"));
+    fs::remove_file(env.local_dir.join("dirty.txt")).unwrap();
+
+    // 3. Explicit `cep claim main` locks `.git/vignoble/main.locked` and checks out the branch.
+    env.cmd()
+        .args([
+            "claim",
+            "main",
+            "-b",
+            "feat/main-work",
+            "-m",
+            "working-in-main",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Claimed worktree my-repo"));
+    assert!(lock_file.is_file());
+    assert_eq!(fs::read_to_string(&lock_file).unwrap(), "working-in-main");
+
+    // 4. `cep list` shows `(main) 🔒 claimed (working-in-main)`.
+    env.cmd()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "(main) 🔒 claimed (working-in-main)",
+        ));
+
+    // 5. `cep remove` remains forbidden on the main worktree even when claimed or with `--force`.
+    env.cmd()
+        .args(["remove", "-f", "main"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot remove the main repository worktree",
+        ));
+
+    // 6. `cep release main` detaches HEAD and removes `.git/vignoble/main.locked`.
+    env.cmd()
+        .args(["release", "--no-tick", "main"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree my-repo"));
+    assert!(!lock_file.exists());
+    assert_eq!(
+        run_git(&env.local_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+}
