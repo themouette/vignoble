@@ -204,6 +204,7 @@ dependencies = [
  "git-core",
  "predicates",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

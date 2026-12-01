@@ -35,7 +35,6 @@ use git_core::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
@@ -210,7 +209,7 @@ pub fn is_receipt_process_alive(receipt: &crate::store::RunReceipt) -> bool {
     if !receipt.tmux_session.is_empty() {
         tmux::is_session_alive(&receipt.tmux_session)
     } else if let Some(pid) = receipt.pid {
-        pid == std::process::id() || is_pid_alive(pid)
+        cli_core::is_pid_alive(pid)
     } else {
         false
     }
@@ -817,25 +816,6 @@ fn reconcile_released_receipt_branch(
         ctx.store.write_receipt(receipt)?;
     }
     Ok(changed)
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
 }
 
 #[cfg(test)]
