@@ -1390,7 +1390,7 @@ resume = "true"
         summary: None,
         seen: false,
         labels: Default::default(),
-        interactive: false,
+        interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
     };
@@ -3187,7 +3187,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         summary: None,
         seen: false,
         labels: Default::default(),
-        interactive: false,
+        interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
     };
@@ -3475,7 +3475,7 @@ exit 0
                 summary: None,
                 seen: false,
                 labels: Default::default(),
-                interactive: false,
+                interactive: true,
                 continue_from: None,
                 pr_urls: Vec::new(),
             })
@@ -7252,4 +7252,180 @@ exit 0
     let unreconciled_calls = fs::read_to_string(&tmux_log).unwrap();
     assert!(unreconciled_calls.contains(&format!("list-panes -t ={}:", unreconciled_session)));
     assert!(unreconciled_calls.contains(&format!("kill-session -t ={}", unreconciled_session)));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_attach_and_resume_fallback_to_follow_logs_for_active_oneshot_and_attach_tmux_when_resumed()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah"]);
+
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_log = env._tmp.path().join("tmux-oneshot-attach.log");
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  has-session|attach-session|switch-client|set-option|bind-key) exit 0 ;;
+esac
+exit 0
+"#,
+            tmux_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    let sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    let oneshot_run_id = "20261130-090001-oneshot".to_string();
+    let oneshot_session = "saisonnier-20261130-090001-oneshot".to_string();
+    env.store().ensure_dirs().unwrap();
+    let oneshot_log_path = env.store().log_path(&oneshot_run_id);
+    fs::write(&oneshot_log_path, "initial oneshot line\n").unwrap();
+
+    run_git(
+        &env.cep_path("syrah"),
+        &["checkout", "-b", "feat/oneshot-active"],
+    );
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!(
+            "saisonnier:{} (feat/oneshot-active)",
+            oneshot_run_id
+        )),
+    )
+    .unwrap();
+
+    let oneshot_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: oneshot_run_id.clone(),
+        task_id: format!("{}-task", oneshot_run_id),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/oneshot-active".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: sha,
+        end_sha: None,
+        profile: "pi".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&oneshot_run_id),
+        log_path: oneshot_log_path.clone(),
+        session_path: env.store().session_path(&oneshot_run_id),
+        session_id: "00000000-0000-4000-8000-000000000099".to_string(),
+        tmux_session: oneshot_session.clone(),
+        pid: None,
+        started_at: "2026-11-30T09:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+    };
+    env.store().write_receipt(&oneshot_receipt).unwrap();
+
+    let store_for_thread = env.store();
+    let id_for_thread = oneshot_run_id.clone();
+    let log_for_thread = oneshot_log_path.clone();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..100 {
+            if store_for_thread
+                .read_receipt(&id_for_thread)
+                .map(|r| r.seen)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_for_thread)
+            .unwrap();
+        writeln!(f, "streamed oneshot line 2").unwrap();
+        f.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut current = store_for_thread.read_receipt(&id_for_thread).unwrap();
+        current.status = RunStatus::Completed;
+        current.finished_at = Some("2026-11-30T09:00:05Z".to_string());
+        store_for_thread.write_receipt(&current).unwrap();
+    });
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env_remove("TMUX")
+        .args(["attach"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Following live logs for one-shot run",
+        ))
+        .stdout(predicate::str::contains("initial oneshot line"))
+        .stdout(predicate::str::contains("streamed oneshot line 2"));
+
+    writer.join().unwrap();
+    assert!(env.store().read_receipt(&oneshot_run_id).unwrap().seen);
+    let oneshot_tmux_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(!oneshot_tmux_calls.contains("attach-session"));
+
+    // When a failed one-shot run still holds `saisonnier:<run_id>`, `saisonnier resume` relocks the worktree with `saisonnier:resume:<run_id>`.
+    // Subsequent `saisonnier attach` calls then attach to the interactive `tmux` session.
+    let mut failed_receipt = env.store().read_receipt(&oneshot_run_id).unwrap();
+    failed_receipt.status = RunStatus::Failed;
+    failed_receipt.exit_code = Some(1);
+    failed_receipt.seen = false;
+    failed_receipt.interactive = false;
+    env.store().write_receipt(&failed_receipt).unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env_remove("TMUX")
+        .args(["resume", &oneshot_run_id, "--tmux"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Resuming run"));
+
+    let resumed_on_disk = env.store().read_receipt(&oneshot_run_id).unwrap();
+    assert_eq!(resumed_on_disk.status, RunStatus::Running);
+    assert!(!resumed_on_disk.interactive);
+
+    let mut resumed_receipt = resumed_on_disk;
+    resumed_receipt.seen = false;
+    env.store().write_receipt(&resumed_receipt).unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env_remove("TMUX")
+        .args(["attach", &oneshot_run_id])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Attaching to running session"));
+
+    assert!(env.store().read_receipt(&oneshot_run_id).unwrap().seen);
+    let resumed_tmux_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(resumed_tmux_calls.contains("attach-session -t =saisonnier-20261130-090001-oneshot"));
 }
