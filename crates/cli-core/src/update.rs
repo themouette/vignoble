@@ -5,7 +5,7 @@ use crate::{
 use clap::Args;
 use std::path::Path;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpdateArgs {
     /// Version to update to (for example v0.2.0, 0.2.0, or latest)
     pub version: Option<String>,
@@ -17,6 +17,14 @@ pub struct UpdateArgs {
     /// Skip confirmation prompt
     #[arg(long, short = 'y')]
     pub yes: bool,
+
+    /// Target a registered local or remote parcelle (supports short-name resolution)
+    #[arg(short = 'P', long = "parcelle", conflicts_with = "all")]
+    pub parcelle: Option<String>,
+
+    /// Target all unique remote parcelle hosts in parallel over SSH
+    #[arg(long = "all", conflicts_with = "parcelle")]
+    pub all: bool,
 }
 
 /// Check or update `bin_name` from GitHub releases.
@@ -149,6 +157,13 @@ pub fn get_latest_version() -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        update: UpdateArgs,
+    }
 
     #[test]
     fn test_update_args_fields() {
@@ -156,9 +171,29 @@ mod tests {
             version: Some("v0.2.0".to_string()),
             check: false,
             yes: true,
+            parcelle: Some("devbox/web-ui".to_string()),
+            all: false,
         };
         assert_eq!(args.version.as_deref(), Some("v0.2.0"));
         assert!(!args.check);
         assert!(args.yes);
+        assert_eq!(args.parcelle.as_deref(), Some("devbox/web-ui"));
+        assert!(!args.all);
+    }
+
+    #[test]
+    fn test_update_args_parcelle_and_all_flags_conflict() {
+        let by_short = TestCli::try_parse_from(["test", "-P", "devbox/web-ui", "--check"]).unwrap();
+        assert_eq!(by_short.update.parcelle.as_deref(), Some("devbox/web-ui"));
+        assert!(by_short.update.check);
+        assert!(!by_short.update.all);
+
+        let by_all = TestCli::try_parse_from(["test", "--all", "0.4.0"]).unwrap();
+        assert!(by_all.update.all);
+        assert_eq!(by_all.update.version.as_deref(), Some("0.4.0"));
+        assert_eq!(by_all.update.parcelle, None);
+
+        let conflict = TestCli::try_parse_from(["test", "--parcelle", "devbox", "--all"]);
+        assert!(conflict.is_err());
     }
 }
