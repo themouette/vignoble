@@ -1,3 +1,4 @@
+use super::quote_remote_target_dir;
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::{
@@ -140,16 +141,6 @@ fn normalize_registered_local_paths(
             (name, cfg)
         })
         .collect()
-}
-
-fn quote_remote_target_dir(remote_path: &str) -> String {
-    if remote_path == "~" {
-        "\"$HOME\"".to_string()
-    } else if let Some(rest) = remote_path.strip_prefix("~/") {
-        format!("\"$HOME\"/{}", shell_quote(rest))
-    } else {
-        shell_quote(remote_path)
-    }
 }
 
 /// Build the remote `/bin/sh` script that resolves the main Git repository root and checks remote tools.

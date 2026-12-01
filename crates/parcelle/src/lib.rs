@@ -8,8 +8,10 @@ use cli_core::{
     ui::{agent_symbols_help_section, color_str, sync_symbols_help_section},
 };
 use commands::{
+    detach::{self, DetachArgs},
     list::{self, ListArgs},
     plant::{self, PlantArgs},
+    release::{self, ReleaseArgs},
     uproot::{self, UprootArgs},
 };
 use git_core::GitRunner;
@@ -132,6 +134,12 @@ pub enum Commands {
     /// Remove a registered parcelle from ~/.config/vignoble/parcelles.toml
     #[command(visible_alias = "rm")]
     Uproot(UprootArgs),
+
+    /// Detach HEAD in a parcelle's cep while preserving its claim lock
+    Detach(DetachArgs),
+
+    /// Release a parcelle's cep back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
+    Release(ReleaseArgs),
 }
 
 pub fn build_cli() -> clap::Command {
@@ -146,6 +154,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::List(args) => list::execute(&args, cli.debug),
         Commands::Plant(args) => plant::execute(&args, cli.debug),
         Commands::Uproot(args) => uproot::execute(&args),
+        Commands::Detach(args) => detach::execute(&args, cli.debug),
+        Commands::Release(args) => release::execute(&args, cli.debug),
     }
 }
 
