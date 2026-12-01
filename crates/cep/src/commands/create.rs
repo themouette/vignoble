@@ -8,10 +8,14 @@ use git_core::worktree::{
 use std::collections::HashSet;
 use std::fs;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct CreateArgs {
     /// Optional worktree short name (defaults to an unused French grape variety)
     pub name: Option<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 
     /// Check out (or create) a branch in the new worktree instead of detached HEAD
     #[arg(short = 'b', long = "branch")]

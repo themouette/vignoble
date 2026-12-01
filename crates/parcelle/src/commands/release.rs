@@ -85,6 +85,7 @@ pub fn execute(args: &ReleaseArgs, debug: bool) -> Result<()> {
         &ctx,
         &CepReleaseArgs {
             target: Some(cep.to_string()),
+            parcelle: None,
             keep_branch: args.keep_branch,
             no_tick: args.no_tick,
             force: args.force,

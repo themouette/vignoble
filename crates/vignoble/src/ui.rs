@@ -161,7 +161,13 @@ impl ServerState {
     fn build_cep_context(&self) -> Result<cep::commands::ExecutionContext> {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
-        let config = cep::config::EffectiveConfig::load(&self.cwd, Some(&main_repo_root))?;
+        let expand_ctx = self.path_expand_context().ok();
+        let config = cep::config::EffectiveConfig::load_with_context(
+            &self.cwd,
+            Some(&main_repo_root),
+            self.parcelle_name.as_deref(),
+            expand_ctx.as_ref(),
+        )?;
         Ok(cep::commands::ExecutionContext {
             git,
             main_repo_root,
@@ -1738,6 +1744,7 @@ fn dispatch_local_api(
                 &cep_ctx,
                 &cep::commands::create::CreateArgs {
                     name,
+                    parcelle: None,
                     branch,
                     base,
                     claim: false,
@@ -1762,6 +1769,7 @@ fn dispatch_local_api(
                 &cep_ctx,
                 &cep::commands::release::ReleaseArgs {
                     target: Some((*name).to_string()),
+                    parcelle: None,
                     keep_branch: body.keep_branch,
                     no_tick: body.no_tick,
                     force: body.force,

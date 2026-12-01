@@ -2,7 +2,7 @@ use crate::config::EffectiveConfig;
 use anyhow::{bail, Result};
 use cli_core::{
     parcelle::resolve_parcelle,
-    ssh::{run_ssh_interactive, shell_quote},
+    ssh::{quote_remote_target_dir, run_ssh_interactive, shell_quote},
 };
 
 pub fn relay_command(
@@ -48,7 +48,7 @@ fn build_remote_command(path: &str, saisonnier_args: &[String]) -> String {
     let quoted_args: Vec<String> = saisonnier_args.iter().map(|a| shell_quote(a)).collect();
     format!(
         "cd {} && saisonnier {}",
-        shell_quote(path),
+        quote_remote_target_dir(path),
         quoted_args.join(" ")
     )
 }
@@ -107,6 +107,12 @@ mod tests {
         assert_eq!(
             cmd,
             "cd '/home/user/my repo' && saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
+        );
+
+        let tilde_cmd = build_remote_command("~/projects/my repo", &["list".to_string()]);
+        assert_eq!(
+            tilde_cmd,
+            "cd \"$HOME\"/'projects/my repo' && saisonnier 'list'"
         );
     }
 }

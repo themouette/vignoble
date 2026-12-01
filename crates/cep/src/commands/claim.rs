@@ -17,10 +17,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct ClaimArgs {
-    /// Optional target worktree (by name, branch, or path); picks an unclaimed worktree when omitted
+    /// Optional target worktree (by name, branch, path, or '<parcelle>[:<cep>]'); picks an unclaimed worktree when omitted
     pub target: Option<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 
     /// Check out (or create) a branch in the claimed worktree
     #[arg(short = 'b', long = "branch")]
@@ -50,7 +54,7 @@ pub struct ClaimArgs {
     #[arg(long = "no-cd")]
     pub no_cd: bool,
 
-    /// Emit shell `cd '<path>'` command for `eval "$(vignoble shell-init)"`
+    /// Emit shell `cd '<path>'` or `ssh -t ...` command for `eval "$(vignoble shell-init)"`
     #[arg(long = "shell-eval", hide = true)]
     pub shell_eval: bool,
 }

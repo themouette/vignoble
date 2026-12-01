@@ -7,11 +7,15 @@ use git_core::worktree::{
 };
 use std::collections::HashSet;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct RemoveArgs {
-    /// Target worktree names, branches, or paths
+    /// Target worktree names, branches, paths, or '<parcelle>:<cep>' specs
     #[arg(value_name = "TARGET", required = true, num_args = 1..)]
     pub targets: Vec<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 
     /// Force removal of claimed or dirty worktrees
     #[arg(short = 'f', long = "force")]

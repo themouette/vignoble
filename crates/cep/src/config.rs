@@ -1,5 +1,8 @@
 use cli_core::{
-    config::{discover_cascading_paths, load_toml_file, resolve_repo_name},
+    config::{
+        discover_cascading_paths_with_context, discover_cascading_paths_with_parcelle,
+        load_toml_file, resolve_repo_name, PathExpandContext,
+    },
     Result as CliResult,
 };
 use git_core::GitRunner;
@@ -12,7 +15,40 @@ pub const DEFAULT_TEMPLATE: &str = "{repo}-worktrees/{name}";
 
 /// Discover unified `vignoble` configuration files in precedence order.
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
-    discover_cascading_paths(APP_NAME, cwd, main_repo_root)
+    let expand_ctx = PathExpandContext::from_env().ok();
+    let inferred = infer_local_parcelle_name(cwd, main_repo_root, expand_ctx.as_ref());
+    discover_config_paths_with_parcelle(cwd, main_repo_root, inferred.as_deref())
+}
+
+/// Discover unified `vignoble` configuration files in precedence order, including parcelle-specific overrides.
+pub fn discover_config_paths_with_parcelle(
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    parcelle_name: Option<&str>,
+) -> Vec<PathBuf> {
+    discover_cascading_paths_with_parcelle(APP_NAME, cwd, main_repo_root, parcelle_name)
+}
+
+fn infer_local_parcelle_name(
+    cwd: &Path,
+    main_repo_root: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Option<String> {
+    let target_root = main_repo_root.unwrap_or(cwd);
+    let target_canon = target_root.canonicalize().ok();
+    expand_ctx
+        .and_then(|ctx| cli_core::parcelle::load_registered_parcelles(ctx).ok())
+        .and_then(|parcelles| {
+            parcelles.into_iter().find_map(|(name, cfg)| {
+                if !cfg.is_local() {
+                    return None;
+                }
+                let cfg_path = Path::new(&cfg.path);
+                let matches = cfg_path == target_root
+                    || (target_canon.is_some() && cfg_path.canonicalize().ok() == target_canon);
+                matches.then_some(name)
+            })
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,14 +113,32 @@ impl EffectiveConfig {
         self
     }
 
-    pub fn apply_partial(self, partial: PartialConfig) -> Self {
-        self.apply_partial_for_repo(partial, None)
+    fn apply_repo_partial(self, repo_cfg: RepoPartialConfig) -> Self {
+        let repo_top = PartialCepSection {
+            location: repo_cfg.location,
+            template: repo_cfg.template,
+            base_ref: repo_cfg.base_ref,
+        };
+        let mut updated = self.apply_section(repo_top);
+        if let Some(repo_cep) = repo_cfg.cep {
+            updated = updated.apply_section(repo_cep);
+        }
+        updated
     }
 
-    pub fn apply_partial_for_repo(
+    pub fn apply_partial(self, partial: PartialConfig) -> Self {
+        self.apply_partial_for_repo_and_parcelle(partial, None, None)
+    }
+
+    pub fn apply_partial_for_repo(self, partial: PartialConfig, repo_name: Option<&str>) -> Self {
+        self.apply_partial_for_repo_and_parcelle(partial, repo_name, None)
+    }
+
+    pub fn apply_partial_for_repo_and_parcelle(
         self,
         mut partial: PartialConfig,
         repo_name: Option<&str>,
+        parcelle_name: Option<&str>,
     ) -> Self {
         let top_level = PartialCepSection {
             location: partial.location,
@@ -97,27 +151,65 @@ impl EffectiveConfig {
         }
         if let Some(name) = repo_name {
             if let Some(repo_cfg) = partial.repos.remove(name) {
-                let repo_top = PartialCepSection {
-                    location: repo_cfg.location,
-                    template: repo_cfg.template,
-                    base_ref: repo_cfg.base_ref,
-                };
-                updated = updated.apply_section(repo_top);
-                if let Some(repo_cep) = repo_cfg.cep {
-                    updated = updated.apply_section(repo_cep);
+                updated = updated.apply_repo_partial(repo_cfg);
+            }
+        }
+        if let Some(p_name) = parcelle_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((_, basename)) = p_name.rsplit_once('/') {
+                if repo_name != Some(basename) {
+                    if let Some(repo_cfg) = partial.repos.remove(basename) {
+                        updated = updated.apply_repo_partial(repo_cfg);
+                    }
                 }
+            }
+            if let Some(parcelle_cfg) = partial.repos.remove(p_name) {
+                updated = updated.apply_repo_partial(parcelle_cfg);
             }
         }
         updated
     }
 
     pub fn load(cwd: &Path, main_repo_root: Option<&Path>) -> CliResult<Self> {
+        Self::load_with_parcelle(cwd, main_repo_root, None)
+    }
+
+    pub fn load_with_parcelle(
+        cwd: &Path,
+        main_repo_root: Option<&Path>,
+        parcelle_name: Option<&str>,
+    ) -> CliResult<Self> {
+        let expand_ctx = PathExpandContext::from_env().ok();
+        Self::load_with_context(cwd, main_repo_root, parcelle_name, expand_ctx.as_ref())
+    }
+
+    pub fn load_with_context(
+        cwd: &Path,
+        main_repo_root: Option<&Path>,
+        parcelle_name: Option<&str>,
+        expand_ctx: Option<&PathExpandContext>,
+    ) -> CliResult<Self> {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
-        let paths = discover_config_paths(cwd, main_repo_root);
+        let inferred_parcelle = if parcelle_name.is_none() {
+            infer_local_parcelle_name(cwd, main_repo_root, expand_ctx)
+        } else {
+            None
+        };
+        let effective_parcelle = parcelle_name.or(inferred_parcelle.as_deref());
+        let paths = discover_cascading_paths_with_context(
+            APP_NAME,
+            cwd,
+            main_repo_root,
+            effective_parcelle,
+            expand_ctx,
+        );
         for path in paths {
             let partial: PartialConfig = load_toml_file(&path)?;
-            config = config.apply_partial_for_repo(partial, repo_name.as_deref());
+            config = config.apply_partial_for_repo_and_parcelle(
+                partial,
+                repo_name.as_deref(),
+                effective_parcelle,
+            );
         }
         Ok(config)
     }
@@ -244,5 +336,52 @@ base_ref = "origin/main"
         let cfg = EffectiveConfig::default().apply_partial_for_repo(partial, Some("dd-source"));
         assert_eq!(cfg.location.as_deref(), Some("/Volumes/fast-ssd/worktrees"));
         assert_eq!(cfg.base_ref.as_deref(), Some("origin/main"));
+    }
+
+    #[test]
+    fn test_parcelle_name_takes_precedence_over_repo_basename_and_loads_dropin() {
+        let toml_str = r#"
+[cep]
+location = "~/default-wt"
+
+[repos."web-ui".cep]
+location = "/Volumes/basename-wt"
+base_ref = "origin/main"
+
+[repos."work/web-ui".cep]
+location = "/Volumes/parcelle-wt"
+"#;
+        let partial: PartialConfig = toml::from_str(toml_str).unwrap();
+        let cfg = EffectiveConfig::default().apply_partial_for_repo_and_parcelle(
+            partial,
+            Some("web-ui"),
+            Some("work/web-ui"),
+        );
+        assert_eq!(cfg.location.as_deref(), Some("/Volumes/parcelle-wt"));
+        assert_eq!(cfg.base_ref.as_deref(), Some("origin/main"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("work").join("web-ui");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let dropin_dir = home.join(".config/vignoble/repos/work");
+        std::fs::create_dir_all(&dropin_dir).unwrap();
+        std::fs::write(
+            dropin_dir.join("web-ui.toml"),
+            "[cep]\nlocation = '/srv/work-web-ui-wt'\nbase_ref = 'origin/prod'\n",
+        )
+        .unwrap();
+
+        let expand_ctx = PathExpandContext::for_home(&home);
+        let loaded = EffectiveConfig::load_with_context(
+            &repo,
+            Some(&repo),
+            Some("work/web-ui"),
+            Some(&expand_ctx),
+        )
+        .unwrap();
+        assert_eq!(loaded.location.as_deref(), Some("/srv/work-web-ui-wt"));
+        assert_eq!(loaded.base_ref.as_deref(), Some("origin/prod"));
     }
 }

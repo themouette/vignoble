@@ -58,6 +58,7 @@ pub fn execute(args: &DetachArgs, debug: bool) -> Result<()> {
         &ctx,
         &CepDetachArgs {
             target: Some(cep.to_string()),
+            parcelle: None,
         },
     )
 }
