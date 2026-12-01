@@ -10,16 +10,13 @@ use cep::commands::list::{
 pub use cep::parcelle::{discover_target_parcelles, ResolvedParcelle as TargetParcelle};
 use clap::Args;
 use cli_core::{
-    config::{resolve_repo_name, PathExpandContext},
+    config::PathExpandContext,
     parcelle::load_registered_parcelles,
     ui::{color_str, AGENT_WORKING_SYMBOL},
     version::API_VERSION,
 };
 use git_core::GitRunner;
-use saisonnier::{
-    commands::ExecutionContext as SaisonnierContext, config::EffectiveConfig as SaisonnierConfig,
-    store::VignobleStore,
-};
+use saisonnier::commands::ExecutionContext as SaisonnierContext;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -351,30 +348,17 @@ fn collect_local_parcelle(
     debug: bool,
 ) -> Result<ParcelleInventory> {
     let raw_path = target.config.path.trim();
-    let local_path = PathExpandContext::from_env()
+    let expand_ctx = PathExpandContext::from_env().ok();
+    let local_path = expand_ctx
+        .as_ref()
         .map(|ctx| ctx.expand_path(raw_path))
-        .unwrap_or_else(|_| PathBuf::from(raw_path));
-
-    let git = GitRunner::new(&local_path, debug);
-    let main_repo_root = git.main_repo_root()?;
-    let canonical_main = canonicalize_or_keep(&main_repo_root);
-    let common_dir = git.git_common_dir()?;
-    let config = SaisonnierConfig::load_with_parcelle(
-        &canonical_main,
-        Some(&canonical_main),
+        .unwrap_or_else(|| PathBuf::from(raw_path));
+    let ctx = SaisonnierContext::load_with_context(
+        &local_path,
         target.planted.then_some(target.name.as_str()),
+        expand_ctx.as_ref(),
+        debug,
     )?;
-    let repo_name = resolve_repo_name(&canonical_main, Some(&canonical_main))
-        .unwrap_or_else(|| "repo".to_string());
-    let store = VignobleStore::from_git_common_dir(&common_dir);
-
-    let ctx = SaisonnierContext {
-        git,
-        main_repo_root: canonical_main,
-        repo_name,
-        store,
-        config,
-    };
 
     let app_state =
         collect_app_state_with_current_root(&ctx, OsStr::new("tmux"), current_worktree_root)?;

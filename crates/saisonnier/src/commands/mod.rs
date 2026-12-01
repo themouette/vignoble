@@ -68,6 +68,39 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
+    pub fn load(target_dir: &Path, parcelle_name: Option<&str>, debug: bool) -> Result<Self> {
+        let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
+        Self::load_with_context(target_dir, parcelle_name, expand_ctx.as_ref(), debug)
+    }
+
+    pub fn load_with_context(
+        target_dir: &Path,
+        parcelle_name: Option<&str>,
+        expand_ctx: Option<&cli_core::config::PathExpandContext>,
+        debug: bool,
+    ) -> Result<Self> {
+        let git = GitRunner::new(target_dir, debug);
+        let main_repo_root = git.main_repo_root()?;
+        let main_repo_root = main_repo_root.canonicalize().unwrap_or(main_repo_root);
+        let common_dir = git.git_common_dir()?;
+        let config = EffectiveConfig::load_with_context(
+            target_dir,
+            Some(&main_repo_root),
+            parcelle_name,
+            expand_ctx,
+        )?;
+        let repo_name = cli_core::config::resolve_repo_name(target_dir, Some(&main_repo_root))
+            .unwrap_or_else(|| "repo".to_string());
+        let store = VignobleStore::from_git_common_dir(&common_dir);
+        Ok(Self {
+            git,
+            main_repo_root,
+            repo_name,
+            store,
+            config,
+        })
+    }
+
     pub fn should_run_inline(cli_inline: bool) -> bool {
         if cli_inline {
             return true;

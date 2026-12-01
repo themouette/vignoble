@@ -36,11 +36,7 @@ use commands::{
 };
 use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
-use std::{
-    env,
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
+use std::{env, ffi::OsString, path::PathBuf};
 use store::VignobleStore;
 
 pub const VERSION: &str = cli_core::version::SUITE_VERSION;
@@ -392,29 +388,7 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
 
 fn build_local_context(debug: bool) -> Result<ExecutionContext> {
     let cwd = env::current_dir()?;
-    build_local_context_at(&cwd, None, debug)
-}
-
-fn build_local_context_at(
-    target_dir: &Path,
-    parcelle_name: Option<&str>,
-    debug: bool,
-) -> Result<ExecutionContext> {
-    let git = GitRunner::new(target_dir, debug);
-    let main_repo_root = git.main_repo_root()?;
-    let common_dir = git.git_common_dir()?;
-    let config =
-        EffectiveConfig::load_with_parcelle(target_dir, Some(&main_repo_root), parcelle_name)?;
-    let repo_name =
-        resolve_repo_name(target_dir, Some(&main_repo_root)).unwrap_or_else(|| "repo".to_string());
-    let store = VignobleStore::from_git_common_dir(&common_dir);
-    Ok(ExecutionContext {
-        git,
-        main_repo_root,
-        repo_name,
-        store,
-        config,
-    })
+    ExecutionContext::load(&cwd, None, debug)
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -441,7 +415,12 @@ pub fn run(cli: Cli) -> Result<()> {
         )?;
         if parcelle_cfg.is_local() {
             let target_path = PathBuf::from(&parcelle_cfg.path);
-            let local_ctx = build_local_context_at(&target_path, Some(resolved_name), cli.debug)?;
+            let local_ctx = ExecutionContext::load_with_context(
+                &target_path,
+                Some(resolved_name),
+                expand_ctx.as_ref(),
+                cli.debug,
+            )?;
             command.clear_parcelle();
             local_ctx
         } else {
@@ -499,6 +478,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn to_os_args(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()

@@ -1,17 +1,14 @@
-use crate::{
-    commands::{
-        cd::{self, CdArgs},
-        claim::{claim_worktree_in_context, ClaimArgs, ClaimWorktreeSpec},
-        create::{self, CreateArgs},
-        detach::{self, DetachArgs},
-        ensure_not_managed_saisonnier,
-        list::{self, ListArgs},
-        main_wt::{self, MainArgs},
-        release::{self, ReleaseArgs},
-        remove::{self, RemoveArgs},
-        ExecutionContext,
-    },
-    config::EffectiveConfig,
+use crate::commands::{
+    cd::{self, CdArgs},
+    claim::{claim_worktree_in_context, ClaimArgs, ClaimWorktreeSpec},
+    create::{self, CreateArgs},
+    detach::{self, DetachArgs},
+    ensure_not_managed_saisonnier,
+    list::{self, ListArgs},
+    main_wt::{self, MainArgs},
+    release::{self, ReleaseArgs},
+    remove::{self, RemoveArgs},
+    ExecutionContext,
 };
 use anyhow::{anyhow, bail, Result};
 use cli_core::{
@@ -412,20 +409,7 @@ pub fn build_local_cep_context(
     debug: bool,
 ) -> Result<ExecutionContext> {
     let local_path = expand_ctx.expand_path(parcelle_cfg.path.trim());
-    let git = GitRunner::new(&local_path, debug);
-    let main_repo_root = git.main_repo_root()?;
-    let main_repo_root = main_repo_root.canonicalize().unwrap_or(main_repo_root);
-    let config = EffectiveConfig::load_with_context(
-        &main_repo_root,
-        Some(&main_repo_root),
-        parcelle_name,
-        Some(expand_ctx),
-    )?;
-    Ok(ExecutionContext {
-        git,
-        main_repo_root,
-        config,
-    })
+    ExecutionContext::load_with_context(&local_path, parcelle_name, Some(expand_ctx), debug)
 }
 
 /// Format a remote `cd <remote_repo_path> && cep ...` command string.

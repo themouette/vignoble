@@ -232,6 +232,50 @@ pub struct RunReceipt {
     pub pr_urls: Vec<String>,
 }
 
+impl RunReceipt {
+    pub fn elapsed_secs(&self, now_unix_secs: u64) -> Option<u64> {
+        let start_secs = parse_iso8601_utc_secs(&self.started_at)?;
+        let end_secs = self.finished_at.as_deref().and_then(parse_iso8601_utc_secs);
+        match end_secs {
+            Some(end) => Some(end.saturating_sub(start_secs)),
+            None if self.status == RunStatus::Running => {
+                Some(now_unix_secs.saturating_sub(start_secs))
+            }
+            None => None,
+        }
+    }
+
+    pub fn duration_label(&self, now_unix_secs: u64) -> String {
+        self.elapsed_secs(now_unix_secs)
+            .map(format_duration)
+            .unwrap_or_else(|| "-".to_string())
+    }
+}
+
+pub fn short_sha(sha: &str) -> &str {
+    short_sha_len(sha, 7)
+}
+
+pub fn short_sha_len(sha: &str, max_len: usize) -> &str {
+    match sha.char_indices().nth(max_len) {
+        Some((idx, _)) => &sha[..idx],
+        None => sha,
+    }
+}
+
+pub fn first_line_preview(text: &str, max_chars: usize) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut out: String = first_line.chars().take(max_chars).collect();
+    if first_line.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
 pub fn normalize_title(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1445,5 +1489,62 @@ mod tests {
         assert_eq!(running.run_id, "20261128-0001-aaa");
 
         assert!(select_most_recent_branch_receipt(&receipts, "feat/missing").is_none());
+    }
+
+    #[test]
+    fn test_run_receipt_elapsed_duration_short_sha_and_first_line_preview() {
+        let mut receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: "20261128-0001-aaa".to_string(),
+            task_id: "20261128-0001-aaa-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/target".to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: "1234567890abcdef".to_string(),
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: PathBuf::from("/tmp/prompt.md"),
+            log_path: PathBuf::from("/tmp/run.log"),
+            session_path: PathBuf::from("/tmp/session.jsonl"),
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            tmux_session: String::new(),
+            pid: None,
+            started_at: "2026-11-28T00:00:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        };
+
+        let start = parse_iso8601_utc_secs(&receipt.started_at).unwrap();
+        assert_eq!(receipt.elapsed_secs(start + 125), Some(125));
+        assert_eq!(receipt.duration_label(start + 125), "2m05s");
+
+        receipt.status = RunStatus::Crashed;
+        assert_eq!(receipt.elapsed_secs(start + 125), None);
+        assert_eq!(receipt.duration_label(start + 125), "-");
+
+        receipt.status = RunStatus::Completed;
+        receipt.finished_at = Some("2026-11-28T00:01:05Z".to_string());
+        assert_eq!(receipt.elapsed_secs(start + 999), Some(65));
+        assert_eq!(receipt.duration_label(start + 999), "1m05s");
+
+        assert_eq!(short_sha("1234567890abcdef"), "1234567");
+        assert_eq!(short_sha("abc"), "abc");
+        assert_eq!(short_sha_len("1234567890abcdef", 12), "1234567890ab");
+
+        assert_eq!(
+            first_line_preview("\n   \n  First line here  \nSecond line", 60),
+            "First line here"
+        );
+        assert_eq!(first_line_preview("1234567890", 5), "12345...");
+        assert_eq!(first_line_preview("   \n\t ", 10), "");
     }
 }
