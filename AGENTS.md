@@ -33,5 +33,5 @@ cargo test --workspace
 
 ## Managed `saisonnier` Worktrees
 
-- When the environment sets `VIGNOBLE_SAISONNIER=1`, do not run `cep claim`, `cep detach`, or `cep release`.
+- When the environment sets `VIGNOBLE_SAISONNIER=1`, do not run `cep claim`, `cep detach`, `cep release`, or `cep main --enable|--disable`.
 - `saisonnier` owns the worktree lock and branch lifecycle for the active run.

@@ -44,6 +44,12 @@ cep release syrah
 cep release --no-tick syrah
 cep release --no-tick devbox/web-ui:syrah
 
+# View, enable, or disable claiming the main worktree when no pooled cep is free (cep.use-main-worktree)
+cep main
+cep main --enable
+cep main -P devbox/web-ui --enable
+cep main --disable
+
 # Navigate between worktrees or parcelles (by name, branch, path, '-' for previous, or '<parcelle>[:<cep>]')
 cep cd syrah
 cep cd feat/payment

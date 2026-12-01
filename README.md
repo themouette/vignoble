@@ -33,6 +33,7 @@ cep cd syrah                  # Jump by worktree name, branch name, path, '-', o
 cep detach                    # Detach HEAD to free the branch while keeping your claim
 cep release                   # Detach HEAD, unlock the worktree, and trigger `saisonnier tick` (pass --no-tick to skip)
 cep release --no-tick devbox/web-ui:syrah # Release a cep on a local or remote parcelle
+cep main [--enable|--disable] [-P <parcelle>] # View or toggle main worktree pool fallback (cep.use-main-worktree)
 cep rm syrah merlot           # Remove one or more worktrees
 ```
 
@@ -83,6 +84,7 @@ vignoble visit --claim --create devbox/web-ui       # Claim a free cep (creating
 vignoble plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
 vignoble plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
 vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
+vignoble plant --use-main user@devbox:repos/ui      # Register a remote repo and enable main worktree pool fallback (cep.use-main-worktree=true)
 vignoble plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
 vignoble plant --name work/ui .                     # Register with an explicit parcelle name
 vignoble uproot web-ui                              # Remove a registered parcelle from parcelles.toml (alias: rm)
@@ -124,7 +126,6 @@ default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile 
 default_model = "sonnet"
 branch_template = "saisonnier/{run_id}"
 base = "origin/main"
-use_main_worktree = false # set true to let saisonnier claim the main checkout when all linked ceps are busy
 
 [saisonnier.hooks]
 on_completed = 'saisonnier unhold --no-tick -f "depends-on:$SAISONNIER_RUN_ID" || true'
