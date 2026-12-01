@@ -157,8 +157,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             inline,
         ) {
             Ok(0) => {
-                if let Ok(latest) = ctx.store.read_receipt(run_id) {
+                if let Ok(mut latest) = ctx.store.read_receipt(run_id) {
                     if latest.status == RunStatus::Cancelled {
+                        if latest.pid.take().is_some() {
+                            let _ = ctx.store.write_receipt(&latest);
+                        }
                         return Ok(());
                     }
                     receipt.title = latest.title;
@@ -365,8 +368,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
 
     {
         let _lock = ctx.store.acquire_tick_lock()?;
-        if let Ok(latest) = ctx.store.read_receipt(run_id) {
+        if let Ok(mut latest) = ctx.store.read_receipt(run_id) {
             if latest.status == RunStatus::Cancelled {
+                if latest.pid.take().is_some() {
+                    let _ = ctx.store.write_receipt(&latest);
+                }
                 return Ok(());
             }
             receipt.title = latest.title;
@@ -408,9 +414,13 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         inline,
     );
 
-    if exit_code == 0 && !dirty {
-        {
-            let _lock = ctx.store.acquire_tick_lock()?;
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        if receipt.pid.take().is_some() && ctx.store.read_receipt(&receipt.run_id).is_ok() {
+            refresh_receipt_metadata(ctx, &mut receipt);
+            let _ = ctx.store.write_receipt(&receipt);
+        }
+        if exit_code == 0 && !dirty {
             if is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true) {
                 let msg = format!(
                     "Warning: worktree '{}' for run '{}' has uncommitted changes after lifecycle hooks; keeping worktree locked\n",
@@ -451,7 +461,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 }
             }
         }
+    }
 
+    if exit_code == 0 && !dirty {
         tick::execute(
             ctx,
             &TickArgs {
@@ -461,9 +473,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             },
         )?;
         Ok(())
-    } else if exit_code == 0 {
-        Ok(())
-    } else if inline && !args.resume {
+    } else if exit_code == 0 || (inline && !args.resume) {
         Ok(())
     } else {
         bail!(
