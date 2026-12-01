@@ -194,23 +194,24 @@ pub fn render_skill_md(version: &str) -> String {
     format!(
         r#"---
 name: vignoble
-description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, running autonomous tasks with saisonnier, or managing registered repositories with parcelle."
+description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, running autonomous tasks with saisonnier, or managing registered parcelles with vignoble."
 version: {version}
 ---
 
-# Vignoble Git Workflow Suite (`cep`, `sarment`, `saisonnier`, and `parcelle`)
+# Vignoble Git Workflow Suite (`vignoble`, `cep`, `sarment`, and `saisonnier`)
 
 ## Worktree Pool Management (`cep`)
 
 `cep` manages a pool of long-living, reusable git worktrees named after French grape varieties (`merlot`, `syrah`, `pinot`, `gamay`, `chenin`, `chardonnay`, etc.).
 
-- **List worktrees:** `cep` or `cep list` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
-- **Create a pooled worktree:** `cep create [name]` (defaults to detached `HEAD` and a random grape variety name).
-- **Claim an available worktree for exclusive work:** `cep claim [target] -b <branch> -m "<reason>" [--create]`
-- **Detach HEAD while keeping claim lock:** `cep detach [target]`
-- **Release worktree back to the pool:** `cep release [target] [--no-tick]` (detaches `HEAD`, unlocks the worktree, and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed).
-- **Remove one or more worktrees:** `cep rm <target>...` (pass `-f` to force-remove claimed or dirty worktrees).
-- **Target resolution precedence:** `1. short name` > `2. checked-out branch` > `3. filesystem path`.
+- **List worktrees:** `cep` or `cep list [-P <parcelle>]` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
+- **Create a pooled worktree:** `cep create [name] [-P <parcelle>]` (defaults to detached `HEAD` and a random grape variety name).
+- **Claim an available worktree for exclusive work:** `cep claim [target] [-P <parcelle>] -b <branch> -m "<reason>" [--create]` (`target` also accepts `<parcelle>[:<cep>]`).
+- **Navigate to a worktree or parcelle:** `cep cd [target] [-P <parcelle>]` (`target` accepts a short name, branch, path, `-`, `main`, or `<parcelle>[:<cep>]`).
+- **Detach HEAD while keeping claim lock:** `cep detach [target] [-P <parcelle>]` (`target` also accepts `<parcelle>:<cep>`).
+- **Release worktree back to the pool:** `cep release [target] [-P <parcelle>] [--no-tick]` (detaches `HEAD`, unlocks the worktree, and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed; `target` also accepts `<parcelle>:<cep>`).
+- **Remove one or more worktrees:** `cep rm [-P <parcelle>] <target>...` (pass `-f` to force-remove claimed or dirty worktrees; `target` also accepts `<parcelle>:<cep>`).
+- **Target resolution precedence:** `1. <parcelle>[:<cep>]` > `2. short name` > `3. checked-out branch` > `4. filesystem path`.
 - **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, or `cep release`. `saisonnier` manages the worktree lifecycle automatically and blocks those commands.
 
 ## Branch Stage Status and Pruning (`sarment`)
@@ -239,13 +240,12 @@ version: {version}
 - **Lifecycle hooks (`[saisonnier.hooks]`):** Configure `pre_run`, `on_completed`, `on_failed`, and `post_run` commands in `.vignoble.toml` or `~/.config/vignoble/config.toml` (with `SAISONNIER_HOOK`, `SAISONNIER_RUN_ID`, `SAISONNIER_TASK_ID`, `SAISONNIER_STATUS`, `SAISONNIER_CEP`, `SAISONNIER_WORKTREE_PATH`, `SAISONNIER_BRANCH`, `SAISONNIER_BASE`, `SAISONNIER_START_SHA`, `SAISONNIER_END_SHA`, `SAISONNIER_EXIT_CODE`, `SAISONNIER_LABELS`, `SAISONNIER_PROMPT_FILE`, `SAISONNIER_SESSION_PATH`, `SAISONNIER_SESSION_ID`, `SAISONNIER_LOG_PATH`, and `{{...}}` placeholders).
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 
-## Multi-Repository Registry & Inventory (`parcelle`)
+## Multi-Repository Parcelle Registry & Inventory (`vignoble`)
 
-- **List ceps and worker status across local and remote parcelles:** `parcelle` (or `parcelle list [<parcelle>] [--json]`; alias: `parcelle ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
-- **Plant a local or remote repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (resolves the canonical main repository root locally or over SSH even when invoked on a linked `cep` worktree, disambiguates duplicate local basenames as `<parent>/<repo>` or derives `<short-host>/<repo>` for remote parcelles, checks remote `vignoble` / `tmux` availability with optional bootstrap, and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed).
-- **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `parcelle uproot <parcelle>` (alias: `parcelle rm <parcelle>`; supports 4-step short-name resolution).
-- **Visit or claim a cep across local and remote parcelles:** `parcelle visit <parcelle>[:<cep>] [--claim] [--create]` and `parcelle claim <parcelle>[:<cep>] [-b <branch>] [-m <reason>] [--create]` (`cd`s into the local worktree or opens an interactive `ssh -t` + `tmux` session in the remote `cep` directory when `eval "$(vignoble shell-init)"` is enabled).
-- **Detach HEAD or release a cep on a local or remote parcelle:** `parcelle detach <parcelle>:<cep>` and `parcelle release <parcelle>:<cep> [--no-tick]`.
+- **List ceps and worker status across local and remote parcelles:** `vignoble` (or `vignoble list [<parcelle>] [--json]`; alias: `vignoble ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
+- **Plant a local or remote repository in `~/.config/vignoble/parcelles.toml`:** `vignoble plant [--name <name>] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (resolves the canonical main repository root locally or over SSH even when invoked on a linked `cep` worktree, disambiguates duplicate local basenames as `<parent>/<repo>` or derives `<short-host>/<repo>` for remote parcelles, checks remote `vignoble` / `tmux` availability with optional bootstrap, and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed).
+- **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `vignoble uproot <parcelle>` (alias: `vignoble rm <parcelle>`; supports 4-step short-name resolution).
+- **Visit or claim a cep across local and remote parcelles:** `vignoble visit <parcelle>[:<cep>] [--claim] [--create]` (`cd`s into the local worktree or opens an interactive `ssh -t` + `tmux` session in the remote `cep` directory when `eval "$(vignoble shell-init)"` is enabled).
 - **Update `vignoble` on remote parcelles over SSH:** `vignoble update -P <parcelle>` (or `--parcelle <parcelle>`) to update a single parcelle, or `vignoble update --all` to update all unique remote parcelle hosts in parallel (pass `--check` to check for updates without installing).
 - **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).
 "#,
@@ -1075,9 +1075,13 @@ mod tests {
             assert!(skill_md.contains("/detach"));
             assert!(skill_md.contains("saisonnier detach"));
             assert!(skill_md.contains("--sync-config"));
+            assert!(skill_md.contains("vignoble plant"));
+            assert!(skill_md.contains("vignoble visit"));
             assert!(skill_md.contains("vignoble update -P"));
             assert!(skill_md.contains("vignoble update --all"));
             assert!(skill_md.contains("SAISONNIER_BASE"));
+            assert!(!skill_md.contains("parcelle plant"));
+            assert!(!skill_md.contains("parcelle visit"));
         }
 
         // Verify Pi extension content

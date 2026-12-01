@@ -1,12 +1,11 @@
 # vignoble 🍇
 
-A fast, Git-native workflow suite for managing long-living worktree pools (**`cep`**), branch stage progression (**`sarment`**), autonomous coding-agent workers (**`saisonnier`**), and multi-repository workspaces (**`parcelle`**).
+A fast, Git-native workflow suite for managing long-living worktree pools (**`cep`**), branch stage progression (**`sarment`**), autonomous coding-agent workers (**`saisonnier`**), and registered local and remote repositories (*parcelles*) (**`vignoble`**).
 
-- **`vignoble`**: Suite manager (`update`, `postinstall`, `shell-init`, `plugin`) and single multicall binary for the suite
-- **`cep`**: Long-living, reusable worktrees named after French grape varieties (*cépages*) with claim/release exclusivity
+- **`vignoble`**: Multi-repository *parcelle* manager (`list`, `plant`, `uproot`, `visit`, `ui`), suite manager (`update`, `postinstall`, `shell-init`, `plugin`), and single multicall binary for the suite
+- **`cep`**: Long-living, reusable worktrees named after French grape varieties (*cépages*) with claim/release exclusivity and cross-parcelle (`-P <parcelle>` / `<parcelle>:<cep>`) support
 - **`sarment`**: Branch sync status and stage waterfall (`dev` → `staging` → `preprod` → `prod`) with safe cleanup
 - **`saisonnier`**: Self-draining autonomous task queue running configured coding agents across your `cep` pool
-- **`parcelle`**: Multi-repository workspace manager (`list`, `visit`, `claim`, `detach`, `release`, `plant`, `uproot`) across local and remote parcelles
 
 ## Install
 
@@ -14,7 +13,7 @@ A fast, Git-native workflow suite for managing long-living worktree pools (**`ce
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-Enable `cep cd` and `parcelle visit` / `parcelle claim` navigation and tab completions in your shell (`~/.zshrc` or `~/.bashrc`):
+Enable `cep cd` / `cep claim` and `vignoble visit` navigation and tab completions in your shell (`~/.zshrc` or `~/.bashrc`):
 
 ```bash
 eval "$(vignoble shell-init --with-completion)"
@@ -26,11 +25,14 @@ eval "$(vignoble shell-init --with-completion)"
 
 ```bash
 cep                           # List all worktrees (including detached/unclaimed)
+cep list -P web-ui            # List worktrees in another local or remote parcelle
 cep create                    # Create a detached worktree with a random grape name (e.g. 'syrah')
 cep claim -b feat/auth        # Claim a free worktree and check out 'feat/auth'
-cep cd syrah                  # Jump by worktree name, branch name, or path ('cep cd -' for previous)
+cep claim --create -P devbox/web-ui # Claim or create a worktree on a local or remote parcelle
+cep cd syrah                  # Jump by worktree name, branch name, path, '-', or '<parcelle>[:<cep>]'
 cep detach                    # Detach HEAD to free the branch while keeping your claim
 cep release                   # Detach HEAD, unlock the worktree, and trigger `saisonnier tick` (pass --no-tick to skip)
+cep release --no-tick devbox/web-ui:syrah # Release a cep on a local or remote parcelle
 cep rm syrah merlot           # Remove one or more worktrees
 ```
 
@@ -71,35 +73,28 @@ saisonnier tick                               # Claim available ceps for queued 
 saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
 ```
 
-### `parcelle` — Multi-Repository Inventory & Registry
+### `vignoble` — Parcelle Registry, Inventory, Web UI & Suite Management
 
 ```bash
-parcelle                                            # List ceps and worker status across current, local, and remote parcelles
-parcelle list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
-parcelle visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
-parcelle claim --create -b feat/auth web-ui         # Claim a free cep (creating one if needed) and switch into it
-parcelle detach web-ui:syrah                        # Detach HEAD in a local or remote cep while keeping its claim lock
-parcelle release --no-tick devbox/web-ui:syrah      # Release a local or remote cep back to the pool
-parcelle plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
-parcelle plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
-parcelle plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
-parcelle plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
-parcelle plant --name work/ui .                     # Register with an explicit parcelle name
-parcelle uproot web-ui                              # Remove a registered parcelle from parcelles.toml (alias: rm)
-```
-
-### `vignoble` — Suite & Agent Plugin Management
-
-```bash
-vignoble ui                       # Start the multi-parcelle web UI on a random port and open the browser
-vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
-vignoble update -P devbox/web-ui  # Update vignoble on a target remote parcelle over SSH (supports short names)
-vignoble update --all             # Update vignoble across all unique remote parcelle hosts in parallel over SSH
-vignoble postinstall              # Ensure cep, sarment, saisonnier, and parcelle links exist next to vignoble
-vignoble plugin install [agents]  # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe (interactive menu when omitted)
-vignoble plugin uninstall [agents]# Remove skill & hooks (interactive menu when omitted)
-vignoble plugin upgrade           # Upgrade already-installed agent plugins to match current version
-vignoble plugin status            # Check installed agent plugin status
+vignoble                                            # List ceps and worker status across current, local, and remote parcelles
+vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
+vignoble visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
+vignoble visit --claim --create devbox/web-ui       # Claim a free cep (creating one if needed) and switch into it
+vignoble plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
+vignoble plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
+vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
+vignoble plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
+vignoble plant --name work/ui .                     # Register with an explicit parcelle name
+vignoble uproot web-ui                              # Remove a registered parcelle from parcelles.toml (alias: rm)
+vignoble ui                                         # Start the multi-parcelle web UI on a random port and open the browser
+vignoble update                                     # Self-update vignoble, refresh suite links, and upgrade installed plugins
+vignoble update -P devbox/web-ui                    # Update vignoble on a target remote parcelle over SSH (supports short names)
+vignoble update --all                               # Update vignoble across all unique remote parcelle hosts in parallel over SSH
+vignoble postinstall                                # Ensure cep, sarment, and saisonnier links exist next to vignoble
+vignoble plugin install [agents]                    # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe
+vignoble plugin uninstall [agents]                  # Remove skill & hooks (interactive menu when omitted)
+vignoble plugin upgrade                             # Upgrade already-installed agent plugins to match current version
+vignoble plugin status                              # Check installed agent plugin status
 ```
 
 ## Configuration & Development

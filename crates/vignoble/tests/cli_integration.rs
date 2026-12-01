@@ -18,6 +18,11 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
     let home_dir = tmp.path().join("home");
     fs::create_dir_all(&home_dir).unwrap();
 
+    #[cfg(unix)]
+    let stale_parcelle = bin_dir.join("parcelle");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("vignoble", &stale_parcelle).unwrap();
+
     Command::new(&vignoble_dst)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
@@ -27,7 +32,10 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .stdout(predicate::str::contains("sarment"))
         .stdout(predicate::str::contains("cep"))
         .stdout(predicate::str::contains("saisonnier"))
-        .stdout(predicate::str::contains("parcelle"));
+        .stdout(predicate::str::contains("Removed retired link"));
+
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(&stale_parcelle).is_err());
 
     // Invoke `sarment --help` via the created link in `bin_dir`
     let sarment_link = bin_dir.join(format!("sarment{}", std::env::consts::EXE_SUFFIX));
@@ -86,17 +94,14 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
             "Detach from the current interactive saisonnier tmux session",
         ));
 
-    // Invoke `parcelle --help` via the created link in `bin_dir`
-    let parcelle_link = bin_dir.join(format!("parcelle{}", std::env::consts::EXE_SUFFIX));
-    Command::new(&parcelle_link)
+    // Verify top-level `vignoble --help` includes folded parcelle commands (`list`, `plant`, `uproot`, `visit`).
+    Command::new(&vignoble_dst)
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Manage local and remote repositories across your vignoble workspace",
-        ))
         .stdout(predicate::str::contains("plant"))
-        .stdout(predicate::str::contains("uproot"));
+        .stdout(predicate::str::contains("uproot"))
+        .stdout(predicate::str::contains("visit"));
 
     // Also verify `vignoble ui --help` and `vignoble update --help`
     Command::new(&vignoble_dst)
@@ -124,7 +129,7 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         ));
 
     Command::new(&vignoble_dst)
-        .args(["cep", "--help"])
+        .args(["cep", "--debug", "--help"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -132,20 +137,30 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         ));
 
     Command::new(&vignoble_dst)
-        .args(["saisonnier", "--help"])
+        .args(["saisonnier", "run", "-d", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "Run autonomous coding-agent tasks across a pool of cep worktrees",
+        .stdout(predicate::str::contains("--detach"));
+
+    // Verify retired `vignoble parcelle` and `parcelle` argv[0] return the migration message.
+    Command::new(&vignoble_dst)
+        .args(["parcelle", "list"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Error: 'parcelle' has been folded into 'vignoble' and 'cep'. Use 'vignoble list|plant|uproot|visit' and 'cep -P <parcelle>' (or '<parcelle>:<cep>').",
         ));
 
-    Command::new(&vignoble_dst)
-        .args(["parcelle", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "Manage local and remote repositories across your vignoble workspace",
-        ));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("vignoble", &stale_parcelle).unwrap();
+        Command::new(&stale_parcelle)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Error: 'parcelle' has been folded into 'vignoble' and 'cep'.",
+            ));
+    }
 }
 
 #[test]
@@ -493,7 +508,7 @@ fn test_vignoble_update_parcelle_relays_over_ssh_with_short_name_and_error_repor
         .failure()
         .stderr(predicate::str::contains("Unknown parcelle 'nonexistent'"));
 
-    // 4. SSH exit 255 auth failure formats `🔒 SSH auth required — run 'parcelle visit authbox/secret'`.
+    // 4. SSH exit 255 auth failure formats `🔒 SSH auth required — run 'vignoble visit authbox/secret'`.
     Command::new(vignoble_bin)
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
@@ -503,7 +518,7 @@ fn test_vignoble_update_parcelle_relays_over_ssh_with_short_name_and_error_repor
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "🔒 SSH auth required — run 'parcelle visit authbox/secret'",
+            "🔒 SSH auth required — run 'vignoble visit authbox/secret'",
         ));
 }
 
@@ -705,6 +720,6 @@ fn test_vignoble_update_all_deduplicates_hosts_and_queries_in_parallel() {
             "Failed to update 1 remote host(s)",
         ))
         .stderr(predicate::str::contains(
-            "🔒 SSH auth required — run 'parcelle visit staging/web'",
+            "🔒 SSH auth required — run 'vignoble visit staging/web'",
         ));
 }

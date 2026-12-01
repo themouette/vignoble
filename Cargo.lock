@@ -1459,22 +1459,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "parcelle"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "cep",
- "clap",
- "cli-core",
- "console 0.15.11",
- "git-core",
- "saisonnier",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2696,13 +2680,13 @@ dependencies = [
  "dialoguer",
  "dirs",
  "git-core",
- "parcelle",
  "predicates",
  "saisonnier",
  "sarment",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "toml_edit",
 ]
 

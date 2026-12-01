@@ -1320,12 +1320,12 @@ export function App(): React.ReactElement {
                 className="btn btn-sm btn-secondary"
                 onClick={() => {
                   void navigator.clipboard.writeText(
-                    `parcelle visit ${activeParcelle.id}`
+                    `vignoble visit ${activeParcelle.id}`
                   );
-                  notify("Copied parcelle visit command to clipboard", "info");
+                  notify("Copied vignoble visit command to clipboard", "info");
                 }}
               >
-                Copy `parcelle visit {activeParcelle.id}`
+                Copy `vignoble visit {activeParcelle.id}`
               </button>
             )}
             <button
@@ -1351,15 +1351,15 @@ export function App(): React.ReactElement {
               remote repository from your terminal to manage it here:
             </p>
             <div className="cli-copy-row">
-              <code>parcelle plant ~/path/to/repo</code>
+              <code>vignoble plant ~/path/to/repo</code>
               <button
                 type="button"
                 className="btn btn-xs btn-secondary"
                 onClick={() => {
                   void navigator.clipboard.writeText(
-                    "parcelle plant ~/path/to/repo"
+                    "vignoble plant ~/path/to/repo"
                   );
-                  notify("Copied parcelle plant command to clipboard", "info");
+                  notify("Copied vignoble plant command to clipboard", "info");
                 }}
               >
                 Copy

@@ -1,4 +1,3 @@
-use super::quote_remote_target_dir;
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::{
@@ -10,7 +9,7 @@ use cli_core::{
         validate_parcelle_name, validate_parcelle_token, validate_ssh_host, ParcelleConfig,
         VIGNOBLE_APP_NAME,
     },
-    ssh::{run_ssh_background, shell_quote, SshError},
+    ssh::{quote_remote_target_dir, run_ssh_background, shell_quote, SshError},
     ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
 };
 use git_core::GitRunner;
@@ -75,7 +74,7 @@ fn has_explicit_local_prefix(raw: &str) -> bool {
         && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
-/// Parse a `parcelle plant` target into a local filesystem path or a remote `host:path` specification.
+/// Parse a `vignoble plant` target into a local filesystem path or a remote `host:path` specification.
 pub fn parse_plant_target(
     raw: &str,
     cwd: &Path,
@@ -709,7 +708,6 @@ mod tests {
             PlantTarget::Local(home.join("work/web-ui"))
         );
 
-        // Treat an existing local directory with ':' in its name as a local path.
         let colon_dir = cwd.join("local:repo");
         fs::create_dir_all(&colon_dir).unwrap();
         assert_eq!(

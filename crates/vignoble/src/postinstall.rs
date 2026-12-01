@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const SUITE_SUBTOOLS: &[&str] = &["sarment", "cep", "saisonnier", "parcelle"];
+pub const SUITE_SUBTOOLS: &[&str] = &["sarment", "cep", "saisonnier"];
+pub const RETIRED_SUBTOOLS: &[&str] = &["parcelle"];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BuildFlavor {
@@ -158,6 +159,21 @@ pub fn install_flavored_links(
         )?;
     }
 
+    for &retired in RETIRED_SUBTOOLS {
+        let retired_file_name = format!("{}{}{}", retired, suffix, env::consts::EXE_SUFFIX);
+        let stale_path = bin_dir.join(&retired_file_name);
+        if is_already_linked_to(canonical_umbrella, target_for_subtools, &stale_path) {
+            fs::remove_file(&stale_path).with_context(|| {
+                format!("Failed to remove retired link at {}", stale_path.display())
+            })?;
+            println!(
+                "{}Removed retired link {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                stale_path.display()
+            );
+        }
+    }
+
     Ok(linked)
 }
 
@@ -273,11 +289,94 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn test_suite_subtools_includes_saisonnier_and_parcelle() {
+    fn test_suite_subtools_excludes_retired_parcelle() {
         assert!(SUITE_SUBTOOLS.contains(&"sarment"));
         assert!(SUITE_SUBTOOLS.contains(&"cep"));
         assert!(SUITE_SUBTOOLS.contains(&"saisonnier"));
-        assert!(SUITE_SUBTOOLS.contains(&"parcelle"));
+        assert!(!SUITE_SUBTOOLS.contains(&"parcelle"));
+        assert!(RETIRED_SUBTOOLS.contains(&"parcelle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_install_flavored_links_removes_stale_parcelle_symlinks_safely() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Release flavor removes `parcelle -> vignoble`.
+        let rel_dir = tmp.path().join("rel");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let rel_exe = rel_dir.join("vignoble");
+        fs::write(&rel_exe, b"release-bin").unwrap();
+        let stale_parcelle = rel_dir.join("parcelle");
+        std::os::unix::fs::symlink("vignoble", &stale_parcelle).unwrap();
+
+        install_flavored_links(
+            &rel_exe,
+            &rel_dir,
+            BuildFlavor::Release,
+            SUITE_SUBTOOLS,
+            true,
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(&stale_parcelle).is_err(),
+            "expected stale parcelle -> vignoble symlink to be removed"
+        );
+
+        // 2. Dev and Debug flavors remove `parcelle-dev -> vignoble-dev` and `parcelle-debug -> vignoble-debug`.
+        let local_bin = tmp.path().join("local_bin");
+        fs::create_dir_all(&local_bin).unwrap();
+        for (subdir, flavor, suffix) in [
+            ("release", BuildFlavor::Dev, "-dev"),
+            ("debug", BuildFlavor::Debug, "-debug"),
+        ] {
+            let target_dir = tmp.path().join("target").join(subdir);
+            fs::create_dir_all(&target_dir).unwrap();
+            let exe = target_dir.join("vignoble");
+            fs::write(&exe, b"flavored-bin").unwrap();
+
+            let stale = local_bin.join(format!("parcelle{suffix}"));
+            std::os::unix::fs::symlink(format!("vignoble{suffix}"), &stale).unwrap();
+
+            install_flavored_links(&exe, &local_bin, flavor, SUITE_SUBTOOLS, true).unwrap();
+            assert!(
+                fs::symlink_metadata(&stale).is_err(),
+                "expected stale parcelle{suffix} symlink to be removed"
+            );
+        }
+
+        // 3. Unrelated regular file or symlink to another program named `parcelle` is never deleted.
+        let regular_parcelle = rel_dir.join("parcelle");
+        fs::write(&regular_parcelle, b"unrelated-regular-file").unwrap();
+        install_flavored_links(
+            &rel_exe,
+            &rel_dir,
+            BuildFlavor::Release,
+            SUITE_SUBTOOLS,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&regular_parcelle).unwrap(),
+            b"unrelated-regular-file"
+        );
+        fs::remove_file(&regular_parcelle).unwrap();
+
+        let other_bin = tmp.path().join("other-program");
+        fs::write(&other_bin, b"other").unwrap();
+        std::os::unix::fs::symlink(&other_bin, &regular_parcelle).unwrap();
+        install_flavored_links(
+            &rel_exe,
+            &rel_dir,
+            BuildFlavor::Release,
+            SUITE_SUBTOOLS,
+            true,
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(&regular_parcelle).is_ok(),
+            "expected symlink to unrelated binary to be preserved"
+        );
     }
 
     #[test]
