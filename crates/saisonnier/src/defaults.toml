@@ -1,6 +1,3 @@
-[saisonnier]
-use_main_worktree = false
-
 [saisonnier.profiles.pi]
 display_name = "Pi"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'

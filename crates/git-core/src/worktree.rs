@@ -327,6 +327,31 @@ pub fn worktree_head_sha(git: &GitRunner, worktree_path: &Path) -> Result<String
     git.git(&["-C", path_str.as_ref(), "rev-parse", "HEAD"])
 }
 
+pub const USE_MAIN_WORKTREE_CONFIG_KEY: &str = "cep.use-main-worktree";
+
+pub fn get_use_main_worktree_config(git: &GitRunner) -> Option<bool> {
+    match git
+        .git(&["config", "--bool", "--get", USE_MAIN_WORKTREE_CONFIG_KEY])
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+pub fn is_main_worktree_pooled(git: &GitRunner) -> bool {
+    get_use_main_worktree_config(git).unwrap_or(false)
+}
+
+pub fn set_use_main_worktree_config(git: &GitRunner, enabled: bool) -> Result<()> {
+    let val = if enabled { "true" } else { "false" };
+    git.git(&["config", USE_MAIN_WORKTREE_CONFIG_KEY, val])?;
+    Ok(())
+}
+
 pub fn get_history_path(git: &GitRunner) -> Option<PathBuf> {
     git.git(&["config", "--get", "cep.history-path"])
         .ok()
@@ -647,5 +672,23 @@ detached
         assert!(!lock_file.exists());
         let unlocked_list = list_worktrees(&git).unwrap();
         assert_eq!(unlocked_list[0].locked, None);
+    }
+
+    #[test]
+    fn test_use_main_worktree_config_tri_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let git = GitRunner::new(tmp.path(), false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        assert_eq!(get_use_main_worktree_config(&git), None);
+        assert!(!is_main_worktree_pooled(&git));
+
+        set_use_main_worktree_config(&git, true).unwrap();
+        assert_eq!(get_use_main_worktree_config(&git), Some(true));
+        assert!(is_main_worktree_pooled(&git));
+
+        set_use_main_worktree_config(&git, false).unwrap();
+        assert_eq!(get_use_main_worktree_config(&git), Some(false));
+        assert!(!is_main_worktree_pooled(&git));
     }
 }

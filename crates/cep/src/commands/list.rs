@@ -8,7 +8,7 @@ use cli_core::ui::{
 use console::{measure_text_width, pad_str, Alignment};
 use git_core::{
     refs::collect_branches_status_for,
-    worktree::{list_agent_markers, list_worktrees},
+    worktree::{is_main_worktree_pooled, list_agent_markers, list_worktrees},
     SyncStatus, WorktreeHead,
 };
 
@@ -28,6 +28,7 @@ pub struct WorktreeRowInput<'a> {
     pub sync_status: Option<SyncStatus>,
     pub is_detached: bool,
     pub is_main: bool,
+    pub is_main_pooled: bool,
     pub locked: Option<&'a str>,
     pub marker: Option<&'a str>,
     pub attached: bool,
@@ -135,6 +136,7 @@ pub fn format_worktree_row(input: &WorktreeRowInput<'_>) -> FormattedWorktreeRow
 
     let mut claim = match (input.is_main, locked_badge) {
         (true, Some(badge)) => format!("{} {}", color_str("(main)", "grey"), badge),
+        (true, None) if input.is_main_pooled => color_str("(main, pooled)", "grey"),
         (true, None) => color_str("(main)", "grey"),
         (false, Some(badge)) => badge,
         (false, None) => color_str("available", "green"),
@@ -202,6 +204,7 @@ pub fn execute(ctx: &ExecutionContext) -> Result<()> {
     let branches_info =
         collect_branches_status_for(&ctx.git, "origin", &checked_out_branches).unwrap_or_default();
     let agent_markers = list_agent_markers(&ctx.git);
+    let main_pooled = is_main_worktree_pooled(&ctx.git);
 
     let mut rows = Vec::with_capacity(worktrees.len());
     for wt in &worktrees {
@@ -220,6 +223,7 @@ pub fn execute(ctx: &ExecutionContext) -> Result<()> {
             sync_status,
             is_detached,
             is_main: wt.is_main,
+            is_main_pooled: wt.is_main && main_pooled,
             locked: wt.locked.as_deref(),
             marker: agent_markers.get(&wt.short_name).map(String::as_str),
             attached: false,
@@ -254,6 +258,7 @@ mod tests {
             sync_status: Some(SyncStatus::UpToDate),
             is_detached: false,
             is_main: true,
+            is_main_pooled: false,
             locked: None,
             marker: None,
             attached: false,
@@ -272,6 +277,7 @@ mod tests {
             sync_status: sync_status_from_label(Some(sync_status_to_label(SyncStatus::NeedPush))),
             is_detached: false,
             is_main: false,
+            is_main_pooled: false,
             locked: Some("saisonnier:run-1"),
             marker: Some("🤖"),
             attached: true,
@@ -302,6 +308,7 @@ mod tests {
             sync_status: Some(SyncStatus::NoRemote),
             is_detached: false,
             is_main: true,
+            is_main_pooled: true,
             locked: Some("saisonnier:run-main (saisonnier/run-main)"),
             marker: Some("🤖"),
             attached: false,
@@ -316,5 +323,25 @@ mod tests {
             .claim
             .contains("🔒 claimed (saisonnier:run-main (saisonnier/run-main))"));
         assert!(locked_main_row.claim.contains("🤖"));
+
+        let pooled_main_row = format_worktree_row(&WorktreeRowInput {
+            is_current: true,
+            name: "web-ui",
+            head_sha: "1234567890",
+            branch: Some("main"),
+            sync_status: Some(SyncStatus::UpToDate),
+            is_detached: false,
+            is_main: true,
+            is_main_pooled: true,
+            locked: None,
+            marker: None,
+            attached: false,
+            has_active_run: false,
+            run_profile_label: None,
+            run_in_tmux: false,
+            run_duration_label: None,
+            path: "/Users/dev/web-ui",
+        });
+        assert!(pooled_main_row.claim.contains("(main, pooled)"));
     }
 }

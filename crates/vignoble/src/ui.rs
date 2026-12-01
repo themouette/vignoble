@@ -1907,7 +1907,7 @@ pub(crate) fn collect_app_state_with_current_root(
         default_model: ctx.config.default_model.clone(),
         branch_template: ctx.config.branch_template.clone(),
         base: ctx.config.resolve_base_ref(&ctx.git, None),
-        use_main_worktree: ctx.config.use_main_worktree,
+        use_main_worktree: git_core::worktree::is_main_worktree_pooled(&ctx.git),
         profiles,
         tmux_available: tmux::is_tmux_program_available(tmux_bin),
     };
