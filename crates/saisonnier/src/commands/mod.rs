@@ -79,8 +79,7 @@ impl ExecutionContext {
     }
 }
 
-/// Reconcile `running` receipts whose worker process exited and update `end_sha` from
-/// `refs/heads/<branch>` when a held worktree is released.
+/// Reconciles `running` receipts after process exit, releases clean worktrees held by finished runs, and updates `dirty` receipts when their branch advances.
 pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
     reconcile_running_receipts_with_inline(ctx, ExecutionContext::should_run_inline(false))
 }
@@ -90,11 +89,12 @@ pub fn reconcile_running_receipts_with_inline(
     inline: bool,
 ) -> Result<usize> {
     let mut reconciled = 0;
-    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let mut worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let all_receipts = ctx.store.list_receipts()?;
     let mut crashed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
     let mut completed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
 
-    for mut receipt in ctx.store.list_receipts()? {
+    for mut receipt in all_receipts.clone() {
         let mut session_id_updated = false;
         if let Some(session_path) = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
         {
@@ -113,12 +113,22 @@ pub fn reconcile_running_receipts_with_inline(
         let metadata_updated = session_id_updated || pr_urls_updated;
 
         if receipt.status != RunStatus::Running {
+            let mut orphaned_released = false;
+            if matches!(receipt.status, RunStatus::Completed | RunStatus::NoChanges)
+                && !is_receipt_process_alive(&receipt)
+                && reconcile_orphaned_finished_worktree(ctx, &worktrees, &receipt)
+            {
+                worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                orphaned_released = true;
+            }
+
             let prev_status = receipt.status;
-            let branch_updated = reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)?;
+            let branch_updated =
+                reconcile_released_receipt_branch(ctx, &worktrees, &all_receipts, &mut receipt)?;
             if metadata_updated && !branch_updated {
                 ctx.store.write_receipt(&receipt)?;
             }
-            if branch_updated || metadata_updated {
+            if branch_updated || metadata_updated || orphaned_released {
                 reconciled += 1;
             }
             if branch_updated
@@ -388,6 +398,7 @@ impl TargetScope {
                 include_all_statuses,
             } => {
                 receipt.status != RunStatus::Running
+                    && (explicit_target || !is_receipt_process_alive(receipt))
                     && (explicit_target
                         || include_all_statuses
                         || matches!(receipt.status, RunStatus::Completed | RunStatus::NoChanges))
@@ -488,7 +499,7 @@ pub fn resolve_filtered_targets_in(
                         receipt.run_id
                     );
                 }
-                if matches_filters(&receipt.labels) {
+                if scope.accepts_run(&receipt, true) && matches_filters(&receipt.labels) {
                     push_unique_run(&mut runs, receipt);
                 }
             }
@@ -706,9 +717,11 @@ pub(crate) fn reconcile_crashed_worktree(
         let head_unchanged = worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
             == Some(receipt.start_sha.as_str());
 
-        if clean && head_unchanged {
-            let _ = detach_worktree_head(&ctx.git, &wt.path);
-            let _ = unlock_worktree(&ctx.git, &wt.path);
+        if clean
+            && head_unchanged
+            && detach_worktree_head(&ctx.git, &wt.path).is_ok()
+            && unlock_worktree(&ctx.git, &wt.path).is_ok()
+        {
             let _ = clear_agent_marker(&ctx.git, &wt.short_name);
         } else {
             let _ = set_agent_marker(&ctx.git, &wt.short_name, "⚠️");
@@ -716,15 +729,64 @@ pub(crate) fn reconcile_crashed_worktree(
     }
 }
 
+pub(crate) fn reconcile_orphaned_finished_worktree(
+    ctx: &ExecutionContext,
+    worktrees: &[git_core::WorktreeInfo],
+    receipt: &crate::store::RunReceipt,
+) -> bool {
+    let Some(wt) = worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+    else {
+        return false;
+    };
+
+    let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
+    let head_matches = match receipt.end_sha.as_deref() {
+        Some(expected_end) => {
+            worktree_head_sha(&ctx.git, &wt.path).ok().as_deref() == Some(expected_end)
+        }
+        None => false,
+    };
+    let branch_matches = wt.branch_name() == Some(receipt.branch.as_str())
+        || matches!(wt.head, git_core::WorktreeHead::Detached);
+
+    if clean
+        && head_matches
+        && branch_matches
+        && detach_worktree_head(&ctx.git, &wt.path).is_ok()
+        && unlock_worktree(&ctx.git, &wt.path).is_ok()
+    {
+        let _ = clear_agent_marker(&ctx.git, &wt.short_name);
+        return true;
+    }
+
+    let _ = set_agent_marker(&ctx.git, &wt.short_name, "⚠️");
+    false
+}
+
 fn reconcile_released_receipt_branch(
     ctx: &ExecutionContext,
     worktrees: &[git_core::WorktreeInfo],
+    all_receipts: &[crate::store::RunReceipt],
     receipt: &mut crate::store::RunReceipt,
 ) -> Result<bool> {
-    let still_locked_by_run = worktrees
+    if receipt.status != RunStatus::Dirty {
+        return Ok(false);
+    }
+
+    let still_locked = worktrees.iter().any(|w| {
+        is_worktree_owned_by_run(w, &receipt.run_id)
+            || (w.locked.is_some() && w.branch_name() == Some(receipt.branch.as_str()))
+    });
+    if still_locked {
+        return Ok(false);
+    }
+
+    if all_receipts
         .iter()
-        .any(|w| is_worktree_owned_by_run(w, &receipt.run_id));
-    if still_locked_by_run {
+        .any(|other| other.branch == receipt.branch && other.run_id > receipt.run_id)
+    {
         return Ok(false);
     }
 
@@ -736,24 +798,21 @@ fn reconcile_released_receipt_branch(
         return Ok(false);
     };
 
-    let mut changed = false;
     if let Some(ref current_end) = receipt.end_sha {
-        if current_end == &branch_sha || ctx.git.is_ancestor(&branch_sha, current_end) {
+        if current_end != &branch_sha && ctx.git.is_ancestor(&branch_sha, current_end) {
             return Ok(false);
         }
     }
-    if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
-        receipt.end_sha = Some(branch_sha.clone());
-        changed = true;
-    }
 
-    if matches!(receipt.status, RunStatus::Dirty | RunStatus::NoChanges)
-        && branch_sha != receipt.start_sha
-    {
+    let mut changed = false;
+    if branch_sha != receipt.start_sha {
+        if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
+            receipt.end_sha = Some(branch_sha);
+        }
         receipt.status = RunStatus::Completed;
         changed = true;
-    } else if receipt.status == RunStatus::Dirty && branch_sha == receipt.start_sha {
-        receipt.status = RunStatus::NoChanges;
+    } else if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
+        receipt.end_sha = Some(branch_sha);
         changed = true;
     }
 
@@ -1280,6 +1339,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(by_explicit_and_filter.tasks, vec![t1]);
-        assert_eq!(by_explicit_and_filter.runs, vec![r_completed]);
+        assert_eq!(by_explicit_and_filter.runs, vec![r_completed.clone()]);
+
+        // 6. TargetScope::FinishedRuns skips finished receipts whose worker process is still alive
+        //    during bulk selection, while allowing explicit target resolution for `clean --force <id>`.
+        let mut r_completed_alive = make_receipt(
+            &store,
+            "20261128-0013-alive",
+            "merlot",
+            "feat/r-alive",
+            RunStatus::Completed,
+            "2026-11-28T00:13:00Z",
+        );
+        r_completed_alive.labels = make_labels(&[("feature", "auth")]);
+        r_completed_alive.pid = Some(std::process::id());
+        store.write_receipt(&r_completed_alive).unwrap();
+
+        let clean_bulk_with_alive = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::FinishedRuns {
+                include_all_statuses: false,
+            },
+            &[],
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(clean_bulk_with_alive.runs, vec![r_completed]);
+
+        let clean_explicit_alive = resolve_filtered_targets_in(
+            &store,
+            &worktrees,
+            TargetScope::FinishedRuns {
+                include_all_statuses: false,
+            },
+            std::slice::from_ref(&r_completed_alive.run_id),
+            &auth_filter,
+        )
+        .unwrap();
+        assert_eq!(clean_explicit_alive.runs, vec![r_completed_alive]);
     }
 }

@@ -6394,3 +6394,564 @@ rm -f dirty-main.txt
     let resumed_receipt = env.store().read_receipt(&main_receipt.run_id).unwrap();
     assert_eq!(resumed_receipt.status, RunStatus::Completed);
 }
+
+#[test]
+fn test_reconcile_self_heals_orphaned_finished_worktree_locks_and_guards_dirty_or_diverged_worktrees(
+) {
+    let env = TestEnv::setup(&["syrah"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "done $SAISONNIER_BRANCH" > "out-$SAISONNIER_RUN_ID.txt"
+git add "out-$SAISONNIER_RUN_ID.txt"
+git commit -m "Complete $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let base_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    let no_changes_id = "20261201-010001-orphannoop".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/orphaned-no-changes"]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/orphaned-no-changes)",
+            no_changes_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let no_changes_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: no_changes_id.clone(),
+        task_id: "20261201-010000-task1".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/orphaned-no-changes".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: base_sha.clone(),
+        end_sha: Some(base_sha.clone()),
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&no_changes_id),
+        log_path: env.store().log_path(&no_changes_id),
+        session_path: env.store().session_path(&no_changes_id),
+        session_id: "00000000-0000-4000-8000-000000000401".to_string(),
+        tmux_session: "nonexistent-saisonnier-orphan-noop".to_string(),
+        pid: None,
+        started_at: "2026-12-01T01:00:01Z".to_string(),
+        finished_at: Some("2026-12-01T01:00:05Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::NoChanges,
+        summary: Some("No changes needed".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+    };
+    env.store().write_receipt(&no_changes_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.head, WorktreeHead::Detached);
+    assert_eq!(syrah.locked, None);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+
+    let completed_id = "20261201-010002-orphanok".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/orphaned-completed"]);
+    fs::write(syrah_path.join("completed.txt"), "completed work\n").unwrap();
+    run_git(&syrah_path, &["add", "completed.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Completed work"]);
+    let completed_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/orphaned-completed)",
+            completed_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let completed_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: completed_id.clone(),
+        task_id: "20261201-010002-task2".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/orphaned-completed".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: base_sha.clone(),
+        end_sha: Some(completed_sha),
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&completed_id),
+        log_path: env.store().log_path(&completed_id),
+        session_path: env.store().session_path(&completed_id),
+        session_id: "00000000-0000-4000-8000-000000000402".to_string(),
+        tmux_session: "nonexistent-saisonnier-orphan-ok".to_string(),
+        pid: None,
+        started_at: "2026-12-01T01:00:10Z".to_string(),
+        finished_at: Some("2026-12-01T01:00:20Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Completed,
+        summary: Some("Completed".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+    };
+    env.store().write_receipt(&completed_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/after-orphaned",
+            "Task after orphaned lock recovery",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let after_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/after-orphaned")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_receipt.status, RunStatus::Completed);
+    assert_eq!(after_receipt.cep, "syrah");
+
+    let dirty_orphan_id = "20261201-010003-orphandirty".to_string();
+    run_git(
+        &syrah_path,
+        &["checkout", "-b", "feat/orphaned-dirty", &base_sha],
+    );
+    fs::write(syrah_path.join("untracked-dirty.txt"), "dirty\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/orphaned-dirty)",
+            dirty_orphan_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut dirty_orphan_receipt = no_changes_receipt.clone();
+    dirty_orphan_receipt.run_id = dirty_orphan_id.clone();
+    dirty_orphan_receipt.branch = "feat/orphaned-dirty".to_string();
+    dirty_orphan_receipt.end_sha = Some(base_sha.clone());
+    env.store().write_receipt(&dirty_orphan_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.branch_name(), Some("feat/orphaned-dirty"));
+    assert!(syrah.locked.is_some());
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    fs::remove_file(syrah_path.join("untracked-dirty.txt")).unwrap();
+    git_core::worktree::detach_worktree_head(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
+    env.store().remove_receipt(&dirty_orphan_id).unwrap();
+
+    let wrong_branch_id = "20261201-010004-wrongbranch".to_string();
+    run_git(&syrah_path, &["checkout", "-B", "other-branch", &base_sha]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/expected-branch)",
+            wrong_branch_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut wrong_branch_receipt = no_changes_receipt.clone();
+    wrong_branch_receipt.run_id = wrong_branch_id.clone();
+    wrong_branch_receipt.branch = "feat/expected-branch".to_string();
+    wrong_branch_receipt.end_sha = Some(base_sha.clone());
+    env.store().write_receipt(&wrong_branch_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.branch_name(), Some("other-branch"));
+    assert!(syrah.locked.is_some());
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    git_core::worktree::detach_worktree_head(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
+    env.store().remove_receipt(&wrong_branch_id).unwrap();
+
+    let diverged_id = "20261201-010005-diverged".to_string();
+    run_git(
+        &syrah_path,
+        &["checkout", "-b", "feat/orphaned-diverged", &base_sha],
+    );
+    fs::write(syrah_path.join("extra.txt"), "extra commit\n").unwrap();
+    run_git(&syrah_path, &["add", "extra.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Extra manual commit"]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/orphaned-diverged)",
+            diverged_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let mut diverged_receipt = no_changes_receipt;
+    diverged_receipt.run_id = diverged_id;
+    diverged_receipt.branch = "feat/orphaned-diverged".to_string();
+    diverged_receipt.end_sha = Some(base_sha);
+    env.store().write_receipt(&diverged_receipt).unwrap();
+
+    env.cmd().args(["list"]).assert().success();
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.branch_name(), Some("feat/orphaned-diverged"));
+    assert!(syrah.locked.is_some());
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+}
+
+#[test]
+fn test_shared_branch_continue_from_preserves_no_changes_receipt_and_fires_on_completed_once() {
+    let env = TestEnv::setup(&["syrah"]);
+    let hooks_log = env._tmp.path().join("shared-branch-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "noop"
+
+[saisonnier.hooks]
+on_completed = '''
+printf 'on_completed:%s:%s:%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" >> "{hooks_log}"
+'''
+
+[saisonnier.profiles.noop]
+run = "echo nothing changed"
+
+[saisonnier.profiles.committer]
+run = '''
+set -eu
+echo "followup work" > "followup-$SAISONNIER_RUN_ID.txt"
+git add "followup-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit from $SAISONNIER_RUN_ID"
+'''
+"#,
+        hooks_log = hooks_log.display(),
+    ));
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--profile",
+            "noop",
+            "-b",
+            "feat/shared",
+            "First run with no changes",
+        ])
+        .assert()
+        .success();
+
+    let r1 = env
+        .store()
+        .find_receipt_by_branch("feat/shared")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::NoChanges);
+    assert_eq!(r1.end_sha.as_deref(), Some(r1.start_sha.as_str()));
+    assert!(!hooks_log.exists());
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--profile",
+            "committer",
+            "--continue-from",
+            &r1.run_id,
+            "Follow-up run that commits on feat/shared",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["list"]).assert().success();
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    let r1_after = env.store().read_receipt(&r1.run_id).unwrap();
+    assert_eq!(r1_after.status, RunStatus::NoChanges);
+    assert_eq!(
+        r1_after.end_sha.as_deref(),
+        Some(r1.start_sha.as_str()),
+        "r1 end_sha must not be overwritten by follow-up commits on the same branch"
+    );
+
+    let r2 = env
+        .store()
+        .find_receipt_by_branch("feat/shared")
+        .unwrap()
+        .unwrap();
+    assert_ne!(r2.run_id, r1.run_id);
+    assert_eq!(r2.status, RunStatus::Completed);
+    assert_ne!(r2.end_sha, Some(r1.start_sha));
+
+    let events: Vec<String> = fs::read_to_string(&hooks_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        events,
+        vec![format!("on_completed:{}:feat/shared:completed", r2.run_id)]
+    );
+}
+
+#[test]
+fn test_hook_worktree_isolation_and_inline_recursive_unhold_without_no_tick() {
+    let env = TestEnv::setup(&["syrah"]);
+    let hook_state_log = env._tmp.path().join("hook-worktree-state.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.hooks]
+on_completed = '''
+set -eu
+branch_in_wt="$(git -C "$SAISONNIER_WORKTREE_PATH" symbolic-ref --short HEAD)"
+locked_line="$(git -C "$SAISONNIER_WORKTREE_PATH" worktree list --porcelain | grep -F "locked saisonnier:$SAISONNIER_RUN_ID" || true)"
+printf 'on_completed:%s:%s:%s\n' "$SAISONNIER_BRANCH" "$branch_in_wt" "$locked_line" >> "{hook_state_log}"
+case "$SAISONNIER_LABELS" in
+  *step:1*)
+    saisonnier unhold -f depends-on:hook-step-1
+    ;;
+esac
+branch_after_unhold="$(git -C "$SAISONNIER_WORKTREE_PATH" symbolic-ref --short HEAD)"
+printf 'after_unhold:%s:%s\n' "$SAISONNIER_BRANCH" "$branch_after_unhold" >> "{hook_state_log}"
+'''
+post_run = '''
+set -eu
+branch_in_post="$(git -C "$SAISONNIER_WORKTREE_PATH" symbolic-ref --short HEAD)"
+printf 'post_run:%s:%s\n' "$SAISONNIER_BRANCH" "$branch_in_post" >> "{hook_state_log}"
+'''
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "work $SAISONNIER_BRANCH" > "work-$SAISONNIER_RUN_ID.txt"
+git add "work-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit $SAISONNIER_BRANCH"
+'''
+"#,
+        hook_state_log = hook_state_log.display(),
+    ));
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/hook-iso-1",
+            "-l",
+            "step:1",
+            "Step 1",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--hold",
+            "-b",
+            "feat/hook-iso-2",
+            "-l",
+            "depends-on:hook-step-1",
+            "Step 2",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let r1 = env
+        .store()
+        .find_receipt_by_branch("feat/hook-iso-1")
+        .unwrap()
+        .unwrap();
+    let r2 = env
+        .store()
+        .find_receipt_by_branch("feat/hook-iso-2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::Completed);
+    assert_eq!(r2.status, RunStatus::Completed);
+
+    let lines: Vec<String> = fs::read_to_string(&hook_state_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!(
+                "on_completed:feat/hook-iso-1:feat/hook-iso-1:locked saisonnier:{} (feat/hook-iso-1)",
+                r1.run_id
+            ),
+            "after_unhold:feat/hook-iso-1:feat/hook-iso-1".to_string(),
+            "post_run:feat/hook-iso-1:feat/hook-iso-1".to_string(),
+            format!(
+                "on_completed:feat/hook-iso-2:feat/hook-iso-2:locked saisonnier:{} (feat/hook-iso-2)",
+                r2.run_id
+            ),
+            "after_unhold:feat/hook-iso-2:feat/hook-iso-2".to_string(),
+            "post_run:feat/hook-iso-2:feat/hook-iso-2".to_string(),
+        ]
+    );
+
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.head, WorktreeHead::Detached);
+    assert_eq!(syrah.locked, None);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+
+    // Scenario: a post_run hook leaves uncommitted files after a clean run, keeping the worktree locked with ⚠️.
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "noop"
+
+[saisonnier.hooks]
+post_run = '''
+echo "hook dirtied" > "$SAISONNIER_WORKTREE_PATH/hook-dirty.txt"
+'''
+
+[saisonnier.profiles.noop]
+run = "echo clean agent exit"
+"#,
+    );
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/hook-dirtied",
+            "Hook dirties worktree",
+        ])
+        .assert()
+        .success();
+
+    let dirty_hook_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/hook-dirtied")
+        .unwrap()
+        .unwrap();
+    assert_eq!(dirty_hook_receipt.status, RunStatus::NoChanges);
+    let dirty_hook_log = fs::read_to_string(&dirty_hook_receipt.log_path).unwrap();
+    assert!(dirty_hook_log
+        .contains("has uncommitted changes after lifecycle hooks; keeping worktree locked"));
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.branch_name(), Some("feat/hook-dirtied"));
+    assert!(syrah.locked.is_some());
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    let syrah_path = env.cep_path("syrah");
+    fs::remove_file(syrah_path.join("hook-dirty.txt")).unwrap();
+    git_core::worktree::detach_worktree_head(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
+
+    // Scenario: persistent index.lock during post-hook release keeps syrah locked with ⚠️,
+    // and removing index.lock allows subsequent reconciliation to self-heal syrah.
+    let syrah_git_dir = PathBuf::from(run_git(&syrah_path, &["rev-parse", "--git-dir"]));
+    let syrah_git_dir = if syrah_git_dir.is_absolute() {
+        syrah_git_dir
+    } else {
+        syrah_path.join(syrah_git_dir)
+    };
+    let index_lock_path = syrah_git_dir.join("index.lock");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "noop"
+
+[saisonnier.hooks]
+post_run = '''
+touch "{index_lock}"
+'''
+
+[saisonnier.profiles.noop]
+run = "echo clean agent exit"
+"#,
+        index_lock = index_lock_path.display(),
+    ));
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/detach-exhausted",
+            "Detach retries exhausted by index.lock",
+        ])
+        .assert()
+        .success();
+
+    let lock_exhausted_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/detach-exhausted")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lock_exhausted_receipt.status, RunStatus::NoChanges);
+    let lock_exhausted_log = fs::read_to_string(&lock_exhausted_receipt.log_path).unwrap();
+    assert!(lock_exhausted_log.contains("Warning: failed to detach worktree 'syrah'"));
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.branch_name(), Some("feat/detach-exhausted"));
+    assert!(syrah.locked.is_some());
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    fs::remove_file(&index_lock_path).unwrap();
+    env.cmd().args(["list"]).assert().success();
+
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.head, WorktreeHead::Detached);
+    assert_eq!(syrah.locked, None);
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+}

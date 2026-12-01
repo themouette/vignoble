@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `saisonnier`: Centralize target and label-filter resolution across `list`, `hold`, `unhold`, `cancel`, `clean`, `label`, and `edit`, unify CLI filtering around `-f` / `--filter <FILTER>` (with `-l` / `--label <SPEC>` reserved for label mutations), change `saisonnier edit --file` short flag from `-f` to `-F`, and use `--force` (without `-f`) on `saisonnier clean`.
 
+### Fixed
+- `saisonnier` / `git-core`: Make `unlock_worktree` idempotent, retry `detach_worktree_head` on transient `index.lock` contention, keep `cep` worktrees locked until `on_completed` and `post_run` hooks finish while scoping `tick.lock` out of hook and recursive `--inline` tick execution, self-heal orphaned `saisonnier:<run_id>` locks on `completed` and `no_changes` receipts during reconciliation when clean and at `end_sha`, and restrict released-branch reconciliation strictly to unsuperseded `dirty` runs.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
