@@ -12,7 +12,7 @@ use cli_core::{
     config::resolve_repo_name,
     ui::{
         color_str, exit_on_cli_result, format_config_help_section, AGENT_BLOCKED_SYMBOL,
-        AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL,
+        AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL,
     },
 };
 use commands::{
@@ -126,7 +126,7 @@ fn status_format_and_symbols_help_section() -> String {
         AGENT_WAITING_SYMBOL,
         RUN_UNREAD_SYMBOL,
         color_str("✔", "green"),
-        color_str("⚠️", "orange"),
+        color_str(AGENT_WARNING_SYMBOL, "orange"),
         color_str("✖", "red"),
     )
 }

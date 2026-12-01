@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use cli_core::ui::{AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -173,10 +174,10 @@ impl RunStatus {
 
     pub fn badge(self) -> &'static str {
         match self {
-            Self::Running => "🤖",
+            Self::Running => AGENT_WORKING_SYMBOL,
             Self::Completed => "✔",
-            Self::NoChanges => "💬",
-            Self::Dirty | Self::Crashed => "⚠️",
+            Self::NoChanges => AGENT_WAITING_SYMBOL,
+            Self::Dirty | Self::Crashed => AGENT_WARNING_SYMBOL,
             Self::Failed | Self::Cancelled => "✖",
         }
     }

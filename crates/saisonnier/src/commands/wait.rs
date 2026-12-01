@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use cli_core::ui::{color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL};
+use cli_core::ui::{color_str, AgentMarker};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -243,28 +243,28 @@ pub fn evaluate_receipt_wait_state(
         return None;
     }
 
-    match marker {
-        Some(m) if m == AGENT_BLOCKED_SYMBOL => {
+    match marker.map(AgentMarker::from_raw) {
+        Some(m @ AgentMarker::Blocked) => {
             if until.is_empty() || until.contains(&WaitUntil::Blocked) {
                 Some(WaitOutcome {
                     receipt: receipt.clone(),
                     state: "blocked".to_string(),
-                    badge: AGENT_BLOCKED_SYMBOL.to_string(),
+                    badge: m.as_str().to_string(),
                     color: "yellow",
-                    marker: Some(m.to_string()),
+                    marker: marker.map(str::to_string),
                 })
             } else {
                 None
             }
         }
-        Some(m) if m == AGENT_WAITING_SYMBOL => {
+        Some(m @ AgentMarker::Waiting) => {
             if until.is_empty() || until.contains(&WaitUntil::Waiting) {
                 Some(WaitOutcome {
                     receipt: receipt.clone(),
                     state: "waiting".to_string(),
-                    badge: AGENT_WAITING_SYMBOL.to_string(),
+                    badge: m.as_str().to_string(),
                     color: "cyan",
-                    marker: Some(m.to_string()),
+                    marker: marker.map(str::to_string),
                 })
             } else {
                 None
@@ -296,7 +296,7 @@ pub fn print_outcome(outcome: &WaitOutcome, json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::SCHEMA_VERSION;
-    use cli_core::ui::AGENT_WORKING_SYMBOL;
+    use cli_core::ui::{AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL};
     use std::path::PathBuf;
 
     fn sample_receipt(status: RunStatus) -> RunReceipt {

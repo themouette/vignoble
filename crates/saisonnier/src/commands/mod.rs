@@ -24,7 +24,7 @@ use crate::{
     tmux,
 };
 use anyhow::{anyhow, bail, Result};
-use cli_core::ui::{AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL};
+use cli_core::ui::{AgentMarker, AGENT_WARNING_SYMBOL};
 pub use git_core::worktree::extract_saisonnier_run_id;
 use git_core::{
     worktree::{
@@ -36,8 +36,6 @@ use git_core::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-
-pub const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
@@ -608,10 +606,9 @@ pub fn resolve_default_resume_target_in(
                 .find(|wt| is_worktree_owned_by_run(wt, &r.run_id))
                 .and_then(|wt| markers.get(&wt.short_name))
                 .or_else(|| markers.get(&r.cep));
-            matches!(
-                marker.map(String::as_str),
-                Some(AGENT_QUESTION_SYMBOL | AGENT_WAITING_SYMBOL)
-            )
+            marker
+                .map(|m| AgentMarker::from_raw(m).needs_user_attention())
+                .unwrap_or(false)
         })
         .collect();
 
@@ -724,7 +721,7 @@ pub(crate) fn reconcile_crashed_worktree(
         {
             let _ = clear_agent_marker(&ctx.git, &wt.short_name);
         } else {
-            let _ = set_agent_marker(&ctx.git, &wt.short_name, "⚠️");
+            let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
         }
     }
 }
@@ -761,7 +758,7 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
         return true;
     }
 
-    let _ = set_agent_marker(&ctx.git, &wt.short_name, "⚠️");
+    let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
     false
 }
 
@@ -1112,28 +1109,37 @@ mod tests {
         );
         store.write_receipt(&r2).unwrap();
         let mut markers = HashMap::new();
-        markers.insert("syrah".to_string(), "⚠️".to_string());
+        markers.insert("syrah".to_string(), AGENT_WARNING_SYMBOL.to_string());
         markers.insert("merlot".to_string(), "🤖".to_string());
         let ambig_err = resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap_err();
         assert!(ambig_err
             .to_string()
             .contains("Multiple active or claimed saisonnier runs found"));
 
-        // 1 candidate has ❓ (`AGENT_QUESTION_SYMBOL`) -> prioritized over 🤖/⚠️.
-        markers.insert("merlot".to_string(), AGENT_QUESTION_SYMBOL.to_string());
+        // 1 candidate has ❓ (`AGENT_BLOCKED_SYMBOL`) -> prioritized over 🤖/⚠️.
+        markers.insert(
+            "merlot".to_string(),
+            cli_core::ui::AGENT_BLOCKED_SYMBOL.to_string(),
+        );
         let selected_question =
             resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap();
         assert_eq!(selected_question.run_id, "20261128-0002-bbb");
 
         // 1 candidate has 💬 (`AGENT_WAITING_SYMBOL`) -> prioritized over 🤖/⚠️.
         markers.insert("merlot".to_string(), "🤖".to_string());
-        markers.insert("syrah".to_string(), AGENT_WAITING_SYMBOL.to_string());
+        markers.insert(
+            "syrah".to_string(),
+            cli_core::ui::AGENT_WAITING_SYMBOL.to_string(),
+        );
         let selected_waiting =
             resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap();
         assert_eq!(selected_waiting.run_id, "20261128-0001-aaa");
 
         // Both candidates have ❓ / 💬 -> ambiguous error.
-        markers.insert("merlot".to_string(), AGENT_QUESTION_SYMBOL.to_string());
+        markers.insert(
+            "merlot".to_string(),
+            cli_core::ui::AGENT_BLOCKED_SYMBOL.to_string(),
+        );
         let ambig_waiting =
             resolve_default_resume_target_in(&store, &worktrees, &markers).unwrap_err();
         assert!(ambig_waiting

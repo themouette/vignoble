@@ -1,9 +1,7 @@
 use crate::commands::{ensure_not_managed_saisonnier, ExecutionContext};
 use anyhow::{anyhow, bail, Result};
 use clap::Args;
-use cli_core::ui::{
-    color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL,
-};
+use cli_core::ui::{color_str, AgentMarker, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
         clear_agent_marker, detach_worktree_head, extract_saisonnier_run_id, get_agent_marker,
@@ -13,8 +11,6 @@ use git_core::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ReleaseArgs {
@@ -74,9 +70,9 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
                 .map(|id| is_saisonnier_session_alive(&ctx.git, id))
                 .unwrap_or(false);
             let marker = get_agent_marker(&ctx.git, &wt.short_name);
-            let active_marker = match marker.as_deref() {
-                Some(m @ (AGENT_WORKING_SYMBOL | AGENT_QUESTION_SYMBOL)) => Some(m),
-                Some(m @ AGENT_WAITING_SYMBOL) if session_alive || saisonnier_run_id.is_none() => {
+            let active_marker = match marker.as_deref().map(AgentMarker::from_raw) {
+                Some(m @ (AgentMarker::Working | AgentMarker::Blocked)) => Some(m),
+                Some(m @ AgentMarker::Waiting) if session_alive || saisonnier_run_id.is_none() => {
                     Some(m)
                 }
                 _ => None,
@@ -85,7 +81,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
                 bail!(
                     "Worktree '{}' has an active saisonnier running ({}). Stop it with 'saisonnier cancel {}' or pass '--force'.",
                     wt.short_name,
-                    m,
+                    m.as_str(),
                     wt.short_name
                 );
             }

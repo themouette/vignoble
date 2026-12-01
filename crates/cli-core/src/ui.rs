@@ -17,7 +17,52 @@ pub const RED_CROSS_SYMBOL: &str = "✘ ";
 pub const AGENT_WORKING_SYMBOL: &str = "🤖";
 pub const AGENT_BLOCKED_SYMBOL: &str = "❓";
 pub const AGENT_WAITING_SYMBOL: &str = "💬";
+pub const AGENT_WARNING_SYMBOL: &str = "⚠️";
 pub const RUN_UNREAD_SYMBOL: &str = "✨";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMarker {
+    Working,
+    Blocked,
+    Waiting,
+    Warning,
+    Custom(String),
+}
+
+impl AgentMarker {
+    pub fn from_raw(raw: &str) -> Self {
+        match raw.trim() {
+            AGENT_WORKING_SYMBOL => Self::Working,
+            AGENT_BLOCKED_SYMBOL => Self::Blocked,
+            AGENT_WAITING_SYMBOL => Self::Waiting,
+            AGENT_WARNING_SYMBOL => Self::Warning,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Working => AGENT_WORKING_SYMBOL,
+            Self::Blocked => AGENT_BLOCKED_SYMBOL,
+            Self::Waiting => AGENT_WAITING_SYMBOL,
+            Self::Warning => AGENT_WARNING_SYMBOL,
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn attention_priority(&self) -> u8 {
+        match self {
+            Self::Blocked => 0,
+            Self::Waiting => 1,
+            Self::Working => 2,
+            Self::Warning | Self::Custom(_) => 3,
+        }
+    }
+
+    pub fn needs_user_attention(&self) -> bool {
+        matches!(self, Self::Blocked | Self::Waiting)
+    }
+}
 
 pub fn sync_symbols_help_section() -> String {
     format!(
@@ -295,6 +340,43 @@ mod tests {
             .starts_with("Configuration files in use (lowest to highest precedence):"));
         assert!(active_section.contains("/Users/dev/.config/vignoble/config.toml"));
         assert!(active_section.contains("/repo/.vignoble.toml"));
+    }
+
+    #[test]
+    fn test_agent_marker_parsing_priority_and_attention() {
+        let working = AgentMarker::from_raw("🤖");
+        assert_eq!(working, AgentMarker::Working);
+        assert_eq!(working.as_str(), AGENT_WORKING_SYMBOL);
+        assert_eq!(working.attention_priority(), 2);
+        assert!(!working.needs_user_attention());
+
+        let blocked = AgentMarker::from_raw(" ❓ ");
+        assert_eq!(blocked, AgentMarker::Blocked);
+        assert_eq!(blocked.as_str(), AGENT_BLOCKED_SYMBOL);
+        assert_eq!(blocked.attention_priority(), 0);
+        assert!(blocked.needs_user_attention());
+
+        let waiting = AgentMarker::from_raw("💬");
+        assert_eq!(waiting, AgentMarker::Waiting);
+        assert_eq!(waiting.as_str(), AGENT_WAITING_SYMBOL);
+        assert_eq!(waiting.attention_priority(), 1);
+        assert!(waiting.needs_user_attention());
+
+        let warning = AgentMarker::from_raw("⚠️");
+        assert_eq!(warning, AgentMarker::Warning);
+        assert_eq!(warning.as_str(), AGENT_WARNING_SYMBOL);
+        assert_eq!(warning.attention_priority(), 3);
+        assert!(!warning.needs_user_attention());
+
+        let custom = AgentMarker::from_raw("🔧");
+        assert_eq!(custom, AgentMarker::Custom("🔧".to_string()));
+        assert_eq!(custom.as_str(), "🔧");
+        assert_eq!(custom.attention_priority(), 3);
+        assert!(!custom.needs_user_attention());
+
+        assert!(blocked.attention_priority() < waiting.attention_priority());
+        assert!(waiting.attention_priority() < working.attention_priority());
+        assert!(working.attention_priority() < warning.attention_priority());
     }
 
     #[test]
