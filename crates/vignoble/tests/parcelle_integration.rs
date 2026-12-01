@@ -1644,7 +1644,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
              for last; do :; done\n\
              sanitized=$(printf '%s' \"$last\" | sed 's|/opt/homebrew/bin:/usr/local/bin:||g')\n\
              export HOME=\"{remote_home}\"\n\
-             export PATH=\"{bin_dir}:/usr/bin:/bin\"\n\
+             export PATH=\"{bin_dir}\"\n\
              export SHELL=\"{fake_login_shell}\"\n\
              eval \"$sanitized\"\n",
             remote_home = canonical_remote_home.display(),

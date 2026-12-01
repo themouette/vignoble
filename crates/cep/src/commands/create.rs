@@ -7,6 +7,7 @@ use git_core::worktree::{
 };
 use std::collections::HashSet;
 use std::fs;
+use std::path::PathBuf;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct CreateArgs {
@@ -34,17 +35,22 @@ pub struct CreateArgs {
     pub reason: Option<String>,
 }
 
-pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
+pub fn create_worktree_in_context(
+    ctx: &ExecutionContext,
+    name: Option<&str>,
+    branch: Option<&str>,
+    base: Option<&str>,
+) -> Result<(String, PathBuf)> {
     let worktrees = list_worktrees(&ctx.git)?;
     let existing_names: HashSet<String> = worktrees.into_iter().map(|wt| wt.short_name).collect();
 
-    let wt_name = match &args.name {
+    let wt_name = match name {
         Some(explicit) => {
             validate_worktree_name(explicit)?;
             if existing_names.contains(explicit) {
                 bail!("Worktree '{}' already exists", explicit);
             }
-            explicit.clone()
+            explicit.to_string()
         }
         None => pick_unused_cepage(&existing_names),
     };
@@ -56,9 +62,9 @@ pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let base_ref = ctx.config.resolve_base_ref(&ctx.git, args.base.as_deref());
+    let base_ref = ctx.config.resolve_base_ref(&ctx.git, base);
 
-    if let Some(branch) = &args.branch {
+    if let Some(branch) = branch {
         let branch_exists = ctx.git.branch_exists(branch, None);
         add_worktree_branch(
             &ctx.git,
@@ -70,6 +76,17 @@ pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
     } else {
         add_worktree_detached(&ctx.git, &target_path, base_ref.as_deref())?;
     }
+
+    Ok((wt_name, target_path))
+}
+
+pub fn execute(ctx: &ExecutionContext, args: &CreateArgs) -> Result<()> {
+    let (wt_name, target_path) = create_worktree_in_context(
+        ctx,
+        args.name.as_deref(),
+        args.branch.as_deref(),
+        args.base.as_deref(),
+    )?;
 
     let should_claim = args.claim || args.reason.is_some();
     if should_claim {

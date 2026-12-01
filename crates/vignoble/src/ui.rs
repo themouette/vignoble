@@ -207,19 +207,30 @@ pub(crate) struct RunView {
     pub attached: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WorktreeView {
     pub short_name: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default)]
     pub head_sha: String,
+    #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
     pub sync_status: Option<String>,
+    #[serde(default)]
     pub is_detached: bool,
+    #[serde(default)]
     pub is_main: bool,
+    #[serde(default)]
     pub is_current: bool,
+    #[serde(default)]
     pub locked: Option<String>,
+    #[serde(default)]
     pub marker: Option<String>,
+    #[serde(default)]
     pub dirty: bool,
+    #[serde(default)]
     pub attached: bool,
 }
 

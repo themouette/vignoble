@@ -1,18 +1,17 @@
 use crate::ui::{
     collect_app_state_with_current_root, dispatch_parcelle_rpc_with_ssh, AppStateResponse,
-    ParcelleRpcError,
+    ParcelleRpcError, WorktreeView,
 };
 use anyhow::Result;
 use cep::commands::list::{
     format_worktree_row, format_worktree_row_line, sync_status_from_label, FormattedWorktreeRow,
     WorktreeColumnWidths, WorktreeRowInput,
 };
+pub use cep::parcelle::{discover_target_parcelles, ResolvedParcelle as TargetParcelle};
 use clap::Args;
 use cli_core::{
     config::{resolve_repo_name, PathExpandContext},
-    parcelle::{
-        derive_local_parcelle_name, load_registered_parcelles, resolve_parcelle, ParcelleConfig,
-    },
+    parcelle::load_registered_parcelles,
     ui::{color_str, AGENT_WORKING_SYMBOL},
     version::API_VERSION,
 };
@@ -23,7 +22,6 @@ use saisonnier::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -38,14 +36,6 @@ pub struct ListArgs {
     /// Output machine-readable JSON
     #[arg(long = "json")]
     pub json: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TargetParcelle {
-    pub name: String,
-    pub config: ParcelleConfig,
-    pub planted: bool,
-    pub is_current: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,38 +135,11 @@ pub(crate) struct StateInventoryPayload {
     #[serde(default)]
     pub api_version: Option<u32>,
     #[serde(default)]
-    pub worktrees: Vec<WorktreeInventoryItem>,
+    pub worktrees: Vec<WorktreeView>,
     #[serde(default)]
     pub active: Vec<ActiveRunSummary>,
     #[serde(default)]
     pub queued: Vec<QueuedTaskSummary>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct WorktreeInventoryItem {
-    pub short_name: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub head_sha: String,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub sync_status: Option<String>,
-    #[serde(default)]
-    pub is_detached: bool,
-    #[serde(default)]
-    pub is_main: bool,
-    #[serde(default)]
-    pub is_current: bool,
-    #[serde(default)]
-    pub locked: Option<String>,
-    #[serde(default)]
-    pub marker: Option<String>,
-    #[serde(default)]
-    pub dirty: bool,
-    #[serde(default)]
-    pub attached: bool,
 }
 
 impl From<AppStateResponse> for StateInventoryPayload {
@@ -214,30 +177,11 @@ impl From<AppStateResponse> for StateInventoryPayload {
             })
             .collect();
 
-        let worktrees = state
-            .worktrees
-            .into_iter()
-            .map(|wt| WorktreeInventoryItem {
-                short_name: wt.short_name,
-                path: wt.path,
-                head_sha: wt.head_sha,
-                branch: wt.branch,
-                sync_status: wt.sync_status,
-                is_detached: wt.is_detached,
-                is_main: wt.is_main,
-                is_current: wt.is_current,
-                locked: wt.locked,
-                marker: wt.marker,
-                dirty: wt.dirty,
-                attached: wt.attached,
-            })
-            .collect();
-
         Self {
             main_repo_root: state.main_repo_root,
             version: Some(state.version),
             api_version: Some(state.api_version),
-            worktrees,
+            worktrees: state.worktrees,
             active,
             queued,
         }
@@ -246,147 +190,6 @@ impl From<AppStateResponse> for StateInventoryPayload {
 
 fn canonicalize_or_keep(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn normalize_registered_local_paths(
-    parcelles: &BTreeMap<String, ParcelleConfig>,
-    expand_ctx: &PathExpandContext,
-) -> BTreeMap<String, ParcelleConfig> {
-    parcelles
-        .iter()
-        .map(|(name, cfg)| {
-            let mut normalized = cfg.clone();
-            if normalized.is_local() {
-                let expanded = expand_ctx.expand_path(normalized.path.trim());
-                let canonical = canonicalize_or_keep(&expanded);
-                normalized.path = canonical.to_string_lossy().into_owned();
-            }
-            (name.clone(), normalized)
-        })
-        .collect()
-}
-
-fn derive_implicit_current_name(
-    canonical_root: &Path,
-    normalized_registered: &BTreeMap<String, ParcelleConfig>,
-) -> String {
-    derive_local_parcelle_name(canonical_root, normalized_registered).unwrap_or_else(|_| {
-        canonical_root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("current")
-            .to_string()
-    })
-}
-
-/// Resolve the ordered list of parcelles to inspect from the current directory and registry.
-pub fn discover_target_parcelles(
-    cwd: &Path,
-    expand_ctx: &PathExpandContext,
-    registered: &BTreeMap<String, ParcelleConfig>,
-    filter: Option<&str>,
-    debug: bool,
-) -> Result<Vec<TargetParcelle>> {
-    let normalized_registered = normalize_registered_local_paths(registered, expand_ctx);
-    let cwd_git = GitRunner::new(cwd, debug);
-    let cwd_main_root = cwd_git
-        .main_repo_root()
-        .ok()
-        .map(|p| canonicalize_or_keep(&p));
-
-    let planted_current_name = cwd_main_root.as_ref().and_then(|cur_root| {
-        normalized_registered
-            .iter()
-            .find(|(_, cfg)| cfg.is_local() && Path::new(&cfg.path) == cur_root)
-            .map(|(name, _)| name.clone())
-    });
-
-    let implicit_current = match (&cwd_main_root, &planted_current_name) {
-        (Some(cur_root), None) => {
-            let name = derive_implicit_current_name(cur_root, &normalized_registered);
-            Some(TargetParcelle {
-                name,
-                config: ParcelleConfig::local(cur_root.to_string_lossy().into_owned()),
-                planted: false,
-                is_current: true,
-            })
-        }
-        _ => None,
-    };
-
-    if let Some(raw_filter) = filter.map(str::trim).filter(|f| !f.is_empty()) {
-        if raw_filter == "." {
-            if let Some(ref cur_name) = planted_current_name {
-                if let Some(cfg) = registered.get(cur_name) {
-                    return Ok(vec![TargetParcelle {
-                        name: cur_name.clone(),
-                        config: cfg.clone(),
-                        planted: true,
-                        is_current: true,
-                    }]);
-                }
-            }
-            if let Some(implicit) = implicit_current {
-                return Ok(vec![implicit]);
-            }
-            anyhow::bail!(
-                "Current directory '{}' is not inside a Git repository.",
-                cwd.display()
-            );
-        }
-
-        if !registered.contains_key(raw_filter) {
-            if let Some(implicit) = implicit_current {
-                if implicit.name == raw_filter {
-                    return Ok(vec![implicit]);
-                }
-            }
-        }
-
-        match resolve_parcelle(registered, raw_filter) {
-            Ok((resolved_name, cfg)) => {
-                let is_current = planted_current_name.as_deref() == Some(resolved_name);
-                return Ok(vec![TargetParcelle {
-                    name: resolved_name.to_string(),
-                    config: cfg.clone(),
-                    planted: true,
-                    is_current,
-                }]);
-            }
-            Err(err) => {
-                return Err(err.into());
-            }
-        }
-    }
-
-    let mut targets = Vec::new();
-    if let Some(implicit) = implicit_current {
-        targets.push(implicit);
-    } else if let Some(ref cur_name) = planted_current_name {
-        if let Some(cfg) = registered.get(cur_name) {
-            targets.push(TargetParcelle {
-                name: cur_name.clone(),
-                config: cfg.clone(),
-                planted: true,
-                is_current: true,
-            });
-        }
-    }
-
-    for (name, cfg) in registered {
-        if planted_current_name.as_deref() == Some(name.as_str()) {
-            continue;
-        }
-        targets.push(TargetParcelle {
-            name: name.clone(),
-            config: cfg.clone(),
-            planted: true,
-            is_current: false,
-        });
-    }
-
-    Ok(targets)
 }
 
 /// Collect inventory across all target parcelles in parallel while preserving target order.
@@ -779,6 +582,8 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cli_core::parcelle::ParcelleConfig;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::process::Command as StdCommand;
     use tempfile::tempdir;

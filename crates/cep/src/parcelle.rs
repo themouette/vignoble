@@ -2,7 +2,7 @@ use crate::{
     commands::{
         cd::{self, CdArgs},
         claim::{claim_worktree_in_context, ClaimArgs, ClaimWorktreeSpec},
-        create::{self, validate_worktree_name, CreateArgs},
+        create::{self, CreateArgs},
         detach::{self, DetachArgs},
         ensure_not_managed_saisonnier,
         list::{self, ListArgs},
@@ -11,7 +11,6 @@ use crate::{
         ExecutionContext,
     },
     config::EffectiveConfig,
-    names::pick_unused_cepage,
 };
 use anyhow::{anyhow, bail, Result};
 use cli_core::{
@@ -28,16 +27,9 @@ use cli_core::{
     tmux_socket_name,
     ui::{color_str, GREEN_TICK_SYMBOL},
 };
-use git_core::{
-    worktree::{
-        add_worktree_branch, add_worktree_detached, list_worktrees, resolve_worktree_target,
-        set_history_path,
-    },
-    GitRunner,
-};
+use git_core::{worktree::set_history_path, GitRunner};
 use std::{
-    collections::{BTreeMap, HashSet},
-    env, fs,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
@@ -46,6 +38,17 @@ pub struct ResolvedParcelle {
     pub name: String,
     pub config: ParcelleConfig,
     pub planted: bool,
+    pub is_current: bool,
+}
+
+impl ResolvedParcelle {
+    pub fn remote_host(&self) -> Option<&str> {
+        self.config
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -56,20 +59,6 @@ pub struct ClaimOptions<'a> {
     pub reason: Option<&'a str>,
     pub create: bool,
     pub force: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct VisitParcelleOptions<'a> {
-    pub target: &'a str,
-    pub claim: bool,
-    pub create: bool,
-    pub branch: Option<&'a str>,
-    pub base: Option<&'a str>,
-    pub reason: Option<&'a str>,
-    pub force: bool,
-    pub print_path: bool,
-    pub no_cd: bool,
-    pub shell_eval: bool,
 }
 
 /// Return true when `raw` is `"-"`, has an explicit local path prefix, or exists on the local filesystem.
@@ -234,20 +223,29 @@ fn normalize_registered_local_paths(
         .collect()
 }
 
-/// Resolve a parcelle query against registered parcelles and the implicit current repository.
-pub fn resolve_target_parcelle(
-    query: &str,
+fn derive_implicit_current_name(
+    canonical_root: &Path,
+    normalized_registered: &BTreeMap<String, ParcelleConfig>,
+) -> String {
+    derive_local_parcelle_name(canonical_root, normalized_registered).unwrap_or_else(|_| {
+        canonical_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("current")
+            .to_string()
+    })
+}
+
+/// Resolve the ordered list of parcelles to inspect from the current directory and registry.
+pub fn discover_target_parcelles(
     cwd: &Path,
     expand_ctx: &PathExpandContext,
+    registered: &BTreeMap<String, ParcelleConfig>,
+    filter: Option<&str>,
     debug: bool,
-) -> Result<ResolvedParcelle> {
-    let registered = load_registered_parcelles(expand_ctx)?;
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Err(resolve_parcelle(&registered, trimmed).unwrap_err().into());
-    }
-
-    let normalized_registered = normalize_registered_local_paths(&registered, expand_ctx);
+) -> Result<Vec<ResolvedParcelle>> {
+    let normalized_registered = normalize_registered_local_paths(registered, expand_ctx);
     let cwd_main_root = GitRunner::new(cwd, debug)
         .main_repo_root()
         .ok()
@@ -260,65 +258,100 @@ pub fn resolve_target_parcelle(
             .map(|(name, _)| name.clone())
     });
 
-    if trimmed == "." {
-        if let Some(ref cur_name) = planted_current_name {
-            if let Some(cfg) = registered.get(cur_name) {
-                return Ok(ResolvedParcelle {
-                    name: cur_name.clone(),
-                    config: cfg.clone(),
-                    planted: true,
-                });
+    let implicit_current = match (&cwd_main_root, &planted_current_name) {
+        (Some(cur_root), None) => Some(ResolvedParcelle {
+            name: derive_implicit_current_name(cur_root, &normalized_registered),
+            config: ParcelleConfig::local(cur_root.to_string_lossy().into_owned()),
+            planted: false,
+            is_current: true,
+        }),
+        _ => None,
+    };
+
+    if let Some(raw_filter) = filter.map(str::trim).filter(|f| !f.is_empty()) {
+        if raw_filter == "." {
+            if let Some(ref cur_name) = planted_current_name {
+                if let Some(cfg) = registered.get(cur_name) {
+                    return Ok(vec![ResolvedParcelle {
+                        name: cur_name.clone(),
+                        config: cfg.clone(),
+                        planted: true,
+                        is_current: true,
+                    }]);
+                }
+            }
+            if let Some(implicit) = implicit_current {
+                return Ok(vec![implicit]);
+            }
+            bail!(
+                "Current directory '{}' is not inside a Git repository.",
+                cwd.display()
+            );
+        }
+
+        if !registered.contains_key(raw_filter) {
+            if let Some(implicit) = implicit_current {
+                if implicit.name == raw_filter {
+                    return Ok(vec![implicit]);
+                }
             }
         }
-        if let Some(cur_root) = cwd_main_root {
-            let implicit_name = derive_local_parcelle_name(&cur_root, &normalized_registered)
-                .unwrap_or_else(|_| {
-                    cur_root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("current")
-                        .to_string()
-                });
-            return Ok(ResolvedParcelle {
-                name: implicit_name,
-                config: ParcelleConfig::local(cur_root.to_string_lossy().into_owned()),
-                planted: false,
+
+        let (resolved_name, cfg) = resolve_parcelle(registered, raw_filter)?;
+        let is_current = planted_current_name.as_deref() == Some(resolved_name);
+        return Ok(vec![ResolvedParcelle {
+            name: resolved_name.to_string(),
+            config: cfg.clone(),
+            planted: true,
+            is_current,
+        }]);
+    }
+
+    let mut targets = Vec::new();
+    if let Some(implicit) = implicit_current {
+        targets.push(implicit);
+    } else if let Some(ref cur_name) = planted_current_name {
+        if let Some(cfg) = registered.get(cur_name) {
+            targets.push(ResolvedParcelle {
+                name: cur_name.clone(),
+                config: cfg.clone(),
+                planted: true,
+                is_current: true,
             });
         }
-        bail!(
-            "Current directory '{}' is not inside a Git repository.",
-            cwd.display()
-        );
     }
 
-    if !registered.contains_key(trimmed) && planted_current_name.is_none() {
-        if let Some(ref cur_root) = cwd_main_root {
-            let implicit_name = derive_local_parcelle_name(cur_root, &normalized_registered)
-                .unwrap_or_else(|_| {
-                    cur_root
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("current")
-                        .to_string()
-                });
-            if implicit_name == trimmed {
-                return Ok(ResolvedParcelle {
-                    name: implicit_name,
-                    config: ParcelleConfig::local(cur_root.to_string_lossy().into_owned()),
-                    planted: false,
-                });
-            }
+    for (name, cfg) in registered {
+        if planted_current_name.as_deref() == Some(name.as_str()) {
+            continue;
         }
+        targets.push(ResolvedParcelle {
+            name: name.clone(),
+            config: cfg.clone(),
+            planted: true,
+            is_current: false,
+        });
     }
 
-    let (resolved_name, cfg) = resolve_parcelle(&registered, trimmed)?;
-    Ok(ResolvedParcelle {
-        name: resolved_name.to_string(),
-        config: cfg.clone(),
-        planted: true,
-    })
+    Ok(targets)
+}
+
+/// Resolve a single parcelle query against registered parcelles and the implicit current repository.
+pub fn resolve_target_parcelle(
+    query: &str,
+    cwd: &Path,
+    expand_ctx: &PathExpandContext,
+    debug: bool,
+) -> Result<ResolvedParcelle> {
+    let registered = load_registered_parcelles(expand_ctx)?;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err(resolve_parcelle(&registered, trimmed).unwrap_err().into());
+    }
+    discover_target_parcelles(cwd, expand_ctx, &registered, Some(trimmed), debug)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("No parcelle matching '{trimmed}'"))
 }
 
 /// Resolve `-P / --parcelle` or `<parcelle>:<cep>` targets for `cep remove`, ensuring all targets belong to one parcelle.
@@ -478,7 +511,7 @@ pub fn extract_remote_basename<'a>(remote_path: &'a str, fallback: &'a str) -> &
     }
 }
 
-fn sanitize_session_component(raw: &str) -> String {
+pub fn sanitize_session_component(raw: &str) -> String {
     raw.replace(['.', ':'], "_")
 }
 
@@ -694,42 +727,81 @@ pub fn record_local_history(process_cwd: &Path, target_ctx: &ExecutionContext) {
     }
 }
 
-pub fn execute_parcelle_list(args: &ListArgs, cwd: &Path, debug: bool) -> Result<()> {
-    let Some(ref p_query) = args.parcelle else {
-        unreachable!("execute_parcelle_list requires a parcelle query");
-    };
-    let expand_ctx = PathExpandContext::from_env()?;
-    let resolved = resolve_target_parcelle(p_query, cwd, &expand_ctx, debug)?;
-
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let cep_args = vec!["list".to_string()];
+fn dispatch_resolved_parcelle<F>(
+    resolved: &ResolvedParcelle,
+    expand_ctx: &PathExpandContext,
+    debug: bool,
+    remote_args: Vec<String>,
+    remote_empty_stdout_fallback: Option<String>,
+    local_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&ExecutionContext) -> Result<()>,
+{
+    if let Some(host) = resolved.remote_host() {
         let output = run_remote_cep_background(
             host,
             &resolved.name,
             &resolved.config.path,
-            &cep_args,
+            &remote_args,
             debug,
         )?;
         if !output.stderr.is_empty() {
             eprint!("{}", output.stderr_lossy());
         }
-        print!("{}", output.stdout_lossy());
+        let stdout = output.stdout_lossy();
+        if !stdout.trim().is_empty() {
+            print!("{stdout}");
+        } else if let Some(fallback) = remote_empty_stdout_fallback {
+            print!("{fallback}");
+        }
         return Ok(());
     }
 
     let ctx = build_local_cep_context(
         resolved.planted.then_some(resolved.name.as_str()),
         &resolved.config,
-        &expand_ctx,
+        expand_ctx,
         debug,
     )?;
-    list::execute(&ctx)
+    local_fn(&ctx)
+}
+
+fn dispatch_parcelle_cep<F>(
+    parcelle_query: &str,
+    cwd: &Path,
+    debug: bool,
+    remote_args: Vec<String>,
+    remote_empty_stdout_fallback: Option<String>,
+    local_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&ExecutionContext) -> Result<()>,
+{
+    let expand_ctx = PathExpandContext::from_env()?;
+    let resolved = resolve_target_parcelle(parcelle_query, cwd, &expand_ctx, debug)?;
+    dispatch_resolved_parcelle(
+        &resolved,
+        &expand_ctx,
+        debug,
+        remote_args,
+        remote_empty_stdout_fallback,
+        local_fn,
+    )
+}
+
+pub fn execute_parcelle_list(args: &ListArgs, cwd: &Path, debug: bool) -> Result<()> {
+    let Some(ref p_query) = args.parcelle else {
+        unreachable!("execute_parcelle_list requires a parcelle query");
+    };
+    dispatch_parcelle_cep(
+        p_query,
+        cwd,
+        debug,
+        vec!["list".to_string()],
+        None,
+        list::execute,
+    )
 }
 
 pub fn execute_parcelle_create(
@@ -738,56 +810,25 @@ pub fn execute_parcelle_create(
     cwd: &Path,
     debug: bool,
 ) -> Result<()> {
-    let expand_ctx = PathExpandContext::from_env()?;
-    let resolved = resolve_target_parcelle(parcelle_query, cwd, &expand_ctx, debug)?;
-
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let mut cep_args = vec!["create".to_string()];
-        if let Some(ref branch) = args.branch {
-            cep_args.push("--branch".to_string());
-            cep_args.push(branch.clone());
-        }
-        if let Some(ref base) = args.base {
-            cep_args.push("--base".to_string());
-            cep_args.push(base.clone());
-        }
-        if args.claim {
-            cep_args.push("--claim".to_string());
-        }
-        if let Some(ref reason) = args.reason {
-            cep_args.push("--reason".to_string());
-            cep_args.push(reason.clone());
-        }
-        if let Some(ref name) = args.name {
-            cep_args.push(name.clone());
-        }
-        let output = run_remote_cep_background(
-            host,
-            &resolved.name,
-            &resolved.config.path,
-            &cep_args,
-            debug,
-        )?;
-        if !output.stderr.is_empty() {
-            eprint!("{}", output.stderr_lossy());
-        }
-        print!("{}", output.stdout_lossy());
-        return Ok(());
+    let mut cep_args = vec!["create".to_string()];
+    if let Some(ref branch) = args.branch {
+        cep_args.extend(["--branch".to_string(), branch.clone()]);
     }
-
-    let ctx = build_local_cep_context(
-        resolved.planted.then_some(resolved.name.as_str()),
-        &resolved.config,
-        &expand_ctx,
-        debug,
-    )?;
-    create::execute(&ctx, args)
+    if let Some(ref base) = args.base {
+        cep_args.extend(["--base".to_string(), base.clone()]);
+    }
+    if args.claim {
+        cep_args.push("--claim".to_string());
+    }
+    if let Some(ref reason) = args.reason {
+        cep_args.extend(["--reason".to_string(), reason.clone()]);
+    }
+    if let Some(ref name) = args.name {
+        cep_args.push(name.clone());
+    }
+    dispatch_parcelle_cep(parcelle_query, cwd, debug, cep_args, None, |ctx| {
+        create::execute(ctx, args)
+    })
 }
 
 pub fn execute_parcelle_cd(
@@ -800,13 +841,7 @@ pub fn execute_parcelle_cd(
     let expand_ctx = PathExpandContext::from_env()?;
     let resolved = resolve_target_parcelle(parcelle_query, cwd, &expand_ctx, debug)?;
 
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
+    if let Some(host) = resolved.remote_host() {
         let script =
             build_remote_cd_script(&resolved.config.path, &resolved.name, cep_target, debug)?;
         return open_or_emit_remote_script(host, &resolved.name, &script, shell_eval);
@@ -849,13 +884,7 @@ pub fn execute_parcelle_claim(
         force: args.force,
     };
 
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
+    if let Some(host) = resolved.remote_host() {
         if args.print_path || args.no_cd {
             let (cep_name, remote_wt_path) = claim_remote_worktree_non_interactive(
                 host,
@@ -925,51 +954,25 @@ pub fn execute_parcelle_detach(
     debug: bool,
 ) -> Result<()> {
     ensure_not_managed_saisonnier("detach")?;
-    let expand_ctx = PathExpandContext::from_env()?;
-    let resolved = resolve_target_parcelle(parcelle_query, cwd, &expand_ctx, debug)?;
-
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let cep_args = vec!["detach".to_string(), cep.to_string()];
-        let output = run_remote_cep_background(
-            host,
-            &resolved.name,
-            &resolved.config.path,
-            &cep_args,
-            debug,
-        )?;
-        if !output.stderr.is_empty() {
-            eprint!("{}", output.stderr_lossy());
-        }
-        let stdout = output.stdout_lossy();
-        if !stdout.trim().is_empty() {
-            print!("{stdout}");
-        } else {
-            println!(
-                "{}Detached HEAD in worktree {}",
-                color_str(GREEN_TICK_SYMBOL, "green"),
-                color_str(cep, "cyan")
-            );
-        }
-        return Ok(());
-    }
-
-    let ctx = build_local_cep_context(
-        resolved.planted.then_some(resolved.name.as_str()),
-        &resolved.config,
-        &expand_ctx,
+    let fallback = format!(
+        "{}Detached HEAD in worktree {}\n",
+        color_str(GREEN_TICK_SYMBOL, "green"),
+        color_str(cep, "cyan")
+    );
+    dispatch_parcelle_cep(
+        parcelle_query,
+        cwd,
         debug,
-    )?;
-    detach::execute(
-        &ctx,
-        &DetachArgs {
-            target: Some(cep.to_string()),
-            parcelle: None,
+        vec!["detach".to_string(), cep.to_string()],
+        Some(fallback),
+        |ctx| {
+            detach::execute(
+                ctx,
+                &DetachArgs {
+                    target: Some(cep.to_string()),
+                    parcelle: None,
+                },
+            )
         },
     )
 }
@@ -982,64 +985,39 @@ pub fn execute_parcelle_release(
     debug: bool,
 ) -> Result<()> {
     ensure_not_managed_saisonnier("release")?;
-    let expand_ctx = PathExpandContext::from_env()?;
-    let resolved = resolve_target_parcelle(parcelle_query, cwd, &expand_ctx, debug)?;
-
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let mut cep_args = vec!["release".to_string()];
-        if args.keep_branch {
-            cep_args.push("--keep-branch".to_string());
-        }
-        if args.no_tick {
-            cep_args.push("--no-tick".to_string());
-        }
-        if args.force {
-            cep_args.push("--force".to_string());
-        }
-        cep_args.push(cep.to_string());
-        let output = run_remote_cep_background(
-            host,
-            &resolved.name,
-            &resolved.config.path,
-            &cep_args,
-            debug,
-        )?;
-        if !output.stderr.is_empty() {
-            eprint!("{}", output.stderr_lossy());
-        }
-        let stdout = output.stdout_lossy();
-        if !stdout.trim().is_empty() {
-            print!("{stdout}");
-        } else {
-            println!(
-                "{}Released worktree {}",
-                color_str(GREEN_TICK_SYMBOL, "green"),
-                color_str(cep, "cyan")
-            );
-        }
-        return Ok(());
+    let mut cep_args = vec!["release".to_string()];
+    if args.keep_branch {
+        cep_args.push("--keep-branch".to_string());
     }
-
-    let ctx = build_local_cep_context(
-        resolved.planted.then_some(resolved.name.as_str()),
-        &resolved.config,
-        &expand_ctx,
+    if args.no_tick {
+        cep_args.push("--no-tick".to_string());
+    }
+    if args.force {
+        cep_args.push("--force".to_string());
+    }
+    cep_args.push(cep.to_string());
+    let fallback = format!(
+        "{}Released worktree {}\n",
+        color_str(GREEN_TICK_SYMBOL, "green"),
+        color_str(cep, "cyan")
+    );
+    dispatch_parcelle_cep(
+        parcelle_query,
+        cwd,
         debug,
-    )?;
-    release::execute(
-        &ctx,
-        &ReleaseArgs {
-            target: Some(cep.to_string()),
-            parcelle: None,
-            keep_branch: args.keep_branch,
-            no_tick: args.no_tick,
-            force: args.force,
+        cep_args,
+        Some(fallback),
+        |ctx| {
+            release::execute(
+                ctx,
+                &ReleaseArgs {
+                    target: Some(cep.to_string()),
+                    parcelle: None,
+                    keep_branch: args.keep_branch,
+                    no_tick: args.no_tick,
+                    force: args.force,
+                },
+            )
         },
     )
 }
@@ -1051,432 +1029,42 @@ pub fn execute_parcelle_remove(
     expand_ctx: &PathExpandContext,
     debug: bool,
 ) -> Result<()> {
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let mut cep_args = vec!["remove".to_string()];
-        if force {
-            cep_args.push("--force".to_string());
-        }
-        cep_args.extend(cep_targets.iter().cloned());
-        let output = run_remote_cep_background(
-            host,
-            &resolved.name,
-            &resolved.config.path,
-            &cep_args,
-            debug,
-        )?;
-        if !output.stderr.is_empty() {
-            eprint!("{}", output.stderr_lossy());
-        }
-        let stdout = output.stdout_lossy();
-        if !stdout.trim().is_empty() {
-            print!("{stdout}");
-        } else {
-            for cep in &cep_targets {
-                println!(
-                    "{}Removed worktree {}",
-                    color_str(GREEN_TICK_SYMBOL, "green"),
-                    color_str(cep, "cyan")
-                );
-            }
-        }
-        return Ok(());
+    let mut cep_args = vec!["remove".to_string()];
+    if force {
+        cep_args.push("--force".to_string());
     }
-
-    let ctx = build_local_cep_context(
-        resolved.planted.then_some(resolved.name.as_str()),
-        &resolved.config,
+    cep_args.extend(cep_targets.iter().cloned());
+    let mut fallback = String::new();
+    for cep in &cep_targets {
+        fallback.push_str(&format!(
+            "{}Removed worktree {}\n",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(cep, "cyan")
+        ));
+    }
+    dispatch_resolved_parcelle(
+        resolved,
         expand_ctx,
         debug,
-    )?;
-    remove::execute(
-        &ctx,
-        &RemoveArgs {
-            targets: cep_targets,
-            parcelle: None,
-            force,
+        cep_args,
+        Some(fallback),
+        |ctx| {
+            remove::execute(
+                ctx,
+                &RemoveArgs {
+                    targets: cep_targets,
+                    parcelle: None,
+                    force,
+                },
+            )
         },
     )
-}
-
-fn resolve_local_visit_worktree(
-    ctx: &ExecutionContext,
-    parcelle_name: &str,
-    cep_target: Option<&str>,
-    opts: &VisitParcelleOptions<'_>,
-) -> Result<PathBuf> {
-    let worktrees = list_worktrees(&ctx.git)?;
-    let base_ref = ctx.config.resolve_base_ref(&ctx.git, opts.base);
-
-    let dest_path = match cep_target {
-        Some(target) => {
-            if let Some(wt) = resolve_worktree_target(&ctx.git, &worktrees, target) {
-                wt.path
-            } else if target == "main" {
-                worktrees
-                    .iter()
-                    .find(|wt| wt.is_main)
-                    .map(|wt| wt.path.clone())
-                    .ok_or_else(|| anyhow!("Unable to locate main worktree"))?
-            } else if opts.create {
-                validate_worktree_name(target)?;
-                let new_path = ctx
-                    .config
-                    .resolve_worktree_path(&ctx.main_repo_root, target);
-                if let Some(parent) = new_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if let Some(branch) = opts.branch {
-                    let exists = ctx.git.branch_exists(branch, None);
-                    add_worktree_branch(&ctx.git, &new_path, branch, !exists, base_ref.as_deref())?;
-                } else {
-                    add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
-                }
-                eprintln!(
-                    "{}Created worktree {}:{} ({})",
-                    color_str(GREEN_TICK_SYMBOL, "green"),
-                    color_str(parcelle_name, "cyan"),
-                    color_str(target, "cyan"),
-                    new_path.display()
-                );
-                new_path
-            } else {
-                bail!(
-                    "No worktree matching '{}' in parcelle '{}'",
-                    target,
-                    parcelle_name
-                );
-            }
-        }
-        None => {
-            if opts.create {
-                let existing_names: HashSet<String> =
-                    worktrees.iter().map(|wt| wt.short_name.clone()).collect();
-                let new_name = pick_unused_cepage(&existing_names);
-                let new_path = ctx
-                    .config
-                    .resolve_worktree_path(&ctx.main_repo_root, &new_name);
-                if let Some(parent) = new_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if let Some(branch) = opts.branch {
-                    let exists = ctx.git.branch_exists(branch, None);
-                    add_worktree_branch(&ctx.git, &new_path, branch, !exists, base_ref.as_deref())?;
-                } else {
-                    add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
-                }
-                eprintln!(
-                    "{}Created worktree {}:{} ({})",
-                    color_str(GREEN_TICK_SYMBOL, "green"),
-                    color_str(parcelle_name, "cyan"),
-                    color_str(&new_name, "cyan"),
-                    new_path.display()
-                );
-                new_path
-            } else {
-                worktrees
-                    .iter()
-                    .find(|wt| wt.is_main)
-                    .map(|wt| wt.path.clone())
-                    .unwrap_or_else(|| ctx.main_repo_root.clone())
-            }
-        }
-    };
-
-    Ok(dest_path.canonicalize().unwrap_or(dest_path))
-}
-
-fn build_remote_create_command(
-    cep_target: Option<&str>,
-    opts: &VisitParcelleOptions<'_>,
-    debug: bool,
-) -> String {
-    let mut create_cmd = String::from("cep");
-    if debug {
-        create_cmd.push_str(" --debug");
-    }
-    create_cmd.push_str(" create");
-    if let Some(branch) = opts.branch {
-        create_cmd.push_str(" --branch ");
-        create_cmd.push_str(&shell_quote(branch));
-    }
-    if let Some(base) = opts.base {
-        create_cmd.push_str(" --base ");
-        create_cmd.push_str(&shell_quote(base));
-    }
-    if let Some(cep) = cep_target {
-        create_cmd.push(' ');
-        create_cmd.push_str(&shell_quote(cep));
-    }
-    create_cmd
-}
-
-fn resolve_remote_visit_worktree_non_interactive(
-    host: &str,
-    parcelle_name: &str,
-    remote_repo_path: &str,
-    cep_target: Option<&str>,
-    opts: &VisitParcelleOptions<'_>,
-    debug: bool,
-) -> Result<(String, String)> {
-    let trimmed_repo = remote_repo_path.trim();
-    if trimmed_repo.is_empty() {
-        bail!("Parcelle '{}' has an empty remote path.", parcelle_name);
-    }
-
-    if opts.create {
-        let create_cmd = build_remote_create_command(cep_target, opts, debug);
-        let script = match cep_target {
-            Some(cep) => format!(
-                "cd {} && (cep cd {} 2>/dev/null || ({create_cmd} >&2 && cep cd {} 2>/dev/null))",
-                quote_remote_target_dir(trimmed_repo),
-                shell_quote(cep),
-                shell_quote(cep),
-            ),
-            None => format!(
-                "cd {} && {create_cmd}",
-                quote_remote_target_dir(trimmed_repo),
-            ),
-        };
-
-        let output = run_ssh_background(host, Some(parcelle_name), &script, None)?;
-        if !output.status.success() {
-            let stderr = output.stderr_lossy();
-            let stdout = output.stdout_lossy();
-            let detail = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            return Err(SshError::CommandFailed {
-                host: host.to_string(),
-                exit_code: output.status.code(),
-                stderr: detail,
-            }
-            .into());
-        }
-
-        let stdout_str = output.stdout_lossy();
-        let last_line = stdout_str
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let resolved_path = if let Some((_, after_at)) = last_line.rsplit_once(" at ") {
-            after_at.trim().to_string()
-        } else if !last_line.is_empty() {
-            last_line.to_string()
-        } else {
-            match cep_target {
-                Some(cep) => format!("{}/{}", trimmed_repo.trim_end_matches('/'), cep),
-                None => trimmed_repo.to_string(),
-            }
-        };
-        let cep_name =
-            extract_remote_basename(&resolved_path, cep_target.unwrap_or("cep")).to_string();
-        return Ok((cep_name, resolved_path));
-    }
-
-    match cep_target {
-        Some(cep) => {
-            let cep_args = vec!["cd".to_string(), cep.to_string()];
-            let output =
-                run_remote_cep_background(host, parcelle_name, trimmed_repo, &cep_args, debug)?;
-            let stdout_str = output.stdout_lossy();
-            let resolved_path = stdout_str
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{}/{}", trimmed_repo.trim_end_matches('/'), cep));
-            let cep_name = extract_remote_basename(&resolved_path, cep).to_string();
-            Ok((cep_name, resolved_path))
-        }
-        None => {
-            let repo_name = extract_remote_basename(trimmed_repo, parcelle_name).to_string();
-            Ok((repo_name, trimmed_repo.to_string()))
-        }
-    }
-}
-
-fn build_remote_interactive_visit_script(
-    remote_repo_path: &str,
-    parcelle_name: &str,
-    cep_target: Option<&str>,
-    opts: &VisitParcelleOptions<'_>,
-    debug: bool,
-) -> Result<String> {
-    if !opts.create {
-        return build_remote_cd_script(remote_repo_path, parcelle_name, cep_target, debug);
-    }
-
-    let trimmed_repo = remote_repo_path.trim();
-    if trimmed_repo.is_empty() {
-        bail!("Parcelle '{}' has an empty remote path.", parcelle_name);
-    }
-
-    let socket = tmux_socket_name();
-    let repo_dir = quote_remote_target_dir(trimmed_repo);
-    let repo_name =
-        sanitize_session_component(extract_remote_basename(trimmed_repo, parcelle_name));
-    let create_cmd = build_remote_create_command(cep_target, opts, debug);
-    let attach = build_remote_tmux_attach_script(
-        "\"$target_dir\"",
-        &format!("\"{repo_name}/$cep_name\""),
-        &socket,
-    );
-
-    match cep_target {
-        Some(cep) => {
-            validate_parcelle_token(cep, "cep target")?;
-            let quoted_cep = shell_quote(cep);
-            Ok(format!(
-                "cd -- {repo_dir} && target_dir=$(cep cd {quoted_cep} 2>/dev/null || ({create_cmd} >&2 && cep cd {quoted_cep} 2>/dev/null)) && cep_name=$(basename \"$target_dir\" | tr '.:' '__') && {attach}"
-            ))
-        }
-        None => Ok(format!(
-            "cd -- {repo_dir} && create_out=$({create_cmd}) && printf '%s\\n' \"$create_out\" >&2 && target_dir=$(printf '%s\\n' \"$create_out\" | sed -n 's/.* at //p' | tail -n 1) && cep_name=$(basename \"$target_dir\" | tr '.:' '__') && {attach}"
-        )),
-    }
-}
-
-/// Execute `vignoble visit` against a local or remote parcelle.
-pub fn execute_visit(opts: &VisitParcelleOptions<'_>, debug: bool) -> Result<()> {
-    let should_claim = opts.claim || opts.reason.is_some();
-    if should_claim {
-        ensure_not_managed_saisonnier("claim")?;
-    }
-
-    let (parcelle_query, cep_opt) =
-        parse_optional_parcelle_cep_target(opts.target, "vignoble visit")?;
-    let cwd = env::current_dir()?;
-
-    if should_claim {
-        let claim_args = ClaimArgs {
-            target: cep_opt.map(str::to_string),
-            parcelle: Some(parcelle_query.to_string()),
-            branch: opts.branch.map(str::to_string),
-            base: opts.base.map(str::to_string),
-            reason: opts.reason.map(str::to_string),
-            create: opts.create,
-            force: opts.force,
-            print_path: opts.print_path,
-            no_cd: opts.no_cd,
-            shell_eval: opts.shell_eval,
-        };
-        if !opts.shell_eval && !opts.print_path && !opts.no_cd {
-            let expand_ctx = PathExpandContext::from_env()?;
-            let resolved = resolve_target_parcelle(parcelle_query, &cwd, &expand_ctx, debug)?;
-            if resolved.config.is_local() {
-                let ctx = build_local_cep_context(
-                    resolved.planted.then_some(resolved.name.as_str()),
-                    &resolved.config,
-                    &expand_ctx,
-                    debug,
-                )?;
-                let claim_opts = ClaimOptions {
-                    cep_target: cep_opt,
-                    branch: opts.branch,
-                    base: opts.base,
-                    reason: opts.reason,
-                    create: opts.create,
-                    force: opts.force,
-                };
-                let (wt_name, wt_path) = claim_local_worktree(&ctx, &resolved.name, &claim_opts)?;
-                eprintln!(
-                    "{}Claimed worktree {}:{} ({})",
-                    color_str(GREEN_TICK_SYMBOL, "green"),
-                    color_str(&resolved.name, "cyan"),
-                    color_str(&wt_name, "cyan"),
-                    wt_path.display()
-                );
-                record_local_history(&cwd, &ctx);
-                println!("{}", wt_path.display());
-                eprintln!(
-                    "Hint: To change directories in your current shell, enable shell integration:\n  eval \"$(vignoble shell-init)\""
-                );
-                return Ok(());
-            }
-        }
-        return execute_parcelle_claim(parcelle_query, cep_opt, &claim_args, &cwd, debug);
-    }
-
-    let expand_ctx = PathExpandContext::from_env()?;
-    let resolved = resolve_target_parcelle(parcelle_query, &cwd, &expand_ctx, debug)?;
-
-    if let Some(host) = resolved
-        .config
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        if opts.print_path || opts.no_cd {
-            let (_, remote_wt_path) = resolve_remote_visit_worktree_non_interactive(
-                host,
-                &resolved.name,
-                &resolved.config.path,
-                cep_opt,
-                opts,
-                debug,
-            )?;
-            if opts.print_path {
-                println!("{remote_wt_path}");
-            }
-            return Ok(());
-        }
-
-        let script = build_remote_interactive_visit_script(
-            &resolved.config.path,
-            &resolved.name,
-            cep_opt,
-            opts,
-            debug,
-        )?;
-        return open_or_emit_remote_script(host, &resolved.name, &script, opts.shell_eval);
-    }
-
-    let ctx = build_local_cep_context(
-        resolved.planted.then_some(resolved.name.as_str()),
-        &resolved.config,
-        &expand_ctx,
-        debug,
-    )?;
-    let dest_path = resolve_local_visit_worktree(&ctx, &resolved.name, cep_opt, opts)?;
-
-    if opts.print_path {
-        println!("{}", dest_path.display());
-        return Ok(());
-    }
-    if opts.no_cd {
-        return Ok(());
-    }
-
-    record_local_history(&cwd, &ctx);
-
-    if opts.shell_eval {
-        let escaped = dest_path.to_string_lossy().replace('\'', "'\\''");
-        println!("cd '{escaped}'");
-    } else {
-        println!("{}", dest_path.display());
-        eprintln!(
-            "Hint: To change directories in your current shell, enable shell integration:\n  eval \"$(vignoble shell-init)\""
-        );
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
