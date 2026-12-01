@@ -28,8 +28,8 @@ use cli_core::ui::{AgentMarker, AGENT_WARNING_SYMBOL};
 pub use git_core::worktree::extract_saisonnier_run_id;
 use git_core::{
     worktree::{
-        clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_agent_markers,
-        list_worktrees, set_agent_marker, unlock_worktree, worktree_head_sha,
+        is_worktree_dirty, list_agent_markers, list_worktrees, release_worktree_to_pool,
+        set_agent_marker, worktree_head_sha,
     },
     GitRunner,
 };
@@ -224,6 +224,42 @@ pub fn is_worktree_owned_by_run(wt: &git_core::WorktreeInfo, run_id: &str) -> bo
         .and_then(extract_saisonnier_run_id)
         .map(|locked_id| locked_id == run_id)
         .unwrap_or(false)
+}
+
+pub fn find_worktree_owned_by_run<'a>(
+    worktrees: &'a [git_core::WorktreeInfo],
+    receipt: &RunReceipt,
+) -> Option<&'a git_core::WorktreeInfo> {
+    worktrees
+        .iter()
+        .find(|w| w.short_name == receipt.cep && is_worktree_owned_by_run(w, &receipt.run_id))
+        .or_else(|| {
+            worktrees
+                .iter()
+                .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+        })
+}
+
+pub fn try_release_run_worktree(
+    ctx: &ExecutionContext,
+    receipt: &RunReceipt,
+    force: bool,
+) -> Result<Option<String>> {
+    let worktrees = list_worktrees(&ctx.git)?;
+    let Some(wt) = find_worktree_owned_by_run(&worktrees, receipt) else {
+        return Ok(None);
+    };
+
+    if !force && is_worktree_dirty(&ctx.git, &wt.path)? {
+        bail!(
+            "Worktree '{}' held by run '{}' has uncommitted changes. Commit/stash them or pass '--force'.",
+            wt.short_name,
+            receipt.run_id
+        );
+    }
+
+    release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, false)?;
+    Ok(Some(wt.short_name.clone()))
 }
 
 /// Resolve `target` to a `RunReceipt` in precedence order:
@@ -654,9 +690,7 @@ pub(crate) fn resolve_receipt_worktree_path(
     worktrees: &[git_core::WorktreeInfo],
     receipt: &crate::store::RunReceipt,
 ) -> PathBuf {
-    worktrees
-        .iter()
-        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
+    find_worktree_owned_by_run(worktrees, receipt)
         .or_else(|| {
             worktrees
                 .iter()
@@ -671,10 +705,7 @@ pub(crate) fn resolve_crashed_end_sha(
     worktrees: &[git_core::WorktreeInfo],
     receipt: &crate::store::RunReceipt,
 ) -> Option<String> {
-    if let Some(wt) = worktrees
-        .iter()
-        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-    {
+    if let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) {
         if let Ok(sha) = worktree_head_sha(&ctx.git, &wt.path) {
             return Some(sha);
         }
@@ -705,23 +736,18 @@ pub(crate) fn reconcile_crashed_worktree(
     worktrees: &[git_core::WorktreeInfo],
     receipt: &crate::store::RunReceipt,
 ) {
-    if let Some(wt) = worktrees
-        .iter()
-        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-    {
+    if let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) {
         let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
         let head_unchanged = worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
             == Some(receipt.start_sha.as_str());
 
         if clean
             && head_unchanged
-            && detach_worktree_head(&ctx.git, &wt.path).is_ok()
-            && unlock_worktree(&ctx.git, &wt.path).is_ok()
+            && release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, false).is_ok()
         {
-            let _ = clear_agent_marker(&ctx.git, &wt.short_name);
-        } else {
-            let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
+            return;
         }
+        let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
     }
 }
 
@@ -730,10 +756,7 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
     worktrees: &[git_core::WorktreeInfo],
     receipt: &crate::store::RunReceipt,
 ) -> bool {
-    let Some(wt) = worktrees
-        .iter()
-        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-    else {
+    let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) else {
         return false;
     };
 
@@ -750,10 +773,8 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
     if clean
         && head_matches
         && branch_matches
-        && detach_worktree_head(&ctx.git, &wt.path).is_ok()
-        && unlock_worktree(&ctx.git, &wt.path).is_ok()
+        && release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, false).is_ok()
     {
-        let _ = clear_agent_marker(&ctx.git, &wt.short_name);
         return true;
     }
 
@@ -1364,5 +1385,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clean_explicit_alive.runs, vec![r_completed_alive]);
+    }
+
+    #[test]
+    fn test_find_worktree_owned_by_run_and_try_release_run_worktree() {
+        let tmp = TestDir::new();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        git_core::worktree::add_worktree_branch(&git, &wt_dir, "feat/release", true, Some("main"))
+            .unwrap();
+        git_core::worktree::lock_worktree(
+            &git,
+            &wt_dir,
+            Some("saisonnier:20261128-0001-aaa (feat/release)"),
+        )
+        .unwrap();
+        git_core::worktree::set_agent_marker(&git, "syrah", "🤖").unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+        let receipt = make_receipt(
+            &store,
+            "20261128-0001-aaa",
+            "syrah",
+            "feat/release",
+            RunStatus::Completed,
+            "2026-11-28T00:01:00Z",
+        );
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store,
+            config: EffectiveConfig::default(),
+        };
+
+        fs::write(wt_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+        let dirty_err = try_release_run_worktree(&ctx, &receipt, false).unwrap_err();
+        assert!(dirty_err
+            .to_string()
+            .contains("Worktree 'syrah' held by run '20261128-0001-aaa' has uncommitted changes"));
+
+        let forced_release = try_release_run_worktree(&ctx, &receipt, true).unwrap();
+        assert_eq!(forced_release.as_deref(), Some("syrah"));
+        assert_eq!(git_core::worktree::get_agent_marker(&git, "syrah"), None);
+
+        git_core::worktree::lock_worktree(
+            &git,
+            &wt_dir,
+            Some("saisonnier:20261128-0001-aaa (feat/release)"),
+        )
+        .unwrap();
+        git_core::worktree::set_agent_marker(&git, "syrah", "🤖").unwrap();
+        fs::remove_file(wt_dir.join("dirty.txt")).unwrap();
+        let released = try_release_run_worktree(&ctx, &receipt, false).unwrap();
+        assert_eq!(released.as_deref(), Some("syrah"));
+        assert_eq!(git_core::worktree::get_agent_marker(&git, "syrah"), None);
+
+        let released_again = try_release_run_worktree(&ctx, &receipt, false).unwrap();
+        assert_eq!(released_again, None);
     }
 }

@@ -1,8 +1,8 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts, resolve_filtered_targets,
+        find_worktree_owned_by_run, reconcile_running_receipts, resolve_filtered_targets,
         tick::{self, TickArgs},
-        ExecutionContext, TargetScope,
+        try_release_run_worktree, ExecutionContext, TargetScope,
     },
     parcelle,
     store::{now_iso8601_utc, parse_label_filters, RunStatus},
@@ -11,10 +11,7 @@ use crate::{
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, AGENT_WARNING_SYMBOL, GREEN_TICK_SYMBOL};
-use git_core::worktree::{
-    clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees, set_agent_marker,
-    unlock_worktree,
-};
+use git_core::worktree::{list_worktrees, set_agent_marker};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct CancelArgs {
@@ -108,28 +105,16 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
             }
         }
 
-        let mut released_cep: Option<String> = None;
-        if let Ok(worktrees) = list_worktrees(&ctx.git) {
-            if let Some(wt) = worktrees
-                .iter()
-                .find(|w| {
-                    w.short_name == receipt.cep && is_worktree_owned_by_run(w, &receipt.run_id)
-                })
-                .or_else(|| {
-                    worktrees
-                        .iter()
-                        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-                })
-            {
-                let dirty = is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
-                if args.release && !dirty {
-                    detach_worktree_head(&ctx.git, &wt.path)?;
-                    if wt.locked.is_some() {
-                        unlock_worktree(&ctx.git, &wt.path)?;
-                    }
-                    clear_agent_marker(&ctx.git, &wt.short_name)?;
-                    released_cep = Some(wt.short_name.clone());
-                } else {
+        let released_cep = if args.release {
+            try_release_run_worktree(ctx, &receipt, false)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if released_cep.is_none() {
+            if let Ok(worktrees) = list_worktrees(&ctx.git) {
+                if let Some(wt) = find_worktree_owned_by_run(&worktrees, &receipt) {
                     set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL)?;
                 }
             }

@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use git_core::worktree::{detach_worktree_head, unlock_worktree};
+use git_core::worktree::release_worktree_to_pool;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -317,8 +317,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
             failed.finished_at = Some(now_iso8601_utc());
             failed.summary = Some(format!("Failed to start tmux session: {}", err));
             let _ = ctx.store.write_receipt(&failed);
-            let _ = detach_worktree_head(&ctx.git, &cep.path);
-            let _ = unlock_worktree(&ctx.git, &cep.path);
+            let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
             return Err(err);
         }
 

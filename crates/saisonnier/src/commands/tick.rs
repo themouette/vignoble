@@ -12,8 +12,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, detach_worktree_head, get_agent_marker,
-        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree, unlock_worktree,
+        checkout_branch_in_worktree, get_agent_marker, is_main_worktree_pooled, is_worktree_dirty,
+        list_worktrees, lock_worktree, release_worktree_to_pool, unlock_worktree,
         worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
@@ -110,8 +110,8 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                         failed.finished_at = Some(now_iso8601_utc());
                         failed.summary = Some(format!("Failed to start tmux session: {}", err));
                         let _ = ctx.store.write_receipt(&failed);
-                        let _ = detach_worktree_head(&ctx.git, &cep.path);
-                        let _ = unlock_worktree(&ctx.git, &cep.path);
+                        let _ =
+                            release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
                         return Err(err);
                     }
                 }

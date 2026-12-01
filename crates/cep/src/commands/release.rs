@@ -4,8 +4,8 @@ use clap::Args;
 use cli_core::ui::{color_str, AgentMarker, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        clear_agent_marker, detach_worktree_head, extract_saisonnier_run_id, get_agent_marker,
-        is_worktree_dirty, list_worktrees, resolve_worktree_target, unlock_worktree,
+        extract_saisonnier_run_id, get_agent_marker, is_worktree_dirty, list_worktrees,
+        release_worktree_to_pool, resolve_worktree_target,
     },
     GitRunner,
 };
@@ -125,15 +125,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
         kill_saisonnier_tmux_session_if_alive(&ctx.git, run_id);
     }
 
-    if !args.keep_branch {
-        detach_worktree_head(&ctx.git, &wt.path)?;
-    }
-
-    if wt.locked.is_some() {
-        unlock_worktree(&ctx.git, &wt.path)?;
-    }
-
-    let _ = clear_agent_marker(&ctx.git, &wt.short_name);
+    release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, args.keep_branch)?;
 
     println!(
         "{}Released worktree {}",

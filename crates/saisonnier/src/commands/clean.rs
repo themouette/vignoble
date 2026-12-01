@@ -1,19 +1,15 @@
 use crate::{
     commands::{
-        is_receipt_process_alive, is_worktree_owned_by_run, reconcile_running_receipts,
-        resolve_filtered_targets,
+        is_receipt_process_alive, reconcile_running_receipts, resolve_filtered_targets,
         tick::{self, TickArgs},
-        ExecutionContext, TargetScope,
+        try_release_run_worktree, ExecutionContext, TargetScope,
     },
     parcelle,
     store::{matches_label_filters, parse_label_filters, RunReceipt},
 };
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use git_core::worktree::{
-    clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees, unlock_worktree,
-};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct CleanArgs {
@@ -122,7 +118,12 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
 
     let mut released_any_cep = false;
     for receipt in targets {
-        if try_release_owned_cep(ctx, &receipt, args.force)? {
+        if let Some(short_name) = try_release_run_worktree(ctx, &receipt, args.force)? {
+            println!(
+                "{}Released worktree {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                color_str(&short_name, "cyan")
+            );
             released_any_cep = true;
         }
         ctx.store.remove_receipt(&receipt.run_id)?;
@@ -139,44 +140,4 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn try_release_owned_cep(
-    ctx: &ExecutionContext,
-    receipt: &RunReceipt,
-    force: bool,
-) -> Result<bool> {
-    let worktrees = list_worktrees(&ctx.git)?;
-    let Some(wt) = worktrees
-        .iter()
-        .find(|w| w.short_name == receipt.cep && is_worktree_owned_by_run(w, &receipt.run_id))
-        .or_else(|| {
-            worktrees
-                .iter()
-                .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-        })
-    else {
-        return Ok(false);
-    };
-
-    if !force && is_worktree_dirty(&ctx.git, &wt.path)? {
-        bail!(
-            "Worktree '{}' held by run '{}' has uncommitted changes. Commit/stash them or pass '--force'.",
-            wt.short_name,
-            receipt.run_id
-        );
-    }
-
-    detach_worktree_head(&ctx.git, &wt.path)?;
-    if wt.locked.is_some() {
-        unlock_worktree(&ctx.git, &wt.path)?;
-    }
-    let _ = clear_agent_marker(&ctx.git, &wt.short_name);
-
-    println!(
-        "{}Released worktree {}",
-        color_str(GREEN_TICK_SYMBOL, "green"),
-        color_str(&wt.short_name, "cyan")
-    );
-    Ok(true)
 }

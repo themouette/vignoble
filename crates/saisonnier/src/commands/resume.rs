@@ -14,7 +14,8 @@ use dialoguer::{console::Term, theme::ColorfulTheme, Input, Select};
 use git_core::{
     worktree::{
         checkout_branch_in_worktree, checkout_detached_in_worktree, detach_worktree_head,
-        is_worktree_dirty, list_worktrees, lock_worktree, unlock_worktree,
+        is_worktree_dirty, list_worktrees, lock_worktree, release_worktree_to_pool,
+        unlock_worktree,
     },
     GitRunner, WorktreeInfo,
 };
@@ -313,8 +314,7 @@ pub fn rollback_failed_resume_spawn(
         }
     }
     if !was_already_owned {
-        let _ = detach_worktree_head(&ctx.git, &cep.path);
-        let _ = unlock_worktree(&ctx.git, &cep.path);
+        let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
     } else if let Some(ref prev_lock) = cep.locked {
         let _ = unlock_worktree(&ctx.git, &cep.path);
         let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));

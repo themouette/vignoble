@@ -493,6 +493,20 @@ pub fn clear_agent_marker(git: &GitRunner, worktree_name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn release_worktree_to_pool(
+    git: &GitRunner,
+    wt_path: &Path,
+    short_name: &str,
+    keep_branch: bool,
+) -> Result<()> {
+    if !keep_branch {
+        detach_worktree_head(git, wt_path)?;
+    }
+    unlock_worktree(git, wt_path)?;
+    let _ = clear_agent_marker(git, short_name);
+    Ok(())
+}
+
 pub fn extract_saisonnier_run_id(lock_reason: &str) -> Option<&str> {
     let rest = lock_reason
         .strip_prefix("saisonnier:resume:")
@@ -991,5 +1005,51 @@ detached
             checkout_detached_in_worktree(&git, &wt_dir, "nonexistent-ref").unwrap_err();
         assert!(!is_transient_git_lock_error(&detach_err));
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_release_worktree_to_pool_handles_keep_branch_detach_and_unlocked_idempotency() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        git.git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/pool-release", true, Some("main")).unwrap();
+        lock_worktree(&git, &wt_dir, Some("saisonnier:run-1")).unwrap();
+        set_agent_marker(&git, "syrah", "🤖").unwrap();
+
+        release_worktree_to_pool(&git, &wt_dir, "syrah", true).unwrap();
+        let syrah_kept = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(
+            syrah_kept.head,
+            WorktreeHead::Branch("feat/pool-release".to_string())
+        );
+        assert_eq!(syrah_kept.locked, None);
+        assert_eq!(get_agent_marker(&git, "syrah"), None);
+
+        set_agent_marker(&git, "syrah", "⚠️").unwrap();
+        release_worktree_to_pool(&git, &wt_dir, "syrah", false).unwrap();
+        let syrah_detached = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(syrah_detached.head, WorktreeHead::Detached);
+        assert_eq!(syrah_detached.locked, None);
+        assert_eq!(get_agent_marker(&git, "syrah"), None);
+
+        release_worktree_to_pool(&git, &wt_dir, "syrah", false).unwrap();
     }
 }

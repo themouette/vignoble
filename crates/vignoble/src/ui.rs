@@ -33,7 +33,7 @@ use saisonnier::{
         logs, reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
-        ExecutionContext as SaisonnierContext,
+        try_release_run_worktree, ExecutionContext as SaisonnierContext,
     },
     config::EffectiveConfig as SaisonnierConfig,
     store::{
@@ -2574,20 +2574,7 @@ fn handle_resume_run(
             .to_string();
 
         // Release a clean worktree held by this finished run so the follow-up task can claim it.
-        if let Ok(worktrees) = list_worktrees(&ctx.git) {
-            if let Some(wt) = worktrees
-                .iter()
-                .find(|w| is_worktree_owned_by_run(w, &receipt.run_id))
-            {
-                let dirty =
-                    git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
-                if !dirty {
-                    let _ = git_core::worktree::detach_worktree_head(&ctx.git, &wt.path);
-                    let _ = git_core::worktree::unlock_worktree(&ctx.git, &wt.path);
-                    let _ = git_core::worktree::clear_agent_marker(&ctx.git, &wt.short_name);
-                }
-            }
-        }
+        let _ = try_release_run_worktree(ctx, &receipt, false);
 
         enqueue::execute(
             ctx,
