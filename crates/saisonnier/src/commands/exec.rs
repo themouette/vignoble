@@ -11,8 +11,8 @@ use crate::{
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
 use git_core::worktree::{
-    clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees, set_agent_marker,
-    unlock_worktree, worktree_head_sha,
+    clear_agent_marker, detach_worktree_head_with_retry, is_worktree_dirty, list_worktrees,
+    set_agent_marker, unlock_worktree, worktree_head_sha,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -131,6 +131,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         cli_core::ui::AGENT_WORKING_SYMBOL
     };
     set_agent_marker(&ctx.git, &receipt.cep, initial_marker)?;
+
+    if receipt.tmux_session.is_empty() && receipt.pid.is_none() {
+        receipt.pid = Some(std::process::id());
+        ctx.store.write_receipt(&receipt)?;
+    }
 
     let resolved_model = ctx.config.resolve_model(
         &receipt.profile,
@@ -324,16 +329,6 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         }
     };
 
-    if let Ok(latest) = ctx.store.read_receipt(run_id) {
-        if latest.status == RunStatus::Cancelled {
-            return Ok(());
-        }
-        receipt.title = latest.title;
-        receipt.labels = latest.labels;
-        receipt.seen = receipt.seen || latest.seen;
-        receipt.pr_urls = latest.pr_urls;
-    }
-
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
     let dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
 
@@ -368,33 +363,94 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             .or_else(|| receipt.summary.take())
     };
 
-    receipt.finished_at = Some(now_iso8601_utc());
-    receipt.exit_code = Some(exit_code);
-    receipt.end_sha = end_sha.clone();
-    receipt.summary = summary;
-    receipt.seen = receipt.seen || args.resume;
-    crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        if let Ok(latest) = ctx.store.read_receipt(run_id) {
+            if latest.status == RunStatus::Cancelled {
+                return Ok(());
+            }
+            receipt.title = latest.title;
+            receipt.labels = latest.labels;
+            receipt.seen = receipt.seen || latest.seen;
+            receipt.pr_urls = latest.pr_urls;
+        }
 
-    if exit_code == 0 && !dirty {
-        let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
-        receipt.status = if head_unchanged {
-            RunStatus::NoChanges
+        receipt.finished_at = Some(now_iso8601_utc());
+        receipt.exit_code = Some(exit_code);
+        receipt.end_sha = end_sha.clone();
+        receipt.summary = summary;
+        receipt.seen = receipt.seen || args.resume;
+        receipt.status = if exit_code == 0 && !dirty {
+            let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
+            if head_unchanged {
+                RunStatus::NoChanges
+            } else {
+                RunStatus::Completed
+            }
+        } else if exit_code == 0 {
+            RunStatus::Dirty
         } else {
-            RunStatus::Completed
+            RunStatus::Failed
         };
+        crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
         ctx.store.write_receipt(&receipt)?;
 
-        detach_worktree_head(&ctx.git, &cep.path)?;
-        unlock_worktree(&ctx.git, &cep.path)?;
-        clear_agent_marker(&ctx.git, &receipt.cep)?;
+        if matches!(receipt.status, RunStatus::Dirty | RunStatus::Failed) {
+            let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+        }
+    }
 
-        run_terminal_hooks(
-            ctx,
-            &mut receipt,
-            &cep.path,
-            resolved_model.as_deref(),
-            inline,
-        );
+    run_terminal_hooks(
+        ctx,
+        &mut receipt,
+        &cep.path,
+        resolved_model.as_deref(),
+        inline,
+    );
+
+    if exit_code == 0 && !dirty {
+        {
+            let _lock = ctx.store.acquire_tick_lock()?;
+            if is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true) {
+                let msg = format!(
+                    "Warning: worktree '{}' for run '{}' has uncommitted changes after lifecycle hooks; keeping worktree locked\n",
+                    receipt.cep, receipt.run_id
+                );
+                eprint!("{}", msg);
+                append_to_log_file(&receipt.log_path, msg.as_bytes());
+                let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+            } else {
+                match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
+                    Ok(()) => {
+                        if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
+                            let msg = format!(
+                                "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
+                                receipt.cep, receipt.run_id, err
+                            );
+                            eprint!("{}", msg);
+                            append_to_log_file(&receipt.log_path, msg.as_bytes());
+                        }
+                        if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
+                            let msg = format!(
+                                "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
+                                receipt.cep, receipt.run_id, err
+                            );
+                            eprint!("{}", msg);
+                            append_to_log_file(&receipt.log_path, msg.as_bytes());
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                            receipt.cep, receipt.run_id, err
+                        );
+                        eprint!("{}", msg);
+                        append_to_log_file(&receipt.log_path, msg.as_bytes());
+                        let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+                    }
+                }
+            }
+        }
 
         tick::execute(
             ctx,
@@ -406,37 +462,15 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         )?;
         Ok(())
     } else if exit_code == 0 {
-        receipt.status = RunStatus::Dirty;
-        ctx.store.write_receipt(&receipt)?;
-        set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
-        run_terminal_hooks(
-            ctx,
-            &mut receipt,
-            &cep.path,
-            resolved_model.as_deref(),
-            inline,
-        );
+        Ok(())
+    } else if inline && !args.resume {
         Ok(())
     } else {
-        receipt.status = RunStatus::Failed;
-        ctx.store.write_receipt(&receipt)?;
-        set_agent_marker(&ctx.git, &receipt.cep, "⚠️")?;
-        run_terminal_hooks(
-            ctx,
-            &mut receipt,
-            &cep.path,
-            resolved_model.as_deref(),
-            inline,
+        bail!(
+            "Run '{}' failed with exit code {}",
+            receipt.run_id,
+            exit_code
         );
-        if inline && !args.resume {
-            Ok(())
-        } else {
-            bail!(
-                "Run '{}' failed with exit code {}",
-                receipt.run_id,
-                exit_code
-            );
-        }
     }
 }
 
