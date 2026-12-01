@@ -429,6 +429,13 @@ struct ReleaseWorktreeRequest {
     no_tick: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct MainWorktreePoolRequest {
+    enabled: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
 pub fn execute(args: &UiArgs, debug: bool) -> Result<()> {
     let cwd = env::current_dir().context("Could not determine current working directory")?;
     let auth_token = generate_uuid_v4();
@@ -1827,6 +1834,32 @@ fn dispatch_local_api(
             Ok(json!({
                 "ok": true,
                 "message": "Created new cep worktree",
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["worktrees", "main-pool"]) => {
+            let body: MainWorktreePoolRequest = serde_json::from_slice(&req.body)
+                .context("Invalid JSON body for POST /api/worktrees/main-pool")?;
+            let ctx = state.build_saisonnier_context()?;
+            git_core::worktree::set_use_main_worktree_config(&ctx.git, body.enabled)?;
+            if body.enabled {
+                let _ = tick::execute(
+                    &ctx,
+                    &TickArgs {
+                        model: None,
+                        parcelle: None,
+                        inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    },
+                );
+            }
+            let message = if body.enabled {
+                "Enabled main worktree pool fallback (cep.use-main-worktree = true)"
+            } else {
+                "Disabled main worktree pool fallback (cep.use-main-worktree = false)"
+            };
+            Ok(json!({
+                "ok": true,
+                "message": message,
                 "state": collect_app_state(&ctx, tmux_bin)?,
             }))
         }
@@ -4546,5 +4579,76 @@ exit 1
         );
         assert_eq!(inline_code, 400, "expected 400, got: {}", inline_body);
         assert!(inline_body.contains("inline: true"));
+    }
+
+    #[test]
+    fn test_ui_server_main_worktree_pool_toggle() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_state = Arc::new(ServerState::new(
+            repo_dir.clone(),
+            false,
+            "main-pool-token".to_string(),
+            port,
+        ));
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (init_code, init_body) =
+            http_call(port, "GET", "/api/state", Some("main-pool-token"), None);
+        assert_eq!(init_code, 200);
+        let init_json: Value = serde_json::from_str(&init_body).unwrap();
+        assert_eq!(init_json["config"]["use_main_worktree"], json!(false));
+
+        let (en_code, en_body) = http_call(
+            port,
+            "POST",
+            "/api/worktrees/main-pool",
+            Some("main-pool-token"),
+            Some(&json!({ "enabled": true, "inline": true })),
+        );
+        assert_eq!(en_code, 200, "enable failed: {}", en_body);
+        let en_json: Value = serde_json::from_str(&en_body).unwrap();
+        assert_eq!(en_json["ok"], json!(true));
+        assert_eq!(en_json["state"]["config"]["use_main_worktree"], json!(true));
+        let git = GitRunner::new(&repo_dir, false);
+        assert_eq!(
+            git_core::worktree::get_use_main_worktree_config(&git),
+            Some(true)
+        );
+
+        let (dis_code, dis_body) = http_call(
+            port,
+            "POST",
+            "/api/worktrees/main-pool",
+            Some("main-pool-token"),
+            Some(&json!({ "enabled": false, "inline": true })),
+        );
+        assert_eq!(dis_code, 200, "disable failed: {}", dis_body);
+        let dis_json: Value = serde_json::from_str(&dis_body).unwrap();
+        assert_eq!(dis_json["ok"], json!(true));
+        assert_eq!(
+            dis_json["state"]["config"]["use_main_worktree"],
+            json!(false)
+        );
+        assert_eq!(
+            git_core::worktree::get_use_main_worktree_config(&git),
+            Some(false)
+        );
     }
 }

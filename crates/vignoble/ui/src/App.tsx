@@ -21,6 +21,7 @@ import {
   resumeRun,
   runTaskNow,
   setActiveParcelleId,
+  setMainWorktreePool,
   setRunSeen,
   triggerTick,
   unholdTask,
@@ -897,6 +898,21 @@ export function App(): React.ReactElement {
     }
   };
 
+  const handleToggleMainPool = async () => {
+    if (!state) return;
+    const nextEnabled = !state.config.use_main_worktree;
+    setBusyAction("toggle-main-pool");
+    try {
+      const res = await setMainWorktreePool(nextEnabled);
+      setState(res.state);
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleReleaseCep = async (name: string, dirty = false) => {
     if (
       dirty &&
@@ -1249,6 +1265,17 @@ export function App(): React.ReactElement {
               </p>
             </div>
             <div className="drawer-actions">
+              <label className="drawer-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(state.config.use_main_worktree)}
+                  disabled={busyAction === "toggle-main-pool"}
+                  onChange={() => void handleToggleMainPool()}
+                />
+                <span>
+                  Allow claiming <code>main</code> worktree when pool is full
+                </span>
+              </label>
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -1289,7 +1316,11 @@ export function App(): React.ReactElement {
                     </span>
                     <div className="wt-badges">
                       {wt.is_main && (
-                        <span className="badge badge-grey">(main)</span>
+                        <span className="badge badge-grey">
+                          {state.config.use_main_worktree
+                            ? "(main, pooled)"
+                            : "(main)"}
+                        </span>
                       )}
                       {wt.attached && (
                         <span className="badge badge-cyan">👀 attached</span>

@@ -355,7 +355,23 @@ pre {
 
 .drawer-actions {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 12px;
+}
+
+.drawer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.drawer-toggle input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
 }
 
 .worktree-grid {
