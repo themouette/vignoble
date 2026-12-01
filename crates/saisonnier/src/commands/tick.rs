@@ -305,6 +305,7 @@ pub(crate) fn claim_and_prepare(
         labels: task.labels.clone(),
         interactive: task.interactive,
         continue_from: task.continue_from.clone(),
+        pr_urls: Vec::new(),
     };
 
     ctx.store.write_receipt(&receipt)?;

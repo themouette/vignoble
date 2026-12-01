@@ -65,9 +65,11 @@ export interface RunReceipt {
   summary: string | null;
   seen: boolean;
   labels: Record<string, string[]>;
+  pr_urls?: string[];
 }
 
 export interface RunView extends RunReceipt {
+  pr_urls?: string[];
   marker: string | null;
   elapsed_secs: number | null;
   duration_label: string;

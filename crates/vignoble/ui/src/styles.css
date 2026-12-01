@@ -872,6 +872,91 @@ pre {
   font-family: var(--font-mono);
 }
 
+.pr-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #ddd6fe;
+  border: 1px solid rgba(139, 92, 246, 0.42);
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.github-mark-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.pr-tag-interactive {
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.pr-tag-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pr-tag-wrapper:hover .pr-tag-interactive,
+.pr-tag-wrapper:focus-within .pr-tag-interactive {
+  background: rgba(139, 92, 246, 0.28);
+  border-color: rgba(139, 92, 246, 0.65);
+}
+
+.pr-tag-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 6px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+}
+
+.pr-tag-popover::before {
+  content: "";
+  position: absolute;
+  top: -8px;
+  left: 0;
+  right: 0;
+  height: 8px;
+}
+
+.pr-tag-wrapper:hover .pr-tag-popover,
+.pr-tag-wrapper:focus-within .pr-tag-popover {
+  display: inline-flex;
+}
+
+.pr-popover-link {
+  color: #a5f3fc;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.pr-popover-link:hover {
+  text-decoration: underline;
+  color: #67e8f9;
+}
+
+.pr-popover-copy {
+  flex-shrink: 0;
+}
+
 .duration-tag {
   margin-left: auto;
   font-size: 11px;

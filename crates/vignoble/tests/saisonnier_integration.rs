@@ -520,6 +520,7 @@ echo "line 4"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&unowned_crashed_receipt).unwrap();
     env.cmd().args(["list"]).assert().success();
@@ -570,6 +571,7 @@ echo "line 4"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -630,6 +632,7 @@ echo "line 4"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -688,6 +691,7 @@ echo "line 4"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1242,6 +1246,7 @@ exit 0
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&missing_cep_receipt).unwrap();
 
@@ -1387,6 +1392,7 @@ resume = "true"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1443,6 +1449,7 @@ resume = "true"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1536,6 +1543,7 @@ resume = "true"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1613,6 +1621,7 @@ resume = "true"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1722,6 +1731,7 @@ resume = "true"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -2954,6 +2964,7 @@ git commit -m "Commit from queued task after resume auto-release"
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&crashed_resume_receipt).unwrap();
 
@@ -3178,6 +3189,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&other_receipt).unwrap();
 
@@ -3255,6 +3267,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&inspect_crash_receipt).unwrap();
 
@@ -3295,6 +3308,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&cancel_crash_receipt).unwrap();
 
@@ -3347,6 +3361,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         labels: Default::default(),
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&cancel_cep_receipt).unwrap();
 
@@ -3462,6 +3477,7 @@ exit 0
                 labels: Default::default(),
                 interactive: false,
                 continue_from: None,
+                pr_urls: Vec::new(),
             })
             .unwrap();
     }
@@ -3629,6 +3645,7 @@ exit 0
                 labels: Default::default(),
                 interactive: false,
                 continue_from: None,
+                pr_urls: Vec::new(),
             })
             .unwrap();
 
@@ -4020,6 +4037,7 @@ git commit -m "Resume print run"
         labels: Default::default(),
         interactive: true,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&live_receipt).unwrap();
 
@@ -4206,6 +4224,7 @@ git commit -m "Resume print run"
         labels: Default::default(),
         interactive: true,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -4406,6 +4425,7 @@ path = "/work/repo"
                 labels: Default::default(),
                 interactive: true,
                 continue_from: None,
+                pr_urls: Vec::new(),
             })
             .unwrap();
     }
@@ -5291,6 +5311,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         labels: active_labels,
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -5906,6 +5927,7 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         labels,
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store()
         .write_prompt(&crashed_run_id, "Run step 1 before crash")
@@ -6104,6 +6126,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         labels: list_labels,
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&list_crash_receipt).unwrap();
 
@@ -6192,6 +6215,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         labels: clean_labels,
         interactive: false,
         continue_from: None,
+        pr_urls: Vec::new(),
     };
     env.store().write_receipt(&clean_crash_receipt).unwrap();
 

@@ -395,6 +395,7 @@ mod tests {
                 labels: Default::default(),
                 interactive: true,
                 continue_from: None,
+                pr_urls: Vec::new(),
             },
             marker: marker.map(str::to_string),
             elapsed_secs: Some(10),
