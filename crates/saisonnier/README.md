@@ -66,7 +66,7 @@ saisonnier logs --raw -n 100 <cep|branch|run-id>
 # Inspect a queued task or run receipt, prompt, and trailing log output
 saisonnier inspect <cep|branch|task-or-run-id>
 
-# Resume a past run in its original cep or attach to an active run (auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
+# Resume a past run in its original cep or attach to an active run (streams live logs for active one-shot runs; auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
 saisonnier resume [<cep|branch|run-id>]
 saisonnier attach [<cep|branch|run-id>]
 saisonnier resume --recreate-branch <run-id>

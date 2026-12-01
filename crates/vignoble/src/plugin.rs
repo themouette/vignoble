@@ -234,7 +234,7 @@ version: {version}
 - **Add, update, or remove labels on tasks or runs:** `saisonnier label [<cep|branch|task-or-run-id>...] [-f <label-filter>] <spec>...` (supports `key:v1,v2`, `+key:v1,v2`, `-key:v1,v2`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <cep|branch|task-or-run-id>`
-- **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [-b <branch>] [--recreate-branch] [--detach] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`)
+- **Resume a past run or attach to an active run:** `saisonnier resume [-m <model>] [-b <branch>] [--recreate-branch] [--detach] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`, attaches to the live `tmux` TUI on interactive or resumed runs and streams live `logs -f` output on active one-shot `enqueue` / `run -p` runs)
 - **Detach from an attached saisonnier tmux session (keep running):** `/detach`, `Ctrl-\`, or `saisonnier detach`
 - **Cancel queued tasks or active workers:** `saisonnier cancel [<cep|branch|task-or-run-id>...] [-f <label-filter>]` (alias: `saisonnier stop`)
 - **Clean finished run receipts and release held ceps:** `saisonnier clean [<run-id>...] [-a|--all] [--force] [-f <label-filter>]` (aliases: `saisonnier rm`, `saisonnier prune`)
