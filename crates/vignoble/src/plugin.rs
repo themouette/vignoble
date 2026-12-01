@@ -222,14 +222,14 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-f <label-filter>] [--held | --ready] [--json]`; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
-- **Start an interactive session in a pooled worktree:** `saisonnier run [-d] [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] ["<prompt>"]` (pass `--print` for one-shot autonomous mode).
-- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:value>] [-H|--hold] "<prompt>"` (or `-f <file>`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier` (or `saisonnier list [-f <label-filter>] [--held | --ready] [--json]`; repeated `-f` flags combine with AND, comma-separated values `-f key:v1,v2` match any value with OR, and `-f -key:v1,v2` excludes any matching value; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
+- **Start an interactive session in a pooled worktree:** `saisonnier run [-d] [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:v1,v2>] [-H|--hold] ["<prompt>"]` (pass `--print` for one-shot autonomous mode).
+- **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:v1,v2>] [-H|--hold] "<prompt>"` (or `-f <file>`).
 - **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-f <label-filter>]` and `saisonnier unhold [<target>...] [-f <label-filter>] [--no-tick]`.
 - **Send a prompt to an active session:** `saisonnier send [-w] [--until <blocked|waiting|finished>] <cep|branch|run-id> "<prompt>"` (alias: `saisonnier prompt`).
 - **Wait for a worker to request input or finish:** `saisonnier wait [--until <blocked|waiting|finished>] [--timeout <secs>] [--json] [<cep|branch|run-id>]`
 - **Edit a queued task or run:** `saisonnier edit [<task-id>] [-f <label-filter>]` (`$EDITOR` or `-t` / `-p` / `-F` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
-- **Add, update, or remove labels on tasks or runs:** `saisonnier label [<cep|branch|task-or-run-id>...] [-f <label-filter>] <spec>...` (supports `key:value`, `+key:value`, `-key:value`, `-key`).
+- **Add, update, or remove labels on tasks or runs:** `saisonnier label [<cep|branch|task-or-run-id>...] [-f <label-filter>] <spec>...` (supports `key:v1,v2`, `+key:v1,v2`, `-key:v1,v2`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`
 - **Inspect a task or run receipt:** `saisonnier inspect <cep|branch|task-or-run-id>`
 - **Resume a past run or attach to an active run interactively:** `saisonnier resume [-m <model>] [-b <branch>] [--recreate-branch] [--detach] [--inline] [<cep|branch|run-id>]` (alias: `saisonnier attach`)

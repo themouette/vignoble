@@ -22,7 +22,7 @@ pub struct CancelArgs {
     #[arg(value_name = "TARGET")]
     pub targets: Vec<String>,
 
-    /// Match queued tasks and active runs by label filter (e.g. key:value, key, -key, -key:value)
+    /// Match queued tasks and active runs by label filter (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",

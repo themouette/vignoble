@@ -3,13 +3,12 @@ use crate::{
     parcelle,
     store::{
         apply_label_specs, format_labels_display, parse_label_filters, parse_label_spec,
-        validate_label_map,
+        validate_label_map, Labels,
     },
 };
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use std::collections::BTreeMap;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct LabelArgs {
@@ -19,9 +18,9 @@ pub struct LabelArgs {
 
     /// Replace the full label map before applying incremental label specifications
     #[arg(skip)]
-    pub replace_labels: Option<BTreeMap<String, String>>,
+    pub replace_labels: Option<Labels>,
 
-    /// Filter tasks and runs by label (e.g. key:value, key, -key, -key:value)
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",
@@ -30,7 +29,7 @@ pub struct LabelArgs {
     )]
     pub filter: Vec<String>,
 
-    /// Label specifications (key:value, +key:value, -key:value, -key)
+    /// Label specifications (key:value, key:v1,v2, +key:v1,v2, -key:v1,v2, -key)
     #[arg(
         short = 'l',
         long = "label",
@@ -43,7 +42,7 @@ pub struct LabelArgs {
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 
-    /// Target(s) (<cep>, <branch>, <task-id>, or <run-id>) and/or label specifications (key:value, +key:value, -key:value, -key)
+    /// Target(s) (<cep>, <branch>, <task-id>, or <run-id>) and/or label specifications (key:value, +key:v1,v2, -key:v1,v2, -key)
     #[arg(
         value_name = "TARGET|SPEC",
         allow_hyphen_values = true,

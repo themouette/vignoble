@@ -5,8 +5,8 @@ use crate::{
     },
     parcelle,
     store::{
-        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc, QueuedTask,
-        RunStatus, SCHEMA_VERSION,
+        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc, Labels,
+        QueuedTask, RunStatus, SCHEMA_VERSION,
     },
     tmux,
 };
@@ -14,7 +14,6 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::worktree::{detach_worktree_head, unlock_worktree};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -60,7 +59,7 @@ pub struct RunArgs {
     #[arg(short = 'm', long = "model")]
     pub model: Option<String>,
 
-    /// Add or remove key:value (or key=value) labels (repeatable: -l key:val -l -old)
+    /// Add or remove key:value (or key=value) labels (repeatable or comma-separated values: -l key:v1,v2 -l -old)
     #[arg(short = 'l', long = "label", allow_hyphen_values = true)]
     pub label: Vec<String>,
 
@@ -138,6 +137,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
                 profile: args.profile.clone(),
                 model: args.model.clone(),
                 continue_from: None,
+                replace_labels: None,
                 label: args.label.clone(),
                 hold: args.hold,
                 parcelle: args.parcelle.clone(),
@@ -149,7 +149,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
 
     let prompt = resolve_optional_prompt(args)?;
 
-    let mut labels = BTreeMap::new();
+    let mut labels = Labels::new();
     apply_label_specs(&mut labels, &args.label)?;
 
     if let Some(ref parcelle_name) = args.parcelle {

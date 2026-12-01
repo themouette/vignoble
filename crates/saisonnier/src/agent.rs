@@ -701,7 +701,6 @@ mod tests {
     fn test_builtin_profiles_session_file_and_transcript_formatting_parity() {
         use crate::config::BUILTIN_PROFILE_SLUGS;
         use crate::store::{RunStatus, SCHEMA_VERSION};
-        use std::collections::BTreeMap;
 
         struct AgentSessionParityCase<'a> {
             slug: &'a str,
@@ -827,7 +826,7 @@ mod tests {
                 status: RunStatus::Running,
                 summary: None,
                 seen: false,
-                labels: BTreeMap::new(),
+                labels: Default::default(),
                 interactive: false,
                 continue_from: None,
             };

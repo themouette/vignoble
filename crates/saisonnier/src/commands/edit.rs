@@ -7,13 +7,13 @@ use crate::{
     parcelle,
     store::{
         apply_label_spec, apply_label_specs, format_labels_display, normalize_title,
-        parse_label_filters, parse_label_spec, validate_label_map, QueuedTask,
+        parse_label_filters, parse_label_spec, split_label_spec_list, validate_label_map, Labels,
+        QueuedTask,
     },
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -25,7 +25,7 @@ pub struct EditArgs {
     /// Queued task ID or run target (<cep>, <branch>, or <run-id>) to edit (optional when --filter is used)
     pub id: Option<String>,
 
-    /// Filter tasks and runs by label (e.g. key:value, key, -key, -key:value)
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",
@@ -64,9 +64,9 @@ pub struct EditArgs {
 
     /// Replace the full label map before applying incremental `--label` specs
     #[arg(skip)]
-    pub replace_labels: Option<BTreeMap<String, String>>,
+    pub replace_labels: Option<Labels>,
 
-    /// Add, overwrite, or remove key:value labels (e.g. -l key:val -l +a:b -l -old)
+    /// Add, overwrite, or remove key:value labels (e.g. -l key:val -l +k:v1,v2 -l -old)
     #[arg(
         short = 'l',
         long = "label",
@@ -538,13 +538,9 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
         task.model = if model.is_empty() { None } else { Some(model) };
     }
     if let Some(labels_raw) = labels_line {
-        let mut updated = BTreeMap::new();
-        for spec in labels_raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            apply_label_spec(&mut updated, spec)?;
+        let mut updated = Labels::new();
+        for spec in split_label_spec_list(&labels_raw) {
+            apply_label_spec(&mut updated, &spec)?;
         }
         apply_label_specs(&mut updated, &label_ops)?;
         task.labels = updated;
@@ -621,9 +617,8 @@ mod tests {
     use crate::store::SCHEMA_VERSION;
 
     fn sample_task() -> QueuedTask {
-        let mut labels = BTreeMap::new();
-        labels.insert("env".to_string(), "staging".to_string());
-        labels.insert("feature".to_string(), "auth".to_string());
+        let mut labels = Labels::new();
+        apply_label_specs(&mut labels, ["env:staging", "feature:auth"]).unwrap();
         QueuedTask {
             schema_version: SCHEMA_VERSION,
             task_id: "20261129-0001-abcdef".to_string(),
@@ -674,10 +669,13 @@ Updated body line
         assert_eq!(task.model.as_deref(), Some("sonnet"));
         assert!(task.hold);
         assert_eq!(task.labels.len(), 2);
-        assert_eq!(task.labels.get("env").map(String::as_str), Some("prod"));
         assert_eq!(
-            task.labels.get("priority").map(String::as_str),
-            Some("high")
+            task.labels.values_of("env"),
+            Some(&["prod".to_string()][..])
+        );
+        assert_eq!(
+            task.labels.values_of("priority"),
+            Some(&["high".to_string()][..])
         );
         assert_eq!(
             task.prompt,

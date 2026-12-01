@@ -5,19 +5,18 @@ use crate::{
     },
     parcelle,
     store::{
-        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc, QueuedTask,
-        SCHEMA_VERSION,
+        apply_label_specs, generate_sortable_id, normalize_title, now_iso8601_utc,
+        validate_label_map, Labels, QueuedTask, SCHEMA_VERSION,
     },
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct EnqueueArgs {
     /// Prompt text describing the autonomous task
     pub prompt_arg: Option<String>,
@@ -54,7 +53,11 @@ pub struct EnqueueArgs {
     #[arg(long = "continue-from", value_name = "TARGET")]
     pub continue_from: Option<String>,
 
-    /// Attach or remove key:value labels (repeatable, e.g. -l feature:auth -l env=staging)
+    /// Replace the full label map before applying incremental `--label` specs
+    #[arg(skip)]
+    pub replace_labels: Option<Labels>,
+
+    /// Attach or remove key:value labels (repeatable or comma-separated values, e.g. -l feature:auth -l depends-on:3,5)
     #[arg(
         short = 'l',
         long = "label",
@@ -125,9 +128,14 @@ fn resolve_prompt(args: &EnqueueArgs) -> Result<String> {
 
 pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
     let prompt = resolve_prompt(args)?;
+    let validated_replace = args
+        .replace_labels
+        .as_ref()
+        .map(validate_label_map)
+        .transpose()?;
 
     if let Some(ref parcelle_name) = args.parcelle {
-        let mut labels = BTreeMap::new();
+        let mut labels = validated_replace.clone().unwrap_or_default();
         apply_label_specs(&mut labels, &args.label)?;
         let mut forwarded = vec!["enqueue".to_string(), "--file".to_string(), "-".to_string()];
         if let Some(ref title) = args.title {
@@ -153,6 +161,14 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         if let Some(ref continue_from) = args.continue_from {
             forwarded.push("--continue-from".to_string());
             forwarded.push(continue_from.clone());
+        }
+        if let Some(ref map) = validated_replace {
+            for (k, vals) in map {
+                if !vals.is_empty() {
+                    forwarded.push("--label".to_string());
+                    forwarded.push(format!("{}:{}", k, vals.join(",")));
+                }
+            }
         }
         for spec in &args.label {
             forwarded.push("--label".to_string());
@@ -202,10 +218,13 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         }
     }
 
-    let mut labels = parent_receipt
-        .as_ref()
-        .map(|p| p.labels.clone())
-        .unwrap_or_default();
+    let mut labels = match validated_replace {
+        Some(map) => map,
+        None => parent_receipt
+            .as_ref()
+            .map(|p| p.labels.clone())
+            .unwrap_or_default(),
+    };
     apply_label_specs(&mut labels, &args.label)?;
 
     let explicit_profile = args

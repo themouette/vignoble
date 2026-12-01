@@ -93,18 +93,34 @@ function formatParcelleCliCommand(
   return `${command} ${flag}`;
 }
 
+function normalizeLabelValues(
+  rawVal: string[] | string | undefined | null
+): string[] {
+  if (!rawVal) return [];
+  const parts = Array.isArray(rawVal) ? rawVal : rawVal.split(",");
+  const out: string[] = [];
+  for (const p of parts) {
+    for (const sub of String(p)
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)) {
+      if (!out.includes(sub)) {
+        out.push(sub);
+      }
+    }
+  }
+  return out;
+}
+
 function sortedLabelEntries(
-  labels: Record<string, string> | undefined | null
+  labels: Record<string, string[]> | undefined | null
 ): [string, string][] {
   if (!labels) return [];
   const entries: [string, string][] = [];
   for (const [k, rawVal] of Object.entries(labels).sort(([a], [b]) =>
     a.localeCompare(b)
   )) {
-    for (const v of rawVal
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)) {
+    for (const v of normalizeLabelValues(rawVal)) {
       entries.push([k, v]);
     }
   }
@@ -112,18 +128,45 @@ function sortedLabelEntries(
 }
 
 function applyLabelSpecsClient(
-  current: Record<string, string>,
+  current: Record<string, string[]>,
   rawInput: string
-): { next: Record<string, string>; specs: string[]; error?: string } {
-  const tokens = rawInput
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  if (tokens.length === 0) {
+): { next: Record<string, string[]>; specs: string[]; error?: string } {
+  const rawParts = rawInput.split(",").map((s) => s.trim());
+  if (rawParts.every((s) => s.length === 0)) {
     return { next: { ...current }, specs: [] };
   }
+  if (rawParts.some((s) => s.length === 0)) {
+    return {
+      next: current,
+      specs: [],
+      error: `Invalid label spec '${rawInput}': label value cannot be empty`,
+    };
+  }
 
-  const next = { ...current };
+  const tokens: string[] = [];
+  for (const part of rawParts) {
+    const startsNewSpec =
+      part.startsWith("+") ||
+      part.startsWith("-") ||
+      part.includes(":") ||
+      part.includes("=");
+    const prev = tokens[tokens.length - 1];
+    const prevHasSep =
+      prev !== undefined && (prev.includes(":") || prev.includes("="));
+    if (!startsNewSpec && prevHasSep) {
+      tokens[tokens.length - 1] = `${prev},${part}`;
+    } else {
+      tokens.push(part);
+    }
+  }
+
+  const next: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(current)) {
+    const vals = normalizeLabelValues(v);
+    if (vals.length > 0) {
+      next[k] = vals;
+    }
+  }
   const specs: string[] = [];
 
   for (const raw of tokens) {
@@ -147,12 +190,12 @@ function applyLabelSpecsClient(
 
     if (sepIdx >= 0) {
       const key = rest.slice(0, sepIdx).trim();
-      const value = rest.slice(sepIdx + 1).trim();
+      const rawValues = rest.slice(sepIdx + 1).trim();
       if (
         !key ||
         key.startsWith("+") ||
         key.startsWith("-") ||
-        /[\s:=]/.test(key)
+        /[\s:=,]/.test(key)
       ) {
         return {
           next: current,
@@ -160,31 +203,46 @@ function applyLabelSpecsClient(
           error: `Invalid label key '${key}' in '${raw}'`,
         };
       }
-      if (!value || /\s/.test(value)) {
+      if (!rawValues) {
         return {
           next: current,
           specs: [],
-          error: `Invalid label value '${value}' in '${raw}'`,
+          error: `Invalid label value '' in '${raw}'`,
         };
       }
-      const existingValues = (next[key] ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
+      const uniqueValues: string[] = [];
+      for (const part of rawValues.split(",")) {
+        const value = part.trim();
+        if (!value || /[\s,]/.test(value)) {
+          return {
+            next: current,
+            specs: [],
+            error: `Invalid label value '${value}' in '${raw}'`,
+          };
+        }
+        if (!uniqueValues.includes(value)) {
+          uniqueValues.push(value);
+        }
+      }
+      const existingValues = [...normalizeLabelValues(next[key])];
       if (isRemove) {
-        const remaining = existingValues.filter((v) => v !== value);
+        const remaining = existingValues.filter(
+          (v) => !uniqueValues.includes(v)
+        );
         if (remaining.length === 0) {
           delete next[key];
         } else {
-          next[key] = remaining.join(",");
+          next[key] = remaining;
         }
-        specs.push(`-${key}:${value}`);
+        specs.push(`-${key}:${uniqueValues.join(",")}`);
       } else {
-        if (!existingValues.includes(value)) {
-          existingValues.push(value);
+        for (const value of uniqueValues) {
+          if (!existingValues.includes(value)) {
+            existingValues.push(value);
+          }
         }
-        next[key] = existingValues.join(",");
-        specs.push(`${key}:${value}`);
+        next[key] = existingValues;
+        specs.push(`${key}:${uniqueValues.join(",")}`);
       }
     } else if (isRemove) {
       const key = rest.trim();
@@ -192,7 +250,7 @@ function applyLabelSpecsClient(
         !key ||
         key.startsWith("+") ||
         key.startsWith("-") ||
-        /[\s:=]/.test(key)
+        /[\s:=,]/.test(key)
       ) {
         return {
           next: current,
@@ -216,7 +274,7 @@ function applyLabelSpecsClient(
 
 function matchesSearchAndLabels(
   textFields: (string | null | undefined)[],
-  labels: Record<string, string> | undefined | null,
+  labels: Record<string, string[]> | undefined | null,
   rawQuery: string
 ): boolean {
   const q = rawQuery.trim().toLowerCase();
@@ -236,9 +294,14 @@ function matchesSearchAndLabels(
           : Math.max(colonIdx, eqIdx);
       if (sepIdx > 0) {
         const k = rest.slice(0, sepIdx);
-        const v = rest.slice(sepIdx + 1);
+        const vals = rest
+          .slice(sepIdx + 1)
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
         return !entries.some(
-          ([lk, lv]) => lk.toLowerCase() === k && lv.toLowerCase() === v
+          ([lk, lv]) =>
+            lk.toLowerCase() === k && vals.includes(lv.toLowerCase())
         );
       }
       return !entries.some(([lk]) => lk.toLowerCase() === rest);
@@ -246,6 +309,27 @@ function matchesSearchAndLabels(
 
     const cleanTok =
       tok.startsWith("+") && tok.length > 1 ? tok.slice(1) : tok;
+
+    const colonIdx = cleanTok.indexOf(":");
+    const eqIdx = cleanTok.indexOf("=");
+    const sepIdx =
+      colonIdx >= 0 && eqIdx >= 0
+        ? Math.min(colonIdx, eqIdx)
+        : Math.max(colonIdx, eqIdx);
+    if (sepIdx > 0) {
+      const k = cleanTok.slice(0, sepIdx);
+      const vals = cleanTok
+        .slice(sepIdx + 1)
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (vals.length > 1) {
+        return entries.some(
+          ([lk, lv]) =>
+            lk.toLowerCase() === k && vals.includes(lv.toLowerCase())
+        );
+      }
+    }
 
     const textMatch = textFields.some((f) =>
       (f ?? "").toLowerCase().includes(cleanTok)
@@ -300,7 +384,7 @@ export function App(): React.ReactElement {
   >({});
   const [showEnqueueModal, setShowEnqueueModal] = useState<boolean>(false);
   const [enqueueInitialLabels, setEnqueueInitialLabels] = useState<
-    Record<string, string>
+    Record<string, string[]>
   >({});
   const [showWorktreeDrawer, setShowWorktreeDrawer] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -560,7 +644,7 @@ export function App(): React.ReactElement {
   }, []);
 
   const openEnqueueWithLabels = useCallback(
-    (initialLabels: Record<string, string> = {}) => {
+    (initialLabels: Record<string, string[]> = {}) => {
       setEnqueueInitialLabels(initialLabels);
       setShowEnqueueModal(true);
     },
@@ -666,16 +750,34 @@ export function App(): React.ReactElement {
     };
 
     for (const r of filteredActive) {
-      const val = r.labels?.[key] ?? null;
-      ensureBucket(val).active.push(r);
+      const vals = normalizeLabelValues(r.labels?.[key]);
+      if (vals.length === 0) {
+        ensureBucket(null).active.push(r);
+      } else {
+        for (const val of vals) {
+          ensureBucket(val).active.push(r);
+        }
+      }
     }
     for (const t of filteredQueued) {
-      const val = t.labels?.[key] ?? null;
-      ensureBucket(val).queued.push(t);
+      const vals = normalizeLabelValues(t.labels?.[key]);
+      if (vals.length === 0) {
+        ensureBucket(null).queued.push(t);
+      } else {
+        for (const val of vals) {
+          ensureBucket(val).queued.push(t);
+        }
+      }
     }
     for (const r of filteredRecent) {
-      const val = r.labels?.[key] ?? null;
-      ensureBucket(val).recent.push(r);
+      const vals = normalizeLabelValues(r.labels?.[key]);
+      if (vals.length === 0) {
+        ensureBucket(null).recent.push(r);
+      } else {
+        for (const val of vals) {
+          ensureBucket(val).recent.push(r);
+        }
+      }
     }
 
     const buckets = Array.from(byValue.values());
@@ -1491,7 +1593,7 @@ export function App(): React.ReactElement {
                                   title={`Enqueue task with ${effectiveGroupBy}:${group.value}`}
                                   onClick={() =>
                                     openEnqueueWithLabels({
-                                      [effectiveGroupBy]: group.value!,
+                                      [effectiveGroupBy]: [group.value!],
                                     })
                                   }
                                 >
@@ -1665,7 +1767,7 @@ function LabelChips({
   onFilterLabel,
   insideButton = false,
 }: {
-  labels: Record<string, string> | undefined | null;
+  labels: Record<string, string[]> | undefined | null;
   activeFilter?: string;
   onFilterLabel?: (spec: string) => void;
   insideButton?: boolean;
@@ -1734,8 +1836,8 @@ function LabelChips({
 }
 
 interface LabelEditorProps {
-  labels: Record<string, string>;
-  onChange: (next: Record<string, string>) => void;
+  labels: Record<string, string[]>;
+  onChange: (next: Record<string, string[]>) => void;
   pendingInput: string;
   onPendingInputChange: (val: string) => void;
   disabled?: boolean;
@@ -1814,7 +1916,7 @@ function LabelEditor({
             }
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === ",") {
+            if (e.key === "Enter") {
               e.preventDefault();
               commitInput(pendingInput);
             }
@@ -3564,7 +3666,7 @@ function DiffViewer({ diff }: { diff: string }): React.ReactElement {
 
 interface EnqueueModalProps {
   state: AppStateResponse;
-  initialLabels?: Record<string, string>;
+  initialLabels?: Record<string, string[]>;
   onClose: () => void;
   onCreated: (nextState: AppStateResponse) => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
@@ -3587,7 +3689,7 @@ function EnqueueModal({
       : state.config.profiles[0]?.name ?? ""
   );
   const [model, setModel] = useState<string>("");
-  const [labels, setLabels] = useState<Record<string, string>>(
+  const [labels, setLabels] = useState<Record<string, string[]>>(
     initialLabels ?? {}
   );
   const [pendingLabelInput, setPendingLabelInput] = useState<string>("");

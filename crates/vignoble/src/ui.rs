@@ -36,8 +36,8 @@ use saisonnier::{
     config::EffectiveConfig as SaisonnierConfig,
     store::{
         format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
-        parse_iso8601_utc_secs, parse_label_spec, validate_label_map, QueuedTask, RunReceipt,
-        RunStatus, VignobleStore,
+        parse_iso8601_utc_secs, parse_label_spec, validate_label_map, Labels, QueuedTask,
+        RunReceipt, RunStatus, VignobleStore,
     },
     tmux,
 };
@@ -303,7 +303,7 @@ struct EnqueueRequest {
     profile: Option<String>,
     model: Option<String>,
     #[serde(default)]
-    labels: Option<BTreeMap<String, String>>,
+    labels: Option<Labels>,
     #[serde(default)]
     label: Vec<String>,
     #[serde(default)]
@@ -326,7 +326,7 @@ struct UpdateTaskRequest {
     model: Option<String>,
     hold: Option<bool>,
     #[serde(default)]
-    labels: Option<BTreeMap<String, String>>,
+    labels: Option<Labels>,
     #[serde(default)]
     label: Vec<String>,
     #[serde(default)]
@@ -355,7 +355,7 @@ struct HoldTaskRequest {
 #[derive(Debug, Deserialize, Default)]
 struct UpdateLabelsRequest {
     #[serde(default)]
-    labels: Option<BTreeMap<String, String>>,
+    labels: Option<Labels>,
     #[serde(default)]
     specs: Vec<String>,
     #[serde(default)]
@@ -2207,13 +2207,8 @@ fn handle_enqueue(
         ctx.config.default_profile_or_err()?;
     }
 
+    let replace_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
     let mut label_specs = Vec::new();
-    if let Some(ref map) = body.labels {
-        let validated = validate_label_map(map)?;
-        for (k, v) in validated {
-            label_specs.push(format!("{}:{}", k, v));
-        }
-    }
     for spec in body.label.iter().chain(body.specs.iter()) {
         parse_label_spec(spec)?;
         label_specs.push(spec.clone());
@@ -2231,6 +2226,7 @@ fn handle_enqueue(
             profile,
             model,
             continue_from: None,
+            replace_labels,
             label: label_specs,
             hold: body.hold,
             parcelle: None,
@@ -2555,11 +2551,8 @@ fn handle_resume_run(
                 profile: Some(receipt.profile.clone()),
                 model: model_override.or_else(|| receipt.model.clone()),
                 continue_from: Some(receipt.run_id.clone()),
-                label: receipt
-                    .labels
-                    .iter()
-                    .map(|(k, v)| format!("{}:{}", k, v))
-                    .collect(),
+                replace_labels: None,
+                label: Vec::new(),
                 hold: false,
                 parcelle: None,
                 no_tick: body.no_tick,
@@ -3410,7 +3403,7 @@ git commit -m "Labeled worker commit"
         );
         assert_eq!(wt_code, 200);
 
-        // 1. Enqueue a task with initial title, labels map, and spec list.
+        // 1. Enqueue a task with initial title, labels map (including multi-value), and spec list.
         let (enq_code, enq_body) = http_call(
             port,
             "POST",
@@ -3421,8 +3414,9 @@ git commit -m "Labeled worker commit"
                 "prompt": "Build auth feature",
                 "branch": "feat/auth",
                 "labels": {
-                    "feature": "auth",
-                    "env": "staging"
+                    "feature": ["auth"],
+                    "env": "staging",
+                    "depends-on": ["3", "5"]
                 },
                 "label": ["+priority=high"],
                 "no_tick": true
@@ -3436,9 +3430,10 @@ git commit -m "Labeled worker commit"
         assert_eq!(
             queued["labels"],
             json!({
-                "env": "staging",
-                "feature": "auth",
-                "priority": "high"
+                "depends-on": ["3", "5"],
+                "env": ["staging"],
+                "feature": ["auth"],
+                "priority": ["high"]
             })
         );
 
@@ -3465,8 +3460,9 @@ git commit -m "Labeled worker commit"
             Some(&json!({
                 "title": "Auth Feature v2",
                 "labels": {
-                    "feature": "auth",
-                    "team": "identity"
+                    "feature": ["auth"],
+                    "team": ["identity"],
+                    "depends-on": ["3", "5"]
                 }
             })),
         );
@@ -3476,8 +3472,9 @@ git commit -m "Labeled worker commit"
         assert_eq!(
             patch_json["state"]["queued"][0]["labels"],
             json!({
-                "feature": "auth",
-                "team": "identity"
+                "depends-on": ["3", "5"],
+                "feature": ["auth"],
+                "team": ["identity"]
             })
         );
 
@@ -3497,8 +3494,9 @@ git commit -m "Labeled worker commit"
         assert_eq!(
             run_summary["labels"],
             json!({
-                "feature": "auth",
-                "team": "identity"
+                "depends-on": ["3", "5"],
+                "feature": ["auth"],
+                "team": ["identity"]
             })
         );
 
@@ -3539,7 +3537,7 @@ git commit -m "Labeled worker commit"
             &format!("/api/runs/{}/labels", run_id),
             Some("label-test-token"),
             Some(&json!({
-                "specs": ["+stage:review", "-team:identity", "-feature:auth", "feature=oauth"]
+                "specs": ["+stage:review", "-team:identity", "-feature:auth", "feature=oauth,pkce"]
             })),
         );
         assert_eq!(
@@ -3551,19 +3549,21 @@ git commit -m "Labeled worker commit"
         assert_eq!(
             run_lbl_json["receipt"]["labels"],
             json!({
-                "feature": "oauth",
-                "stage": "review"
+                "depends-on": ["3", "5"],
+                "feature": ["oauth", "pkce"],
+                "stage": ["review"]
             })
         );
         assert_eq!(
             run_lbl_json["state"]["recent"][0]["labels"],
             json!({
-                "feature": "oauth",
-                "stage": "review"
+                "depends-on": ["3", "5"],
+                "feature": ["oauth", "pkce"],
+                "stage": ["review"]
             })
         );
 
-        // 5. Enqueue follow-up run with no_tick=true and verify it inherits the receipt's updated labels.
+        // 5. Enqueue follow-up run with no_tick=true and verify it inherits the receipt's updated multi-value labels.
         let (fu_code, fu_body) = http_call(
             port,
             "POST",
@@ -3584,8 +3584,9 @@ git commit -m "Labeled worker commit"
         assert_eq!(
             followup_task["labels"],
             json!({
-                "feature": "oauth",
-                "stage": "review"
+                "depends-on": ["3", "5"],
+                "feature": ["oauth", "pkce"],
+                "stage": ["review"]
             })
         );
 

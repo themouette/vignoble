@@ -31,7 +31,7 @@ pub struct CleanArgs {
     #[arg(long = "force")]
     pub force: bool,
 
-    /// Filter finished runs by label (e.g. key:value, key, -key, -key:value)
+    /// Filter finished runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",

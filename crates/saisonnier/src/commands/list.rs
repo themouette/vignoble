@@ -5,7 +5,7 @@ use crate::{
     parcelle,
     store::{
         format_duration, format_labels_display, now_unix_secs, parse_iso8601_utc_secs,
-        parse_label_filters, QueuedTask, RunReceipt, RunStatus,
+        parse_label_filters, Labels, QueuedTask, RunReceipt, RunStatus,
     },
     tmux,
 };
@@ -14,7 +14,6 @@ use clap::Args;
 use cli_core::ui::{color_str, RUN_UNREAD_SYMBOL};
 use git_core::worktree::list_agent_markers;
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ListArgs {
@@ -30,7 +29,7 @@ pub struct ListArgs {
     #[arg(short = 'a', long = "all")]
     pub all: bool,
 
-    /// Filter tasks and runs by label (e.g. key:value, key, -key, -key:value)
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
         long = "filter",
@@ -293,7 +292,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     Ok(())
 }
 
-fn format_labels_suffix(labels: &BTreeMap<String, String>) -> String {
+fn format_labels_suffix(labels: &Labels) -> String {
     if labels.is_empty() {
         String::new()
     } else {

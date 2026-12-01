@@ -53,9 +53,9 @@ saisonnier                                    # Show queued tasks, active worker
 saisonnier run ["Add token refresh tests"]    # Start an interactive worker in a cep and attach (-d to detach)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
-saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth')
+saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth,sso')
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
-saisonnier label [<id>...] [-f <filter>] +env:staging -old # Add or remove key:value labels on tasks or runs
+saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
 saisonnier cancel [<cep|branch|id>...] [-f <filter>] # Remove queued tasks or stop active workers
 saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
