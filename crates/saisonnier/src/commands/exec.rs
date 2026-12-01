@@ -191,6 +191,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         let labels_env = format_labels_env(&receipt.labels);
         let exit_code_str = receipt.exit_code.map(|c| c.to_string()).unwrap_or_default();
         let end_sha_str = receipt.end_sha.as_deref().unwrap_or("");
+        let base_str = receipt.base.as_deref().unwrap_or("");
         let vars = TemplateVars {
             run_id: &receipt.run_id,
             task_id: &receipt.task_id,
@@ -198,6 +199,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             prompt_file: &receipt.prompt_file,
             log_path: &receipt.log_path,
             branch: &receipt.branch,
+            base: base_str,
             cep: &receipt.cep,
             path: &cep.path,
             start_sha: &receipt.start_sha,
@@ -229,6 +231,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             .env("SAISONNIER_CEP", &receipt.cep)
             .env("SAISONNIER_WORKTREE_PATH", &cep.path)
             .env("SAISONNIER_BRANCH", &receipt.branch)
+            .env("SAISONNIER_BASE", base_str)
             .env("SAISONNIER_START_SHA", &receipt.start_sha)
             .env("SAISONNIER_END_SHA", end_sha_str)
             .env("SAISONNIER_EXIT_CODE", &exit_code_str)
@@ -521,6 +524,7 @@ pub fn execute_hook_with_options(
     let labels_env = format_labels_env(&receipt.labels);
     let exit_code_str = receipt.exit_code.map(|c| c.to_string()).unwrap_or_default();
     let end_sha_str = receipt.end_sha.as_deref().unwrap_or("");
+    let base_str = receipt.base.as_deref().unwrap_or("");
     let model_str = model.or(receipt.model.as_deref()).unwrap_or("");
 
     let vars = TemplateVars {
@@ -530,6 +534,7 @@ pub fn execute_hook_with_options(
         prompt_file: &receipt.prompt_file,
         log_path: &receipt.log_path,
         branch: &receipt.branch,
+        base: base_str,
         cep: &receipt.cep,
         path: worktree_path,
         start_sha: &receipt.start_sha,
@@ -570,6 +575,7 @@ pub fn execute_hook_with_options(
         .env("SAISONNIER_CEP", &receipt.cep)
         .env("SAISONNIER_WORKTREE_PATH", worktree_path)
         .env("SAISONNIER_BRANCH", &receipt.branch)
+        .env("SAISONNIER_BASE", base_str)
         .env("SAISONNIER_START_SHA", &receipt.start_sha)
         .env("SAISONNIER_END_SHA", end_sha_str)
         .env("SAISONNIER_EXIT_CODE", &exit_code_str)
