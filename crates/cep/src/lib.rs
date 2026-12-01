@@ -7,7 +7,10 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use cli_core::{
     config::PathExpandContext,
-    ui::{agent_symbols_help_section, color_str, sync_symbols_help_section},
+    ui::{
+        agent_symbols_help_section, exit_on_cli_result, format_config_help_section,
+        sync_symbols_help_section,
+    },
 };
 use commands::{
     cd::{self, CdArgs},
@@ -31,32 +34,7 @@ fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
     let active_paths = discover_config_paths(&cwd, main_repo_root.as_deref());
-
-    if active_paths.is_empty() {
-        format!(
-            "Configuration:\n\
-             \x20 No configuration file found (using built-in defaults).\n\
-             \x20 You can configure cep in:\n\
-             \x20   - {} or {} (global)\n\
-             \x20   - {} (dynamic parcelle registry)\n\
-             \x20   - {} or {} (local directory or any parent directory)",
-            color_str("~/.config/vignoble/config.toml", "cyan"),
-            color_str("~/.config/vignoble.toml", "cyan"),
-            color_str("~/.config/vignoble/parcelles.toml", "cyan"),
-            color_str("./.vignoble", "cyan"),
-            color_str("./.vignoble.toml", "cyan"),
-        )
-    } else {
-        let list = active_paths
-            .iter()
-            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Configuration files in use (lowest to highest precedence):\n{}",
-            list
-        )
-    }
+    format_config_help_section(&active_paths, true)
 }
 
 fn colored_after_help() -> String {
@@ -343,16 +321,7 @@ where
 {
     let cli = Cli::parse_from(args);
     let debug = cli.debug;
-
-    if let Err(err) = run(cli) {
-        if debug {
-            eprintln!("{:?}", err);
-        } else {
-            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
-        }
-        std::process::exit(1);
-    }
-    std::process::exit(0);
+    exit_on_cli_result(run(cli), debug)
 }
 
 #[cfg(test)]
