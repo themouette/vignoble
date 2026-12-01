@@ -208,9 +208,10 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
                 {
                     let dirty =
                         git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
-                    if !dirty {
-                        let _ = git_core::worktree::detach_worktree_head(&ctx.git, &wt.path);
-                        let _ = git_core::worktree::unlock_worktree(&ctx.git, &wt.path);
+                    if !dirty
+                        && git_core::worktree::detach_worktree_head(&ctx.git, &wt.path).is_ok()
+                        && git_core::worktree::unlock_worktree(&ctx.git, &wt.path).is_ok()
+                    {
                         let _ = git_core::worktree::clear_agent_marker(&ctx.git, &wt.short_name);
                     }
                 }

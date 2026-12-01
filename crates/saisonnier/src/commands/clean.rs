@@ -1,6 +1,7 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts, resolve_filtered_targets,
+        is_receipt_process_alive, is_worktree_owned_by_run, reconcile_running_receipts,
+        resolve_filtered_targets,
         tick::{self, TickArgs},
         ExecutionContext, TargetScope,
     },
@@ -75,7 +76,7 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         reconcile_running_receipts(ctx)?
     };
 
-    let targets = resolve_filtered_targets(
+    let targets: Vec<RunReceipt> = resolve_filtered_targets(
         ctx,
         TargetScope::FinishedRuns {
             include_all_statuses: args.all,
@@ -83,7 +84,10 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         &args.ids,
         &label_filters,
     )?
-    .runs;
+    .runs
+    .into_iter()
+    .filter(|r| args.force || !is_receipt_process_alive(r))
+    .collect();
     if targets.is_empty() {
         if !label_filters.is_empty() {
             let matching_queued = ctx
