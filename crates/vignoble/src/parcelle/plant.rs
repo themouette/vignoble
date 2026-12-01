@@ -5,9 +5,9 @@ use cli_core::{
     error::CliError,
     parcelle::{
         default_parcelles_toml_path, derive_local_parcelle_name, derive_remote_parcelle_name,
-        discover_parcelles_toml_paths, load_registered_parcelles, upsert_parcelle_in_toml_file,
-        validate_parcelle_name, validate_parcelle_token, validate_ssh_host, ParcelleConfig,
-        VIGNOBLE_APP_NAME,
+        discover_parcelles_toml_paths, has_explicit_local_prefix, load_registered_parcelles,
+        upsert_parcelle_in_toml_file, validate_parcelle_name, validate_parcelle_token,
+        validate_ssh_host, ParcelleConfig, VIGNOBLE_APP_NAME,
     },
     ssh::{quote_remote_target_dir, run_ssh_background, shell_quote, SshError},
     ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
@@ -65,26 +65,6 @@ pub struct RemoteProbeResult {
     pub has_vignoble: bool,
     pub has_tmux: bool,
     pub use_main_worktree: Option<bool>,
-}
-
-fn has_explicit_local_prefix(raw: &str) -> bool {
-    if matches!(raw, "." | ".." | "~")
-        || raw.starts_with("./")
-        || raw.starts_with("../")
-        || raw.starts_with('/')
-        || raw.starts_with("~/")
-        || raw.starts_with(".\\")
-        || raw.starts_with("..\\")
-        || raw.starts_with("~\\")
-    {
-        return true;
-    }
-
-    let bytes = raw.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
 /// Parse a `vignoble plant` target into a local filesystem path or a remote `host:path` specification.

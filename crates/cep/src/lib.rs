@@ -106,6 +106,10 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Target parcelle (by full name, repo short name, host prefix, local path, or '[user@]host:path')
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
+
     /// Turn on debug output
     #[arg(short = 'd', long = "debug", env = "CEP_DEBUG", global = true)]
     pub debug: bool,
@@ -141,6 +145,25 @@ pub enum Commands {
     Remove(RemoveArgs),
 }
 
+impl Commands {
+    fn apply_top_level_parcelle(&mut self, top_parcelle: Option<String>) {
+        let Some(p) = top_parcelle.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        match self {
+            Commands::List(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Create(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Cd(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Detach(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Claim(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Release(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Main(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Remove(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            _ => {}
+        }
+    }
+}
+
 pub fn build_cli() -> clap::Command {
     Cli::command()
 }
@@ -160,10 +183,12 @@ pub fn run(cli: Cli) -> Result<()> {
     let cwd = env::current_dir()?;
     let expand_ctx = PathExpandContext::from_env().ok();
 
-    match cli
+    let mut command = cli
         .command
-        .unwrap_or_else(|| Commands::List(ListArgs::default()))
-    {
+        .unwrap_or_else(|| Commands::List(ListArgs::default()));
+    command.apply_top_level_parcelle(cli.parcelle);
+
+    match command {
         Commands::List(args) => {
             if args
                 .parcelle

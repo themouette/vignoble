@@ -87,7 +87,7 @@ vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repo
 vignoble plant --use-main user@devbox:repos/ui      # Register a remote repo and enable main worktree pool fallback (cep.use-main-worktree=true)
 vignoble plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
 vignoble plant --name work/ui .                     # Register with an explicit parcelle name
-vignoble uproot web-ui                              # Remove a registered parcelle from parcelles.toml (alias: rm)
+vignoble uproot [web-ui]                            # Remove a registered parcelle from parcelles.toml (defaults to '.', accepts name, path, or host:path; alias: rm)
 vignoble ui                                         # Start the multi-parcelle web UI on a random port and open the browser
 vignoble update                                     # Self-update vignoble, refresh suite links, and upgrade installed plugins
 vignoble update -P devbox/web-ui                    # Update vignoble on a target remote parcelle over SSH (supports short names)

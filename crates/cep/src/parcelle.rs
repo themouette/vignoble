@@ -19,7 +19,7 @@ use cli_core::{
     error::CliError,
     parcelle::{
         derive_local_parcelle_name, load_registered_parcelles, parse_parcelle_cep_target,
-        resolve_parcelle, validate_parcelle_token, ParcelleConfig,
+        resolve_parcelle, resolve_parcelle_with_context, validate_parcelle_token, ParcelleConfig,
     },
     ssh::{
         build_remote_tmux_attach_script, quote_remote_target_dir, run_ssh_background,
@@ -298,7 +298,8 @@ pub fn discover_target_parcelles(
             }
         }
 
-        let (resolved_name, cfg) = resolve_parcelle(registered, raw_filter)?;
+        let (resolved_name, cfg) =
+            resolve_parcelle_with_context(registered, raw_filter, Some(cwd), Some(expand_ctx))?;
         let is_current = planted_current_name.as_deref() == Some(resolved_name);
         return Ok(vec![ResolvedParcelle {
             name: resolved_name.to_string(),

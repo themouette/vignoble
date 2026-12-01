@@ -288,6 +288,7 @@ dependencies = [
  "clap",
  "console 0.15.11",
  "dirs",
+ "git-core",
  "self_update",
  "semver",
  "serde",

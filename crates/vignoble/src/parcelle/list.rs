@@ -30,7 +30,7 @@ use std::{
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ListArgs {
-    /// Optional parcelle name or short-name filter
+    /// Optional parcelle filter (name, short name, local path, or '[user@]host:path')
     pub parcelle: Option<String>,
 
     /// Output machine-readable JSON

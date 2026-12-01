@@ -10,7 +10,9 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::generate;
 use cli_core::{
     config::{discover_cascading_paths, PathExpandContext},
-    parcelle::{load_registered_parcelles, resolve_parcelle, ParcelleConfig, VIGNOBLE_APP_NAME},
+    parcelle::{
+        load_registered_parcelles, resolve_parcelle_with_context, ParcelleConfig, VIGNOBLE_APP_NAME,
+    },
     ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
     ui::{
         agent_symbols_help_section, color_str, sync_symbols_help_section, GREEN_TICK_SYMBOL,
@@ -302,12 +304,13 @@ fn colored_after_help() -> String {
          Parcelle name resolution precedence:\n\
          \x20 1. Exact full-name match (e.g. 'web-ui' or 'devbox/web-ui')\n\
          \x20 2. Unambiguous repository suffix match ('<host>/<query>')\n\
-         \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\n\
+         \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\
+         \x20 4. Remote '[user@]host:path' match or local filesystem path match ('.', '~/...', etc.)\n\n\
          More usage examples:\n\n\
          \x20 # List all ceps and worker status across local and remote parcelles\n\
          \x20 {bin_name}\n\
          \x20 {bin_name} list --json\n\n\
-         \x20 # Filter inventory to a single parcelle by full or short name\n\
+         \x20 # Filter inventory to a single parcelle by full name, short name, or host:path\n\
          \x20 {bin_name} list web-ui\n\n\
          \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} plant .\n\n\
@@ -316,7 +319,8 @@ fn colored_after_help() -> String {
          \x20 # Visit a local or remote parcelle or cep (requires `eval \"$({bin_name} shell-init)\"`)\n\
          \x20 {bin_name} visit web-ui:syrah\n\
          \x20 {bin_name} visit --claim --create devbox/web-ui\n\n\
-         \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml\n\
+         \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml (defaults to '.')\n\
+         \x20 {bin_name} uproot\n\
          \x20 {bin_name} uproot web-ui\n\n\
          {}",
         sync_symbols_help_section(),
@@ -597,9 +601,11 @@ pub fn collect_unique_remote_hosts(
 
 fn execute_update(args: &UpdateArgs) -> Result<()> {
     if let Some(ref query) = args.parcelle {
+        let cwd = env::current_dir().ok();
         let expand_ctx = PathExpandContext::from_env()?;
         let registered = load_registered_parcelles(&expand_ctx)?;
-        let (resolved_name, cfg) = resolve_parcelle(&registered, query)?;
+        let (resolved_name, cfg) =
+            resolve_parcelle_with_context(&registered, query, cwd.as_deref(), Some(&expand_ctx))?;
 
         if cfg.is_local() {
             let updated = update::execute("vignoble", VERSION, args)?;

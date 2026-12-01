@@ -196,12 +196,12 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
             "Uprooted parcelle custom/sandbox-ui",
         ));
 
-    // Uproot `personal/web-ui` by full name.
+    // Uproot `personal/web-ui` by local filesystem path (`<path>`).
     Command::new(vignoble_bin)
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["uproot", "personal/web-ui"])
+        .args(["uproot", second_repo.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -211,6 +211,54 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
     let after_uproot = load_parcelles_from_toml_file(&parcelles_path, &expand_ctx).unwrap();
     assert_eq!(after_uproot.len(), 1);
     assert!(after_uproot.contains_key("web-ui"));
+
+    // Uproot `web-ui` via `vignoble uproot .` (and default 0-arg `vignoble uproot`).
+    Command::new(vignoble_bin)
+        .current_dir(&first_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["uproot", "."])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Uprooted parcelle web-ui"));
+
+    let after_dot_uproot = load_parcelles_from_toml_file(&parcelles_path, &expand_ctx).unwrap();
+    assert!(after_dot_uproot.is_empty());
+
+    // Re-plant `web-ui` inside `~/work/web-ui` and uproot via `~/work/web-ui` and 0-arg `vignoble uproot`.
+    let home_repo = home_dir.join("work").join("web-ui");
+    init_git_repo(&home_repo);
+    Command::new(vignoble_bin)
+        .current_dir(&home_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["plant", "."])
+        .assert()
+        .success();
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["uproot", "~/work/web-ui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Uprooted parcelle web-ui"));
+
+    Command::new(vignoble_bin)
+        .current_dir(&home_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["plant", "."])
+        .assert()
+        .success();
+    Command::new(vignoble_bin)
+        .current_dir(&home_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["uproot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Uprooted parcelle web-ui"));
 }
 
 #[test]
@@ -871,6 +919,130 @@ fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_ro
         .stderr(predicate::str::contains(
             "Parcelle name 'devbox/web-ui' is already in use. Pass '--name <name>'",
         ));
+
+    // 4. Plant `workspace-w-ouessant:dd/repo` and immediately uproot via `workspace-w-ouessant:dd/repo`
+    // without requiring an SSH connection during uproot, and verify `<host:path>` resolves across
+    // `vignoble list`, `vignoble update -P`, `saisonnier -P`, and `cep -P`.
+    let remote_dd_repo = canonical_remote_home.join("dd").join("repo");
+    init_git_repo(&remote_dd_repo);
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             export HOME=\"{remote_home}\"\n\
+             cd \"$HOME\"\n\
+             out=$(eval \"$last\") || exit $?\n\
+             printf '%s\\n' \"$out\" | sed \"s|{remote_home}|/home/user|g\"\n",
+            remote_home = canonical_remote_home.display()
+        ),
+    );
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["plant", "workspace-w-ouessant:dd/repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Planted parcelle workspace-w-ouessant/repo at workspace-w-ouessant:/home/user/dd/repo",
+        ));
+
+    // Verify `vignoble list workspace-w-ouessant:dd/repo`, `vignoble update -P workspace-w-ouessant:dd/repo --check`,
+    // `saisonnier -P workspace-w-ouessant:dd/repo`, and `cep -P workspace-w-ouessant:dd/repo` resolve the parcelle.
+    write_fake_ssh_script(
+        &bin_dir,
+        r#"#!/bin/sh
+for last; do :; done
+case "$last" in
+  *vignoble\ api*)
+    printf '{"repo_name":"repo","main_repo_root":"/home/user/dd/repo","version":"0.4.0","api_version":1,"worktrees":[]}\n'
+    exit 0
+    ;;
+  *vignoble\ update*)
+    printf 'Remote update check ok\n'
+    exit 0
+    ;;
+  *saisonnier*)
+    printf 'Remote saisonnier list ok\n'
+    exit 0
+    ;;
+  *cep*)
+    printf 'Remote cep list ok\n'
+    exit 0
+    ;;
+  *)
+    echo "Unexpected ssh command: $last" >&2
+    exit 1
+    ;;
+esac
+"#,
+    );
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["list", "workspace-w-ouessant:dd/repo", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("workspace-w-ouessant/repo"));
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "-P", "workspace-w-ouessant:dd/repo", "--check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("workspace-w-ouessant/repo"))
+        .stdout(predicate::str::contains("Remote update check ok"));
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["saisonnier", "-P", "workspace-w-ouessant:dd/repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Remote saisonnier list ok"));
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["cep", "-P", "workspace-w-ouessant:dd/repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Remote cep list ok"));
+
+    // Replace `ssh` with a script that fails if invoked to prove `vignoble uproot workspace-w-ouessant:dd/repo`
+    // resolves locally without an SSH round-trip.
+    write_fake_ssh_script(
+        &bin_dir,
+        "#!/bin/sh\necho 'unexpected ssh call during uproot' >&2\nexit 99\n",
+    );
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["uproot", "workspace-w-ouessant:dd/repo"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Uprooted parcelle workspace-w-ouessant/repo",
+        ));
+
+    let after_remote_uproot = load_parcelles_from_toml_file(&parcelles_path, &expand_ctx).unwrap();
+    assert!(!after_remote_uproot.contains_key("workspace-w-ouessant/repo"));
 }
 
 #[cfg(unix)]
