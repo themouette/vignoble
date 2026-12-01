@@ -1,0 +1,643 @@
+use super::{http::HttpRequest, ServerState};
+use anyhow::{bail, Context, Result};
+use cli_core::{
+    config::resolve_repo_name,
+    parcelle::{
+        infer_local_parcelle_name, load_registered_parcelles, resolve_parcelle,
+        validate_parcelle_name, ParcelleConfig,
+    },
+    version::API_VERSION,
+};
+use git_core::{
+    refs::collect_branches_status_for,
+    worktree::{list_agent_markers, list_worktrees, list_worktrees_with_current_root},
+    GitRunner, WorktreeHead,
+};
+use saisonnier::{
+    commands::{
+        is_worktree_owned_by_run, logs, reconcile_running_receipts,
+        ExecutionContext as SaisonnierContext,
+    },
+    store::{first_line_preview, now_unix_secs, QueuedTask, RunReceipt, RunStatus},
+    tmux,
+};
+use serde::{Deserialize, Serialize};
+use std::{ffi::OsStr, fs, path::Path, thread};
+
+pub(super) const MAX_DIFF_BYTES: usize = 200_000;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ProfileView {
+    pub name: String,
+    pub model: Option<String>,
+    pub has_run: bool,
+    pub has_resume: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ConfigView {
+    pub default_profile: Option<String>,
+    pub default_model: Option<String>,
+    pub branch_template: String,
+    pub base: Option<String>,
+    pub use_main_worktree: bool,
+    pub profiles: Vec<ProfileView>,
+    pub tmux_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct QueuedTaskView {
+    #[serde(flatten)]
+    pub task: QueuedTask,
+    pub effective_profile: Option<String>,
+    pub effective_model: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RunView {
+    #[serde(flatten)]
+    pub receipt: RunReceipt,
+    pub marker: Option<String>,
+    pub elapsed_secs: Option<u64>,
+    pub duration_label: String,
+    pub prompt_preview: Option<String>,
+    pub cep_held: bool,
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorktreeView {
+    pub short_name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub sync_status: Option<String>,
+    #[serde(default)]
+    pub is_detached: bool,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub locked: Option<String>,
+    #[serde(default)]
+    pub marker: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ParcelleEntryView {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) host: Option<String>,
+    pub(super) path: String,
+    pub(super) is_current: bool,
+    pub(super) planted: bool,
+    pub(super) is_remote: bool,
+    pub(super) version: Option<String>,
+    pub(super) api_version: Option<u32>,
+    pub(super) version_drift: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ParcellesResponse {
+    pub(super) parcelles: Vec<ParcelleEntryView>,
+    pub(super) default_parcelle: Option<String>,
+    pub(super) version: String,
+    pub(super) api_version: u32,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AppStateResponse {
+    pub repo_name: String,
+    pub main_repo_root: String,
+    pub version: String,
+    pub api_version: u32,
+    pub config: ConfigView,
+    pub queued: Vec<QueuedTaskView>,
+    pub active: Vec<RunView>,
+    pub recent: Vec<RunView>,
+    pub worktrees: Vec<WorktreeView>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct CommitEntry {
+    sha: String,
+    short_sha: String,
+    subject: String,
+    author: String,
+    relative_time: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct RunDetailResponse {
+    receipt: RunReceipt,
+    marker: Option<String>,
+    elapsed_secs: Option<u64>,
+    duration_label: String,
+    prompt: String,
+    log: String,
+    commits: Vec<CommitEntry>,
+    diff_stat: String,
+    diff: String,
+    worktree_status: String,
+    cep_held: bool,
+    attached: bool,
+    can_resume: bool,
+    branch_exists: bool,
+    branch_checked_out_in: Option<String>,
+    branch_holder_can_detach: bool,
+    resume_cli_command: String,
+}
+
+pub(super) enum ResolvedParcelleTarget {
+    Local(ServerState),
+    Remote {
+        name: String,
+        config: ParcelleConfig,
+    },
+}
+
+fn requested_parcelle_id(req: &HttpRequest) -> Option<String> {
+    req.query
+        .get("parcelle")
+        .or_else(|| req.headers.get("x-vignoble-parcelle"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(super) fn resolve_request_parcelle(
+    req: &HttpRequest,
+    state: &ServerState,
+) -> Result<ResolvedParcelleTarget> {
+    let Some(raw_id) = requested_parcelle_id(req) else {
+        return Ok(ResolvedParcelleTarget::Local(state.clone()));
+    };
+
+    if raw_id == "current" {
+        let git = GitRunner::new(&state.cwd, state.debug);
+        let main_root = git.main_repo_root().with_context(|| {
+            format!(
+                "Current working directory '{}' is not inside a Git repository",
+                state.cwd.display()
+            )
+        })?;
+        let canon_root = main_root.canonicalize().unwrap_or(main_root);
+        let mut local_state = state.clone();
+        if let Ok(expand_ctx) = state.path_expand_context() {
+            if let Some(planted_name) = infer_local_parcelle_name(&canon_root, &expand_ctx) {
+                local_state.parcelle_name = Some(planted_name);
+            }
+        }
+        return Ok(ResolvedParcelleTarget::Local(local_state));
+    }
+
+    if raw_id.contains('@') || raw_id.contains('~') {
+        bail!(
+            "Invalid parcelle ID '{}': raw filesystem paths and SSH host strings are not allowed",
+            raw_id
+        );
+    }
+    validate_parcelle_name(&raw_id)?;
+
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let (resolved_name, cfg) = resolve_parcelle(&registered, &raw_id)?;
+    if cfg.is_remote() {
+        return Ok(ResolvedParcelleTarget::Remote {
+            name: resolved_name.to_string(),
+            config: cfg.clone(),
+        });
+    }
+
+    let expanded = expand_ctx.expand_path(cfg.path.trim());
+    let mut local_state = state.clone();
+    local_state.cwd = expanded;
+    local_state.parcelle_name = Some(resolved_name.to_string());
+    Ok(ResolvedParcelleTarget::Local(local_state))
+}
+
+pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<ParcellesResponse> {
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let discovered = crate::parcelle::list::discover_target_parcelles(
+        &state.cwd,
+        &expand_ctx,
+        &registered,
+        None,
+        state.debug,
+    )?;
+
+    let parcelles: Vec<ParcelleEntryView> = discovered
+        .into_iter()
+        .map(|target| {
+            let is_remote = target.config.is_remote();
+            let id = if target.planted {
+                target.name.clone()
+            } else {
+                "current".to_string()
+            };
+            let name = if target.planted {
+                target.name
+            } else {
+                resolve_repo_name(&state.cwd, Some(Path::new(&target.config.path)))
+                    .unwrap_or(target.name)
+            };
+            let display_path = if is_remote {
+                target.config.path.trim().to_string()
+            } else {
+                let expanded = expand_ctx.expand_path(target.config.path.trim());
+                expanded
+                    .canonicalize()
+                    .unwrap_or(expanded)
+                    .display()
+                    .to_string()
+            };
+            ParcelleEntryView {
+                id,
+                name,
+                host: target.config.host,
+                path: display_path,
+                is_current: target.is_current,
+                planted: target.planted,
+                is_remote,
+                version: if is_remote {
+                    None
+                } else {
+                    Some(crate::VERSION.to_string())
+                },
+                api_version: if is_remote { None } else { Some(API_VERSION) },
+                version_drift: None,
+            }
+        })
+        .collect();
+
+    let default_parcelle = parcelles.first().map(|p| p.id.clone());
+    Ok(ParcellesResponse {
+        parcelles,
+        default_parcelle,
+        version: crate::VERSION.to_string(),
+        api_version: API_VERSION,
+    })
+}
+
+pub(super) fn collect_app_state(
+    ctx: &SaisonnierContext,
+    tmux_bin: &OsStr,
+) -> Result<AppStateResponse> {
+    collect_app_state_with_current_root(ctx, tmux_bin, None)
+}
+
+pub(crate) fn collect_app_state_with_current_root(
+    ctx: &SaisonnierContext,
+    tmux_bin: &OsStr,
+    current_worktree_root: Option<&Path>,
+) -> Result<AppStateResponse> {
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+    }
+
+    let raw_tasks = ctx.store.list_tasks()?;
+    let receipts = ctx.store.list_receipts()?;
+    let worktrees = match current_worktree_root {
+        Some(cur_root) => {
+            list_worktrees_with_current_root(&ctx.git, Some(cur_root)).unwrap_or_default()
+        }
+        None => list_worktrees(&ctx.git).unwrap_or_default(),
+    };
+    let markers = list_agent_markers(&ctx.git);
+    let session_attachments = tmux::list_session_attachments_with_program(tmux_bin);
+    let now = now_unix_secs();
+
+    let checked_out_branches: Vec<&str> =
+        worktrees.iter().filter_map(|wt| wt.branch_name()).collect();
+    let branch_statuses =
+        collect_branches_status_for(&ctx.git, "origin", &checked_out_branches).unwrap_or_default();
+
+    let mut profiles: Vec<ProfileView> = ctx
+        .config
+        .profiles
+        .iter()
+        .map(|(name, p)| ProfileView {
+            name: name.clone(),
+            model: p.model.clone(),
+            has_run: p.run.is_some(),
+            has_resume: p.resume.is_some(),
+        })
+        .collect();
+    profiles.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let config_view = ConfigView {
+        default_profile: ctx.config.default_profile.clone(),
+        default_model: ctx.config.default_model.clone(),
+        branch_template: ctx.config.branch_template.clone(),
+        base: ctx.config.resolve_base_ref(&ctx.git, None),
+        use_main_worktree: git_core::worktree::is_main_worktree_pooled(&ctx.git),
+        profiles,
+        tmux_available: tmux::is_tmux_program_available(tmux_bin),
+    };
+
+    let queued: Vec<QueuedTaskView> = raw_tasks
+        .into_iter()
+        .map(|task| {
+            let effective_profile = task
+                .profile
+                .clone()
+                .or_else(|| ctx.config.default_profile.clone());
+            let effective_model = effective_profile
+                .as_deref()
+                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
+                .or_else(|| {
+                    task.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+            QueuedTaskView {
+                task,
+                effective_profile,
+                effective_model,
+            }
+        })
+        .collect();
+
+    let mut active = Vec::new();
+    let mut recent = Vec::new();
+
+    for receipt in receipts {
+        let marker = markers.get(&receipt.cep).cloned();
+        let elapsed_secs = receipt.elapsed_secs(now);
+        let duration_label = receipt.duration_label(now);
+
+        let prompt_preview = fs::read_to_string(&receipt.prompt_file)
+            .ok()
+            .map(|p| first_line_preview(&p, 100));
+
+        let cep_held = worktrees
+            .iter()
+            .any(|w| is_worktree_owned_by_run(w, &receipt.run_id));
+        let attached = receipt.status == RunStatus::Running
+            && !receipt.tmux_session.is_empty()
+            && session_attachments
+                .get(&receipt.tmux_session)
+                .copied()
+                .unwrap_or(false);
+
+        let view = RunView {
+            receipt: receipt.clone(),
+            marker,
+            elapsed_secs,
+            duration_label,
+            prompt_preview,
+            cep_held,
+            attached,
+        };
+
+        if receipt.status == RunStatus::Running {
+            active.push(view);
+        } else {
+            recent.push(view);
+        }
+    }
+
+    let dirty_flags: Vec<bool> = thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|wt| {
+                let git = &ctx.git;
+                let path = &wt.path;
+                s.spawn(move || git_core::worktree::is_worktree_dirty(git, path).unwrap_or(false))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    });
+
+    let worktree_views: Vec<WorktreeView> = worktrees
+        .into_iter()
+        .zip(dirty_flags)
+        .map(|(wt, dirty)| {
+            let branch = wt.branch_name().map(String::from);
+            let sync_status = branch
+                .as_deref()
+                .and_then(|b| branch_statuses.get(b))
+                .map(|info| cep::commands::list::sync_status_to_label(info.status).to_string());
+            let is_detached = matches!(wt.head, WorktreeHead::Detached);
+            let marker = markers.get(&wt.short_name).cloned();
+            let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
+            let attached = active
+                .iter()
+                .any(|r| r.receipt.cep == wt.short_name && r.attached)
+                || session_attachments
+                    .get(&wt_session)
+                    .copied()
+                    .unwrap_or(false);
+            WorktreeView {
+                short_name: wt.short_name,
+                path: wt.path.display().to_string(),
+                head_sha: wt.head_sha,
+                branch,
+                sync_status,
+                is_detached,
+                is_main: wt.is_main,
+                is_current: wt.is_current,
+                locked: wt.locked,
+                marker,
+                dirty,
+                attached,
+            }
+        })
+        .collect();
+
+    Ok(AppStateResponse {
+        repo_name: ctx.repo_name.clone(),
+        main_repo_root: ctx.main_repo_root.display().to_string(),
+        version: crate::VERSION.to_string(),
+        api_version: API_VERSION,
+        config: config_view,
+        queued,
+        active,
+        recent,
+        worktrees: worktree_views,
+    })
+}
+
+pub(super) fn collect_run_detail(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    mark_seen: bool,
+    tmux_bin: &OsStr,
+) -> Result<RunDetailResponse> {
+    let mut receipt = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+
+    if mark_seen {
+        ctx.store.mark_receipt_seen(&mut receipt);
+    }
+
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let markers = list_agent_markers(&ctx.git);
+    let marker = markers.get(&receipt.cep).cloned();
+
+    let now = now_unix_secs();
+    let elapsed_secs = receipt.elapsed_secs(now);
+    let duration_label = receipt.duration_label(now);
+
+    let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
+    let log = logs::read_effective_log_content(&ctx.config, &receipt).unwrap_or_default();
+
+    let held_wt = worktrees
+        .iter()
+        .find(|w| is_worktree_owned_by_run(w, &receipt.run_id));
+    let cep_held = held_wt.is_some();
+    let attached = receipt.status == RunStatus::Running
+        && !receipt.tmux_session.is_empty()
+        && tmux::is_session_attached_with_program(tmux_bin, &receipt.tmux_session);
+
+    let (commits, diff_stat, diff, worktree_status) =
+        collect_git_review_info(ctx, &receipt, held_wt.map(|w| w.path.as_path()));
+
+    let can_resume = receipt.status != RunStatus::Running
+        && ctx
+            .config
+            .profiles
+            .get(&receipt.profile)
+            .and_then(|p| p.resume.as_ref())
+            .is_some();
+
+    let branch_exists = ctx.git.branch_exists(&receipt.branch, None);
+    let holder_wt = worktrees
+        .iter()
+        .find(|w| w.short_name != receipt.cep && w.branch_name() == Some(receipt.branch.as_str()));
+    let branch_checked_out_in = holder_wt.map(|w| w.short_name.clone());
+    let branch_holder_can_detach = holder_wt
+        .map(|w| {
+            w.locked.is_none()
+                && !git_core::worktree::is_worktree_dirty(&ctx.git, &w.path).unwrap_or(true)
+        })
+        .unwrap_or(false);
+
+    let resume_cli_command = if receipt.status == RunStatus::Running || cep_held {
+        format!("saisonnier resume {}", receipt.cep)
+    } else {
+        format!("saisonnier resume {}", receipt.branch)
+    };
+
+    Ok(RunDetailResponse {
+        receipt,
+        marker,
+        elapsed_secs,
+        duration_label,
+        prompt,
+        log,
+        commits,
+        diff_stat,
+        diff,
+        worktree_status,
+        cep_held,
+        attached,
+        can_resume,
+        branch_exists,
+        branch_checked_out_in,
+        branch_holder_can_detach,
+        resume_cli_command,
+    })
+}
+
+fn collect_git_review_info(
+    ctx: &SaisonnierContext,
+    receipt: &RunReceipt,
+    held_wt_path: Option<&std::path::Path>,
+) -> (Vec<CommitEntry>, String, String, String) {
+    let target_ref = if ctx.git.branch_exists(&receipt.branch, None) {
+        Some(format!("refs/heads/{}", receipt.branch))
+    } else {
+        receipt.end_sha.clone()
+    };
+
+    let mut commits = Vec::new();
+    let mut diff_stat = String::new();
+    let mut diff = String::new();
+    let mut worktree_status = String::new();
+
+    if let Some(ref end_ref) = target_ref {
+        let range = format!("{}..{}", receipt.start_sha, end_ref);
+        if let Ok(raw_log) = ctx.git.git(&[
+            "log",
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr",
+            "-n",
+            "50",
+            &range,
+        ]) {
+            for line in raw_log.lines() {
+                let parts: Vec<&str> = line.split('\x1f').collect();
+                if parts.len() >= 5 {
+                    commits.push(CommitEntry {
+                        sha: parts[0].to_string(),
+                        short_sha: parts[1].to_string(),
+                        subject: parts[2].to_string(),
+                        author: parts[3].to_string(),
+                        relative_time: parts[4].to_string(),
+                    });
+                }
+            }
+        }
+
+        if end_ref != &receipt.start_sha {
+            diff_stat = ctx
+                .git
+                .git(&["diff", "--stat", &receipt.start_sha, end_ref])
+                .unwrap_or_default();
+            diff = ctx
+                .git
+                .git(&["diff", &receipt.start_sha, end_ref])
+                .unwrap_or_default();
+            truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+        }
+    }
+
+    if let Some(wt_path) = held_wt_path {
+        let wt_str = wt_path.to_string_lossy();
+        worktree_status = ctx
+            .git
+            .git_no_optional_locks(&["-C", wt_str.as_ref(), "status", "--short"])
+            .unwrap_or_default();
+        if diff.is_empty() && !worktree_status.is_empty() {
+            diff_stat = ctx
+                .git
+                .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "--stat", "HEAD"])
+                .unwrap_or_default();
+            diff = ctx
+                .git
+                .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "HEAD"])
+                .unwrap_or_default();
+            truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+        }
+    }
+
+    (commits, diff_stat, diff, worktree_status)
+}
+
+pub(super) fn truncate_diff_utf8(diff: &mut String, max_bytes: usize) {
+    if diff.len() > max_bytes {
+        let mut boundary = max_bytes;
+        while boundary > 0 && !diff.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        diff.truncate(boundary);
+        diff.push_str("\n\n... (diff truncated at 200 KB) ...");
+    }
+}

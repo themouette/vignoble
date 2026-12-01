@@ -1,0 +1,2034 @@
+use super::{
+    http::percent_encode_query_component,
+    state::{truncate_diff_utf8, MAX_DIFF_BYTES},
+    *,
+};
+use cli_core::{
+    config::PathExpandContext,
+    parcelle::{
+        default_parcelles_toml_path, load_registered_parcelles, upsert_parcelle_in_toml_file,
+        ParcelleConfig,
+    },
+    version::API_VERSION,
+};
+use git_core::{worktree::list_worktrees, GitRunner};
+use saisonnier::tmux;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::Command as StdCommand,
+    sync::Arc,
+    thread,
+};
+use tempfile::tempdir;
+
+fn run_git(cwd: &std::path::Path, args: &[&str]) {
+    let out = StdCommand::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Test User")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test User")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn http_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let body_bytes = body
+        .map(|b| serde_json::to_vec(b).unwrap())
+        .unwrap_or_default();
+    let mut raw_req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n",
+        method,
+        path,
+        port,
+        body_bytes.len()
+    );
+    if let Some(t) = token {
+        raw_req.push_str(&format!("X-Vignoble-Token: {}\r\n", t));
+    }
+    if !body_bytes.is_empty() {
+        raw_req.push_str("Content-Type: application/json\r\n");
+    }
+    raw_req.push_str("\r\n");
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(&body_bytes).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).unwrap();
+    let (headers, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+    let status_line = headers.lines().next().unwrap();
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status_code, resp_body.to_string())
+}
+
+#[test]
+fn test_tmux_spawn_or_reuse_args_always_spawns_detached_new_session() {
+    let workdir = std::path::Path::new("/wt/syrah");
+    let cmd = "'/usr/local/bin/vignoble' saisonnier exec --resume 'run-123'";
+    let session = tmux::run_session_name("run-123");
+
+    for alive in [false, true] {
+        let args = tmux::tmux_spawn_or_reuse_args(&session, alive, workdir, cmd);
+        assert_eq!(
+            args,
+            vec![
+                "new-session",
+                "-d",
+                "-s",
+                "saisonnier-run-123",
+                "-c",
+                "/wt/syrah",
+                cmd,
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_truncate_diff_utf8_respects_multibyte_boundaries() {
+    // Place a 4-byte emoji ('🍇', 0xF0 0x9F 0x8D 0x87) across byte offset 200_000.
+    let mut diff = "a".repeat(199_999);
+    diff.push('🍇');
+    diff.push_str("trailing");
+
+    truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+    assert!(diff.starts_with(&"a".repeat(199_999)));
+    assert!(!diff.contains('🍇'));
+    assert!(diff.ends_with("... (diff truncated at 200 KB) ..."));
+}
+
+#[test]
+fn test_ui_server_lifecycle_tasks_review_and_resume() {
+    std::env::remove_var("VIGNOBLE_SAISONNIER");
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("my-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let resume_marker = tmp.path().join("resumed.txt");
+    let cfg = format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "ran $SAISONNIER_PROMPT" >> README.md
+git add README.md
+git commit -q -m "Worker commit"
+printf 'Worker summary header:\n- Added README update\n- Committed on branch\n'
+'''
+resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION_PATH\" \"$SAISONNIER_SESSION_ID\" \"${{SAISONNIER_MODEL:-none}}\" > '{}'"
+"#,
+        resume_marker.display()
+    );
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+    let fake_bin_dir = tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_args_log = tmp.path().join("tmux-args.txt");
+    let fake_tmux = fake_bin_dir.join("tmux");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fake_tmux_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then echo 'tmux 3.4'; exit 0; fi\nif [ \"$1\" = \"-L\" ]; then shift 2; fi\ncase \"$1\" in\n  has-session) exit 1 ;;\n  list-sessions|set-option|bind-key) exit 0 ;;\nesac\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n",
+            tmux_args_log.display()
+        );
+        fs::write(&fake_tmux, fake_tmux_script).unwrap();
+        let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_tmux, perms).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(
+        repo_dir.clone(),
+        false,
+        "test-secret-token".to_string(),
+        port,
+    );
+    #[cfg(unix)]
+    {
+        state.tmux_program = fake_tmux;
+    }
+    let server_state = Arc::new(state);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    // 1. Static HTML, CSS, and JS bundle load without a token and include foldable summary card UI.
+    let (code, html) = http_call(port, "GET", "/", None, None);
+    assert_eq!(code, 200);
+    assert!(html.contains("<div id=\"root\"></div>"));
+    let (js_code, js_bundle) = http_call(port, "GET", "/app.js", None, None);
+    assert_eq!(js_code, 200);
+    assert!(js_bundle.contains("summary-toggle"));
+    assert!(js_bundle.contains("summary-body"));
+    assert!(js_bundle.contains("detail-title-edit-form"));
+    assert!(js_bundle.contains("Optional short title (defaults to first line of prompt)"));
+    let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
+    assert_eq!(css_code, 200);
+    assert!(css_bundle.contains(".summary-toggle"));
+    assert!(css_bundle.contains(".detail-title-edit-form"));
+    assert!(css_bundle.contains("white-space: pre-wrap"));
+
+    // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
+    let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
+    assert_eq!(unauth_code, 403);
+
+    let mut bad_host_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    bad_host_stream
+        .write_all(
+            b"GET /api/state HTTP/1.1\r\nHost: evil.example.com\r\nX-Vignoble-Token: test-secret-token\r\n\r\n",
+        )
+        .unwrap();
+    let mut bad_host_resp = String::new();
+    bad_host_stream.read_to_string(&mut bad_host_resp).unwrap();
+    assert!(bad_host_resp.starts_with("HTTP/1.1 403"));
+
+    let mut no_host_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    no_host_stream
+        .write_all(b"GET /api/state HTTP/1.1\r\nX-Vignoble-Token: test-secret-token\r\n\r\n")
+        .unwrap();
+    let mut no_host_resp = String::new();
+    no_host_stream.read_to_string(&mut no_host_resp).unwrap();
+    assert!(no_host_resp.starts_with("HTTP/1.1 403"));
+
+    let mut bad_origin_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    bad_origin_stream
+        .write_all(
+            format!(
+                "POST /api/tick HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example.com\r\nX-Vignoble-Token: test-secret-token\r\nContent-Length: 2\r\n\r\n{{}}",
+                port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut bad_origin_resp = String::new();
+    bad_origin_stream
+        .read_to_string(&mut bad_origin_resp)
+        .unwrap();
+    assert!(bad_origin_resp.starts_with("HTTP/1.1 403"));
+
+    // Reject oversized Content-Length before allocating the request buffer.
+    let mut huge_body_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    huge_body_stream
+        .write_all(
+            format!(
+                "POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Vignoble-Token: test-secret-token\r\nContent-Length: 99999999\r\n\r\n",
+                port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut huge_body_resp = String::new();
+    huge_body_stream
+        .read_to_string(&mut huge_body_resp)
+        .unwrap();
+    assert!(huge_body_resp.starts_with("HTTP/1.1 400"));
+
+    // 3. Reject path traversal in worktree names, then create a valid cep worktree.
+    let (bad_wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("test-secret-token"),
+        Some(&json!({ "name": "../outside" })),
+    );
+    assert_eq!(bad_wt_code, 400);
+
+    let (wt_code, wt_body) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("test-secret-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200, "body: {}", wt_body);
+
+    // 4. Enqueue two tasks with --no-tick, edit the first, prioritize the second, then delete the second.
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("test-secret-token"),
+        Some(&json!({
+            "prompt": "Initial prompt",
+            "branch": "feat/ui-task",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq_code, 200);
+    let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+    let task_id = enq_json["state"]["queued"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (enq2_code, enq2_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("test-secret-token"),
+        Some(&json!({
+            "prompt": "Second task to delete",
+            "branch": "feat/to-delete",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq2_code, 200);
+    let enq2_json: Value = serde_json::from_str(&enq2_body).unwrap();
+    let task2_id = enq2_json["state"]["queued"][1]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (del_code, del_body) = http_call(
+        port,
+        "DELETE",
+        &format!("/api/tasks/{}", task2_id),
+        Some("test-secret-token"),
+        None,
+    );
+    assert_eq!(del_code, 200);
+    let del_json: Value = serde_json::from_str(&del_body).unwrap();
+    assert_eq!(del_json["state"]["queued"].as_array().unwrap().len(), 1);
+
+    // Reject shell metacharacters in model override.
+    let (bad_edit_code, _) = http_call(
+        port,
+        "PUT",
+        &format!("/api/tasks/{}", task_id),
+        Some("test-secret-token"),
+        Some(&json!({
+            "model": "sonnet; touch /tmp/pwn"
+        })),
+    );
+    assert_eq!(bad_edit_code, 400);
+
+    let (edit_code, edit_body) = http_call(
+        port,
+        "PUT",
+        &format!("/api/tasks/{}", task_id),
+        Some("test-secret-token"),
+        Some(&json!({
+            "prompt": "Edited prompt from UI",
+            "branch": "feat/ui-edited"
+        })),
+    );
+    assert_eq!(edit_code, 200);
+    let edit_json: Value = serde_json::from_str(&edit_body).unwrap();
+    assert_eq!(
+        edit_json["state"]["queued"][0]["prompt"],
+        "Edited prompt from UI"
+    );
+    assert_eq!(edit_json["state"]["queued"][0]["branch"], "feat/ui-edited");
+
+    // 5. Run tick inline to execute the queued task on syrah.
+    let (tick_code, tick_body) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("test-secret-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
+    let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
+    assert_eq!(tick_json["state"]["queued"].as_array().unwrap().len(), 0);
+    assert_eq!(tick_json["state"]["recent"].as_array().unwrap().len(), 1);
+    let run_id = tick_json["state"]["recent"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Inspect run detail and toggle `seen` state.
+    let (detail_code, detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    assert_eq!(detail_code, 200);
+    let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
+    assert_eq!(detail_json["receipt"]["seen"], true);
+    assert_eq!(
+        detail_json["receipt"]["summary"],
+        "Worker summary header:\n- Added README update\n- Committed on branch"
+    );
+    assert_eq!(detail_json["cep_held"], false);
+    assert_eq!(detail_json["branch_exists"], true);
+    assert!(detail_json["branch_checked_out_in"].is_null());
+    assert_eq!(
+        detail_json["resume_cli_command"],
+        "saisonnier resume feat/ui-edited"
+    );
+    assert_eq!(detail_json["commits"].as_array().unwrap().len(), 1);
+    assert!(detail_json["diff"]
+        .as_str()
+        .unwrap()
+        .contains("ran Edited prompt from UI"));
+
+    let (seen_code, seen_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/seen?seen=0", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    assert_eq!(seen_code, 200);
+    let seen_json: Value = serde_json::from_str(&seen_body).unwrap();
+    assert_eq!(seen_json["receipt"]["seen"], false);
+
+    // Lock syrah under this run to verify `resume_cli_command` uses `<cep>` while held.
+    let git = GitRunner::new(&repo_dir, false);
+    let syrah_wt = list_worktrees(&git)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    git_core::worktree::lock_worktree(
+        &git,
+        &syrah_wt.path,
+        Some(&format!("saisonnier:{} (feat/ui-edited)", run_id)),
+    )
+    .unwrap();
+    let (held_detail_code, held_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    assert_eq!(held_detail_code, 200);
+    let held_detail_json: Value = serde_json::from_str(&held_detail_body).unwrap();
+    assert_eq!(held_detail_json["cep_held"], true);
+    assert_eq!(
+        held_detail_json["resume_cli_command"],
+        "saisonnier resume syrah"
+    );
+    git_core::worktree::unlock_worktree(&git, &syrah_wt.path).unwrap();
+
+    // 7. Trigger resume on the finished run (inline mode).
+    let expected_session_path = detail_json["receipt"]["session_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_session_id = detail_json["receipt"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!expected_session_path.is_empty());
+    assert!(!expected_session_id.is_empty());
+
+    let (res_code, res_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({ "mode": "inline", "model": "sonnet:high" })),
+    );
+    assert_eq!(res_code, 200, "resume failed: {}", res_body);
+    assert_eq!(
+        fs::read_to_string(&resume_marker).unwrap().trim(),
+        format!(
+            "syrah|feat/ui-edited|{}|{}|sonnet:high",
+            expected_session_path, expected_session_id
+        )
+    );
+
+    // 7b. Verify branch recovery in UI: deleted branch (`branch_exists: false`, `branch_action: "recreate"`)
+    //     and branch checked out in main worktree (`branch_checked_out_in: "my-repo"`, `branch_action: "detach_holder"`).
+    run_git(&repo_dir, &["branch", "-D", "feat/ui-edited"]);
+    let (_, deleted_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    let deleted_detail_json: Value = serde_json::from_str(&deleted_detail_body).unwrap();
+    assert_eq!(deleted_detail_json["branch_exists"], false);
+
+    let (no_action_code, _) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({ "mode": "inline" })),
+    );
+    assert_eq!(no_action_code, 400);
+
+    let (recreate_code, recreate_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({ "mode": "inline", "branch_action": "recreate" })),
+    );
+    assert_eq!(
+        recreate_code, 200,
+        "recreate resume failed: {}",
+        recreate_body
+    );
+    assert!(git.branch_exists("feat/ui-edited", None));
+
+    run_git(&repo_dir, &["checkout", "feat/ui-edited"]);
+    let (_, holder_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    let holder_detail_json: Value = serde_json::from_str(&holder_detail_body).unwrap();
+    assert_eq!(holder_detail_json["branch_exists"], true);
+    assert_eq!(holder_detail_json["branch_checked_out_in"], "my-repo");
+    // Because `.vignoble.toml` is untracked in `my-repo`, `branch_holder_can_detach` is false until excluded/cleaned.
+    assert_eq!(holder_detail_json["branch_holder_can_detach"], false);
+
+    let (detach_code, detach_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({ "mode": "inline", "branch_action": "detach" })),
+    );
+    assert_eq!(detach_code, 200, "detach resume failed: {}", detach_body);
+
+    fs::write(repo_dir.join(".git/info/exclude"), ".vignoble.toml\n").unwrap();
+    let (_, clean_holder_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    let clean_holder_json: Value = serde_json::from_str(&clean_holder_body).unwrap();
+    assert_eq!(clean_holder_json["branch_holder_can_detach"], true);
+
+    let (detach_holder_code, detach_holder_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({ "mode": "inline", "branch_action": "detach_holder" })),
+    );
+    assert_eq!(
+        detach_holder_code, 200,
+        "detach_holder resume failed: {}",
+        detach_holder_body
+    );
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // 7c. Trigger resume in tmux mode using the server's configured fake tmux binary.
+    #[cfg(unix)]
+    {
+        fs::write(&resume_marker, "").unwrap();
+        let (tmux_res_code, tmux_res_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/runs/{}/resume", run_id),
+            Some("test-secret-token"),
+            Some(&json!({ "mode": "tmux", "model": "opus:high" })),
+        );
+
+        assert_eq!(tmux_res_code, 200, "tmux resume failed: {}", tmux_res_body);
+        let tmux_res_json: Value = serde_json::from_str(&tmux_res_body).unwrap();
+        assert_eq!(tmux_res_json["mode"], "tmux");
+        assert_eq!(tmux_res_json["attach_command"], "saisonnier resume syrah");
+        assert_eq!(
+            tmux_res_json["tmux_session"],
+            format!("saisonnier-{}", run_id)
+        );
+        assert_eq!(
+            fs::read_to_string(&resume_marker).unwrap().trim(),
+            format!(
+                "syrah|feat/ui-edited|{}|{}|opus:high",
+                expected_session_path, expected_session_id
+            )
+        );
+        let logged_tmux_args: Vec<String> = fs::read_to_string(&tmux_args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            &logged_tmux_args[..4],
+            &[
+                "new-session".to_string(),
+                "-d".to_string(),
+                "-s".to_string(),
+                format!("saisonnier-{}", run_id),
+            ]
+        );
+    }
+
+    // 7c. Enqueue a follow-up task while syrah is claimed, verify run-now ordering, then release syrah.
+    let (fu_code, fu_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("test-secret-token"),
+        Some(&json!({
+            "mode": "followup",
+            "follow_up_prompt": "Follow up on branch",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(fu_code, 200, "followup resume failed: {}", fu_body);
+
+    // Because syrah is claimed by the earlier resume, enqueueing while busy keeps the follow-up in queue
+    // if no free cep exists, or starts it if syrah was released. Ensure queue is drained cleanly.
+    let (rel_code, rel_body) = http_call(
+        port,
+        "POST",
+        "/api/worktrees/syrah/release",
+        Some("test-secret-token"),
+        Some(&json!({ "no_tick": true })),
+    );
+    assert_eq!(rel_code, 200, "release failed: {}", rel_body);
+
+    let (drain_code, _) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("test-secret-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(drain_code, 200);
+
+    // 8. Clean finished runs.
+    let (clean_code, clean_body) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("test-secret-token"),
+        Some(&json!({ "all": true })),
+    );
+    assert_eq!(clean_code, 200);
+    let clean_json: Value = serde_json::from_str(&clean_body).unwrap();
+    assert_eq!(clean_json["state"]["recent"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn test_ui_server_labels_lifecycle() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("labeled-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+if [ ! -f "$SAISONNIER_SESSION_PATH" ]; then
+  printf '{"type":"session","id":"00000000-0000-4000-8000-000000000555"}\n' > "$SAISONNIER_SESSION_PATH"
+fi
+printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Handled: %s"}]}}\n' "$SAISONNIER_PROMPT" >> "$SAISONNIER_SESSION_PATH"
+echo "labels=$SAISONNIER_LABELS" >> README.md
+git add README.md
+git commit -m "Labeled worker commit"
+'''
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_state = Arc::new(ServerState::new(
+        repo_dir.clone(),
+        false,
+        "label-test-token".to_string(),
+        port,
+    ));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("label-test-token"),
+        Some(&json!({ "name": "merlot" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    // 1. Enqueue a task with initial title, labels map (including multi-value), and spec list.
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("label-test-token"),
+        Some(&json!({
+            "title": "  Auth Feature v1  ",
+            "prompt": "Build auth feature",
+            "branch": "feat/auth",
+            "labels": {
+                "feature": ["auth"],
+                "env": "staging",
+                "depends-on": ["3", "5"]
+            },
+            "label": ["+priority=high"],
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+    let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+    let queued = &enq_json["state"]["queued"][0];
+    let task_id = queued["task_id"].as_str().unwrap().to_string();
+    assert_eq!(queued["title"], "Auth Feature v1");
+    assert_eq!(
+        queued["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "env": ["staging"],
+            "feature": ["auth"],
+            "priority": ["high"]
+        })
+    );
+
+    // Reject invalid label keys when enqueuing.
+    let (bad_enq_code, _) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("label-test-token"),
+        Some(&json!({
+            "prompt": "Bad label",
+            "labels": { "bad key": "val" },
+            "no_tick": true
+        })),
+    );
+    assert_eq!(bad_enq_code, 400);
+
+    // 2. Edit queued task title and labels via PATCH /api/tasks/:id (without prompt).
+    let (patch_code, patch_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/tasks/{}", task_id),
+        Some("label-test-token"),
+        Some(&json!({
+            "title": "Auth Feature v2",
+            "labels": {
+                "feature": ["auth"],
+                "team": ["identity"],
+                "depends-on": ["3", "5"]
+            }
+        })),
+    );
+    assert_eq!(patch_code, 200, "patch task failed: {}", patch_body);
+    let patch_json: Value = serde_json::from_str(&patch_body).unwrap();
+    assert_eq!(patch_json["state"]["queued"][0]["title"], "Auth Feature v2");
+    assert_eq!(
+        patch_json["state"]["queued"][0]["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "feature": ["auth"],
+            "team": ["identity"]
+        })
+    );
+
+    // 3. Execute tick inline so the task becomes a finished run with inherited title and labels.
+    let (tick_code, tick_body) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("label-test-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
+    let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
+    let run_summary = &tick_json["state"]["recent"][0];
+    let run_id = run_summary["run_id"].as_str().unwrap().to_string();
+    assert_eq!(run_summary["title"], "Auth Feature v2");
+    assert_eq!(
+        run_summary["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "feature": ["auth"],
+            "team": ["identity"]
+        })
+    );
+
+    // 4. Update RunReceipt title via PATCH /api/runs/:id (and verify clearing with "" then setting again)
+    //    and update RunReceipt labels via PATCH /api/runs/:id/labels using specs (+key:val, -key).
+    let (clear_title_code, clear_title_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/runs/{}", run_id),
+        Some("label-test-token"),
+        Some(&json!({ "title": "   " })),
+    );
+    assert_eq!(
+        clear_title_code, 200,
+        "clear title failed: {}",
+        clear_title_body
+    );
+    let clear_title_json: Value = serde_json::from_str(&clear_title_body).unwrap();
+    assert!(clear_title_json["receipt"]["title"].is_null());
+
+    let (set_title_code, set_title_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/title", run_id),
+        Some("label-test-token"),
+        Some(&json!({ "title": "OAuth PKCE Flow" })),
+    );
+    assert_eq!(set_title_code, 200, "set title failed: {}", set_title_body);
+    let set_title_json: Value = serde_json::from_str(&set_title_body).unwrap();
+    assert_eq!(set_title_json["receipt"]["title"], "OAuth PKCE Flow");
+    assert_eq!(
+        set_title_json["state"]["recent"][0]["title"],
+        "OAuth PKCE Flow"
+    );
+    let (run_lbl_code, run_lbl_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/runs/{}/labels", run_id),
+        Some("label-test-token"),
+        Some(&json!({
+            "specs": ["+stage:review", "-team:identity", "-feature:auth", "feature=oauth,pkce"]
+        })),
+    );
+    assert_eq!(
+        run_lbl_code, 200,
+        "run label update failed: {}",
+        run_lbl_body
+    );
+    let run_lbl_json: Value = serde_json::from_str(&run_lbl_body).unwrap();
+    assert_eq!(
+        run_lbl_json["receipt"]["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "feature": ["oauth", "pkce"],
+            "stage": ["review"]
+        })
+    );
+    assert_eq!(
+        run_lbl_json["state"]["recent"][0]["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "feature": ["oauth", "pkce"],
+            "stage": ["review"]
+        })
+    );
+
+    // 5. Enqueue follow-up run with no_tick=true and verify it inherits the receipt's updated multi-value labels.
+    let (fu_code, fu_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("label-test-token"),
+        Some(&json!({
+            "mode": "followup",
+            "follow_up_prompt": "Add OAuth PKCE test coverage",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(fu_code, 200, "followup failed: {}", fu_body);
+    let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
+    let followup_task = &fu_json["state"]["queued"][0];
+    assert_eq!(followup_task["branch"], "feat/auth");
+    assert_eq!(followup_task["title"], "OAuth PKCE Flow");
+    assert_eq!(followup_task["continue_from"], json!(run_id));
+    assert_eq!(
+        followup_task["labels"],
+        json!({
+            "depends-on": ["3", "5"],
+            "feature": ["oauth", "pkce"],
+            "stage": ["review"]
+        })
+    );
+
+    // 6. Execute tick inline for the follow-up task and verify its session file continues the parent session.
+    let (fu_tick_code, fu_tick_body) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("label-test-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(fu_tick_code, 200, "followup tick failed: {}", fu_tick_body);
+    let fu_tick_json: Value = serde_json::from_str(&fu_tick_body).unwrap();
+    let recent_runs = fu_tick_json["state"]["recent"].as_array().unwrap();
+    assert_eq!(recent_runs.len(), 2);
+    let child_run = recent_runs
+        .iter()
+        .find(|r| r["run_id"].as_str() != Some(run_id.as_str()))
+        .unwrap();
+    let parent_run = recent_runs
+        .iter()
+        .find(|r| r["run_id"].as_str() == Some(run_id.as_str()))
+        .unwrap();
+    assert_eq!(child_run["continue_from"], json!(run_id));
+    assert_eq!(child_run["session_id"], parent_run["session_id"]);
+
+    let parent_session_path = PathBuf::from(parent_run["session_path"].as_str().unwrap());
+    let child_session_path = PathBuf::from(child_run["session_path"].as_str().unwrap());
+    let parent_session = fs::read_to_string(&parent_session_path).unwrap();
+    let child_session = fs::read_to_string(&child_session_path).unwrap();
+    assert_eq!(parent_session.lines().count(), 2);
+    assert!(parent_session.contains("Handled: Build auth feature"));
+    assert!(!parent_session.contains("Handled: Add OAuth PKCE test coverage"));
+    assert_eq!(child_session.lines().count(), 3);
+    assert!(child_session.starts_with(&parent_session));
+    assert!(child_session.contains("Handled: Add OAuth PKCE test coverage"));
+}
+
+#[test]
+fn test_ui_server_hold_creation_toggling_and_run_task_now() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("hold-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "ran $SAISONNIER_PROMPT" >> README.md
+git add README.md
+git commit -m "Held worker commit"
+'''
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(repo_dir.clone(), false, "hold-test-token".to_string(), port);
+    state.tmux_program = PathBuf::from("/nonexistent/tmux");
+    let server_state = Arc::new(state);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("hold-test-token"),
+        Some(&json!({ "name": "pinot" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    // 1. Enqueue a task with `hold: true` while a free cep (`pinot`) is available.
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("hold-test-token"),
+        Some(&json!({
+            "prompt": "Held UI task",
+            "branch": "feat/ui-held",
+            "hold": true
+        })),
+    );
+    assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+    let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+    assert_eq!(enq_json["state"]["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(enq_json["state"]["recent"].as_array().unwrap().len(), 0);
+    assert_eq!(enq_json["state"]["queued"][0]["hold"], true);
+    let task_id = enq_json["state"]["queued"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Toggle `hold` off with `no_tick: true` and back on via PATCH /api/tasks/:id and POST /api/tasks/:id/{hold,unhold}.
+    let (unhold_code, unhold_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/tasks/{}", task_id),
+        Some("hold-test-token"),
+        Some(&json!({ "hold": false, "no_tick": true })),
+    );
+    assert_eq!(unhold_code, 200);
+    let unhold_json: Value = serde_json::from_str(&unhold_body).unwrap();
+    assert_eq!(unhold_json["state"]["queued"][0]["hold"], false);
+    assert_eq!(unhold_json["state"]["recent"].as_array().unwrap().len(), 0);
+
+    let (rehold_code, rehold_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/hold", task_id),
+        Some("hold-test-token"),
+        None,
+    );
+    assert_eq!(rehold_code, 200);
+    let rehold_json: Value = serde_json::from_str(&rehold_body).unwrap();
+    assert_eq!(rehold_json["state"]["queued"][0]["hold"], true);
+
+    let (unhold_ep_code, unhold_ep_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/unhold", task_id),
+        Some("hold-test-token"),
+        Some(&json!({ "no_tick": true })),
+    );
+    assert_eq!(unhold_ep_code, 200);
+    let unhold_ep_json: Value = serde_json::from_str(&unhold_ep_body).unwrap();
+    assert_eq!(unhold_ep_json["state"]["queued"][0]["hold"], false);
+    assert_eq!(
+        unhold_ep_json["state"]["recent"].as_array().unwrap().len(),
+        0
+    );
+
+    let (patch_rehold_code, patch_rehold_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/tasks/{}", task_id),
+        Some("hold-test-token"),
+        Some(&json!({ "hold": true })),
+    );
+    assert_eq!(patch_rehold_code, 200);
+    let patch_rehold_json: Value = serde_json::from_str(&patch_rehold_body).unwrap();
+    assert_eq!(patch_rehold_json["state"]["queued"][0]["hold"], true);
+
+    // 3. Enqueue a second held task, then unhold the first task without `no_tick`:
+    //    since `pinot` is free, unholding automatically runs tick and completes the first task.
+    let (enq2_code, enq2_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("hold-test-token"),
+        Some(&json!({
+            "prompt": "Second held UI task",
+            "branch": "feat/ui-held-2",
+            "hold": true
+        })),
+    );
+    assert_eq!(enq2_code, 200);
+    let enq2_json: Value = serde_json::from_str(&enq2_body).unwrap();
+    let task2_id = enq2_json["state"]["queued"][1]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (auto_unhold_code, auto_unhold_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/unhold", task_id),
+        Some("hold-test-token"),
+        None,
+    );
+    assert_eq!(
+        auto_unhold_code, 200,
+        "unhold auto-tick failed: {}",
+        auto_unhold_body
+    );
+    let auto_unhold_json: Value = serde_json::from_str(&auto_unhold_body).unwrap();
+    assert_eq!(
+        auto_unhold_json["state"]["queued"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        auto_unhold_json["state"]["queued"][0]["task_id"],
+        json!(task2_id)
+    );
+    assert_eq!(
+        auto_unhold_json["state"]["recent"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        auto_unhold_json["state"]["recent"][0]["branch"],
+        "feat/ui-held"
+    );
+    assert_eq!(
+        auto_unhold_json["state"]["recent"][0]["status"],
+        "completed"
+    );
+
+    // 4. Call `POST /api/tasks/:id/run` on the remaining held task: it clears `hold` and runs immediately on `pinot`.
+    let (run_code, run_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/run", task2_id),
+        Some("hold-test-token"),
+        None,
+    );
+    assert_eq!(run_code, 200, "run_task_now failed: {}", run_body);
+    let run_json: Value = serde_json::from_str(&run_body).unwrap();
+    assert_eq!(run_json["state"]["queued"].as_array().unwrap().len(), 0);
+    assert_eq!(run_json["state"]["recent"].as_array().unwrap().len(), 2);
+    let branches: Vec<&str> = run_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["branch"].as_str().unwrap())
+        .collect();
+    assert!(branches.contains(&"feat/ui-held"));
+    assert!(branches.contains(&"feat/ui-held-2"));
+}
+
+#[test]
+fn test_dispatch_api_oneshot_state_and_enqueue_with_version_envelope() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("oneshot-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+    let state_payload = dispatch_api_oneshot(&repo_dir, false, "GET", "/api/state", &[]).unwrap();
+    assert_eq!(state_payload["version"], json!(crate::VERSION));
+    assert_eq!(state_payload["api_version"], json!(API_VERSION));
+    assert_eq!(state_payload["repo_name"], json!("oneshot-repo"));
+    assert!(state_payload["worktrees"].is_array());
+    assert_eq!(state_payload["queued"], json!([]));
+    assert_eq!(state_payload["active"], json!([]));
+    assert_eq!(state_payload["recent"], json!([]));
+
+    let stripped_state = dispatch_api_oneshot(&repo_dir, false, "get", "state", &[]).unwrap();
+    assert_eq!(stripped_state["version"], json!(crate::VERSION));
+    assert_eq!(stripped_state["api_version"], json!(API_VERSION));
+    assert_eq!(stripped_state["repo_name"], json!("oneshot-repo"));
+
+    let body = serde_json::to_vec(&json!({
+        "title": "Oneshot Task",
+        "prompt": "Implement oneshot test",
+        "branch": "feat/oneshot",
+        "no_tick": true
+    }))
+    .unwrap();
+    let enq_payload = dispatch_api_oneshot(&repo_dir, false, "POST", "/api/tasks", &body).unwrap();
+    assert_eq!(enq_payload["ok"], json!(true));
+    assert_eq!(enq_payload["version"], json!(crate::VERSION));
+    assert_eq!(enq_payload["api_version"], json!(API_VERSION));
+    assert_eq!(enq_payload["state"]["version"], json!(crate::VERSION));
+    assert_eq!(enq_payload["state"]["api_version"], json!(API_VERSION));
+    assert_eq!(enq_payload["state"]["queued"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        enq_payload["state"]["queued"][0]["title"],
+        json!("Oneshot Task")
+    );
+    assert_eq!(
+        enq_payload["state"]["queued"][0]["branch"],
+        json!("feat/oneshot")
+    );
+}
+
+#[test]
+fn test_dispatch_parcelle_api_local_executes_in_process() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("local-parcelle-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+
+    let parcelle = ParcelleConfig::local(repo_dir.display().to_string());
+    let state = dispatch_parcelle_api(
+        &parcelle,
+        "local-parcelle-repo",
+        "GET",
+        "/api/state",
+        &[],
+        false,
+    )
+    .unwrap();
+    assert_eq!(state["version"], json!(crate::VERSION));
+    assert_eq!(state["api_version"], json!(API_VERSION));
+    assert_eq!(state["repo_name"], json!("local-parcelle-repo"));
+
+    let body = serde_json::to_vec(&json!({
+        "title": "Local Parcelle Task",
+        "prompt": "Enqueue in-process",
+        "branch": "feat/local-parcelle",
+        "no_tick": true
+    }))
+    .unwrap();
+    let enq = dispatch_parcelle_api(
+        &parcelle,
+        "local-parcelle-repo",
+        "POST",
+        "/api/tasks",
+        &body,
+        false,
+    )
+    .unwrap();
+    assert_eq!(enq["ok"], json!(true));
+    assert_eq!(
+        enq["state"]["queued"][0]["branch"],
+        json!("feat/local-parcelle")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dispatch_parcelle_api_remote_healthy_drift_legacy_and_incompatible_api() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let control_dir = tmp.path().join("ssh-ctrl");
+    fs::create_dir_all(&control_dir).unwrap();
+    fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ssh_log = tmp.path().join("ssh-calls.txt");
+    let write_fake_ssh = |name: &str, body: &str| -> PathBuf {
+        let path = tmp.path().join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    };
+
+    // (a) Healthy remote `vignoble api` (plus compatible RemoteBehind version drift badge and stdin forwarding).
+    let healthy_ssh = write_fake_ssh(
+        "fake-ssh-healthy",
+        &format!(
+            "#!/bin/sh\nbody=\"$(cat)\"\nprintf 'ARGS=%s|STDIN=%s\\n' \"$*\" \"$body\" >> '{}'\nprintf '{{\"ok\":true,\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-web-ui\",\"state\":{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-web-ui\",\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}}}\\n'\n",
+            ssh_log.display(),
+            API_VERSION,
+            API_VERSION
+        ),
+    );
+
+    let parcelle = ParcelleConfig::remote("devbox", "/work/web-ui");
+    let payload = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "POST",
+        "/api/tasks",
+        b"{\"prompt\":\"Remote task\"}",
+        false,
+        Some(&healthy_ssh),
+        Some(&control_dir),
+    )
+    .unwrap();
+
+    let expected_badge = format!(
+        "v0.0.1 → v{} available",
+        crate::VERSION.trim_start_matches('v')
+    );
+    assert_eq!(payload["version"], json!("0.0.1"));
+    assert_eq!(payload["api_version"], json!(API_VERSION));
+    assert_eq!(payload["repo_name"], json!("remote-web-ui"));
+    assert_eq!(payload["version_drift"], json!(expected_badge));
+    assert_eq!(payload["state"]["version_drift"], json!(expected_badge));
+
+    let logged = fs::read_to_string(&ssh_log).unwrap();
+    assert!(logged.contains("-o ControlMaster=auto"));
+    assert!(logged.contains("-o BatchMode=yes"));
+    assert!(logged.contains("devbox /bin/sh -c "));
+    assert!(logged.contains("vignoble api --cwd"));
+    assert!(logged.contains("/work/web-ui"));
+    assert!(logged.contains(" -- "));
+    assert!(logged.contains("POST"));
+    assert!(logged.contains("/api/tasks"));
+    assert!(logged.contains("|STDIN={\"prompt\":\"Remote task\"}"));
+
+    // (b) Legacy remote binary without `api` subcommand.
+    let legacy_ssh = write_fake_ssh(
+        "fake-ssh-legacy",
+        "#!/bin/sh\necho \"Error: Unknown command 'api'. Available suite tools: sarment, cep, saisonnier\" >&2\nexit 1\n",
+    );
+    let legacy_err = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "GET",
+        "/api/state",
+        &[],
+        false,
+        Some(&legacy_ssh),
+        Some(&control_dir),
+    )
+    .unwrap_err();
+    assert_eq!(
+        legacy_err.to_string(),
+        "Remote vignoble is outdated — run 'vignoble update --parcelle devbox/web-ui'"
+    );
+
+    // (c1) Incompatible older remote `api_version`.
+    let older_api_ssh = write_fake_ssh(
+        "fake-ssh-older-api",
+        "#!/bin/sh\nprintf '{\"version\":\"0.1.0\",\"api_version\":0,\"repo_name\":\"remote-web-ui\"}\\n'\n",
+    );
+    let older_api_err = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "GET",
+        "/api/state",
+        &[],
+        false,
+        Some(&older_api_ssh),
+        Some(&control_dir),
+    )
+    .unwrap_err();
+    assert_eq!(
+        older_api_err.to_string(),
+        format!(
+            "Incompatible remote vignoble api_version 0 (local: {}) — run 'vignoble update --parcelle devbox/web-ui'",
+            API_VERSION
+        )
+    );
+
+    // (c2) Incompatible newer remote `api_version`.
+    let newer_api_ssh = write_fake_ssh(
+        "fake-ssh-newer-api",
+        &format!(
+            "#!/bin/sh\nprintf '{{\"version\":\"99.0.0\",\"api_version\":{},\"repo_name\":\"remote-web-ui\"}}\\n'\n",
+            API_VERSION + 1
+        ),
+    );
+    let newer_api_err = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "GET",
+        "/api/state",
+        &[],
+        false,
+        Some(&newer_api_ssh),
+        Some(&control_dir),
+    )
+    .unwrap_err();
+    assert_eq!(
+        newer_api_err.to_string(),
+        format!(
+            "Remote vignoble api_version {} is newer than local ({}) — run 'vignoble update'",
+            API_VERSION + 1,
+            API_VERSION
+        )
+    );
+
+    // (d) SSH BatchMode authentication failure.
+    let auth_fail_ssh = write_fake_ssh(
+        "fake-ssh-auth-fail",
+        "#!/bin/sh\necho 'user@devbox: Permission denied (publickey).' >&2\nexit 255\n",
+    );
+    let auth_err = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "GET",
+        "/api/state",
+        &[],
+        false,
+        Some(&auth_fail_ssh),
+        Some(&control_dir),
+    )
+    .unwrap_err();
+    assert_eq!(
+        auth_err.to_string(),
+        "🔒 SSH auth required — run 'vignoble visit devbox/web-ui'"
+    );
+
+    assert!(APP_JS.contains("vignoble visit "));
+    assert!(APP_JS.contains("vignoble plant ~/path/to/repo"));
+    assert!(!APP_JS.contains("parcelle visit "));
+    assert!(!APP_JS.contains("parcelle plant "));
+
+    // (e) Remote JSON error envelope on non-zero exit (matching `execute_api` stdout output).
+    let json_err_ssh = write_fake_ssh(
+        "fake-ssh-json-err",
+        r#"#!/bin/sh
+cat <<'EOF'
+{"error":"No run receipt found matching 'run-999'","version":"0.4.0","api_version":1}
+EOF
+echo "Error: No run receipt found matching 'run-999'" >&2
+exit 1
+"#,
+    );
+    let json_err = dispatch_parcelle_api_with_ssh(
+        &parcelle,
+        "devbox/web-ui",
+        "GET",
+        "/api/runs/run-999",
+        &[],
+        false,
+        Some(&json_err_ssh),
+        Some(&control_dir),
+    )
+    .unwrap_err();
+    assert_eq!(
+        json_err.to_string(),
+        "No run receipt found matching 'run-999'"
+    );
+}
+
+#[test]
+fn test_ui_server_zero_repo_startup_and_get_parcelles() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let non_git_cwd = tmp.path().join("not-a-git-repo");
+    let planted_repo = tmp.path().join("planted-local");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&non_git_cwd).unwrap();
+    fs::create_dir_all(&planted_repo).unwrap();
+
+    run_git(&planted_repo, &["init", "--initial-branch=main"]);
+    run_git(&planted_repo, &["config", "user.name", "Test User"]);
+    run_git(&planted_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&planted_repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(planted_repo.join("README.md"), "planted\n").unwrap();
+    run_git(&planted_repo, &["add", "README.md"]);
+    run_git(&planted_repo, &["commit", "-m", "Initial commit"]);
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "planted-local",
+        &ParcelleConfig::local(planted_repo.display().to_string()),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/remote-ui",
+        &ParcelleConfig::remote("user@devbox", "/srv/remote-ui"),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(
+        non_git_cwd.clone(),
+        false,
+        "zero-repo-token".to_string(),
+        port,
+    );
+    state.expand_ctx = Some(expand_ctx);
+    let server_state = Arc::new(state);
+
+    assert!(server_state.build_saisonnier_context().is_err());
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (code, body) = http_call(port, "GET", "/api/parcelles", Some("zero-repo-token"), None);
+    assert_eq!(code, 200, "GET /api/parcelles failed: {}", body);
+    let json_resp: Value = serde_json::from_str(&body).unwrap();
+    let parcelles = json_resp["parcelles"].as_array().unwrap();
+    assert_eq!(parcelles.len(), 2);
+    assert_eq!(parcelles[0]["id"], json!("devbox/remote-ui"));
+    assert_eq!(parcelles[0]["is_current"], json!(false));
+    assert_eq!(parcelles[0]["planted"], json!(true));
+    assert_eq!(parcelles[0]["is_remote"], json!(true));
+    assert_eq!(parcelles[0]["host"], json!("user@devbox"));
+
+    assert_eq!(parcelles[1]["id"], json!("planted-local"));
+    assert_eq!(parcelles[1]["is_current"], json!(false));
+    assert_eq!(parcelles[1]["planted"], json!(true));
+    assert_eq!(parcelles[1]["is_remote"], json!(false));
+    assert!(parcelles[1]["host"].is_null());
+
+    let (current_code, current_body) = http_call(
+        port,
+        "GET",
+        "/api/state?parcelle=current",
+        Some("zero-repo-token"),
+        None,
+    );
+    assert_eq!(
+        current_code, 400,
+        "expected 400 for parcelle=current outside git repo, got: {}",
+        current_body
+    );
+
+    let (state_code, state_body) = http_call(
+        port,
+        "GET",
+        "/api/state?parcelle=planted-local",
+        Some("zero-repo-token"),
+        None,
+    );
+    assert_eq!(state_code, 200, "GET /api/state failed: {}", state_body);
+    let state_json: Value = serde_json::from_str(&state_body).unwrap();
+    assert_eq!(state_json["repo_name"], json!("planted-local"));
+}
+
+#[test]
+fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let current_repo = tmp.path().join("unplanted-repo");
+    let other_repo = tmp.path().join("other-repo");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&current_repo).unwrap();
+    fs::create_dir_all(&other_repo).unwrap();
+
+    for repo in [&current_repo, &other_repo] {
+        run_git(repo, &["init", "--initial-branch=main"]);
+        run_git(repo, &["config", "user.name", "Test User"]);
+        run_git(repo, &["config", "user.email", "test@example.com"]);
+        run_git(repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        run_git(repo, &["add", "README.md"]);
+        run_git(repo, &["commit", "-m", "Initial commit"]);
+    }
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "other-repo",
+        &ParcelleConfig::local(other_repo.display().to_string()),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(
+        current_repo.clone(),
+        false,
+        "plant-test-token".to_string(),
+        port,
+    );
+    state.expand_ctx = Some(expand_ctx.clone());
+    let server_state = Arc::new(state);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (code, body) = http_call(
+        port,
+        "GET",
+        "/api/parcelles",
+        Some("plant-test-token"),
+        None,
+    );
+    assert_eq!(code, 200);
+    let before_json: Value = serde_json::from_str(&body).unwrap();
+    let before_list = before_json["parcelles"].as_array().unwrap();
+    assert_eq!(before_list.len(), 2);
+    assert_eq!(before_list[0]["id"], json!("current"));
+    assert_eq!(before_list[0]["name"], json!("unplanted-repo"));
+    assert_eq!(before_list[0]["is_current"], json!(true));
+    assert_eq!(before_list[0]["planted"], json!(false));
+    assert_eq!(before_list[1]["id"], json!("other-repo"));
+    assert_eq!(before_list[1]["is_current"], json!(false));
+    assert_eq!(before_list[1]["planted"], json!(true));
+
+    let (plant_code, plant_body) = http_call(
+        port,
+        "POST",
+        "/api/parcelles/plant",
+        Some("plant-test-token"),
+        None,
+    );
+    assert_eq!(plant_code, 200, "plant failed: {}", plant_body);
+    let plant_json: Value = serde_json::from_str(&plant_body).unwrap();
+    assert_eq!(plant_json["ok"], json!(true));
+    assert_eq!(plant_json["name"], json!("unplanted-repo"));
+    assert_eq!(plant_json["parcelle"]["id"], json!("unplanted-repo"));
+    assert_eq!(plant_json["parcelle"]["is_current"], json!(true));
+    assert_eq!(plant_json["parcelle"]["planted"], json!(true));
+
+    let registered = load_registered_parcelles(&expand_ctx).unwrap();
+    assert!(registered.contains_key("unplanted-repo"));
+
+    let (after_code, after_body) = http_call(
+        port,
+        "GET",
+        "/api/parcelles",
+        Some("plant-test-token"),
+        None,
+    );
+    assert_eq!(after_code, 200);
+    let after_json: Value = serde_json::from_str(&after_body).unwrap();
+    let after_list = after_json["parcelles"].as_array().unwrap();
+    assert_eq!(after_list.len(), 2);
+    assert_eq!(after_list[0]["id"], json!("unplanted-repo"));
+    assert_eq!(after_list[0]["is_current"], json!(true));
+    assert_eq!(after_list[0]["planted"], json!(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let primary_repo = tmp.path().join("primary-repo");
+    let second_local = tmp.path().join("second-local");
+    let control_dir = tmp.path().join("ssh-ctrl");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&primary_repo).unwrap();
+    fs::create_dir_all(&second_local).unwrap();
+    fs::create_dir_all(&control_dir).unwrap();
+    fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for repo in [&primary_repo, &second_local] {
+        run_git(repo, &["init", "--initial-branch=main"]);
+        run_git(repo, &["config", "user.name", "Test User"]);
+        run_git(repo, &["config", "user.email", "test@example.com"]);
+        run_git(repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("README.md"), "init\n").unwrap();
+        run_git(repo, &["add", "README.md"]);
+        run_git(repo, &["commit", "-m", "Initial commit"]);
+    }
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "second-local",
+        &ParcelleConfig::local(second_local.display().to_string()),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/remote-app",
+        &ParcelleConfig::remote("devbox", "/srv/remote-app"),
+    )
+    .unwrap();
+
+    let ssh_log = tmp.path().join("ssh-route.log");
+    let fake_ssh = tmp.path().join("fake-ssh-route");
+    let fake_ssh_body = format!(
+        "#!/bin/sh\nprintf 'SSH=%s\\n' \"$*\" >> '{}'\nprintf '{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-app\",\"main_repo_root\":\"/srv/remote-app\",\"config\":{{\"default_profile\":\"pi\",\"default_model\":null,\"branch_template\":\"saisonnier/{{run_id}}\",\"base\":\"main\",\"profiles\":[],\"tmux_available\":true}},\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}\\n'\n",
+        ssh_log.display(),
+        API_VERSION
+    );
+    fs::write(&fake_ssh, fake_ssh_body).unwrap();
+    let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_ssh, perms).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(
+        primary_repo.clone(),
+        false,
+        "route-test-token".to_string(),
+        port,
+    );
+    state.expand_ctx = Some(expand_ctx);
+    state.ssh_program = Some(fake_ssh);
+    state.ssh_control_dir = Some(control_dir);
+    let server_state = Arc::new(state);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    // 1. Default and `parcelle=current` route to primary-repo.
+    let (c_code, c_body) = http_call(
+        port,
+        "GET",
+        "/api/state?parcelle=current",
+        Some("route-test-token"),
+        None,
+    );
+    assert_eq!(c_code, 200);
+    let c_json: Value = serde_json::from_str(&c_body).unwrap();
+    assert_eq!(c_json["repo_name"], json!("primary-repo"));
+
+    // 2. `parcelle=second-local` routes in-process to second-local.
+    let (l_code, l_body) = http_call(
+        port,
+        "GET",
+        "/api/state?parcelle=second-local",
+        Some("route-test-token"),
+        None,
+    );
+    assert_eq!(l_code, 200, "second-local failed: {}", l_body);
+    let l_json: Value = serde_json::from_str(&l_body).unwrap();
+    assert_eq!(l_json["repo_name"], json!("second-local"));
+
+    // 2b. `X-Vignoble-Parcelle: second-local` header routes in-process to second-local.
+    let mut hdr_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    hdr_stream
+        .write_all(
+            format!(
+                "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Vignoble-Token: route-test-token\r\nX-Vignoble-Parcelle: second-local\r\nConnection: close\r\n\r\n",
+                port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut hdr_resp = String::new();
+    hdr_stream.read_to_string(&mut hdr_resp).unwrap();
+    assert!(hdr_resp.starts_with("HTTP/1.1 200"));
+    let hdr_body = hdr_resp.split_once("\r\n\r\n").unwrap().1;
+    let hdr_json: Value = serde_json::from_str(hdr_body).unwrap();
+    assert_eq!(hdr_json["repo_name"], json!("second-local"));
+
+    // 3. `parcelle=devbox/remote-app` routes via SSH `vignoble api --cwd /srv/remote-app`.
+    let (r_code, r_body) = http_call(
+        port,
+        "GET",
+        "/api/state?parcelle=devbox%2Fremote-app",
+        Some("route-test-token"),
+        None,
+    );
+    assert_eq!(r_code, 200, "remote-app failed: {}", r_body);
+    let r_json: Value = serde_json::from_str(&r_body).unwrap();
+    assert_eq!(r_json["repo_name"], json!("remote-app"));
+    assert!(r_json["version_drift"]
+        .as_str()
+        .unwrap()
+        .contains("v0.0.1 → v"));
+
+    let ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+    assert!(ssh_logged.contains("vignoble api --cwd"));
+    assert!(ssh_logged.contains("/srv/remote-app"));
+    assert!(ssh_logged.contains("/api/state"));
+
+    // 4. Unknown parcelle IDs, raw filesystem paths, and SSH host specs are rejected with HTTP 400.
+    for bad_parcelle in [
+        "unknown-parcelle",
+        "/tmp/second-local",
+        "../second-local",
+        "~/second-local",
+        "user@devbox:/srv/remote-app",
+        "-oProxyCommand=evil",
+    ] {
+        let encoded = percent_encode_query_component(bad_parcelle);
+        let (bad_code, bad_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/state?parcelle={}", encoded),
+            Some("route-test-token"),
+            None,
+        );
+        assert_eq!(
+            bad_code, 400,
+            "expected 400 for parcelle '{}', got {}: {}",
+            bad_parcelle, bad_code, bad_body
+        );
+    }
+
+    // 5. `inline: true` on a remote parcelle is rejected with HTTP 400.
+    let (inline_code, inline_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks/task-123/unhold?parcelle=devbox%2Fremote-app",
+        Some("route-test-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(inline_code, 400, "expected 400, got: {}", inline_body);
+    assert!(inline_body.contains("inline: true"));
+}
+
+#[test]
+fn test_ui_server_main_worktree_pool_toggle() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("my-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+    run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_state = Arc::new(ServerState::new(
+        repo_dir.clone(),
+        false,
+        "main-pool-token".to_string(),
+        port,
+    ));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (init_code, init_body) =
+        http_call(port, "GET", "/api/state", Some("main-pool-token"), None);
+    assert_eq!(init_code, 200);
+    let init_json: Value = serde_json::from_str(&init_body).unwrap();
+    assert_eq!(init_json["config"]["use_main_worktree"], json!(false));
+
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("main-pool-token"),
+        Some(&json!({
+            "prompt": "Run on main once pool fallback is enabled",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+    let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+    assert_eq!(enq_json["state"]["queued"].as_array().unwrap().len(), 1);
+
+    let (en_code, en_body) = http_call(
+        port,
+        "POST",
+        "/api/worktrees/main-pool",
+        Some("main-pool-token"),
+        Some(&json!({ "enabled": true, "inline": true })),
+    );
+    assert_eq!(en_code, 200, "enable failed: {}", en_body);
+    let en_json: Value = serde_json::from_str(&en_body).unwrap();
+    assert_eq!(en_json["ok"], json!(true));
+    assert_eq!(en_json["state"]["config"]["use_main_worktree"], json!(true));
+    assert_eq!(en_json["state"]["queued"].as_array().unwrap().len(), 0);
+    assert_eq!(en_json["state"]["recent"].as_array().unwrap().len(), 1);
+    let git = GitRunner::new(&repo_dir, false);
+    assert_eq!(
+        git_core::worktree::get_use_main_worktree_config(&git),
+        Some(true)
+    );
+
+    let (dis_code, dis_body) = http_call(
+        port,
+        "POST",
+        "/api/worktrees/main-pool",
+        Some("main-pool-token"),
+        Some(&json!({ "enabled": false, "inline": true })),
+    );
+    assert_eq!(dis_code, 200, "disable failed: {}", dis_body);
+    let dis_json: Value = serde_json::from_str(&dis_body).unwrap();
+    assert_eq!(dis_json["ok"], json!(true));
+    assert_eq!(
+        dis_json["state"]["config"]["use_main_worktree"],
+        json!(false)
+    );
+    assert_eq!(
+        git_core::worktree::get_use_main_worktree_config(&git),
+        Some(false)
+    );
+}
+
+#[test]
+fn test_ui_server_run_detail_with_held_dirty_worktree_preserves_index_lock() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("dirty-lock-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    run_git(&repo_dir, &["init", "--initial-branch=main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "uncommitted worker edit" >> README.md
+'''
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+    run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_state = Arc::new(ServerState::new(
+        repo_dir.clone(),
+        false,
+        "lock-test-token".to_string(),
+        port,
+    ));
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("lock-test-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    let (enq_code, _) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("lock-test-token"),
+        Some(&json!({
+            "prompt": "Leave dirty edit in syrah",
+            "branch": "feat/dirty-held",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq_code, 200);
+
+    let (tick_code, tick_body) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("lock-test-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
+    let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
+    let run_id = tick_json["state"]["recent"][0]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let git = GitRunner::new(&repo_dir, false);
+    let syrah_wt = list_worktrees(&git)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    let wt_git_dir = PathBuf::from(
+        git.git(&[
+            "-C",
+            syrah_wt.path.to_string_lossy().as_ref(),
+            "rev-parse",
+            "--git-dir",
+        ])
+        .unwrap(),
+    );
+    let index_lock = if wt_git_dir.is_absolute() {
+        wt_git_dir.join("index.lock")
+    } else {
+        syrah_wt.path.join(wt_git_dir).join("index.lock")
+    };
+    fs::write(&index_lock, b"active-index-lock").unwrap();
+
+    let (detail_code, detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("lock-test-token"),
+        None,
+    );
+    assert_eq!(detail_code, 200, "detail failed: {}", detail_body);
+    let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
+    assert_eq!(detail_json["cep_held"], json!(true));
+    assert!(detail_json["worktree_status"]
+        .as_str()
+        .unwrap()
+        .contains("README.md"));
+    assert!(detail_json["diff_stat"]
+        .as_str()
+        .unwrap()
+        .contains("README.md"));
+    assert!(detail_json["diff"]
+        .as_str()
+        .unwrap()
+        .contains("uncommitted worker edit"));
+    assert_eq!(fs::read(&index_lock).unwrap(), b"active-index-lock");
+}

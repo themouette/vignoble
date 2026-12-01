@@ -1,0 +1,1072 @@
+use super::{
+    dispatch_parcelle_api_with_ssh,
+    http::{build_remote_api_endpoint, HttpRequest},
+    rpc::reject_remote_inline_body,
+    state::{
+        collect_app_state, collect_parcelles_response, collect_run_detail,
+        resolve_request_parcelle, ParcelleEntryView, ResolvedParcelleTarget,
+    },
+    ServerState,
+};
+use anyhow::{bail, Context, Result};
+use cli_core::{
+    parcelle::{
+        derive_local_parcelle_name, find_local_parcelle_name, load_registered_parcelles,
+        normalize_registered_local_paths, upsert_parcelle_in_toml_file, validate_parcelle_name,
+        writable_parcelles_toml_path, ParcelleConfig,
+    },
+    version::API_VERSION,
+};
+use git_core::GitRunner;
+use saisonnier::{
+    commands::{
+        cancel::{self, CancelArgs},
+        clean::{self, CleanArgs},
+        edit::{self, EditArgs},
+        enqueue::{self, EnqueueArgs},
+        hold::{self, HoldArgs, UnholdArgs},
+        label::{self, LabelArgs},
+        reconcile_running_receipts,
+        resume::{self, ResumeArgs},
+        tick::{self, TickArgs},
+        try_release_run_worktree, ExecutionContext as SaisonnierContext,
+    },
+    store::{
+        format_unix_millis_iso8601_utc, now_unix_secs, parse_iso8601_utc_secs, parse_label_spec,
+        validate_label_map, Labels, RunStatus,
+    },
+    tmux,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::ffi::OsStr;
+
+#[derive(Debug, Deserialize, Default)]
+struct PlantParcelleRequest {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnqueueRequest {
+    title: Option<String>,
+    prompt: String,
+    branch: Option<String>,
+    base: Option<String>,
+    profile: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    labels: Option<Labels>,
+    #[serde(default)]
+    label: Vec<String>,
+    #[serde(default)]
+    specs: Vec<String>,
+    #[serde(default)]
+    hold: bool,
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTaskRequest {
+    title: Option<String>,
+    prompt: Option<String>,
+    branch: Option<String>,
+    base: Option<String>,
+    profile: Option<String>,
+    model: Option<String>,
+    hold: Option<bool>,
+    #[serde(default)]
+    labels: Option<Labels>,
+    #[serde(default)]
+    label: Vec<String>,
+    #[serde(default)]
+    specs: Vec<String>,
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateRunRequest {
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HoldTaskRequest {
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateLabelsRequest {
+    #[serde(default)]
+    labels: Option<Labels>,
+    #[serde(default)]
+    specs: Vec<String>,
+    #[serde(default)]
+    label: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CancelRequest {
+    #[serde(default)]
+    release: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CleanRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    force: bool,
+    #[serde(default, alias = "label")]
+    filter: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TickRequest {
+    model: Option<String>,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ResumeRequest {
+    title: Option<String>,
+    model: Option<String>,
+    follow_up_prompt: Option<String>,
+    mode: Option<String>,
+    branch_action: Option<String>,
+    new_branch: Option<String>,
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct CreateWorktreeRequest {
+    name: Option<String>,
+    branch: Option<String>,
+    base: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReleaseWorktreeRequest {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    keep_branch: bool,
+    #[serde(default)]
+    no_tick: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MainWorktreePoolRequest {
+    enabled: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Result<Value> {
+    let body: PlantParcelleRequest = if req.body.is_empty() {
+        PlantParcelleRequest::default()
+    } else {
+        serde_json::from_slice(&req.body).context("Invalid JSON body for parcelle plant")?
+    };
+
+    let git = GitRunner::new(&state.cwd, state.debug);
+    let main_root = git
+        .main_repo_root()
+        .context("Current working directory is not inside a Git repository")?;
+    let repo_root = main_root.canonicalize().unwrap_or(main_root);
+
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let normalized_registered = normalize_registered_local_paths(&registered, &expand_ctx);
+
+    let name = match clean_opt(body.name) {
+        Some(custom_name) => {
+            validate_parcelle_name(&custom_name)?;
+            custom_name
+        }
+        None => {
+            if let Some(existing_name) =
+                find_local_parcelle_name(&normalized_registered, &repo_root)
+            {
+                existing_name
+            } else {
+                derive_local_parcelle_name(&repo_root, &normalized_registered)?
+            }
+        }
+    };
+
+    let parcelles_path = writable_parcelles_toml_path(&expand_ctx);
+    let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
+
+    let updated = collect_parcelles_response(state)?;
+    let planted_entry = updated
+        .parcelles
+        .iter()
+        .find(|p| p.id == name)
+        .cloned()
+        .unwrap_or(ParcelleEntryView {
+            id: name.clone(),
+            name: name.clone(),
+            host: None,
+            path: repo_root.display().to_string(),
+            is_current: true,
+            planted: true,
+            is_remote: false,
+            version: Some(crate::VERSION.to_string()),
+            api_version: Some(API_VERSION),
+            version_drift: None,
+        });
+
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "parcelle": planted_entry,
+        "parcelles": updated.parcelles,
+        "default_parcelle": updated.default_parcelle,
+        "message": format!("Planted parcelle '{}' at {}", name, repo_root.display()),
+    }))
+}
+
+pub(super) fn dispatch_api(
+    req: &HttpRequest,
+    api_segments: &[&str],
+    state: &ServerState,
+) -> Result<Value> {
+    match (req.method.as_str(), api_segments) {
+        ("GET", ["parcelles"]) => {
+            return Ok(serde_json::to_value(collect_parcelles_response(state)?)?)
+        }
+        ("POST", ["parcelles", "plant"]) => return handle_plant_current_parcelle(req, state),
+        _ => {}
+    }
+
+    match resolve_request_parcelle(req, state)? {
+        ResolvedParcelleTarget::Local(local_state) => {
+            dispatch_local_api(req, api_segments, &local_state)
+        }
+        ResolvedParcelleTarget::Remote { name, config } => {
+            reject_remote_inline_body(&req.body, &name)?;
+            let remote_endpoint = build_remote_api_endpoint(api_segments, &req.query);
+            dispatch_parcelle_api_with_ssh(
+                &config,
+                &name,
+                &req.method,
+                &remote_endpoint,
+                &req.body,
+                state.debug,
+                state.ssh_program.as_deref(),
+                state.ssh_control_dir.as_deref(),
+            )
+        }
+    }
+}
+
+fn dispatch_local_api(
+    req: &HttpRequest,
+    api_segments: &[&str],
+    state: &ServerState,
+) -> Result<Value> {
+    let tmux_bin = state.tmux_bin();
+    match (req.method.as_str(), api_segments) {
+        ("GET", ["state"]) => {
+            let ctx = state.build_saisonnier_context()?;
+            Ok(serde_json::to_value(collect_app_state(&ctx, tmux_bin)?)?)
+        }
+        ("POST", ["tasks"]) => {
+            let body: EnqueueRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for enqueue")?;
+            let mut ctx = state.build_saisonnier_context()?;
+            handle_enqueue(&mut ctx, body, tmux_bin)
+        }
+        ("PUT", ["tasks", task_id]) | ("PATCH", ["tasks", task_id]) => {
+            let body: UpdateTaskRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for task edit")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_edit_task(&ctx, task_id, body, tmux_bin)
+        }
+        ("POST", ["tasks", task_id, "labels"])
+        | ("PATCH", ["tasks", task_id, "labels"])
+        | ("PUT", ["tasks", task_id, "labels"]) => {
+            let body: UpdateLabelsRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for task labels")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_update_task_labels(&ctx, task_id, body, tmux_bin)
+        }
+        ("POST", ["tasks", task_id, "hold"]) => {
+            let ctx = state.build_saisonnier_context()?;
+            hold::execute_hold(
+                &ctx,
+                &HoldArgs {
+                    targets: vec![(*task_id).to_string()],
+                    filter: Vec::new(),
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Held task {}", task_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["tasks", task_id, "unhold"]) => {
+            let body: HoldTaskRequest = if req.body.is_empty() {
+                HoldTaskRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let ctx = state.build_saisonnier_context()?;
+            hold::execute_unhold(
+                &ctx,
+                &UnholdArgs {
+                    targets: vec![(*task_id).to_string()],
+                    filter: Vec::new(),
+                    no_tick: body.no_tick,
+                    inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Unheld task {}", task_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("DELETE", ["tasks", task_id]) => {
+            let ctx = state.build_saisonnier_context()?;
+            cancel::execute(
+                &ctx,
+                &CancelArgs {
+                    targets: vec![(*task_id).to_string()],
+                    filter: Vec::new(),
+                    release: false,
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Removed queued task {}", task_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["tasks", task_id, "run-now"]) | ("POST", ["tasks", task_id, "run"]) => {
+            let ctx = state.build_saisonnier_context()?;
+            handle_run_task_now(&ctx, task_id, tmux_bin)
+        }
+        ("GET", ["runs", run_id]) => {
+            let ctx = state.build_saisonnier_context()?;
+            let mark_seen = req
+                .query
+                .get("mark_seen")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            let detail = collect_run_detail(&ctx, run_id, mark_seen, tmux_bin)?;
+            Ok(serde_json::to_value(detail)?)
+        }
+        ("POST", ["runs", run_id, "seen"]) => {
+            let ctx = state.build_saisonnier_context()?;
+            let mut receipt = ctx
+                .store
+                .find_receipt(run_id)?
+                .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+            let seen = req
+                .query
+                .get("seen")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            receipt.seen = seen;
+            ctx.store.write_receipt(&receipt)?;
+            Ok(json!({
+                "ok": true,
+                "receipt": receipt,
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("PATCH", ["runs", run_id])
+        | ("PUT", ["runs", run_id])
+        | ("POST", ["runs", run_id, "title"])
+        | ("PATCH", ["runs", run_id, "title"])
+        | ("PUT", ["runs", run_id, "title"]) => {
+            let body: UpdateRunRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run edit")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_edit_run(&ctx, run_id, body, tmux_bin)
+        }
+        ("POST", ["runs", run_id, "labels"])
+        | ("PATCH", ["runs", run_id, "labels"])
+        | ("PUT", ["runs", run_id, "labels"]) => {
+            let body: UpdateLabelsRequest =
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run labels")?;
+            let ctx = state.build_saisonnier_context()?;
+            handle_update_run_labels(&ctx, run_id, body, tmux_bin)
+        }
+        ("POST", ["runs", run_id, "cancel"]) => {
+            let body: CancelRequest = if req.body.is_empty() {
+                CancelRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let ctx = state.build_saisonnier_context()?;
+            cancel::execute(
+                &ctx,
+                &CancelArgs {
+                    targets: vec![(*run_id).to_string()],
+                    filter: Vec::new(),
+                    release: body.release,
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Cancelled run {}", run_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["runs", run_id, "resume"]) => {
+            let body: ResumeRequest = if req.body.is_empty() {
+                ResumeRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let mut ctx = state.build_saisonnier_context()?;
+            handle_resume_run(&mut ctx, run_id, body, tmux_bin)
+        }
+        ("POST", ["clean"]) => {
+            let body: CleanRequest = if req.body.is_empty() {
+                CleanRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let ctx = state.build_saisonnier_context()?;
+            clean::execute(
+                &ctx,
+                &CleanArgs {
+                    ids: body.ids.clone(),
+                    completed: body.ids.is_empty() && !body.all,
+                    all: body.all,
+                    force: body.force,
+                    filter: body.filter.clone(),
+                    parcelle: None,
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": "Cleaned finished run receipts",
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["tick"]) => {
+            let body: TickRequest = if req.body.is_empty() {
+                TickRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let model = validate_safe_token_opt("model", body.model)?;
+            let ctx = state.build_saisonnier_context()?;
+            tick::execute(
+                &ctx,
+                &TickArgs {
+                    model,
+                    parcelle: None,
+                    inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "message": "Triggered saisonnier tick",
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["worktrees"]) => {
+            let body: CreateWorktreeRequest = if req.body.is_empty() {
+                CreateWorktreeRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let name = clean_opt(body.name);
+            if let Some(ref explicit_name) = name {
+                cep::commands::create::validate_worktree_name(explicit_name)?;
+            }
+            let branch = validate_safe_token_opt("branch", body.branch)?;
+            let base = validate_safe_token_opt("base", body.base)?;
+            let cep_ctx = state.build_cep_context()?;
+            cep::commands::create::execute(
+                &cep_ctx,
+                &cep::commands::create::CreateArgs {
+                    name,
+                    parcelle: None,
+                    branch,
+                    base,
+                    claim: false,
+                    reason: None,
+                },
+            )?;
+            let ctx = state.build_saisonnier_context()?;
+            Ok(json!({
+                "ok": true,
+                "message": "Created new cep worktree",
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["worktrees", "main-pool"]) => {
+            let body: MainWorktreePoolRequest = serde_json::from_slice(&req.body)
+                .context("Invalid JSON body for POST /api/worktrees/main-pool")?;
+            let ctx = state.build_saisonnier_context()?;
+            git_core::worktree::set_use_main_worktree_config(&ctx.git, body.enabled)?;
+            if body.enabled {
+                let _ = tick::execute(
+                    &ctx,
+                    &TickArgs {
+                        model: None,
+                        parcelle: None,
+                        inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    },
+                );
+            }
+            let message = if body.enabled {
+                "Enabled main worktree pool fallback (cep.use-main-worktree = true)"
+            } else {
+                "Disabled main worktree pool fallback (cep.use-main-worktree = false)"
+            };
+            Ok(json!({
+                "ok": true,
+                "message": message,
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        ("POST", ["worktrees", name, "release"]) => {
+            let body: ReleaseWorktreeRequest = if req.body.is_empty() {
+                ReleaseWorktreeRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let cep_ctx = state.build_cep_context()?;
+            cep::commands::release::execute(
+                &cep_ctx,
+                &cep::commands::release::ReleaseArgs {
+                    target: Some((*name).to_string()),
+                    parcelle: None,
+                    keep_branch: body.keep_branch,
+                    no_tick: body.no_tick,
+                    force: body.force,
+                },
+            )?;
+            let ctx = state.build_saisonnier_context()?;
+            Ok(json!({
+                "ok": true,
+                "message": format!("Released worktree {}", name),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
+        }
+        _ => bail!("Unknown API endpoint: {} {}", req.method, req.path),
+    }
+}
+
+fn handle_enqueue(
+    ctx: &mut SaisonnierContext,
+    body: EnqueueRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let branch = validate_safe_token_opt("branch", body.branch)?;
+    let base = validate_safe_token_opt("base", body.base)?;
+    let profile = validate_safe_token_opt("profile", body.profile)?;
+    let model = validate_safe_token_opt("model", body.model)?;
+
+    if profile.is_none() {
+        ctx.config.default_profile_or_err()?;
+    }
+
+    let replace_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut label_specs = Vec::new();
+    for spec in body.label.iter().chain(body.specs.iter()) {
+        parse_label_spec(spec)?;
+        label_specs.push(spec.clone());
+    }
+
+    enqueue::execute(
+        ctx,
+        &EnqueueArgs {
+            prompt_arg: None,
+            prompt: Some(body.prompt),
+            file: None,
+            title: body.title,
+            branch,
+            base,
+            profile,
+            model,
+            continue_from: None,
+            replace_labels,
+            label: label_specs,
+            hold: body.hold,
+            parcelle: None,
+            no_tick: body.no_tick,
+            inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+        },
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "message": "Enqueued task",
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_edit_task(
+    ctx: &SaisonnierContext,
+    task_id: &str,
+    body: UpdateTaskRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let branch = validate_edit_token_opt("branch", body.branch)?;
+    let base = validate_edit_token_opt("base", body.base)?;
+    let profile = validate_edit_token_opt("profile", body.profile)?;
+    let model = validate_edit_token_opt("model", body.model)?;
+
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut extra_specs = Vec::new();
+    for spec in body.label.iter().chain(body.specs.iter()) {
+        parse_label_spec(spec)?;
+        extra_specs.push(spec.clone());
+    }
+
+    let has_field_edits = body.title.is_some()
+        || body.prompt.is_some()
+        || branch.is_some()
+        || base.is_some()
+        || profile.is_some()
+        || model.is_some()
+        || body.hold.is_some();
+    let has_label_edits = validated_labels.is_some() || !extra_specs.is_empty();
+
+    if !has_field_edits && !has_label_edits {
+        bail!(
+            "Provide at least one field or label to update task '{}'",
+            task_id
+        );
+    }
+
+    let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
+    edit::execute(
+        ctx,
+        &EditArgs {
+            id: Some(task_id.to_string()),
+            filter: Vec::new(),
+            title: body.title,
+            prompt: body.prompt,
+            file: None,
+            branch,
+            base,
+            profile,
+            model,
+            replace_labels: validated_labels,
+            label: extra_specs,
+            hold: body.hold == Some(true),
+            unhold: body.hold == Some(false),
+            no_tick: body.no_tick,
+            inline,
+            parcelle: None,
+        },
+    )?;
+
+    if body.tick {
+        tick::execute(
+            ctx,
+            &TickArgs {
+                model: None,
+                parcelle: None,
+                inline,
+            },
+        )?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated task {}", task_id),
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_edit_run(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    body: UpdateRunRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    if body.title.is_none() {
+        bail!("Provide 'title' to update run '{}'", run_id);
+    }
+
+    let target = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+
+    edit::execute(
+        ctx,
+        &EditArgs {
+            id: Some(target.run_id.clone()),
+            title: body.title,
+            ..Default::default()
+        },
+    )?;
+
+    let receipt = ctx
+        .store
+        .find_receipt(&target.run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", target.run_id))?;
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated title on run {}", receipt.run_id),
+        "receipt": receipt,
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_update_task_labels(
+    ctx: &SaisonnierContext,
+    task_id: &str,
+    body: UpdateLabelsRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut specs = Vec::new();
+    for spec in body.specs.iter().chain(body.label.iter()) {
+        parse_label_spec(spec)?;
+        specs.push(spec.clone());
+    }
+    if validated_labels.is_none() && specs.is_empty() {
+        bail!("Provide 'labels' or 'specs' to update task labels");
+    }
+
+    let target = ctx
+        .store
+        .find_task(task_id)?
+        .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", task_id))?;
+
+    label::execute(
+        ctx,
+        &LabelArgs {
+            targets: vec![target.task_id.clone()],
+            filter: Vec::new(),
+            replace_labels: validated_labels,
+            label: specs,
+            parcelle: None,
+            specs: Vec::new(),
+        },
+    )?;
+
+    let task = ctx
+        .store
+        .find_task(&target.task_id)?
+        .ok_or_else(|| anyhow::anyhow!("No queued task found matching '{}'", target.task_id))?;
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated labels on task {}", task.task_id),
+        "task": task,
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_update_run_labels(
+    ctx: &SaisonnierContext,
+    run_id: &str,
+    body: UpdateLabelsRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let validated_labels = body.labels.as_ref().map(validate_label_map).transpose()?;
+    let mut specs = Vec::new();
+    for spec in body.specs.iter().chain(body.label.iter()) {
+        parse_label_spec(spec)?;
+        specs.push(spec.clone());
+    }
+    if validated_labels.is_none() && specs.is_empty() {
+        bail!("Provide 'labels' or 'specs' to update run labels");
+    }
+
+    let target = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+
+    label::execute(
+        ctx,
+        &LabelArgs {
+            targets: vec![target.run_id.clone()],
+            filter: Vec::new(),
+            replace_labels: validated_labels,
+            label: specs,
+            parcelle: None,
+            specs: Vec::new(),
+        },
+    )?;
+
+    let receipt = ctx
+        .store
+        .find_receipt(&target.run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", target.run_id))?;
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Updated labels on run {}", receipt.run_id),
+        "receipt": receipt,
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr) -> Result<Value> {
+    let target_task_id = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let Some(mut task) = ctx.store.find_task(task_id)? else {
+            bail!("No queued task found matching '{}'", task_id);
+        };
+
+        let existing = ctx.store.list_tasks()?;
+        let earliest_secs = existing
+            .iter()
+            .filter_map(|t| parse_iso8601_utc_secs(&t.created_at))
+            .min()
+            .unwrap_or_else(now_unix_secs);
+
+        // Set `created_at` 1 second before the current queue head so `list_tasks` orders this task first.
+        task.created_at = format_unix_millis_iso8601_utc(earliest_secs.saturating_sub(1), 0);
+        task.hold = false;
+        ctx.store.write_task(&task)?;
+        task.task_id
+    };
+
+    tick::execute(
+        ctx,
+        &TickArgs {
+            model: None,
+            parcelle: None,
+            inline: !tmux::is_tmux_program_available(tmux_bin),
+        },
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "message": format!("Triggered tick for task {}", target_task_id),
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn handle_resume_run(
+    ctx: &mut SaisonnierContext,
+    run_id: &str,
+    body: ResumeRequest,
+    tmux_bin: &OsStr,
+) -> Result<Value> {
+    let mode = body.mode.as_deref().unwrap_or("auto");
+    let model_override = validate_safe_token_opt("model", body.model)?;
+
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+    }
+
+    let mut receipt = ctx
+        .store
+        .find_receipt(run_id)?
+        .ok_or_else(|| anyhow::anyhow!("No run receipt found matching '{}'", run_id))?;
+    if receipt.status == RunStatus::Running {
+        bail!("Run '{}' is still running.", receipt.run_id);
+    }
+    ctx.store.mark_receipt_seen(&mut receipt);
+
+    if mode == "followup"
+        || body
+            .follow_up_prompt
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    {
+        let follow_up_prompt = body
+            .follow_up_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Provide a follow-up prompt to continue the run autonomously")
+            })?
+            .to_string();
+
+        // Release a clean worktree held by this finished run so the follow-up task can claim it.
+        let _ = try_release_run_worktree(ctx, &receipt, false);
+
+        enqueue::execute(
+            ctx,
+            &EnqueueArgs {
+                prompt_arg: None,
+                prompt: Some(follow_up_prompt),
+                file: None,
+                title: body.title.or_else(|| receipt.title.clone()),
+                branch: Some(receipt.branch.clone()),
+                base: receipt.base.clone(),
+                profile: Some(receipt.profile.clone()),
+                model: model_override.or_else(|| receipt.model.clone()),
+                continue_from: Some(receipt.run_id.clone()),
+                replace_labels: None,
+                label: Vec::new(),
+                hold: false,
+                parcelle: None,
+                no_tick: body.no_tick,
+                inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+            },
+        )?;
+
+        return Ok(json!({
+            "ok": true,
+            "mode": "followup",
+            "message": format!("Enqueued follow-up task on branch '{}'", receipt.branch),
+            "state": collect_app_state(ctx, tmux_bin)?,
+        }));
+    }
+
+    let new_branch = validate_safe_token_opt("new_branch", body.new_branch)?;
+    let branch_action = clean_opt(body.branch_action);
+    let branch_opts = match branch_action.as_deref() {
+        Some("recreate") => resume::ResumeBranchOptions {
+            recreate_branch: true,
+            ..Default::default()
+        },
+        Some("detach") => resume::ResumeBranchOptions {
+            detach: true,
+            ..Default::default()
+        },
+        Some("detach_holder") => resume::ResumeBranchOptions {
+            detach_holder: true,
+            ..Default::default()
+        },
+        Some("new_branch") => {
+            let target = new_branch.ok_or_else(|| {
+                anyhow::anyhow!("Provide 'new_branch' when branch_action is 'new_branch'")
+            })?;
+            resume::ResumeBranchOptions {
+                branch: Some(target),
+                ..Default::default()
+            }
+        }
+        None => resume::ResumeBranchOptions {
+            branch: new_branch,
+            ..Default::default()
+        },
+        Some(other) => {
+            bail!(
+                "Invalid branch_action '{}': expected 'recreate', 'detach', 'detach_holder', or 'new_branch'",
+                other
+            );
+        }
+    };
+
+    let use_tmux = tmux::is_tmux_program_available(tmux_bin) && mode != "inline";
+    resume::execute_with_options_and_program(
+        ctx,
+        &ResumeArgs {
+            run_id: Some(receipt.run_id.clone()),
+            model: model_override,
+            branch: branch_opts.branch.clone(),
+            recreate_branch: branch_opts.recreate_branch,
+            detach: branch_opts.detach,
+            tmux: use_tmux,
+            inline: !use_tmux,
+            no_attach: true,
+            parcelle: None,
+        },
+        &branch_opts,
+        tmux_bin,
+    )?;
+
+    let updated = ctx.store.read_receipt(&receipt.run_id)?;
+    if use_tmux {
+        let session = if updated.tmux_session.is_empty() {
+            tmux::run_session_name(&updated.run_id)
+        } else {
+            updated.tmux_session.clone()
+        };
+        return Ok(json!({
+            "ok": true,
+            "mode": "tmux",
+            "tmux_session": session,
+            "attach_command": format!("saisonnier resume {}", updated.cep),
+            "cep": updated.cep,
+            "branch": updated.branch,
+            "message": format!(
+                "Resumed run {} in tmux session '{}' (worktree '{}')",
+                updated.run_id, session, updated.cep
+            ),
+            "state": collect_app_state(ctx, tmux_bin)?,
+        }));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "mode": "inline",
+        "cep": updated.cep,
+        "branch": updated.branch,
+        "message": format!("Resumed run {} in worktree '{}'", updated.run_id, updated.cep),
+        "state": collect_app_state(ctx, tmux_bin)?,
+    }))
+}
+
+fn validate_safe_token(field: &str, val: &str) -> Result<()> {
+    if val.starts_with('-') || val.contains("..") {
+        bail!(
+            "Invalid {} '{}': cannot start with '-' or contain '..'",
+            field,
+            val
+        );
+    }
+    if !val
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@'))
+    {
+        bail!(
+            "Invalid {} '{}': contains unsupported or unsafe characters",
+            field,
+            val
+        );
+    }
+    Ok(())
+}
+
+fn validate_safe_token_opt(field: &str, opt: Option<String>) -> Result<Option<String>> {
+    let cleaned = clean_opt(opt);
+    if let Some(ref val) = cleaned {
+        validate_safe_token(field, val)?;
+    }
+    Ok(cleaned)
+}
+
+fn validate_edit_token_opt(field: &str, opt: Option<String>) -> Result<Option<String>> {
+    match opt {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                validate_safe_token(field, &trimmed)?;
+            }
+            Ok(Some(trimmed))
+        }
+        None => Ok(None),
+    }
+}
+
+fn clean_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
