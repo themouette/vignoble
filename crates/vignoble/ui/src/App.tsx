@@ -403,6 +403,9 @@ export function App(): React.ReactElement {
   );
   const selectedParcelleIdRef = useRef<string | null>(selectedParcelleId);
   selectedParcelleIdRef.current = selectedParcelleId;
+  const loadStateInFlightRef = useRef(false);
+  const loadStatePendingRef = useRef(false);
+  const refreshDetailInFlightRef = useRef<string | null>(null);
 
   const [state, setState] = useState<AppStateResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -445,13 +448,20 @@ export function App(): React.ReactElement {
   }, [toast]);
 
   const loadState = useCallback(async () => {
+    if (loadStateInFlightRef.current) {
+      loadStatePendingRef.current = true;
+      return;
+    }
+    loadStateInFlightRef.current = true;
+    let targetId: string | null = selectedParcelleIdRef.current;
+
     try {
       const parcellesResp = await fetchParcelles();
       setParcelles(parcellesResp.parcelles);
       setServerVersion(parcellesResp.version);
       setParcellesLoaded(true);
 
-      let targetId = selectedParcelleIdRef.current;
+      targetId = selectedParcelleIdRef.current;
       if (
         !targetId ||
         !parcellesResp.parcelles.some((p) => p.id === targetId)
@@ -480,18 +490,40 @@ export function App(): React.ReactElement {
       setState(next);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!targetId || selectedParcelleIdRef.current === targetId) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      loadStateInFlightRef.current = false;
+      if (loadStatePendingRef.current) {
+        loadStatePendingRef.current = false;
+        void loadState();
+      } else if (!targetId || selectedParcelleIdRef.current === targetId) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadState();
-    const interval = window.setInterval(() => {
-      void loadState();
-    }, 2500);
-    return () => window.clearInterval(interval);
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      await loadState();
+      if (!cancelled) {
+        timer = window.setTimeout(() => {
+          void poll();
+        }, 2500);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
   }, [loadState]);
 
   useEffect(() => {
@@ -522,6 +554,10 @@ export function App(): React.ReactElement {
 
   const refreshRunDetail = useCallback(
     async (runId: string, markSeen: boolean) => {
+      if (refreshDetailInFlightRef.current === runId) {
+        return;
+      }
+      refreshDetailInFlightRef.current = runId;
       try {
         const detail = await fetchRunDetail(runId, markSeen);
         if (selectedRunIdRef.current !== runId) {
@@ -537,6 +573,9 @@ export function App(): React.ReactElement {
           "error"
         );
       } finally {
+        if (refreshDetailInFlightRef.current === runId) {
+          refreshDetailInFlightRef.current = null;
+        }
         if (selectedRunIdRef.current === runId) {
           setDetailLoading(false);
         }
@@ -560,18 +599,34 @@ export function App(): React.ReactElement {
     });
   }, [selection, refreshRunDetail, loadState]);
 
-  useEffect(() => {
-    if (!selection || selection.kind !== "run") return;
-    const isRunning =
-      state?.active.some((r) => r.run_id === selection.id) ||
-      runDetail?.receipt.status === "running";
-    if (!isRunning) return;
+  const isSelectedRunActive = Boolean(
+    selection?.kind === "run" &&
+      (state?.active.some((r) => r.run_id === selection.id) ||
+        runDetail?.receipt.status === "running")
+  );
 
-    const timer = window.setInterval(() => {
-      void refreshRunDetail(selection.id, false);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [selection, state, runDetail?.receipt.status, refreshRunDetail]);
+  useEffect(() => {
+    if (selection?.kind !== "run" || !isSelectedRunActive) return;
+    const runId = selection.id;
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(async () => {
+        await refreshRunDetail(runId, false);
+        scheduleNext();
+      }, 1500);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [selection?.kind, selection?.id, isSelectedRunActive, refreshRunDetail]);
 
   const activeParcelle: ParcelleEntry | null = useMemo(
     () => parcelles.find((p) => p.id === selectedParcelleId) ?? null,

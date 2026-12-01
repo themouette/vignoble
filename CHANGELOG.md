@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `vignoble` / `cep` / `saisonnier`: pass `--no-optional-locks` to read-only `git status` and working-tree `git diff` queries, retry transient `index.lock` contention during worktree branch and detached checkouts, and wait for in-flight `vignoble ui` polls to finish before scheduling the next poll.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

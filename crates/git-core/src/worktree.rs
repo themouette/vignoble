@@ -283,8 +283,55 @@ pub fn remove_worktree(git: &GitRunner, path: &Path, force: bool) -> Result<()> 
     Ok(())
 }
 
-const DETACH_RETRY_ATTEMPTS: usize = 5;
-const DETACH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+const CHECKOUT_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
+];
+
+pub fn is_transient_git_lock_error(err: &crate::GitError) -> bool {
+    match err {
+        crate::GitError::CommandFailed { stderr, .. } => {
+            (stderr.contains(".lock")
+                && (stderr.contains("File exists") || stderr.contains("Unable to create")))
+                || stderr.contains("Another git process seems to be running")
+        }
+        _ => false,
+    }
+}
+
+fn retry_on_git_lock_with_delays<F>(delays: &[std::time::Duration], mut op: F) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    let mut last_err = match op() {
+        Ok(()) => return Ok(()),
+        Err(err) if is_transient_git_lock_error(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    for delay in delays {
+        std::thread::sleep(*delay);
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_git_lock_error(&err) => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(last_err)
+}
+
+fn retry_on_git_lock<F>(op: F) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    retry_on_git_lock_with_delays(CHECKOUT_RETRY_DELAYS, op)
+}
 
 fn detach_worktree_head_once(git: &GitRunner, worktree_path: &Path) -> Result<()> {
     let path_str = worktree_path.to_string_lossy();
@@ -293,19 +340,7 @@ fn detach_worktree_head_once(git: &GitRunner, worktree_path: &Path) -> Result<()
 }
 
 pub fn detach_worktree_head_with_retry(git: &GitRunner, worktree_path: &Path) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..DETACH_RETRY_ATTEMPTS {
-        match detach_worktree_head_once(git, worktree_path) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt + 1 < DETACH_RETRY_ATTEMPTS {
-                    std::thread::sleep(DETACH_RETRY_BACKOFF);
-                }
-            }
-        }
-    }
-    Err(last_err.expect("DETACH_RETRY_ATTEMPTS is non-zero"))
+    retry_on_git_lock(|| detach_worktree_head_once(git, worktree_path))
 }
 
 pub fn detach_worktree_head(git: &GitRunner, worktree_path: &Path) -> Result<()> {
@@ -318,8 +353,10 @@ pub fn checkout_detached_in_worktree(
     base_ref: &str,
 ) -> Result<()> {
     let path_str = worktree_path.to_string_lossy();
-    git.git(&["-C", path_str.as_ref(), "checkout", "--detach", base_ref])?;
-    Ok(())
+    retry_on_git_lock(|| {
+        git.git(&["-C", path_str.as_ref(), "checkout", "--detach", base_ref])?;
+        Ok(())
+    })
 }
 
 pub fn checkout_branch_in_worktree(
@@ -330,28 +367,30 @@ pub fn checkout_branch_in_worktree(
     start_point: Option<&str>,
 ) -> Result<()> {
     let path_str = worktree_path.to_string_lossy();
-    if create {
-        let mut args = vec![
-            "-C",
-            path_str.as_ref(),
-            "checkout",
-            "--no-track",
-            "-b",
-            branch,
-        ];
-        if let Some(base) = start_point {
-            args.push(base);
+    retry_on_git_lock(|| {
+        if create {
+            let mut args = vec![
+                "-C",
+                path_str.as_ref(),
+                "checkout",
+                "--no-track",
+                "-b",
+                branch,
+            ];
+            if let Some(base) = start_point {
+                args.push(base);
+            }
+            git.git(&args)?;
+        } else {
+            git.git(&["-C", path_str.as_ref(), "checkout", branch])?;
         }
-        git.git(&args)?;
-    } else {
-        git.git(&["-C", path_str.as_ref(), "checkout", branch])?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn is_worktree_dirty(git: &GitRunner, worktree_path: &Path) -> Result<bool> {
     let path_str = worktree_path.to_string_lossy();
-    let out = git.git(&["-C", path_str.as_ref(), "status", "--porcelain"])?;
+    let out = git.git_no_optional_locks(&["-C", path_str.as_ref(), "status", "--porcelain"])?;
     Ok(!out.trim().is_empty())
 }
 
@@ -776,5 +815,181 @@ detached
         set_use_main_worktree_config(&git, false).unwrap();
         assert_eq!(get_use_main_worktree_config(&git), Some(false));
         assert!(!is_main_worktree_pooled(&git));
+    }
+
+    fn worktree_index_lock_path(git: &GitRunner, wt_dir: &Path) -> PathBuf {
+        let wt_git_dir = PathBuf::from(
+            git.git(&[
+                "-C",
+                wt_dir.to_string_lossy().as_ref(),
+                "rev-parse",
+                "--git-dir",
+            ])
+            .unwrap(),
+        );
+        if wt_git_dir.is_absolute() {
+            wt_git_dir.join("index.lock")
+        } else {
+            wt_dir.join(wt_git_dir).join("index.lock")
+        }
+    }
+
+    #[test]
+    fn test_is_worktree_dirty_ignores_and_preserves_index_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_detached(&git, &wt_dir, Some("main")).unwrap();
+
+        let main_lock = worktree_index_lock_path(&git, &repo_dir);
+        let linked_lock = worktree_index_lock_path(&git, &wt_dir);
+        std::fs::write(&main_lock, b"main-lock").unwrap();
+        std::fs::write(&linked_lock, b"linked-lock").unwrap();
+
+        assert!(!is_worktree_dirty(&git, &repo_dir).unwrap());
+        assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert_eq!(std::fs::read(&main_lock).unwrap(), b"main-lock");
+        assert_eq!(std::fs::read(&linked_lock).unwrap(), b"linked-lock");
+
+        std::fs::write(repo_dir.join("README.md"), "dirty-main\n").unwrap();
+        std::fs::write(wt_dir.join("README.md"), "dirty-linked\n").unwrap();
+
+        assert!(is_worktree_dirty(&git, &repo_dir).unwrap());
+        assert!(is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert_eq!(std::fs::read(&main_lock).unwrap(), b"main-lock");
+        assert_eq!(std::fs::read(&linked_lock).unwrap(), b"linked-lock");
+    }
+
+    #[test]
+    fn test_checkout_branch_and_detached_retry_transient_index_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        git.git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_detached(&git, &wt_dir, Some("main")).unwrap();
+        let index_lock = worktree_index_lock_path(&git, &wt_dir);
+
+        // Create a branch while a transient index.lock clears during backoff.
+        std::fs::write(&index_lock, b"locked").unwrap();
+        let lock_to_remove = index_lock.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = std::fs::remove_file(lock_to_remove);
+        });
+        checkout_branch_in_worktree(&git, &wt_dir, "feat/new-branch", true, Some("main")).unwrap();
+        remover.join().unwrap();
+        let syrah = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(
+            syrah.head,
+            WorktreeHead::Branch("feat/new-branch".to_string())
+        );
+
+        // Detach to a base ref while a transient index.lock clears during backoff.
+        std::fs::write(&index_lock, b"locked").unwrap();
+        let lock_to_remove = index_lock.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = std::fs::remove_file(lock_to_remove);
+        });
+        checkout_detached_in_worktree(&git, &wt_dir, "main").unwrap();
+        remover.join().unwrap();
+        let syrah = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(syrah.head, WorktreeHead::Detached);
+
+        // Check out an existing branch while a transient index.lock clears during backoff.
+        std::fs::write(&index_lock, b"locked").unwrap();
+        let lock_to_remove = index_lock.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = std::fs::remove_file(lock_to_remove);
+        });
+        checkout_branch_in_worktree(&git, &wt_dir, "feat/new-branch", false, None).unwrap();
+        remover.join().unwrap();
+        let syrah = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(
+            syrah.head,
+            WorktreeHead::Branch("feat/new-branch".to_string())
+        );
+    }
+
+    #[test]
+    fn test_retry_on_git_lock_exhausts_delays_and_checkout_fails_fast_on_non_lock_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        git.git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/held", true, Some("main")).unwrap();
+        let index_lock = worktree_index_lock_path(&git, &wt_dir);
+        std::fs::write(&index_lock, b"persistent-lock").unwrap();
+
+        let mut attempts = 0usize;
+        let short_delays = [
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(10),
+        ];
+        let err = retry_on_git_lock_with_delays(&short_delays, || {
+            attempts += 1;
+            detach_worktree_head_once(&git, &wt_dir)
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 3);
+        assert!(is_transient_git_lock_error(&err));
+        assert!(matches!(err, crate::GitError::CommandFailed { .. }));
+
+        std::fs::remove_file(&index_lock).unwrap();
+
+        let start = std::time::Instant::now();
+        let branch_err =
+            checkout_branch_in_worktree(&git, &wt_dir, "nonexistent-branch", false, None)
+                .unwrap_err();
+        assert!(!is_transient_git_lock_error(&branch_err));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+        let start = std::time::Instant::now();
+        let detach_err =
+            checkout_detached_in_worktree(&git, &wt_dir, "nonexistent-ref").unwrap_err();
+        assert!(!is_transient_git_lock_error(&detach_err));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 }

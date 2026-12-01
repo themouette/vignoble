@@ -2235,16 +2235,16 @@ fn collect_git_review_info(
         let wt_str = wt_path.to_string_lossy();
         worktree_status = ctx
             .git
-            .git(&["-C", wt_str.as_ref(), "status", "--short"])
+            .git_no_optional_locks(&["-C", wt_str.as_ref(), "status", "--short"])
             .unwrap_or_default();
         if diff.is_empty() && !worktree_status.is_empty() {
             diff_stat = ctx
                 .git
-                .git(&["-C", wt_str.as_ref(), "diff", "--stat", "HEAD"])
+                .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "--stat", "HEAD"])
                 .unwrap_or_default();
             diff = ctx
                 .git
-                .git(&["-C", wt_str.as_ref(), "diff", "HEAD"])
+                .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "HEAD"])
                 .unwrap_or_default();
             truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
@@ -4675,5 +4675,129 @@ run = "true"
             git_core::worktree::get_use_main_worktree_config(&git),
             Some(false)
         );
+    }
+
+    #[test]
+    fn test_ui_server_run_detail_with_held_dirty_worktree_preserves_index_lock() {
+        let tmp = tempdir().unwrap();
+        let repo_dir = tmp.path().join("dirty-lock-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        run_git(&repo_dir, &["init", "--initial-branch=main"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "uncommitted worker edit" >> README.md
+'''
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+        run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
+        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_state = Arc::new(ServerState::new(
+            repo_dir.clone(),
+            false,
+            "lock-test-token".to_string(),
+            port,
+        ));
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (wt_code, _) = http_call(
+            port,
+            "POST",
+            "/api/worktrees",
+            Some("lock-test-token"),
+            Some(&json!({ "name": "syrah" })),
+        );
+        assert_eq!(wt_code, 200);
+
+        let (enq_code, _) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("lock-test-token"),
+            Some(&json!({
+                "prompt": "Leave dirty edit in syrah",
+                "branch": "feat/dirty-held",
+                "no_tick": true
+            })),
+        );
+        assert_eq!(enq_code, 200);
+
+        let (tick_code, tick_body) = http_call(
+            port,
+            "POST",
+            "/api/tick",
+            Some("lock-test-token"),
+            Some(&json!({ "inline": true })),
+        );
+        assert_eq!(tick_code, 200, "tick failed: {}", tick_body);
+        let tick_json: Value = serde_json::from_str(&tick_body).unwrap();
+        let run_id = tick_json["state"]["recent"][0]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let git = GitRunner::new(&repo_dir, false);
+        let syrah_wt = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        let wt_git_dir = PathBuf::from(
+            git.git(&[
+                "-C",
+                syrah_wt.path.to_string_lossy().as_ref(),
+                "rev-parse",
+                "--git-dir",
+            ])
+            .unwrap(),
+        );
+        let index_lock = if wt_git_dir.is_absolute() {
+            wt_git_dir.join("index.lock")
+        } else {
+            syrah_wt.path.join(wt_git_dir).join("index.lock")
+        };
+        fs::write(&index_lock, b"active-index-lock").unwrap();
+
+        let (detail_code, detail_body) = http_call(
+            port,
+            "GET",
+            &format!("/api/runs/{}", run_id),
+            Some("lock-test-token"),
+            None,
+        );
+        assert_eq!(detail_code, 200, "detail failed: {}", detail_body);
+        let detail_json: Value = serde_json::from_str(&detail_body).unwrap();
+        assert_eq!(detail_json["cep_held"], json!(true));
+        assert!(detail_json["worktree_status"]
+            .as_str()
+            .unwrap()
+            .contains("README.md"));
+        assert!(detail_json["diff_stat"]
+            .as_str()
+            .unwrap()
+            .contains("README.md"));
+        assert!(detail_json["diff"]
+            .as_str()
+            .unwrap()
+            .contains("uncommitted worker edit"));
+        assert_eq!(fs::read(&index_lock).unwrap(), b"active-index-lock");
     }
 }
