@@ -400,6 +400,26 @@ impl SshOutput {
     }
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
+fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut attempts = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            // On Linux, a concurrent thread that calls fork() while a test writes a fake ssh script
+            // briefly inherits the open write descriptor until execve() closes O_CLOEXEC.
+            Err(err) if is_executable_file_busy(&err) && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * attempts));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Run a non-interactive SSH command with `BatchMode=yes` and per-host concurrency throttling.
 pub fn run_ssh_background(
     host: &str,
@@ -411,7 +431,8 @@ pub fn run_ssh_background(
     run_ssh_background_with_builder(&builder, parcelle_name, stdin_data)
 }
 
-fn run_ssh_background_with_builder(
+/// Run a non-interactive SSH command from an explicit `SshCommandBuilder`.
+pub fn run_ssh_background_with_builder(
     builder: &SshCommandBuilder,
     parcelle_name: Option<&str>,
     stdin_data: Option<&[u8]>,
@@ -426,7 +447,7 @@ fn run_ssh_background_with_builder(
         cmd.stdin(Stdio::null());
     }
 
-    let mut child = cmd.spawn().map_err(|source| SshError::Io {
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|source| SshError::Io {
         host: builder.host.clone(),
         source,
     })?;
@@ -483,7 +504,7 @@ pub fn run_ssh_interactive(
     cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     if let Some(payload) = stdin_payload {
         cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|source| SshError::Io {
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|source| SshError::Io {
             host: host.to_string(),
             source,
         })?;
@@ -505,7 +526,11 @@ pub fn run_ssh_interactive(
         })
     } else {
         cmd.stdin(Stdio::inherit());
-        cmd.status().map_err(|source| SshError::Io {
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|source| SshError::Io {
+            host: host.to_string(),
+            source,
+        })?;
+        child.wait().map_err(|source| SshError::Io {
             host: host.to_string(),
             source,
         })
