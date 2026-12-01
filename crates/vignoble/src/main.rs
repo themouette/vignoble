@@ -8,12 +8,15 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::generate;
 use cli_core::{
-    ui::{agent_symbols_help_section, color_str},
+    config::PathExpandContext,
+    parcelle::{load_registered_parcelles, resolve_parcelle, ParcelleConfig},
+    ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
+    ui::{agent_symbols_help_section, color_str, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL},
     update::{self, UpdateArgs},
 };
 use plugin::PluginCommand;
 use postinstall::PostinstallArgs;
-use std::{env, ffi::OsString, path::Path, process::Command};
+use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Command, thread};
 use ui::UiArgs;
 
 pub const VERSION: &str = env!("VIGNOBLE_VERSION");
@@ -152,7 +155,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Update vignoble and refresh suite links and installed agent plugins
+    /// Update vignoble locally or on registered remote parcelles over SSH
     Update(UpdateArgs),
 
     /// Ensure suite CLI links (sarment, cep, saisonnier, parcelle) exist and refresh installed agent plugins
@@ -233,13 +236,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Update(ref args) => {
-            let updated = update::execute("vignoble", VERSION, args)?;
-            if updated {
-                spawn_postinstall_from_new_binary(args.yes)?;
-            }
-            Ok(())
-        }
+        Commands::Update(ref args) => execute_update(args),
         Commands::Postinstall(ref args) => postinstall::execute(args, VERSION),
         Commands::ShellInit {
             shell,
@@ -275,6 +272,213 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHostTarget {
+    pub host: String,
+    pub parcelles: Vec<String>,
+}
+
+fn is_safe_shell_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+/// Build the non-interactive remote `vignoble update` command string.
+pub fn build_remote_update_command(args: &UpdateArgs) -> Result<String> {
+    let mut cmd = String::from("vignoble update --yes");
+    if args.check {
+        cmd.push_str(" --check");
+    }
+    if let Some(version) = args
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if version.starts_with('-') {
+            anyhow::bail!("Invalid update version '{version}': value cannot start with '-'.");
+        }
+        cmd.push(' ');
+        if is_safe_shell_token(version) {
+            cmd.push_str(version);
+        } else {
+            cmd.push_str(&shell_quote(version));
+        }
+    }
+    Ok(cmd)
+}
+
+fn ssh_command_failed(host: &str, output: &SshOutput) -> SshError {
+    let stderr = output.stderr_lossy();
+    let stdout = output.stdout_lossy();
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim().to_string()
+    } else {
+        stderr.trim().to_string()
+    };
+    SshError::CommandFailed {
+        host: host.to_string(),
+        exit_code: output.status.code(),
+        stderr: detail,
+    }
+}
+
+/// Collect unique remote SSH hosts across registered parcelles in deterministic order.
+pub fn collect_unique_remote_hosts(
+    registered: &BTreeMap<String, ParcelleConfig>,
+) -> Vec<RemoteHostTarget> {
+    let mut targets: Vec<RemoteHostTarget> = Vec::new();
+    for (name, cfg) in registered {
+        let Some(host) = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if let Some(existing) = targets.iter_mut().find(|t| t.host == host) {
+            existing.parcelles.push(name.clone());
+        } else {
+            targets.push(RemoteHostTarget {
+                host: host.to_string(),
+                parcelles: vec![name.clone()],
+            });
+        }
+    }
+    targets
+}
+
+fn execute_update(args: &UpdateArgs) -> Result<()> {
+    if let Some(ref query) = args.parcelle {
+        let expand_ctx = PathExpandContext::from_env()?;
+        let registered = load_registered_parcelles(&expand_ctx)?;
+        let (resolved_name, cfg) = resolve_parcelle(&registered, query)?;
+
+        if cfg.is_local() {
+            let updated = update::execute("vignoble", VERSION, args)?;
+            if updated {
+                spawn_postinstall_from_new_binary(args.yes)?;
+            }
+            return Ok(());
+        }
+
+        let host = cfg
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .expect("remote parcelle must have a non-empty host");
+        let remote_cmd = build_remote_update_command(args)?;
+        let output = run_ssh_background(host, Some(resolved_name), &remote_cmd, None)?;
+        if !output.status.success() {
+            return Err(ssh_command_failed(host, &output).into());
+        }
+
+        println!(
+            "{}{} ({})",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(resolved_name, "bold"),
+            host
+        );
+        let stdout = output.stdout_lossy();
+        let trimmed = stdout.trim_end();
+        if !trimmed.is_empty() {
+            println!("{}", trimmed);
+        }
+        return Ok(());
+    }
+
+    if args.all {
+        let expand_ctx = PathExpandContext::from_env()?;
+        let registered = load_registered_parcelles(&expand_ctx)?;
+        let targets = collect_unique_remote_hosts(&registered);
+        if targets.is_empty() {
+            println!("No remote parcelles registered.");
+            return Ok(());
+        }
+
+        let remote_cmd = build_remote_update_command(args)?;
+        let results: Vec<_> = thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|target| {
+                    let remote_cmd = &remote_cmd;
+                    let first_parcelle = target.parcelles.first().map(String::as_str);
+                    s.spawn(move || {
+                        run_ssh_background(&target.host, first_parcelle, remote_cmd, None)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .zip(targets.iter())
+                .map(|(handle, target)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(SshError::CommandFailed {
+                            host: target.host.clone(),
+                            exit_code: None,
+                            stderr: "Remote update worker thread panicked.".to_string(),
+                        })
+                    })
+                })
+                .collect()
+        });
+
+        let mut failures = Vec::new();
+        for (target, result) in targets.iter().zip(results) {
+            let parcelles_label = target.parcelles.join(", ");
+            match result {
+                Ok(output) if output.status.success() => {
+                    println!(
+                        "{}{} ({})",
+                        color_str(GREEN_TICK_SYMBOL, "green"),
+                        color_str(&target.host, "bold"),
+                        parcelles_label
+                    );
+                    let stdout = output.stdout_lossy();
+                    for line in stdout.lines() {
+                        println!("  {}", line);
+                    }
+                }
+                Ok(output) => {
+                    let err = ssh_command_failed(&target.host, &output);
+                    println!(
+                        "{}{} ({}): {}",
+                        color_str(RED_CROSS_SYMBOL, "red"),
+                        color_str(&target.host, "bold"),
+                        parcelles_label,
+                        color_str(&err.to_string(), "red")
+                    );
+                    failures.push(format!("{} ({}): {}", target.host, parcelles_label, err));
+                }
+                Err(err) => {
+                    println!(
+                        "{}{} ({}): {}",
+                        color_str(RED_CROSS_SYMBOL, "red"),
+                        color_str(&target.host, "bold"),
+                        parcelles_label,
+                        color_str(&err.to_string(), "red")
+                    );
+                    failures.push(format!("{} ({}): {}", target.host, parcelles_label, err));
+                }
+            }
+        }
+
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "Failed to update {} remote host(s):\n  {}",
+                failures.len(),
+                failures.join("\n  ")
+            );
+        }
+        return Ok(());
+    }
+
+    let updated = update::execute("vignoble", VERSION, args)?;
+    if updated {
+        spawn_postinstall_from_new_binary(args.yes)?;
+    }
+    Ok(())
 }
 
 /// Spawn `postinstall` on the newly replaced executable on disk so new suite tools
@@ -400,6 +604,85 @@ mod tests {
         assert_eq!(
             invoked_tool_name(Path::new("/Users/dev/.local/bin/parcelle-debug")),
             Some("parcelle")
+        );
+    }
+
+    #[test]
+    fn test_build_remote_update_command_formats_yes_check_and_version() {
+        let default_args = UpdateArgs::default();
+        assert_eq!(
+            build_remote_update_command(&default_args).unwrap(),
+            "vignoble update --yes"
+        );
+
+        let check_args = UpdateArgs {
+            check: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_remote_update_command(&check_args).unwrap(),
+            "vignoble update --yes --check"
+        );
+
+        let version_args = UpdateArgs {
+            version: Some("v0.4.0".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_remote_update_command(&version_args).unwrap(),
+            "vignoble update --yes v0.4.0"
+        );
+
+        let check_and_quoted_version = UpdateArgs {
+            version: Some("0.4.0 rc 1".to_string()),
+            check: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_remote_update_command(&check_and_quoted_version).unwrap(),
+            "vignoble update --yes --check '0.4.0 rc 1'"
+        );
+
+        let dash_version = UpdateArgs {
+            version: Some("--all".to_string()),
+            ..Default::default()
+        };
+        assert!(build_remote_update_command(&dash_version).is_err());
+    }
+
+    #[test]
+    fn test_collect_unique_remote_hosts_deduplicates_shared_hosts_in_deterministic_order() {
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "local-ui".to_string(),
+            ParcelleConfig::local("/Users/dev/web-ui"),
+        );
+        registered.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/web-ui"),
+        );
+        registered.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/api"),
+        );
+        registered.insert(
+            "staging/web".to_string(),
+            ParcelleConfig::remote("user@staging", "/srv/web"),
+        );
+
+        let hosts = collect_unique_remote_hosts(&registered);
+        assert_eq!(
+            hosts,
+            vec![
+                RemoteHostTarget {
+                    host: "user@devbox".to_string(),
+                    parcelles: vec!["devbox/api".to_string(), "devbox/web-ui".to_string()],
+                },
+                RemoteHostTarget {
+                    host: "user@staging".to_string(),
+                    parcelles: vec!["staging/web".to_string()],
+                },
+            ]
         );
     }
 }

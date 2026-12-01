@@ -89,6 +89,8 @@ parcelle uproot web-ui                              # Remove a registered parcel
 ```bash
 vignoble ui                       # Start the multi-parcelle web UI on a random port and open the browser
 vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
+vignoble update -P devbox/web-ui  # Update vignoble on a target remote parcelle over SSH (supports short names)
+vignoble update --all             # Update vignoble across all unique remote parcelle hosts in parallel over SSH
 vignoble postinstall              # Ensure cep, sarment, saisonnier, and parcelle links exist next to vignoble
 vignoble plugin install [agents]  # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe (interactive menu when omitted)
 vignoble plugin uninstall [agents]# Remove skill & hooks (interactive menu when omitted)

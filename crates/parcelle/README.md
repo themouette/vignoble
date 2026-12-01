@@ -42,11 +42,15 @@ parcelle plant --sync-config user@devbox:projects/web-ui
 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml (supports short-name resolution)
 parcelle uproot web-ui
 parcelle rm personal/web-ui
+
+# Update vignoble on one remote parcelle or across all unique remote parcelle hosts in parallel over SSH
+vignoble update --parcelle devbox/web-ui
+vignoble update --all
 ```
 
 ### Parcelle Name Resolution Precedence
 
-When resolving `<parcelle>` in `parcelle list`, `parcelle uproot`, or `saisonnier -P <parcelle>`:
+When resolving `<parcelle>` in `parcelle list`, `parcelle uproot`, `saisonnier -P <parcelle>`, or `vignoble update -P <parcelle>`:
 
 1. **Exact full-name match** (e.g. `web-ui` or `devbox/web-ui`)
 2. **Unambiguous `<repo>` suffix match** (`<host>/<query>`)

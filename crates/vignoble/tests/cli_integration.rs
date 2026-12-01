@@ -98,7 +98,7 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .stdout(predicate::str::contains("plant"))
         .stdout(predicate::str::contains("uproot"));
 
-    // Also verify `vignoble ui --help`
+    // Also verify `vignoble ui --help` and `vignoble update --help`
     Command::new(&vignoble_dst)
         .args(["ui", "--help"])
         .assert()
@@ -106,6 +106,13 @@ fn test_multicall_dispatch_via_postinstall_links_and_subcommands() {
         .stdout(predicate::str::contains(
             "Start the web UI to manage the saisonnier queue, review runs, and resume tasks",
         ));
+
+    Command::new(&vignoble_dst)
+        .args(["update", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--parcelle"))
+        .stdout(predicate::str::contains("--all"));
 
     // Also verify `vignoble sarment --help`, `vignoble cep --help`, and `vignoble saisonnier --help` fallback dispatch
     Command::new(&vignoble_dst)
@@ -345,4 +352,359 @@ run = "true"
         err_json["error"],
         json!("No run receipt found matching 'nonexistent'")
     );
+}
+
+#[cfg(unix)]
+fn write_fake_ssh_script(bin_dir: &Path, body: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::create_dir_all(bin_dir).unwrap();
+    let ssh_path = bin_dir.join("ssh");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o755)
+        .open(&ssh_path)
+        .unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_vignoble_update_parcelle_relays_over_ssh_with_short_name_and_error_reporting() {
+    use cli_core::{
+        config::PathExpandContext,
+        parcelle::{default_parcelles_toml_path, upsert_parcelle_in_toml_file, ParcelleConfig},
+    };
+
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/web-ui",
+        &ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "authbox/secret",
+        &ParcelleConfig::remote("user@authbox", "/home/user/secret"),
+    )
+    .unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    let ssh_log = tmp.path().join("ssh-single.log");
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             host=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               host=\"$prev\"\n\
+               prev=\"$arg\"\n\
+             done\n\
+             remote_cmd=\"$prev\"\n\
+             printf '%s|%s\\n' \"$host\" \"$remote_cmd\" >> \"{log}\"\n\
+             case \"$host\" in\n\
+               user@authbox)\n\
+                 echo \"user@authbox: Permission denied (publickey).\" >&2\n\
+                 exit 255\n\
+                 ;;\n\
+               user@devbox)\n\
+                 echo \"Successfully updated vignoble on devbox\"\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 echo \"Unexpected host: $host\" >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n",
+            log = ssh_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // 1. Full name `-P devbox/web-ui` invokes `vignoble update --yes` on `user@devbox`.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "-P", "devbox/web-ui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("devbox/web-ui (user@devbox)"))
+        .stdout(predicate::str::contains(
+            "Successfully updated vignoble on devbox",
+        ));
+
+    // 2. Short repo name `-P web-ui` and host prefix `--parcelle devbox --check 0.4.0` resolve and forward flags.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "-P", "web-ui"])
+        .assert()
+        .success();
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "--parcelle", "devbox", "--check", "0.4.0"])
+        .assert()
+        .success();
+
+    let logged = fs::read_to_string(&ssh_log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("user@devbox|"));
+    assert!(lines[0].contains("vignoble update --yes'"));
+    assert!(lines[1].starts_with("user@devbox|"));
+    assert!(lines[1].contains("vignoble update --yes'"));
+    assert!(lines[2].starts_with("user@devbox|"));
+    assert!(lines[2].contains("vignoble update --yes --check 0.4.0'"));
+
+    // 3. Unknown parcelle reports a clear configuration error.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "-P", "nonexistent"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Unknown parcelle 'nonexistent'"));
+
+    // 4. SSH exit 255 auth failure formats `🔒 SSH auth required — run 'parcelle visit authbox/secret'`.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "-P", "secret"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "🔒 SSH auth required — run 'parcelle visit authbox/secret'",
+        ));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_vignoble_update_all_deduplicates_hosts_and_queries_in_parallel() {
+    use cli_core::{
+        config::PathExpandContext,
+        parcelle::{default_parcelles_toml_path, upsert_parcelle_in_toml_file, ParcelleConfig},
+    };
+
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // When no remote parcelles are registered, `--all` prints a clear message and exits 0.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "--all", "--check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No remote parcelles registered."));
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "local-repo",
+        &ParcelleConfig::local(tmp.path().to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/web-ui",
+        &ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/api",
+        &ParcelleConfig::remote("user@devbox", "/home/user/api"),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "staging/web",
+        &ParcelleConfig::remote("user@staging", "/srv/web"),
+    )
+    .unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    let log_dir = tmp.path().join("ssh-calls");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // Fake ssh script records each call and synchronizes on peer startup markers to prove parallel execution.
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             host=\"\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               host=\"$prev\"\n\
+               prev=\"$arg\"\n\
+             done\n\
+             remote_cmd=\"$prev\"\n\
+             printf '%s|%s\\n' \"$host\" \"$remote_cmd\" > \"{log_dir}/call-$$.log\"\n\
+             case \"$host\" in\n\
+               user@devbox)\n\
+                 : > \"{log_dir}/started-devbox\"\n\
+                 i=0\n\
+                 while [ ! -f \"{log_dir}/started-staging\" ] && [ \"$i\" -lt 40 ]; do\n\
+                   sleep 0.05\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 if [ ! -f \"{log_dir}/started-staging\" ]; then\n\
+                   echo \"staging did not run in parallel\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo \"devbox: up to date\"\n\
+                 exit 0\n\
+                 ;;\n\
+               user@staging)\n\
+                 : > \"{log_dir}/started-staging\"\n\
+                 i=0\n\
+                 while [ ! -f \"{log_dir}/started-devbox\" ] && [ \"$i\" -lt 40 ]; do\n\
+                   sleep 0.05\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 if [ ! -f \"{log_dir}/started-devbox\" ]; then\n\
+                   echo \"devbox did not run in parallel\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo \"staging: new version available\"\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 echo \"Unexpected host: $host\" >&2\n\
+                 exit 1\n\
+                 ;;\n\
+             esac\n",
+            log_dir = log_dir.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let out = Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "--all", "--check"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let stdout_str = String::from_utf8_lossy(&out);
+    let devbox_pos = stdout_str
+        .find("user@devbox (devbox/api, devbox/web-ui)")
+        .expect("expected devbox header in stdout");
+    let staging_pos = stdout_str
+        .find("user@staging (staging/web)")
+        .expect("expected staging header in stdout");
+    assert!(
+        devbox_pos < staging_pos,
+        "expected deterministic host order in stdout:\n{stdout_str}"
+    );
+    assert!(stdout_str.contains("devbox: up to date"));
+    assert!(stdout_str.contains("staging: new version available"));
+
+    let mut call_logs = Vec::new();
+    for entry in fs::read_dir(&log_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("call-"))
+        {
+            call_logs.push(fs::read_to_string(path).unwrap().trim().to_string());
+        }
+    }
+    call_logs.sort();
+    assert_eq!(
+        call_logs.len(),
+        2,
+        "expected exactly 2 ssh calls (deduplicating devbox/api and devbox/web-ui): {call_logs:?}"
+    );
+    assert!(call_logs[0].starts_with("user@devbox|"));
+    assert!(call_logs[0].contains("vignoble update --yes --check'"));
+    assert!(call_logs[1].starts_with("user@staging|"));
+    assert!(call_logs[1].contains("vignoble update --yes --check'"));
+
+    // Partial failure under `--all`: healthy host output is still printed while failed host is reported.
+    write_fake_ssh_script(
+        &bin_dir,
+        "#!/bin/sh\n\
+         host=\"\"\n\
+         prev=\"\"\n\
+         for arg in \"$@\"; do\n\
+           host=\"$prev\"\n\
+           prev=\"$arg\"\n\
+         done\n\
+         case \"$host\" in\n\
+           user@devbox)\n\
+             echo \"devbox: updated cleanly\"\n\
+             exit 0\n\
+             ;;\n\
+           user@staging)\n\
+             echo \"user@staging: Permission denied (publickey).\" >&2\n\
+             exit 255\n\
+             ;;\n\
+           *)\n\
+             exit 1\n\
+             ;;\n\
+         esac\n",
+    );
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["update", "--all", "--check"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("devbox: updated cleanly"))
+        .stderr(predicate::str::contains(
+            "Failed to update 1 remote host(s)",
+        ))
+        .stderr(predicate::str::contains(
+            "🔒 SSH auth required — run 'parcelle visit staging/web'",
+        ));
 }
