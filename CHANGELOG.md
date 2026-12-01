@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
 ### Added
 - `cli-core` / `vignoble` / `cep` / `saisonnier`: Resolve registered parcelles by remote `[user@]host:path` (exact path, relative/`~` path suffix, or derived `<short-host>/<repo>` fallback) and local filesystem path (`.`, `..`, `~/...`, relative, or linked worktree paths) without an SSH round-trip, and default `vignoble uproot` (`rm`) target to `.`.
 - `saisonnier` / `vignoble`: Automatically extract and normalize GitHub Pull Request URLs (`pr_urls`) from session transcripts, worker logs, and lifecycle hook outputs (ignoring `role == "user"` task prompts and filtering by `origin` `<owner>/<repo>` when configured), persist them live during reconciliation and at run/hook completion, display `PRs` in `saisonnier inspect`, and render `#<number>` GitHub PR tags in `vignoble ui` (with a link + copy hover popover in the run inspector).
@@ -99,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/themouette/vignoble/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/themouette/vignoble/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/themouette/vignoble/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/themouette/vignoble/compare/v0.3.1...v0.3.2
