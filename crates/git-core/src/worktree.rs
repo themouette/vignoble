@@ -33,12 +33,25 @@ impl WorktreeInfo {
 }
 
 pub fn list_worktrees(git: &GitRunner) -> Result<Vec<WorktreeInfo>> {
-    let raw = git.git(&["worktree", "list", "--porcelain"])?;
     let current_toplevel = git
         .ensure_git_repository()
         .ok()
         .and_then(|p| p.canonicalize().ok().or(Some(p)));
-    Ok(parse_porcelain_worktrees(&raw, current_toplevel.as_deref()))
+    list_worktrees_with_current_root(git, current_toplevel.as_deref())
+}
+
+pub fn list_worktrees_with_current_root(
+    git: &GitRunner,
+    current_worktree_root: Option<&Path>,
+) -> Result<Vec<WorktreeInfo>> {
+    let raw = git.git(&["worktree", "list", "--porcelain"])?;
+    let mut worktrees = parse_porcelain_worktrees(&raw, current_worktree_root);
+    if let Some(main_wt) = worktrees.iter_mut().find(|wt| wt.is_main) {
+        if main_wt.locked.is_none() {
+            main_wt.locked = read_main_worktree_lock(git);
+        }
+    }
+    Ok(worktrees)
 }
 
 pub fn map_worktrees_by_branch(git: &GitRunner) -> Result<HashMap<String, WorktreeInfo>> {
@@ -183,7 +196,49 @@ pub fn add_worktree_branch(
     Ok(())
 }
 
+fn main_worktree_lock_path(git: &GitRunner) -> Result<PathBuf> {
+    Ok(git.git_common_dir()?.join("vignoble").join("main.locked"))
+}
+
+fn read_main_worktree_lock(git: &GitRunner) -> Option<String> {
+    let lock_path = main_worktree_lock_path(git).ok()?;
+    std::fs::read_to_string(lock_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn is_main_worktree_path(git: &GitRunner, path: &Path) -> Result<bool> {
+    let main_root = git.main_repo_root()?;
+    let norm_main = normalize_path(&main_root);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        git.cwd().join(path)
+    };
+    let norm_target = normalize_path(&candidate);
+    Ok(norm_target == norm_main)
+}
+
+/// Lock a worktree. Git does not allow `git worktree lock` on the main checkout,
+/// so locking the main worktree writes `<git_common_dir>/vignoble/main.locked` atomically.
 pub fn lock_worktree(git: &GitRunner, path: &Path, reason: Option<&str>) -> Result<()> {
+    if is_main_worktree_path(git, path)? {
+        let lock_path = main_worktree_lock_path(git)?;
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)?;
+        if let Some(r) = reason.filter(|r| !r.is_empty()) {
+            use std::io::Write;
+            file.write_all(r.as_bytes())?;
+        }
+        file.sync_all()?;
+        return Ok(());
+    }
+
     let path_str = path.to_string_lossy();
     let mut args = vec!["worktree", "lock"];
     if let Some(r) = reason.filter(|r| !r.is_empty()) {
@@ -196,6 +251,12 @@ pub fn lock_worktree(git: &GitRunner, path: &Path, reason: Option<&str>) -> Resu
 }
 
 pub fn unlock_worktree(git: &GitRunner, path: &Path) -> Result<()> {
+    if is_main_worktree_path(git, path)? {
+        let lock_path = main_worktree_lock_path(git)?;
+        std::fs::remove_file(&lock_path)?;
+        return Ok(());
+    }
+
     let path_str = path.to_string_lossy();
     git.git(&["worktree", "unlock", path_str.as_ref()])?;
     Ok(())
@@ -367,8 +428,9 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 /// Resolve `target` against `worktrees` in strict precedence order:
 /// 1. Exact match on `short_name`
-/// 2. Exact match on checked-out branch name
-/// 3. Filesystem path (canonicalized or relative to `git.cwd()`)
+/// 2. `"main"` alias for the main repository worktree (`is_main`)
+/// 3. Exact match on checked-out branch name
+/// 4. Filesystem path (canonicalized or relative to `git.cwd()`)
 pub fn resolve_worktree_target(
     git: &GitRunner,
     worktrees: &[WorktreeInfo],
@@ -376,6 +438,12 @@ pub fn resolve_worktree_target(
 ) -> Option<WorktreeInfo> {
     if let Some(by_name) = worktrees.iter().find(|wt| wt.short_name == target) {
         return Some(by_name.clone());
+    }
+
+    if target == "main" {
+        if let Some(main_wt) = worktrees.iter().find(|wt| wt.is_main) {
+            return Some(main_wt.clone());
+        }
     }
 
     if let Some(by_branch) = worktrees.iter().find(|wt| wt.branch_name() == Some(target)) {
@@ -532,5 +600,52 @@ detached
         let markers = list_agent_markers(&git);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers.get("my repo").map(String::as_str), Some("🧪"));
+    }
+
+    #[test]
+    fn test_lock_and_unlock_main_worktree_uses_vignoble_main_locked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+
+        let initial = list_worktrees(&git).unwrap();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].is_main);
+        assert_eq!(initial[0].locked, None);
+
+        lock_worktree(&git, &repo_dir, Some("saisonnier:run-1 (feat/main-claim)")).unwrap();
+        let lock_file = git.git_common_dir().unwrap().join("vignoble/main.locked");
+        assert!(lock_file.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&lock_file).unwrap(),
+            "saisonnier:run-1 (feat/main-claim)"
+        );
+
+        // Locking again while already locked fails with AlreadyExists.
+        let dup_err = lock_worktree(&git, &repo_dir, Some("second-lock")).unwrap_err();
+        match dup_err {
+            crate::GitError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            other => panic!("Expected Io(AlreadyExists), got {:?}", other),
+        }
+
+        let locked_list = list_worktrees(&git).unwrap();
+        assert_eq!(
+            locked_list[0].locked.as_deref(),
+            Some("saisonnier:run-1 (feat/main-claim)")
+        );
+
+        unlock_worktree(&git, &repo_dir).unwrap();
+        assert!(!lock_file.exists());
+        let unlocked_list = list_worktrees(&git).unwrap();
+        assert_eq!(unlocked_list[0].locked, None);
     }
 }

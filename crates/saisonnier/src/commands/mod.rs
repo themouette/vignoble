@@ -227,7 +227,7 @@ pub fn resolve_run_target_in(
 
     let pool_wt = worktrees
         .iter()
-        .find(|wt| !wt.is_main && wt.short_name == target);
+        .find(|wt| wt.short_name == target || (wt.is_main && target == "main"));
 
     if let Some(wt) = pool_wt {
         if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
@@ -280,7 +280,7 @@ pub fn resolve_target_in(
 
     let pool_wt = worktrees
         .iter()
-        .find(|wt| !wt.is_main && wt.short_name == target);
+        .find(|wt| wt.short_name == target || (wt.is_main && target == "main"));
 
     if let Some(wt) = pool_wt {
         if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
@@ -571,7 +571,7 @@ pub fn resolve_default_resume_target_in(
             r.status == RunStatus::Running
                 || worktrees
                     .iter()
-                    .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &r.run_id))
+                    .any(|wt| is_worktree_owned_by_run(wt, &r.run_id))
         })
         .collect();
 
@@ -587,7 +587,7 @@ pub fn resolve_default_resume_target_in(
         .filter(|r| {
             let marker = worktrees
                 .iter()
-                .find(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &r.run_id))
+                .find(|wt| is_worktree_owned_by_run(wt, &r.run_id))
                 .and_then(|wt| markers.get(&wt.short_name))
                 .or_else(|| markers.get(&r.cep));
             matches!(
@@ -646,7 +646,7 @@ pub(crate) fn resolve_receipt_worktree_path(
         .or_else(|| {
             worktrees
                 .iter()
-                .find(|w| !w.is_main && w.short_name == receipt.cep)
+                .find(|w| w.short_name == receipt.cep || (w.is_main && receipt.cep == "main"))
         })
         .map(|w| w.path.clone())
         .unwrap_or_else(|| ctx.main_repo_root.clone())
@@ -676,7 +676,7 @@ pub(crate) fn resolve_crashed_end_sha(
 
     if let Some(wt) = worktrees
         .iter()
-        .find(|w| !w.is_main && w.short_name == receipt.cep && w.locked.is_none())
+        .find(|w| w.short_name == receipt.cep && w.locked.is_none())
     {
         if let Ok(sha) = worktree_head_sha(&ctx.git, &wt.path) {
             return Some(sha);
@@ -978,6 +978,19 @@ mod tests {
             err.to_string(),
             "Worktree 'merlot' is not currently claimed by any saisonnier run."
         );
+
+        // 7. Claimed main worktree resolves by both its short_name ("repo") and "main".
+        let mut worktrees_with_locked_main = worktrees.clone();
+        worktrees_with_locked_main[0].locked =
+            Some("saisonnier:20261128-0001-aaa (feat/alpha)".to_string());
+        let by_main_short = resolve_run_target_in(&store, &worktrees_with_locked_main, "repo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_main_short.run_id, "20261128-0001-aaa");
+        let by_main_alias = resolve_run_target_in(&store, &worktrees_with_locked_main, "main")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_main_alias.run_id, "20261128-0001-aaa");
     }
 
     #[test]

@@ -175,7 +175,7 @@ pub fn execute_with_options_and_program(
             let worktrees = list_worktrees(&ctx.git)?;
             let was_already_owned = worktrees
                 .iter()
-                .any(|wt| !wt.is_main && is_worktree_owned_by_run(wt, &receipt.run_id));
+                .any(|wt| is_worktree_owned_by_run(wt, &receipt.run_id));
             let prev_receipt = receipt.clone();
             let cep = select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
 
@@ -395,7 +395,7 @@ pub fn select_or_claim_cep_for_resume(
 ) -> Result<WorktreeInfo> {
     let orig = worktrees
         .iter()
-        .find(|wt| !wt.is_main && wt.short_name == receipt.cep)
+        .find(|wt| wt.short_name == receipt.cep || (wt.is_main && receipt.cep == "main"))
         .ok_or_else(|| {
             anyhow!(
                 "Cannot resume '{}': worktree '{}' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create {}'.",
