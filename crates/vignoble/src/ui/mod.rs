@@ -1,3 +1,20 @@
+mod http;
+mod rpc;
+
+pub use self::rpc::{
+    dispatch_api_oneshot, dispatch_parcelle_api, dispatch_parcelle_api_with_ssh,
+    dispatch_parcelle_rpc_with_ssh, execute_api, ApiArgs, ParcelleRpcError, ParcelleRpcResponse,
+};
+
+#[cfg(test)]
+use self::http::percent_encode_query_component;
+use self::{
+    http::{
+        build_remote_api_endpoint, parse_request, verify_local_api_auth, write_error, write_json,
+        write_response, HttpRequest,
+    },
+    rpc::reject_remote_inline_body,
+};
 use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::{
@@ -8,13 +25,8 @@ use cli_core::{
         upsert_parcelle_in_toml_file, validate_parcelle_name, writable_parcelles_toml_path,
         ParcelleConfig,
     },
-    ssh::{
-        format_ssh_auth_required, quote_remote_target_dir, run_ssh_background,
-        run_ssh_background_with_builder, shell_quote, SshCommandBuilder, SshError, SshMode,
-        SshOutput,
-    },
     ui::color_str,
-    version::{compare_remote_version, is_legacy_api_stderr, VersionDrift, API_VERSION},
+    version::API_VERSION,
 };
 use git_core::{
     refs::collect_branches_status_for,
@@ -44,23 +56,22 @@ use saisonnier::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(test)]
+use std::io::{Read, Write};
 use std::{
-    collections::HashMap,
     env,
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, IsTerminal, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     thread,
-    time::Duration,
 };
 
-const INDEX_HTML: &str = include_str!("../ui/dist/index.html");
-const APP_CSS: &str = include_str!("../ui/dist/app.css");
-const APP_JS: &str = include_str!("../ui/dist/app.js");
+const INDEX_HTML: &str = include_str!("../../ui/dist/index.html");
+const APP_CSS: &str = include_str!("../../ui/dist/app.css");
+const APP_JS: &str = include_str!("../../ui/dist/app.js");
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 200_000;
@@ -74,19 +85,6 @@ pub struct UiArgs {
     /// Do not open the browser automatically after starting the server
     #[arg(long = "no-open")]
     pub no_open: bool,
-}
-
-#[derive(Args, Debug, Clone)]
-pub struct ApiArgs {
-    /// Target repository path (defaults to current working directory)
-    #[arg(long = "cwd")]
-    pub cwd: Option<PathBuf>,
-
-    /// HTTP method (GET, POST, PUT, PATCH, DELETE)
-    pub method: String,
-
-    /// API endpoint path (for example /api/state or state)
-    pub endpoint: String,
 }
 
 #[derive(Clone)]
@@ -427,478 +425,6 @@ pub fn execute(args: &UiArgs, debug: bool) -> Result<()> {
     serve_with_listener(listener, cwd, auth_token, debug, !args.no_open)
 }
 
-/// Execute the `vignoble api` subcommand and print the JSON response to stdout.
-pub fn execute_api(args: &ApiArgs, debug: bool) -> Result<()> {
-    match execute_api_inner(args, debug) {
-        Ok(payload) => {
-            println!("{}", serde_json::to_string(&payload)?);
-            Ok(())
-        }
-        Err(err) => {
-            let err_payload = json!({
-                "error": err.to_string(),
-                "version": crate::VERSION,
-                "api_version": API_VERSION,
-            });
-            if let Ok(serialized) = serde_json::to_string(&err_payload) {
-                println!("{}", serialized);
-            }
-            Err(err)
-        }
-    }
-}
-
-fn execute_api_inner(args: &ApiArgs, debug: bool) -> Result<Value> {
-    let cwd = match &args.cwd {
-        Some(path) => {
-            let raw = path.to_string_lossy();
-            PathExpandContext::from_env()
-                .map(|ctx| ctx.expand_path(&raw))
-                .unwrap_or_else(|_| path.clone())
-        }
-        None => env::current_dir().context("Could not determine current working directory")?,
-    };
-    let method_upper = args.method.trim().to_ascii_uppercase();
-    let body = if !std::io::stdin().is_terminal()
-        && !matches!(method_upper.as_str(), "GET" | "HEAD" | "DELETE")
-    {
-        read_stdin_bounded(MAX_REQUEST_BODY_BYTES)?
-    } else {
-        Vec::new()
-    };
-    let _guard = StdoutToStderrGuard::redirect();
-    dispatch_api_oneshot(&cwd, debug, &args.method, &args.endpoint, &body)
-}
-
-struct StdoutToStderrGuard {
-    #[cfg(unix)]
-    saved_stdout_fd: Option<i32>,
-}
-
-impl StdoutToStderrGuard {
-    fn redirect() -> Self {
-        #[cfg(unix)]
-        {
-            extern "C" {
-                fn dup(oldfd: i32) -> i32;
-                fn dup2(oldfd: i32, newfd: i32) -> i32;
-                fn close(fd: i32) -> i32;
-            }
-            let _ = std::io::stdout().flush();
-            unsafe {
-                let saved = dup(1);
-                if saved >= 0 {
-                    if dup2(2, 1) >= 0 {
-                        return Self {
-                            saved_stdout_fd: Some(saved),
-                        };
-                    }
-                    let _ = close(saved);
-                }
-            }
-            Self {
-                saved_stdout_fd: None,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            Self {}
-        }
-    }
-}
-
-impl Drop for StdoutToStderrGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(saved) = self.saved_stdout_fd.take() {
-            extern "C" {
-                fn dup2(oldfd: i32, newfd: i32) -> i32;
-                fn close(fd: i32) -> i32;
-            }
-            let _ = std::io::stdout().flush();
-            unsafe {
-                let _ = dup2(saved, 1);
-                let _ = close(saved);
-            }
-        }
-    }
-}
-
-/// Execute one API request against `cwd` and attach `version` and `api_version` fields.
-pub fn dispatch_api_oneshot(
-    cwd: &Path,
-    debug: bool,
-    method: &str,
-    endpoint: &str,
-    body: &[u8],
-) -> Result<Value> {
-    let state = ServerState::new(cwd.to_path_buf(), debug, String::new(), 0);
-    dispatch_api_oneshot_with_state(&state, method, endpoint, body)
-}
-
-#[derive(Debug, Clone)]
-pub struct ParcelleRpcResponse {
-    pub payload: Value,
-    pub version: Option<String>,
-    pub api_version: Option<u32>,
-    pub version_drift: Option<String>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ParcelleRpcError {
-    #[error("{0}")]
-    AuthRequired(String),
-
-    #[error("{message}")]
-    IncompatibleApi {
-        remote_version: Option<String>,
-        remote_api: Option<u32>,
-        message: String,
-    },
-
-    #[error("{0}")]
-    Other(#[from] anyhow::Error),
-}
-
-/// Execute an API request in-process for a local parcelle or over SSH for a remote parcelle.
-pub fn dispatch_parcelle_api(
-    parcelle: &ParcelleConfig,
-    parcelle_name: &str,
-    method: &str,
-    endpoint: &str,
-    body: &[u8],
-    debug: bool,
-) -> Result<Value> {
-    dispatch_parcelle_api_with_ssh(
-        parcelle,
-        parcelle_name,
-        method,
-        endpoint,
-        body,
-        debug,
-        None,
-        None,
-    )
-}
-
-/// Execute a parcelle API request with optional SSH binary and control directory overrides.
-#[allow(clippy::too_many_arguments)]
-pub fn dispatch_parcelle_api_with_ssh(
-    parcelle: &ParcelleConfig,
-    parcelle_name: &str,
-    method: &str,
-    endpoint: &str,
-    body: &[u8],
-    debug: bool,
-    ssh_program: Option<&Path>,
-    control_dir: Option<&Path>,
-) -> Result<Value> {
-    dispatch_parcelle_rpc_with_ssh(
-        parcelle,
-        parcelle_name,
-        method,
-        endpoint,
-        body,
-        debug,
-        ssh_program,
-        control_dir,
-    )
-    .map(|resp| resp.payload)
-    .map_err(|err| anyhow::anyhow!("{}", err))
-}
-
-/// Execute a parcelle RPC request and return structured version and auth error details.
-#[allow(clippy::too_many_arguments)]
-pub fn dispatch_parcelle_rpc_with_ssh(
-    parcelle: &ParcelleConfig,
-    parcelle_name: &str,
-    method: &str,
-    endpoint: &str,
-    body: &[u8],
-    debug: bool,
-    ssh_program: Option<&Path>,
-    control_dir: Option<&Path>,
-) -> std::result::Result<ParcelleRpcResponse, ParcelleRpcError> {
-    if let Some(host) = parcelle
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        if body.len() > MAX_REQUEST_BODY_BYTES {
-            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
-                "Request body too large ({} bytes exceeds {} byte limit)",
-                body.len(),
-                MAX_REQUEST_BODY_BYTES
-            )));
-        }
-        reject_remote_inline_body(body, parcelle_name)?;
-        let remote_path = parcelle.path.trim();
-        if remote_path.is_empty() {
-            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
-                "Parcelle '{}' has an empty remote path",
-                parcelle_name
-            )));
-        }
-        let normalized_method = method.trim().to_ascii_uppercase();
-        if normalized_method.is_empty() {
-            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
-                "API method cannot be empty"
-            )));
-        }
-        let trimmed_endpoint = endpoint.trim();
-        let _ = parse_oneshot_endpoint(trimmed_endpoint)?;
-
-        let mut remote_cmd = String::from("vignoble api");
-        if debug {
-            remote_cmd.push_str(" --debug");
-        }
-        remote_cmd.push_str(" --cwd ");
-        remote_cmd.push_str(&quote_remote_target_dir(remote_path));
-        remote_cmd.push_str(" -- ");
-        remote_cmd.push_str(&shell_quote(&normalized_method));
-        remote_cmd.push(' ');
-        remote_cmd.push_str(&shell_quote(trimmed_endpoint));
-
-        let stdin_data = if body.is_empty() { None } else { Some(body) };
-        let output = match run_parcelle_ssh_background(
-            host,
-            parcelle_name,
-            &remote_cmd,
-            stdin_data,
-            ssh_program,
-            control_dir,
-        ) {
-            Ok(out) => out,
-            Err(SshError::AuthRequired { .. }) => {
-                return Err(ParcelleRpcError::AuthRequired(format_ssh_auth_required(
-                    parcelle_name,
-                )));
-            }
-            Err(err) => return Err(ParcelleRpcError::Other(err.into())),
-        };
-
-        if !output.status.success() {
-            let stderr = output.stderr_lossy();
-            let stdout = output.stdout_lossy();
-            if is_legacy_api_stderr(&stderr) || is_legacy_api_stderr(&stdout) {
-                if let Some(msg) = VersionDrift::LegacyRemote.error_message(parcelle_name) {
-                    return Err(ParcelleRpcError::Other(anyhow::anyhow!("{}", msg)));
-                }
-            }
-            for candidate in [stdout.trim(), stderr.trim()] {
-                if let Ok(err_json) = serde_json::from_str::<Value>(candidate) {
-                    if let Some(err_msg) = err_json.get("error").and_then(Value::as_str) {
-                        if !err_msg.trim().is_empty() {
-                            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
-                                "{}",
-                                err_msg.trim()
-                            )));
-                        }
-                    }
-                }
-            }
-            let detail = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            return Err(ParcelleRpcError::Other(
-                SshError::CommandFailed {
-                    host: host.to_string(),
-                    exit_code: output.status.code(),
-                    stderr: detail,
-                }
-                .into(),
-            ));
-        }
-
-        let mut payload: Value = serde_json::from_slice(&output.stdout).with_context(|| {
-            format!(
-                "Invalid JSON response from remote parcelle '{}' on host '{}'",
-                parcelle_name, host
-            )
-        })?;
-        let remote_version = payload
-            .get("version")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let remote_api = payload
-            .get("api_version")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        let drift = compare_remote_version(
-            crate::VERSION,
-            API_VERSION,
-            remote_version.as_deref(),
-            remote_api,
-        );
-        if !drift.is_compatible() {
-            let message = drift.error_message(parcelle_name).unwrap_or_else(|| {
-                format!(
-                    "Incompatible remote vignoble version on parcelle '{}'",
-                    parcelle_name
-                )
-            });
-            return Err(ParcelleRpcError::IncompatibleApi {
-                remote_version,
-                remote_api,
-                message,
-            });
-        }
-        let version_drift = drift.drift_badge();
-        if let Some(ref badge) = version_drift {
-            if let Value::Object(ref mut map) = payload {
-                map.insert("version_drift".to_string(), json!(badge.clone()));
-                if let Some(Value::Object(ref mut state_map)) = map.get_mut("state") {
-                    state_map.insert("version_drift".to_string(), json!(badge.clone()));
-                }
-            }
-        }
-        return Ok(ParcelleRpcResponse {
-            payload,
-            version: remote_version,
-            api_version: remote_api,
-            version_drift,
-        });
-    }
-
-    let raw_path = parcelle.path.trim();
-    if raw_path.is_empty() {
-        return Err(ParcelleRpcError::Other(anyhow::anyhow!(
-            "Parcelle '{}' has an empty repository path",
-            parcelle_name
-        )));
-    }
-    let local_path = PathExpandContext::from_env()
-        .map(|ctx| ctx.expand_path(raw_path))
-        .unwrap_or_else(|_| PathBuf::from(raw_path));
-    let mut state = ServerState::new(local_path, debug, String::new(), 0);
-    if !parcelle_name.trim().is_empty() {
-        state.parcelle_name = Some(parcelle_name.trim().to_string());
-    }
-    let payload = dispatch_api_oneshot_with_state(&state, method, endpoint, body)?;
-    Ok(ParcelleRpcResponse {
-        payload,
-        version: Some(crate::VERSION.to_string()),
-        api_version: Some(API_VERSION),
-        version_drift: None,
-    })
-}
-
-fn run_parcelle_ssh_background(
-    host: &str,
-    parcelle_name: &str,
-    remote_cmd: &str,
-    stdin_data: Option<&[u8]>,
-    ssh_program: Option<&Path>,
-    control_dir: Option<&Path>,
-) -> std::result::Result<SshOutput, SshError> {
-    if ssh_program.is_none() && control_dir.is_none() {
-        return run_ssh_background(host, Some(parcelle_name), remote_cmd, stdin_data);
-    }
-
-    let mut builder = SshCommandBuilder::new(host, remote_cmd).mode(SshMode::Background);
-    if let Some(prog) = ssh_program {
-        builder = builder.ssh_program(prog);
-    }
-    if let Some(dir) = control_dir {
-        builder = builder.control_dir(dir);
-    }
-
-    run_ssh_background_with_builder(&builder, Some(parcelle_name), stdin_data)
-}
-
-fn dispatch_api_oneshot_with_state(
-    state: &ServerState,
-    method: &str,
-    endpoint: &str,
-    body: &[u8],
-) -> Result<Value> {
-    if body.len() > MAX_REQUEST_BODY_BYTES {
-        bail!(
-            "Request body too large ({} bytes exceeds {} byte limit)",
-            body.len(),
-            MAX_REQUEST_BODY_BYTES
-        );
-    }
-    let normalized_method = method.trim().to_ascii_uppercase();
-    if normalized_method.is_empty() {
-        bail!("API method cannot be empty");
-    }
-    let (canonical_path, owned_segments, query) = parse_oneshot_endpoint(endpoint)?;
-    let segment_refs: Vec<&str> = owned_segments.iter().map(String::as_str).collect();
-    let req = HttpRequest {
-        method: normalized_method,
-        path: canonical_path,
-        query,
-        headers: HashMap::new(),
-        body: body.to_vec(),
-    };
-    let mut payload = dispatch_api(&req, &segment_refs, state)?;
-    inject_version_envelope(&mut payload);
-    Ok(payload)
-}
-
-fn parse_oneshot_endpoint(
-    endpoint: &str,
-) -> Result<(String, Vec<String>, HashMap<String, String>)> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        bail!("API endpoint cannot be empty");
-    }
-    let (raw_path, raw_query) = match trimmed.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (trimmed, None),
-    };
-    let decoded_path = percent_decode(raw_path);
-    let query = raw_query.map(parse_query_string).unwrap_or_default();
-
-    let mut segments: Vec<String> = decoded_path
-        .trim_matches('/')
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
-    if segments.first().map(String::as_str) == Some("api") {
-        segments.remove(0);
-    }
-    let canonical_path = if segments.is_empty() {
-        "/api".to_string()
-    } else {
-        format!("/api/{}", segments.join("/"))
-    };
-    Ok((canonical_path, segments, query))
-}
-
-fn inject_version_envelope(payload: &mut Value) {
-    if let Value::Object(ref mut map) = payload {
-        map.insert("version".to_string(), json!(crate::VERSION));
-        map.insert("api_version".to_string(), json!(API_VERSION));
-    }
-}
-
-fn read_stdin_bounded(max_bytes: usize) -> Result<Vec<u8>> {
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(limit)
-        .read_to_end(&mut buf)
-        .context("Failed to read request body from stdin")?;
-    if buf.len() > max_bytes {
-        bail!(
-            "Request body too large ({} bytes exceeds {} byte limit)",
-            buf.len(),
-            max_bytes
-        );
-    }
-    if buf.iter().all(|b| b.is_ascii_whitespace()) {
-        buf.clear();
-    }
-    Ok(buf)
-}
-
 pub fn serve_with_listener(
     listener: TcpListener,
     cwd: PathBuf,
@@ -984,224 +510,6 @@ pub fn open_browser(url: &str) {
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: HashMap<String, String>,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-fn parse_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-
-    let mut request_line = String::new();
-    let bytes_read = reader.read_line(&mut request_line)?;
-    if bytes_read == 0 {
-        return Ok(None);
-    }
-
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Ok(None);
-    }
-    let method = parts[0].to_uppercase();
-    let raw_target = parts[1];
-
-    let (raw_path, raw_query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (raw_target, None),
-    };
-    let path = percent_decode(raw_path);
-    let query = raw_query.map(parse_query_string).unwrap_or_default();
-
-    let mut headers = HashMap::new();
-    let mut content_length: usize = 0;
-    loop {
-        let mut header_line = String::new();
-        let n = reader.read_line(&mut header_line)?;
-        if n == 0 || header_line == "\r\n" || header_line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = header_line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                content_length = val.parse().context("Invalid Content-Length header")?;
-                if content_length > MAX_REQUEST_BODY_BYTES {
-                    bail!(
-                        "Request body too large ({} bytes exceeds {} byte limit)",
-                        content_length,
-                        MAX_REQUEST_BODY_BYTES
-                    );
-                }
-            }
-            headers.insert(key, val);
-        }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
-    Ok(Some(HttpRequest {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    }))
-}
-
-fn verify_local_api_auth(req: &HttpRequest, state: &ServerState) -> Result<()> {
-    // Reject missing or non-loopback Host headers to prevent DNS rebinding.
-    let Some(host) = req.headers.get("host") else {
-        bail!("Forbidden: missing Host header");
-    };
-    let expected_host_1 = format!("127.0.0.1:{}", state.port);
-    let expected_host_2 = format!("localhost:{}", state.port);
-    if host != &expected_host_1
-        && host != &expected_host_2
-        && host != "127.0.0.1"
-        && host != "localhost"
-    {
-        bail!("Forbidden host header");
-    }
-
-    if let Some(origin) = req.headers.get("origin") {
-        let allowed_1 = format!("http://127.0.0.1:{}", state.port);
-        let allowed_2 = format!("http://localhost:{}", state.port);
-        if origin != &allowed_1 && origin != &allowed_2 {
-            bail!("Forbidden cross-origin request");
-        }
-    }
-
-    let provided = req
-        .headers
-        .get("x-vignoble-token")
-        .or_else(|| req.query.get("token"));
-    let Some(token) = provided else {
-        bail!("Unauthorized: missing or invalid session token");
-    };
-    if !constant_time_eq(token.as_bytes(), state.auth_token.as_bytes()) {
-        bail!("Unauthorized: missing or invalid session token");
-    }
-
-    Ok(())
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn parse_query_string(q: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        match pair.split_once('=') {
-            Some((k, v)) => {
-                map.insert(percent_decode(k), percent_decode(v));
-            }
-            None => {
-                map.insert(percent_decode(pair), String::new());
-            }
-        }
-    }
-    map
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn from_hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn write_response(
-    stream: &mut TcpStream,
-    status_code: u16,
-    status_text: &str,
-    content_type: &str,
-    body: &[u8],
-) -> Result<()> {
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
-        status_code,
-        status_text,
-        content_type,
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn write_json(stream: &mut TcpStream, status_code: u16, payload: &Value) -> Result<()> {
-    let status_text = match status_code {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        403 => "Forbidden",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        _ => "OK",
-    };
-    let bytes = serde_json::to_vec(payload)?;
-    write_response(
-        stream,
-        status_code,
-        status_text,
-        "application/json; charset=utf-8",
-        &bytes,
-    )
-}
-
-fn write_error(stream: &mut TcpStream, status_code: u16, message: &str) -> Result<()> {
-    write_json(stream, status_code, &json!({ "error": message }))
-}
-
 fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     let req = match parse_request(&mut stream) {
         Ok(Some(req)) => req,
@@ -1266,23 +574,6 @@ enum ResolvedParcelleTarget {
     },
 }
 
-fn reject_remote_inline_body(body: &[u8], parcelle_name: &str) -> Result<()> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) {
-        if map.get("inline").and_then(Value::as_bool) == Some(true)
-            || map.get("mode").and_then(Value::as_str) == Some("inline")
-        {
-            bail!(
-                "Inline execution ('inline: true') is not supported on remote parcelle '{}'",
-                parcelle_name
-            );
-        }
-    }
-    Ok(())
-}
-
 fn requested_parcelle_id(req: &HttpRequest) -> Option<String> {
     req.query
         .get("parcelle")
@@ -1340,53 +631,6 @@ fn resolve_request_parcelle(
     local_state.cwd = expanded;
     local_state.parcelle_name = Some(resolved_name.to_string());
     Ok(ResolvedParcelleTarget::Local(local_state))
-}
-
-fn percent_encode_query_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-fn build_remote_api_endpoint(api_segments: &[&str], query: &HashMap<String, String>) -> String {
-    let base_path = if api_segments.is_empty() {
-        "/api".to_string()
-    } else {
-        let encoded_segments: Vec<String> = api_segments
-            .iter()
-            .map(|seg| percent_encode_query_component(seg))
-            .collect();
-        format!("/api/{}", encoded_segments.join("/"))
-    };
-    let mut forwarded: Vec<(&String, &String)> = query
-        .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "parcelle" | "token"))
-        .collect();
-    if forwarded.is_empty() {
-        return base_path;
-    }
-    forwarded.sort_by_key(|(a, _)| *a);
-    let qs: Vec<String> = forwarded
-        .into_iter()
-        .map(|(k, v)| {
-            if v.is_empty() {
-                percent_encode_query_component(k)
-            } else {
-                format!(
-                    "{}={}",
-                    percent_encode_query_component(k),
-                    percent_encode_query_component(v)
-                )
-            }
-        })
-        .collect();
-    format!("{}?{}", base_path, qs.join("&"))
 }
 
 fn collect_parcelles_response(state: &ServerState) -> Result<ParcellesResponse> {
