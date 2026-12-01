@@ -599,6 +599,7 @@ mod tests {
             labels: Default::default(),
             interactive: false,
             continue_from: None,
+            pr_urls: Vec::new(),
         }
     }
 

@@ -117,6 +117,9 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             if !receipt.labels.is_empty() {
                 println!("  Labels:      {}", format_labels_display(&receipt.labels));
             }
+            if !receipt.pr_urls.is_empty() {
+                println!("  PRs:         {}", receipt.pr_urls.join(", "));
+            }
             println!("  Started:     {}", receipt.started_at);
             if let Some(ref finished) = receipt.finished_at {
                 println!("  Finished:    {}", finished);

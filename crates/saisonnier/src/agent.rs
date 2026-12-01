@@ -625,6 +625,797 @@ fn summarize_arg_str(s: &str) -> Option<String> {
     Some(out)
 }
 
+fn is_valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let path_part = if let Some((_, rest)) = trimmed.split_once("://") {
+        let (authority, after_host) = rest.split_once('/')?;
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, hp)| hp)
+            .unwrap_or(authority);
+        let host = host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port);
+        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
+        {
+            return None;
+        }
+        after_host
+    } else if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
+        let host = before_colon
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(before_colon);
+        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
+        {
+            return None;
+        }
+        after_colon
+    } else {
+        return None;
+    };
+
+    let cleaned = path_part.trim_matches('/');
+    let mut parts = cleaned.split('/');
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let repo = raw_repo
+        .strip_suffix(".git")
+        .or_else(|| raw_repo.strip_suffix(".GIT"))
+        .unwrap_or(raw_repo);
+
+    if !is_valid_github_segment(owner) || !is_valid_github_segment(repo) {
+        return None;
+    }
+
+    Some((owner.to_string(), repo.to_string()))
+}
+
+pub fn resolve_origin_github_repo(git: &git_core::GitRunner) -> Option<(String, String)> {
+    let url = git.git(&["remote", "get-url", "origin"]).ok()?;
+    parse_github_owner_repo(&url)
+}
+
+fn push_unique_pr_url(
+    out: &mut Vec<String>,
+    seen_lower: &mut HashSet<String>,
+    url: String,
+    origin_repo: Option<(&str, &str)>,
+) {
+    for candidate in extract_pr_urls_from_text(&url, origin_repo) {
+        let key = candidate.to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            out.push(candidate);
+        }
+    }
+}
+
+pub fn extract_pr_urls_from_text(text: &str, origin_repo: Option<(&str, &str)>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen_lower = HashSet::new();
+    extract_pr_urls_from_text_into(text, origin_repo, &mut urls, &mut seen_lower);
+    urls
+}
+
+fn extract_pr_urls_from_text_into(
+    text: &str,
+    origin_repo: Option<(&str, &str)>,
+    out: &mut Vec<String>,
+    seen_lower: &mut HashSet<String>,
+) {
+    const PREFIXES: &[&str] = &["https://github.com/", "https://www.github.com/"];
+
+    let mut search_start = 0;
+    while search_start < text.len() {
+        let slice = &text[search_start..];
+        let mut next_match: Option<(usize, usize)> = None;
+        for prefix in PREFIXES {
+            if let Some(pos) = slice.find(prefix) {
+                match next_match {
+                    Some((best_pos, _)) if pos >= best_pos => {}
+                    _ => next_match = Some((pos, prefix.len())),
+                }
+            }
+        }
+
+        let Some((rel_pos, prefix_len)) = next_match else {
+            break;
+        };
+
+        let after_prefix_idx = search_start + rel_pos + prefix_len;
+        search_start = after_prefix_idx;
+        let rest = &text[after_prefix_idx..];
+
+        let Some((owner, after_owner)) = rest.split_once('/') else {
+            continue;
+        };
+        if !is_valid_github_segment(owner) {
+            continue;
+        }
+
+        let Some((raw_repo, after_repo)) = after_owner.split_once('/') else {
+            continue;
+        };
+        let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+        if !is_valid_github_segment(repo) {
+            continue;
+        }
+
+        let Some(after_pull) = after_repo
+            .strip_prefix("pull/")
+            .or_else(|| after_repo.strip_prefix("pulls/"))
+        else {
+            continue;
+        };
+
+        let digit_len = after_pull
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            continue;
+        }
+
+        let number = &after_pull[..digit_len];
+        if !number.bytes().any(|b| b != b'0') {
+            continue;
+        }
+
+        let remainder = &after_pull[digit_len..];
+        if let Some(next_ch) = remainder.chars().next() {
+            if next_ch.is_ascii_alphanumeric() || next_ch == '_' || next_ch == '-' {
+                continue;
+            }
+        }
+
+        if let Some((orig_owner, orig_repo)) = origin_repo {
+            if !owner.eq_ignore_ascii_case(orig_owner) || !repo.eq_ignore_ascii_case(orig_repo) {
+                continue;
+            }
+        }
+
+        let canonical = format!("https://github.com/{}/{}/pull/{}", owner, repo, number);
+        let key = canonical.to_ascii_lowercase();
+        if seen_lower.insert(key) {
+            out.push(canonical);
+        }
+    }
+}
+
+fn is_pr_command(cmd: &str) -> bool {
+    for segment in cmd.split([';', '|', '&', '\n', '(', ')', '`']) {
+        if is_pr_command_segment(segment) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_pr_command_segment(segment: &str) -> bool {
+    let tokens: Vec<String> = segment
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let bin = tok.rsplit('/').next().unwrap_or(tok.as_str());
+        if bin == "gh" && is_gh_current_branch_pr_args(&tokens[idx + 1..]) {
+            return true;
+        }
+        if bin == "git" && tokens[idx + 1..].iter().any(|t| t == "push") {
+            return true;
+        }
+        if bin == "hub" && tokens[idx + 1..].iter().any(|t| t == "pull-request") {
+            return true;
+        }
+    }
+    false
+}
+
+// Match `gh pr` commands that create a PR or inspect the checked-out branch PR.
+// Exclude repo-wide queries (`list`, `status`) and commands with an explicit PR target (`gh pr view 47`).
+fn is_gh_current_branch_pr_args(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if matches!(tok, "-r" | "--repo" | "-h" | "--hostname") {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    if args.get(idx).map(String::as_str) != Some("pr") {
+        return false;
+    }
+    idx += 1;
+
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if matches!(tok, "-r" | "--repo") {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+
+    match subcmd {
+        "create" => true,
+        "view" | "reopen" | "ready" => !has_positional_gh_pr_target(rest),
+        _ => false,
+    }
+}
+
+fn has_positional_gh_pr_target(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if matches!(
+            tok,
+            "-q" | "--jq" | "-t" | "--template" | "--json" | "-r" | "--repo"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn extract_command_from_value(val: &Value) -> Option<String> {
+    if let Some(cmd_val) = val.get("command").or_else(|| val.get("cmd")) {
+        match cmd_val {
+            Value::String(s) if !s.trim().is_empty() => return Some(s.clone()),
+            Value::Array(arr) => {
+                let joined = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !joined.trim().is_empty() {
+                    return Some(joined);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for nested_key in ["arguments", "input", "args"] {
+        if let Some(nested) = val.get(nested_key) {
+            match nested {
+                Value::String(s) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                        if let Some(cmd) = extract_command_from_value(&parsed) {
+                            return Some(cmd);
+                        }
+                    }
+                }
+                Value::Object(_) => {
+                    if let Some(cmd) = extract_command_from_value(nested) {
+                        return Some(cmd);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(state) = val.get("state") {
+        if let Some(cmd) = extract_command_from_value(state) {
+            return Some(cmd);
+        }
+    }
+
+    if let Some(func) = val.get("function") {
+        if let Some(cmd) = extract_command_from_value(func) {
+            return Some(cmd);
+        }
+    }
+
+    None
+}
+
+fn extract_tool_call_id(val: &Value) -> Option<String> {
+    for key in ["id", "toolCallId", "tool_call_id", "tool_use_id", "call_id"] {
+        if let Some(id) = val
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+fn collect_strings_from_tool_output(
+    val: &Value,
+    origin_repo: Option<(&str, &str)>,
+    out: &mut Vec<String>,
+    seen_lower: &mut HashSet<String>,
+) {
+    match val {
+        Value::String(s) => {
+            extract_pr_urls_from_text_into(s, origin_repo, out, seen_lower);
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_strings_from_tool_output(item, origin_repo, out, seen_lower);
+            }
+        }
+        Value::Object(map) => {
+            for key in [
+                "aggregated_output",
+                "output",
+                "stdout",
+                "stderr",
+                "result",
+                "content",
+                "text",
+                "details",
+                "metadata",
+            ] {
+                if let Some(v) = map.get(key) {
+                    collect_strings_from_tool_output(v, origin_repo, out, seen_lower);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct SessionPrScanState {
+    pr_tool_call_ids: HashSet<String>,
+    non_pr_tool_call_ids: HashSet<String>,
+    last_tool_call_was_pr_cmd: bool,
+}
+
+impl SessionPrScanState {
+    fn record_tool_call(&mut self, block: &Value) -> bool {
+        let is_pr = extract_command_from_value(block).is_some_and(|cmd| is_pr_command(&cmd));
+        self.last_tool_call_was_pr_cmd = is_pr;
+        if let Some(id) = extract_tool_call_id(block) {
+            if is_pr {
+                self.non_pr_tool_call_ids.remove(&id);
+                self.pr_tool_call_ids.insert(id);
+            } else {
+                self.pr_tool_call_ids.remove(&id);
+                self.non_pr_tool_call_ids.insert(id);
+            }
+        }
+        is_pr
+    }
+
+    fn should_scan_tool_result(&self, block: &Value) -> bool {
+        if let Some(cmd) = extract_command_from_value(block) {
+            return is_pr_command(&cmd);
+        }
+        if let Some(id) = extract_tool_call_id(block) {
+            if self.pr_tool_call_ids.contains(&id) {
+                return true;
+            }
+            if self.non_pr_tool_call_ids.contains(&id) {
+                return false;
+            }
+        }
+        if self.pr_tool_call_ids.is_empty() && self.non_pr_tool_call_ids.is_empty() {
+            let tool_name = block
+                .get("toolName")
+                .or_else(|| block.get("tool_name"))
+                .or_else(|| block.get("name"))
+                .or_else(|| block.get("tool"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(
+                tool_name.to_ascii_lowercase().as_str(),
+                "read" | "edit" | "write" | "grep" | "rg" | "glob" | "find" | "ls" | "web_search"
+            ) {
+                return false;
+            }
+            return true;
+        }
+        self.last_tool_call_was_pr_cmd
+    }
+}
+
+pub fn extract_pr_urls_from_session_jsonl(
+    content: &str,
+    origin_repo: Option<(&str, &str)>,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut state = SessionPrScanState::default();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        collect_pr_urls_from_session_event(
+            &val,
+            origin_repo,
+            &mut state,
+            &mut urls,
+            &mut seen_lower,
+        );
+    }
+
+    urls
+}
+
+fn collect_pr_urls_from_session_event(
+    val: &Value,
+    origin_repo: Option<(&str, &str)>,
+    state: &mut SessionPrScanState,
+    out: &mut Vec<String>,
+    seen_lower: &mut HashSet<String>,
+) {
+    let event_type = val.get("type").and_then(Value::as_str);
+
+    // Codex JSONL events: `{"type":"item.completed"|"item.started","item":{...}}`
+    if matches!(event_type, Some("item.completed" | "item.started")) {
+        let Some(item) = val.get("item") else {
+            return;
+        };
+        let item_type = item.get("type").and_then(Value::as_str);
+        if item_type == Some("user_message")
+            || item.get("role").and_then(Value::as_str) == Some("user")
+        {
+            state.last_tool_call_was_pr_cmd = false;
+            return;
+        }
+        match item_type {
+            Some("agent_message") => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    extract_pr_urls_from_text_into(text, origin_repo, out, seen_lower);
+                }
+            }
+            Some(
+                "command_execution" | "mcp_tool_call" | "tool_call" | "tool_use" | "function_call",
+            ) if state.record_tool_call(item) => {
+                collect_strings_from_tool_output(item, origin_repo, out, seen_lower);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // OpenCode JSONL events with `part` or top-level `type == "text"`
+    if let Some(part) = val.get("part") {
+        if val.get("role").and_then(Value::as_str) == Some("user")
+            || part.get("role").and_then(Value::as_str) == Some("user")
+        {
+            state.last_tool_call_was_pr_cmd = false;
+            return;
+        }
+        let part_type = part.get("type").and_then(Value::as_str);
+        if event_type == Some("text") || part_type == Some("text") {
+            if let Some(text) = part
+                .get("text")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+            {
+                extract_pr_urls_from_text_into(text, origin_repo, out, seen_lower);
+            }
+            return;
+        }
+        if matches!(
+            event_type,
+            Some("tool_use" | "tool" | "toolCall" | "tool_call" | "function_call")
+        ) || matches!(
+            part_type,
+            Some("tool" | "tool_use" | "toolCall" | "tool_call" | "function_call")
+        ) {
+            let is_pr = state.record_tool_call(part) || state.record_tool_call(val);
+            if is_pr {
+                if let Some(part_state) = part.get("state") {
+                    collect_strings_from_tool_output(part_state, origin_repo, out, seen_lower);
+                }
+                collect_strings_from_tool_output(part, origin_repo, out, seen_lower);
+                collect_strings_from_tool_output(val, origin_repo, out, seen_lower);
+            }
+            return;
+        }
+        if matches!(event_type, Some("tool_result" | "toolResult"))
+            || matches!(part_type, Some("tool_result" | "toolResult"))
+        {
+            if state.should_scan_tool_result(part) || state.should_scan_tool_result(val) {
+                collect_strings_from_tool_output(part, origin_repo, out, seen_lower);
+                collect_strings_from_tool_output(val, origin_repo, out, seen_lower);
+            }
+            return;
+        }
+    } else if event_type == Some("text") && val.get("message").is_none() {
+        if val.get("role").and_then(Value::as_str) == Some("user") {
+            state.last_tool_call_was_pr_cmd = false;
+            return;
+        }
+        if let Some(text) = val.get("text").and_then(Value::as_str) {
+            extract_pr_urls_from_text_into(text, origin_repo, out, seen_lower);
+        }
+        return;
+    }
+
+    if event_type == Some("result") {
+        if let Some(res_text) = val.get("result").and_then(Value::as_str) {
+            extract_pr_urls_from_text_into(res_text, origin_repo, out, seen_lower);
+        }
+        return;
+    }
+
+    if matches!(
+        event_type,
+        Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call")
+    ) {
+        if state.record_tool_call(val) {
+            collect_strings_from_tool_output(val, origin_repo, out, seen_lower);
+        }
+        return;
+    }
+
+    if matches!(
+        event_type,
+        Some("toolResult" | "tool_result" | "function_call_output")
+    ) {
+        if state.should_scan_tool_result(val) {
+            collect_strings_from_tool_output(val, origin_repo, out, seen_lower);
+        }
+        return;
+    }
+
+    let msg = val.get("message").unwrap_or(val);
+    let role = msg.get("role").and_then(Value::as_str).or(event_type);
+
+    // Never scan `role == "user"` prompt text; only inspect explicit `tool_result` blocks
+    // (such as Claude Code's tool result items) when they belong to a PR command.
+    if role == Some("user") {
+        let mut saw_tool_result = false;
+        if let Some(Value::Array(items)) = msg.get("content") {
+            for item in items {
+                if matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("tool_result" | "toolResult")
+                ) {
+                    saw_tool_result = true;
+                    if state.should_scan_tool_result(item) {
+                        collect_strings_from_tool_output(item, origin_repo, out, seen_lower);
+                    }
+                }
+            }
+        }
+        if !saw_tool_result {
+            state.last_tool_call_was_pr_cmd = false;
+        }
+        return;
+    }
+
+    if matches!(role, Some("toolResult" | "tool" | "tool_result")) {
+        if state.should_scan_tool_result(msg) || state.should_scan_tool_result(val) {
+            collect_strings_from_tool_output(msg, origin_repo, out, seen_lower);
+        }
+        return;
+    }
+
+    if role != Some("assistant") {
+        return;
+    }
+
+    match msg.get("content") {
+        Some(Value::String(text)) => {
+            extract_pr_urls_from_text_into(text, origin_repo, out, seen_lower);
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            extract_pr_urls_from_text_into(text, origin_repo, out, seen_lower);
+                        }
+                    }
+                    Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call") => {
+                        if state.record_tool_call(item) {
+                            collect_strings_from_tool_output(item, origin_repo, out, seen_lower);
+                        }
+                    }
+                    Some("tool_result" | "toolResult") if state.should_scan_tool_result(item) => {
+                        collect_strings_from_tool_output(item, origin_repo, out, seen_lower);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
+        for tc in tool_calls {
+            let target = tc.get("function").unwrap_or(tc);
+            let is_pr = state.record_tool_call(tc) || state.record_tool_call(target);
+            if let Some(id) = extract_tool_call_id(tc) {
+                if is_pr {
+                    state.non_pr_tool_call_ids.remove(&id);
+                    state.pr_tool_call_ids.insert(id);
+                } else {
+                    state.pr_tool_call_ids.remove(&id);
+                    state.non_pr_tool_call_ids.insert(id);
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_pr_urls_from_log(content: &str, origin_repo: Option<(&str, &str)>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut state = SessionPrScanState::default();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                collect_pr_urls_from_session_event(
+                    &val,
+                    origin_repo,
+                    &mut state,
+                    &mut urls,
+                    &mut seen_lower,
+                );
+                continue;
+            }
+        }
+        extract_pr_urls_from_text_into(trimmed, origin_repo, &mut urls, &mut seen_lower);
+    }
+
+    urls
+}
+
+pub fn extract_run_pr_urls_with_origin(
+    config: &EffectiveConfig,
+    origin_repo: Option<(&str, &str)>,
+    receipt: &RunReceipt,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut has_artifact_source = false;
+
+    if let Some(session_path) = resolve_session_jsonl_path(config, receipt) {
+        if let Ok(session_raw) = fs::read_to_string(&session_path) {
+            has_artifact_source = true;
+            for url in extract_pr_urls_from_session_jsonl(&session_raw, origin_repo) {
+                let key = url.to_ascii_lowercase();
+                if seen_lower.insert(key) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+
+    if receipt.log_path.is_file() {
+        if let Ok(log_raw) = fs::read_to_string(&receipt.log_path) {
+            has_artifact_source = true;
+            for url in extract_pr_urls_from_log(&log_raw, origin_repo) {
+                let key = url.to_ascii_lowercase();
+                if seen_lower.insert(key) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+
+    if let Some(ref summary) = receipt.summary {
+        has_artifact_source = true;
+        extract_pr_urls_from_text_into(summary, origin_repo, &mut urls, &mut seen_lower);
+    }
+
+    if !has_artifact_source {
+        for existing in &receipt.pr_urls {
+            push_unique_pr_url(&mut urls, &mut seen_lower, existing.clone(), origin_repo);
+        }
+    }
+
+    urls
+}
+
+pub fn extract_run_pr_urls(
+    config: &EffectiveConfig,
+    git: &git_core::GitRunner,
+    receipt: &RunReceipt,
+) -> Vec<String> {
+    let unfiltered = extract_run_pr_urls_with_origin(config, None, receipt);
+    if unfiltered.is_empty() {
+        return unfiltered;
+    }
+    let origin = resolve_origin_github_repo(git);
+    match origin.as_ref() {
+        Some((owner, repo)) => {
+            let mut filtered = Vec::new();
+            let mut seen_lower = HashSet::new();
+            for url in unfiltered {
+                extract_pr_urls_from_text_into(
+                    &url,
+                    Some((owner.as_str(), repo.as_str())),
+                    &mut filtered,
+                    &mut seen_lower,
+                );
+            }
+            filtered
+        }
+        None => unfiltered,
+    }
+}
+
+pub fn sync_receipt_pr_urls_with_origin(
+    config: &EffectiveConfig,
+    origin_repo: Option<(&str, &str)>,
+    receipt: &mut RunReceipt,
+) -> bool {
+    let extracted = extract_run_pr_urls_with_origin(config, origin_repo, receipt);
+    if receipt.pr_urls != extracted {
+        receipt.pr_urls = extracted;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn sync_receipt_pr_urls(
+    config: &EffectiveConfig,
+    git: &git_core::GitRunner,
+    receipt: &mut RunReceipt,
+) -> bool {
+    let extracted = extract_run_pr_urls(config, git, receipt);
+    if receipt.pr_urls != extracted {
+        receipt.pr_urls = extracted;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +1620,7 @@ mod tests {
                 labels: Default::default(),
                 interactive: false,
                 continue_from: None,
+                pr_urls: Vec::new(),
             };
 
             assert!(
@@ -955,6 +1747,311 @@ mod tests {
         assert_eq!(
             extract_summary_from_session_jsonl(trailing_boundary_jsonl).as_deref(),
             Some("Earlier assistant message")
+        );
+    }
+
+    #[test]
+    fn test_extract_pr_urls_normalizes_pull_and_pulls_and_strips_suffixes_and_deduplicates() {
+        let text = concat!(
+            "Created [PR #123](https://github.com/themouette/vignoble/pulls/123/files?diff=split#L10).\n",
+            "Updated commits at <https://github.com/themouette/vignoble/pull/123/commits>, ",
+            "and follow-up (https://www.github.com/themouette/vignoble/pulls/456#issuecomment-99)!\n",
+            "Ignore branch compare https://github.com/themouette/vignoble/pull/new/feat-x ",
+            "and issue https://github.com/themouette/vignoble/issues/789 ",
+            "and invalid https://github.com/themouette/vignoble/pull/123abc.\n",
+        );
+
+        assert_eq!(
+            extract_pr_urls_from_text(text, None),
+            vec![
+                "https://github.com/themouette/vignoble/pull/123".to_string(),
+                "https://github.com/themouette/vignoble/pull/456".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extract_pr_urls_from_session_jsonl_ignores_user_prompts_and_non_pr_tool_outputs() {
+        let jsonl = concat!(
+            // 1. User prompt mentioning a PR URL (must be ignored across all agent schemas).
+            r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"See https://github.com/themouette/vignoble/pull/10 for background."}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":"Also ignore https://github.com/themouette/vignoble/pulls/11"}}"#,
+            "\n",
+            r#"{"role":"user","content":"And ignore https://github.com/themouette/vignoble/pull/12"}"#,
+            "\n",
+            r#"{"type":"item.completed","item":{"id":"u1","type":"user_message","text":"Ignore https://github.com/themouette/vignoble/pull/13"}}"#,
+            "\n",
+            // 2. Non-PR tool calls (`read`, `gh pr list`, `gh pr status`, `gh pr view <num>`, `gh pr edit <num>`)
+            //    whose results contain unrelated PR URLs (must be ignored).
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_read","name":"read","arguments":{"path":"CHANGELOG.md"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_read","toolName":"read","content":[{"type":"text","text":"Historical PR https://github.com/themouette/vignoble/pull/20"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_pr_list","name":"bash","arguments":{"command":"gh pr list --state all --limit 25 --json number,title,url"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_pr_list","toolName":"bash","content":[{"type":"text","text":"[{\"url\":\"https://github.com/themouette/vignoble/pull/49\"},{\"url\":\"https://github.com/themouette/vignoble/pull/48\"}]"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_pr_view_other","name":"bash","arguments":{"command":"gh pr view 47 --json body -q .body && gh pr edit 47 --body 'updated'"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_pr_view_other","toolName":"bash","content":[{"type":"text","text":"gh event listen --resource https://github.com/themouette/vignoble/pull/47\n"}]}}"#,
+            "\n",
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"gh pr status"},"output":"https://github.com/themouette/vignoble/pull/21"}}}"#,
+            "\n",
+            // 3. Pi `gh pr create` tool call and `toolResult` output (must be extracted).
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_pr","name":"bash","arguments":{"command":"gh pr create --fill"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_pr","toolName":"bash","content":[{"type":"text","text":"https://github.com/themouette/vignoble/pulls/101\n"}]}}"#,
+            "\n",
+            // 4. Claude `tool_use` (`git push`) and `tool_result` inside `role == "user"` (must be extracted).
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_push","name":"Bash","input":{"command":"git push -u origin feat/pr"}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_push","content":"remote: https://github.com/themouette/vignoble/pull/102/files\n"}]}}"#,
+            "\n",
+            // 5. Codex `command_execution` (`gh pr view` on current branch) and `agent_message` (must be extracted).
+            r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","command":"gh pr view --json url","aggregated_output":"{\"url\":\"https://github.com/themouette/vignoble/pulls/103\"}"}}"#,
+            "\n",
+            // 6. OpenCode `tool_use` (`gh pr create`) and `text` part (must be extracted).
+            r#"{"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"gh pr create --draft"},"output":"https://github.com/themouette/vignoble/pull/104/commits"}}}"#,
+            "\n",
+            r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"All done! Summary: https://github.com/themouette/vignoble/pull/105."}}"#,
+            "\n",
+            // 7. Mistral Vibe `tool_calls` (`gh pr create`) and `role == "tool"` result (must be extracted).
+            r#"{"role":"assistant","content":"","tool_calls":[{"id":"call_vibe_pr","type":"function","function":{"name":"bash","arguments":"{\"command\":\"gh pr create --fill\"}"}}]}"#,
+            "\n",
+            r#"{"role":"tool","tool_call_id":"call_vibe_pr","content":"https://github.com/themouette/vignoble/pull/106\n"}"#,
+            "\n",
+        );
+
+        assert_eq!(
+            extract_pr_urls_from_session_jsonl(jsonl, None),
+            vec![
+                "https://github.com/themouette/vignoble/pull/101".to_string(),
+                "https://github.com/themouette/vignoble/pull/102".to_string(),
+                "https://github.com/themouette/vignoble/pull/103".to_string(),
+                "https://github.com/themouette/vignoble/pull/104".to_string(),
+                "https://github.com/themouette/vignoble/pull/105".to_string(),
+                "https://github.com/themouette/vignoble/pull/106".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_github_owner_repo_and_origin_filtering() {
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:TheMouette/Vignoble.git"),
+            Some(("TheMouette".to_string(), "Vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/themouette/vignoble.git/"),
+            Some(("themouette".to_string(), "vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/themouette/vignoble"),
+            Some(("themouette".to_string(), "vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://gitlab.com/themouette/vignoble.git"),
+            None
+        );
+        assert_eq!(parse_github_owner_repo("/tmp/local/repo.git"), None);
+
+        let mixed = concat!(
+            "External reference https://github.com/other-org/other-repo/pull/999\n",
+            "Target PR https://github.com/TheMouette/Vignoble/pulls/55/files\n",
+        );
+        assert_eq!(
+            extract_pr_urls_from_text(mixed, Some(("themouette", "vignoble"))),
+            vec!["https://github.com/TheMouette/Vignoble/pull/55".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_live_reconciliation_and_completion_persist_pr_urls() {
+        use crate::commands::{exec, reconcile_running_receipts_with_inline, ExecutionContext};
+        use crate::config::CommandSpec;
+        use crate::store::{RunStatus, VignobleStore, SCHEMA_VERSION};
+        use git_core::GitRunner;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo_dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/themouette/vignoble.git",
+        ]);
+        fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let wt_dir = tmp.path().join("syrah");
+        let wt_str = wt_dir.to_string_lossy().to_string();
+        run_git(&["worktree", "add", "--detach", &wt_str]);
+
+        let git = GitRunner::new(&repo_dir, false);
+        let main_repo_root = git.main_repo_root().unwrap();
+        let common_dir = git.git_common_dir().unwrap();
+        let store = VignobleStore::from_git_common_dir(&common_dir);
+        store.ensure_dirs().unwrap();
+
+        let mut config = EffectiveConfig::default();
+        config.hooks.on_completed = Some(CommandSpec::Shell(
+            "echo 'Hook PR: https://github.com/themouette/vignoble/pulls/202/files'".to_string(),
+        ));
+        if let Some(pi_profile) = config.profiles.get_mut("pi") {
+            pi_profile.run = Some(CommandSpec::Shell(
+                concat!(
+                    "git -C \"$SAISONNIER_WORKTREE_PATH\" commit --allow-empty -m 'work' >/dev/null && ",
+                    "printf '%s\\n' ",
+                    "'{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Ignore https://github.com/themouette/vignoble/pull/1\"}]}}' ",
+                    "'{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Created https://github.com/themouette/vignoble/pulls/201 and ignored https://github.com/other/repo/pull/999\"}]}}' ",
+                    "> \"$SAISONNIER_SESSION_PATH\""
+                )
+                .to_string(),
+            ));
+        }
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root,
+            repo_name: "vignoble".to_string(),
+            store: store.clone(),
+            config,
+        };
+
+        // 1. Live active run reconciliation extracts and persists `pr_urls` while `Running`.
+        let live_run_id = "20261201-0001-live";
+        let mut live_receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: live_run_id.to_string(),
+            task_id: "20261201-0001-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/live".to_string(),
+            base: Some("main".to_string()),
+            start_sha: "1111111".to_string(),
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: store.prompt_path(live_run_id),
+            log_path: store.log_path(live_run_id),
+            session_path: store.session_path(live_run_id),
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            tmux_session: String::new(),
+            pid: Some(std::process::id()),
+            started_at: "2026-12-01T00:00:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: vec!["https://github.com/themouette/vignoble/pull/49".to_string()],
+        };
+        fs::write(
+            &live_receipt.session_path,
+            concat!(
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"Prompt https://github.com/themouette/vignoble/pull/9"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_list","name":"bash","arguments":{"command":"gh pr list --state all --limit 25 --json url"}}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_list","toolName":"bash","content":[{"type":"text","text":"[{\"url\":\"https://github.com/themouette/vignoble/pull/49\"}]"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Opened https://github.com/themouette/vignoble/pulls/150/commits"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&live_receipt).unwrap();
+
+        reconcile_running_receipts_with_inline(&ctx, true).unwrap();
+        let reloaded_live = store.read_receipt(live_run_id).unwrap();
+        assert_eq!(reloaded_live.status, RunStatus::Running);
+        assert_eq!(
+            reloaded_live.pr_urls,
+            vec!["https://github.com/themouette/vignoble/pull/150".to_string()]
+        );
+
+        // Mark `live_receipt` finished so `syrah` can be used for completion + hook execution.
+        live_receipt.status = RunStatus::Completed;
+        live_receipt.pr_urls = reloaded_live.pr_urls;
+        store.write_receipt(&live_receipt).unwrap();
+
+        // 2. Completion in `execute_run` + `on_completed` hook persists both session and hook PR URLs.
+        let exec_run_id = "20261201-0002-exec";
+        let start_sha = git_core::worktree::worktree_head_sha(&ctx.git, &wt_dir).unwrap();
+        git_core::worktree::lock_worktree(
+            &ctx.git,
+            &wt_dir,
+            Some(&format!("saisonnier:{} (feat/exec)", exec_run_id)),
+        )
+        .unwrap();
+        git_core::worktree::checkout_branch_in_worktree(
+            &ctx.git,
+            &wt_dir,
+            "feat/exec",
+            true,
+            Some("main"),
+        )
+        .unwrap();
+        let prompt_path = store.write_prompt(exec_run_id, "Create PR").unwrap();
+        let exec_receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: exec_run_id.to_string(),
+            task_id: "20261201-0002-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/exec".to_string(),
+            base: Some("main".to_string()),
+            start_sha,
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: prompt_path,
+            log_path: store.log_path(exec_run_id),
+            session_path: store.session_path(exec_run_id),
+            session_id: "00000000-0000-4000-8000-000000000002".to_string(),
+            tmux_session: String::new(),
+            pid: Some(std::process::id()),
+            started_at: "2026-12-01T00:01:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        };
+        store.write_receipt(&exec_receipt).unwrap();
+
+        exec::execute_run(&ctx, exec_run_id, true).unwrap();
+        let completed = store.read_receipt(exec_run_id).unwrap();
+        assert_eq!(completed.status, RunStatus::Completed);
+        assert_eq!(
+            completed.pr_urls,
+            vec![
+                "https://github.com/themouette/vignoble/pull/201".to_string(),
+                "https://github.com/themouette/vignoble/pull/202".to_string(),
+            ]
         );
     }
 }

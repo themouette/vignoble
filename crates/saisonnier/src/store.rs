@@ -227,6 +227,8 @@ pub struct RunReceipt {
     pub interactive: bool,
     #[serde(default)]
     pub continue_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_urls: Vec<String>,
 }
 
 pub fn normalize_title(raw: Option<&str>) -> Option<String> {
@@ -1201,6 +1203,7 @@ mod tests {
         let receipt: RunReceipt = serde_json::from_str(receipt_json).unwrap();
         assert_eq!(receipt.title, None);
         assert!(receipt.labels.is_empty());
+        assert!(receipt.pr_urls.is_empty());
         assert_eq!(normalize_title(None), None);
         assert_eq!(normalize_title(Some("")), None);
         assert_eq!(normalize_title(Some("   \n\t  ")), None);
@@ -1413,6 +1416,7 @@ mod tests {
             labels: Default::default(),
             interactive: false,
             continue_from: None,
+            pr_urls: Vec::new(),
         };
 
         let receipts = vec![

@@ -159,6 +159,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                     receipt.title = latest.title;
                     receipt.labels = latest.labels;
                     receipt.seen = receipt.seen || latest.seen;
+                    receipt.pr_urls = latest.pr_urls;
                 }
                 None
             }
@@ -330,6 +331,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         receipt.title = latest.title;
         receipt.labels = latest.labels;
         receipt.seen = receipt.seen || latest.seen;
+        receipt.pr_urls = latest.pr_urls;
     }
 
     let end_sha = worktree_head_sha(&ctx.git, &cep.path).ok();
@@ -371,6 +373,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
     receipt.end_sha = end_sha.clone();
     receipt.summary = summary;
     receipt.seen = receipt.seen || args.resume;
+    crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
 
     if exit_code == 0 && !dirty {
         let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
@@ -455,6 +458,7 @@ pub(crate) fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut Run
         receipt.title = latest.title;
         receipt.labels = latest.labels;
         receipt.seen = receipt.seen || latest.seen;
+        receipt.pr_urls = latest.pr_urls;
     }
 }
 
@@ -718,6 +722,9 @@ pub fn run_terminal_hooks_with_options(
                     echo_stdout,
                 );
                 refresh_receipt_metadata(ctx, receipt);
+                if crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, receipt) {
+                    let _ = ctx.store.write_receipt(receipt);
+                }
             }
         }
         RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed => {
@@ -733,6 +740,9 @@ pub fn run_terminal_hooks_with_options(
                     echo_stdout,
                 );
                 refresh_receipt_metadata(ctx, receipt);
+                if crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, receipt) {
+                    let _ = ctx.store.write_receipt(receipt);
+                }
             }
         }
         RunStatus::NoChanges | RunStatus::Running | RunStatus::Cancelled => {}
@@ -750,6 +760,9 @@ pub fn run_terminal_hooks_with_options(
             echo_stdout,
         );
         refresh_receipt_metadata(ctx, receipt);
+        if crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, receipt) {
+            let _ = ctx.store.write_receipt(receipt);
+        }
     }
 }
 

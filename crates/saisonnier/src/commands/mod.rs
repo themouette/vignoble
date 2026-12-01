@@ -108,13 +108,17 @@ pub fn reconcile_running_receipts_with_inline(
             }
         }
 
+        let pr_urls_updated =
+            crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
+        let metadata_updated = session_id_updated || pr_urls_updated;
+
         if receipt.status != RunStatus::Running {
             let prev_status = receipt.status;
             let branch_updated = reconcile_released_receipt_branch(ctx, &worktrees, &mut receipt)?;
-            if session_id_updated && !branch_updated {
+            if metadata_updated && !branch_updated {
                 ctx.store.write_receipt(&receipt)?;
             }
-            if branch_updated || session_id_updated {
+            if branch_updated || metadata_updated {
                 reconciled += 1;
             }
             if branch_updated
@@ -150,7 +154,7 @@ pub fn reconcile_running_receipts_with_inline(
             let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
             crashed_for_hooks.push((receipt, wt_path));
             reconciled += 1;
-        } else if session_id_updated {
+        } else if metadata_updated {
             ctx.store.write_receipt(&receipt)?;
         }
     }
@@ -185,6 +189,9 @@ pub fn reconcile_running_receipts_with_inline(
                 false,
             );
             exec::refresh_receipt_metadata(ctx, &mut receipt);
+            if crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt) {
+                let _ = ctx.store.write_receipt(&receipt);
+            }
         }
     }
 
@@ -839,6 +846,7 @@ mod tests {
             labels: Default::default(),
             interactive: false,
             continue_from: None,
+            pr_urls: Vec::new(),
         }
     }
 
