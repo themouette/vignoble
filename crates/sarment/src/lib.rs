@@ -14,6 +14,8 @@ use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
 use std::{env, ffi::OsString};
 
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
+
 fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
@@ -68,7 +70,7 @@ fn colored_after_help() -> String {
 #[derive(Parser, Debug)]
 #[command(
     name = "sarment",
-    version = env!("SARMENT_VERSION"),
+    version = VERSION,
     about = "Check the status of your branches across workflow stages",
     after_help = colored_after_help()
 )]

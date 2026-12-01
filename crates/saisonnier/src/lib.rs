@@ -43,6 +43,8 @@ use std::{
 };
 use store::VignobleStore;
 
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
+
 fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
@@ -202,7 +204,7 @@ fn top_level_help_template() -> String {
 #[derive(Parser, Debug)]
 #[command(
     name = "saisonnier",
-    version = env!("SAISONNIER_VERSION"),
+    version = VERSION,
     about = "Run autonomous coding-agent tasks across a pool of cep worktrees",
     help_template = top_level_help_template(),
     after_help = colored_after_help()

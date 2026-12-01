@@ -25,6 +25,8 @@ use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
 use std::{env, ffi::OsString, path::Path};
 
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
+
 fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
@@ -98,7 +100,7 @@ fn colored_after_help() -> String {
 #[derive(Parser, Debug)]
 #[command(
     name = "cep",
-    version = env!("CEP_VERSION"),
+    version = VERSION,
     about = "Manage a pool of long-living, reusable git worktrees",
     after_help = colored_after_help()
 )]

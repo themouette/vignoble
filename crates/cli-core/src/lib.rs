@@ -7,6 +7,7 @@ pub mod update;
 pub mod version;
 
 pub use error::{CliError, Result};
+pub use version::SUITE_VERSION;
 
 pub const DEFAULT_TMUX_SOCKET: &str = "vignoble";
 

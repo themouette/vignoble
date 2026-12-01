@@ -32,7 +32,7 @@ use postinstall::PostinstallArgs;
 use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Command, thread};
 use ui::UiArgs;
 
-pub const VERSION: &str = env!("VIGNOBLE_VERSION");
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
 pub const RETIRED_PARCELLE_ERROR: &str =
     "'parcelle' has been folded into 'vignoble' and 'cep'. Use 'vignoble list|plant|uproot|visit' and 'cep -P <parcelle>' (or '<parcelle>:<cep>').";
 

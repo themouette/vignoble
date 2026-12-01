@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const REPO_OWNER: &str = "themouette";
 pub const REPO_NAME: &str = "vignoble";
+pub const SUITE_VERSION: &str = env!("SUITE_VERSION");
 pub const API_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
