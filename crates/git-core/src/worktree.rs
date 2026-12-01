@@ -253,13 +253,23 @@ pub fn lock_worktree(git: &GitRunner, path: &Path, reason: Option<&str>) -> Resu
 pub fn unlock_worktree(git: &GitRunner, path: &Path) -> Result<()> {
     if is_main_worktree_path(git, path)? {
         let lock_path = main_worktree_lock_path(git)?;
-        std::fs::remove_file(&lock_path)?;
-        return Ok(());
+        match std::fs::remove_file(&lock_path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
     }
 
     let path_str = path.to_string_lossy();
-    git.git(&["worktree", "unlock", path_str.as_ref()])?;
-    Ok(())
+    match git.git(&["worktree", "unlock", path_str.as_ref()]) {
+        Ok(_) => Ok(()),
+        Err(crate::GitError::CommandFailed { ref stderr, .. })
+            if stderr.contains("is not locked") =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn remove_worktree(git: &GitRunner, path: &Path, force: bool) -> Result<()> {
@@ -273,10 +283,33 @@ pub fn remove_worktree(git: &GitRunner, path: &Path, force: bool) -> Result<()> 
     Ok(())
 }
 
-pub fn detach_worktree_head(git: &GitRunner, worktree_path: &Path) -> Result<()> {
+const DETACH_RETRY_ATTEMPTS: usize = 5;
+const DETACH_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn detach_worktree_head_once(git: &GitRunner, worktree_path: &Path) -> Result<()> {
     let path_str = worktree_path.to_string_lossy();
     git.git(&["-C", path_str.as_ref(), "checkout", "--detach"])?;
     Ok(())
+}
+
+pub fn detach_worktree_head_with_retry(git: &GitRunner, worktree_path: &Path) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..DETACH_RETRY_ATTEMPTS {
+        match detach_worktree_head_once(git, worktree_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < DETACH_RETRY_ATTEMPTS {
+                    std::thread::sleep(DETACH_RETRY_BACKOFF);
+                }
+            }
+        }
+    }
+    Err(last_err.expect("DETACH_RETRY_ATTEMPTS is non-zero"))
+}
+
+pub fn detach_worktree_head(git: &GitRunner, worktree_path: &Path) -> Result<()> {
+    detach_worktree_head_with_retry(git, worktree_path)
 }
 
 pub fn checkout_detached_in_worktree(
@@ -672,6 +705,59 @@ detached
         assert!(!lock_file.exists());
         let unlocked_list = list_worktrees(&git).unwrap();
         assert_eq!(unlocked_list[0].locked, None);
+
+        unlock_worktree(&git, &repo_dir).unwrap();
+    }
+
+    #[test]
+    fn test_unlock_linked_worktree_is_idempotent_and_detach_retries_transient_index_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["commit", "--allow-empty", "-m", "initial"])
+            .unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/retry", true, Some("main")).unwrap();
+
+        unlock_worktree(&git, &wt_dir).unwrap();
+        lock_worktree(&git, &wt_dir, Some("saisonnier:run-1")).unwrap();
+        unlock_worktree(&git, &wt_dir).unwrap();
+        unlock_worktree(&git, &wt_dir).unwrap();
+
+        let wt_git_dir = PathBuf::from(
+            git.git(&[
+                "-C",
+                wt_dir.to_string_lossy().as_ref(),
+                "rev-parse",
+                "--git-dir",
+            ])
+            .unwrap(),
+        );
+        let index_lock = if wt_git_dir.is_absolute() {
+            wt_git_dir.join("index.lock")
+        } else {
+            wt_dir.join(wt_git_dir).join("index.lock")
+        };
+        std::fs::write(&index_lock, b"locked").unwrap();
+
+        let lock_to_remove = index_lock.clone();
+        let remover = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            let _ = std::fs::remove_file(lock_to_remove);
+        });
+
+        detach_worktree_head_with_retry(&git, &wt_dir).unwrap();
+        remover.join().unwrap();
+
+        let worktrees = list_worktrees(&git).unwrap();
+        let syrah = worktrees.iter().find(|w| w.short_name == "syrah").unwrap();
+        assert_eq!(syrah.head, WorktreeHead::Detached);
     }
 
     #[test]
