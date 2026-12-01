@@ -244,33 +244,61 @@ fn config_help_section() -> String {
     format_config_help_section(&active_paths, true)
 }
 
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Parcelle Registry & Navigation:",
+        &["list", "plant", "uproot", "visit"],
+    ),
+    (
+        "Suite & Agent Management:",
+        &[
+            "ui",
+            "plugin",
+            "update",
+            "shell-init",
+            "postinstall",
+            "help",
+        ],
+    ),
+];
+
 fn grouped_commands_help() -> String {
-    format!(
-        "{}\n\
-         \x20 {:<12} List ceps and worker status across local and remote parcelles (default) [alias: ls]\n\
-         \x20 {:<12} Register a repository in ~/.config/vignoble/parcelles.toml\n\
-         \x20 {:<12} Remove a registered parcelle from ~/.config/vignoble/parcelles.toml [alias: rm]\n\
-         \x20 {:<12} Visit a parcelle or cep (cd locally or open an SSH + tmux session remotely)\n\n\
-         {}\n\
-         \x20 {:<12} Start the web UI to manage the saisonnier queue, review runs, and resume tasks\n\
-         \x20 {:<12} Manage AI coding-agent skills and activity hooks\n\
-         \x20 {:<12} Update vignoble locally or on registered remote parcelles over SSH\n\
-         \x20 {:<12} Output shell integration wrappers for vignoble and cep and optional tab completions\n\
-         \x20 {:<12} Ensure suite CLI links (sarment, cep, saisonnier) exist and refresh installed agent plugins\n\
-         \x20 {:<12} Print this message or the help of the given subcommand(s)",
-        color_str("Parcelle Registry & Navigation:", "bold"),
-        color_str("list", "cyan"),
-        color_str("plant", "cyan"),
-        color_str("uproot", "cyan"),
-        color_str("visit", "cyan"),
-        color_str("Suite & Agent Management:", "bold"),
-        color_str("ui", "cyan"),
-        color_str("plugin", "cyan"),
-        color_str("update", "cyan"),
-        color_str("shell-init", "cyan"),
-        color_str("postinstall", "cyan"),
-        color_str("help", "cyan"),
-    )
+    let cmd = <Commands as clap::Subcommand>::augment_subcommands(clap::Command::new("vignoble"));
+    COMMAND_GROUPS
+        .iter()
+        .map(|(heading, names)| {
+            let mut section = color_str(heading, "bold");
+            for &name in *names {
+                let sub = cmd.find_subcommand(name);
+                let about = sub
+                    .and_then(|s| s.get_about())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        if name == "help" {
+                            "Print this message or the help of the given subcommand(s)".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                let aliases: Vec<&str> = sub
+                    .map(|s| s.get_visible_aliases().collect())
+                    .unwrap_or_default();
+                let alias_suffix = match aliases.as_slice() {
+                    [] => String::new(),
+                    [single] => format!(" [alias: {}]", single),
+                    many => format!(" [aliases: {}]", many.join(", ")),
+                };
+                section.push_str(&format!(
+                    "\n  {:<12} {}{}",
+                    color_str(name, "cyan"),
+                    about,
+                    alias_suffix
+                ));
+            }
+            section
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn colored_after_help() -> String {
@@ -350,7 +378,7 @@ pub enum Commands {
     #[command(visible_alias = "rm")]
     Uproot(UprootArgs),
 
-    /// Visit a parcelle or cep (cd locally or open an interactive SSH + tmux session remotely)
+    /// Visit a parcelle or cep worktree (cd locally or open an interactive SSH + tmux session remotely)
     Visit(VisitArgs),
 
     /// Update vignoble locally or on registered remote parcelles over SSH
@@ -780,6 +808,68 @@ mod tests {
             Cli::try_parse_from(["vignoble", "api", "--debug", "GET", "/api/state"]).unwrap();
         assert!(api_debug.debug);
         assert!(matches!(api_debug.command, Some(Commands::Api(_))));
+    }
+
+    #[test]
+    fn test_grouped_commands_help_covers_all_visible_subcommands() {
+        let rendered = grouped_commands_help();
+        let grouped_names: Vec<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+
+        let cmd = Cli::command();
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            if sub.is_hide_set() {
+                assert!(
+                    !grouped_names.contains(&name),
+                    "hidden subcommand '{}' should not be in COMMAND_GROUPS",
+                    name
+                );
+                if let Some(about) = sub.get_about() {
+                    assert!(!rendered.contains(&about.to_string()));
+                }
+                continue;
+            }
+            assert!(
+                grouped_names.contains(&name),
+                "visible subcommand '{}' missing from COMMAND_GROUPS",
+                name
+            );
+            let about = sub
+                .get_about()
+                .expect("visible subcommand must have about text")
+                .to_string();
+            assert!(
+                rendered.contains(&about),
+                "grouped_commands_help missing about text for '{}': {}",
+                name,
+                about
+            );
+            let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+            match aliases.as_slice() {
+                [] => {}
+                [single] => assert!(rendered.contains(&format!("[alias: {}]", single))),
+                many => assert!(rendered.contains(&format!("[aliases: {}]", many.join(", ")))),
+            }
+        }
+        for (idx, &name) in grouped_names.iter().enumerate() {
+            assert!(
+                !grouped_names[..idx].contains(&name),
+                "duplicate subcommand '{}' in COMMAND_GROUPS",
+                name
+            );
+            if name != "help" {
+                assert!(
+                    cmd.find_subcommand(name).is_some(),
+                    "COMMAND_GROUPS entry '{}' does not exist on Cli",
+                    name
+                );
+            }
+        }
+        assert!(grouped_names.contains(&"help"));
+        assert!(rendered.contains("Print this message or the help of the given subcommand(s)"));
     }
 
     #[test]

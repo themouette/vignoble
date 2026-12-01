@@ -48,47 +48,58 @@ fn config_help_section() -> String {
     format_config_help_section(&active_paths, true)
 }
 
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Task & Queue Management:",
+        &[
+            "list", "run", "enqueue", "edit", "hold", "unhold", "label", "cancel", "clean",
+        ],
+    ),
+    (
+        "Worker & Run Execution:",
+        &[
+            "logs", "inspect", "resume", "detach", "send", "wait", "tick", "help",
+        ],
+    ),
+];
+
 fn grouped_commands_help() -> String {
-    format!(
-        "{}\n\
-         \x20 {:<10} Show queued tasks, active saisonniers, and recent runs (default) [aliases: status, ls]\n\
-         \x20 {:<10} Start an interactive session in tmux (or one-shot with --print)\n\
-         \x20 {:<10} Enqueue an autonomous task and trigger the worker queue [alias: add]\n\
-         \x20 {:<10} Edit a queued task's prompt or options ($EDITOR or flags)\n\
-         \x20 {:<10} Put one or more queued tasks on hold so workers skip them\n\
-         \x20 {:<10} Release hold on queued tasks and trigger the worker queue\n\
-         \x20 {:<10} Add, update, or remove key:value labels on a queued task or run receipt\n\
-         \x20 {:<10} Remove a queued task or stop an active saisonnier [alias: stop]\n\
-         \x20 {:<10} Remove finished run receipts and release held ceps [aliases: rm, prune]\n\n\
-         {}\n\
-         \x20 {:<10} View or follow (-f) output logs for an active or past run\n\
-         \x20 {:<10} Inspect a queued task or run receipt, prompt, and trailing log output\n\
-         \x20 {:<10} Resume a past run or attach to an active run (follows logs for one-shot runs) [alias: attach]\n\
-         \x20 {:<10} Detach from the current interactive saisonnier tmux session\n\
-         \x20 {:<10} Send a prompt to a running interactive saisonnier session [alias: prompt]\n\
-         \x20 {:<10} Wait for a running saisonnier to finish or request input\n\
-         \x20 {:<10} Claim available ceps for queued tasks and reconcile crashed sessions\n\
-         \x20 {:<10} Print this message or the help of the given subcommand(s)",
-        color_str("Task & Queue Management:", "bold"),
-        color_str("list", "cyan"),
-        color_str("run", "cyan"),
-        color_str("enqueue", "cyan"),
-        color_str("edit", "cyan"),
-        color_str("hold", "cyan"),
-        color_str("unhold", "cyan"),
-        color_str("label", "cyan"),
-        color_str("cancel", "cyan"),
-        color_str("clean", "cyan"),
-        color_str("Worker & Run Execution:", "bold"),
-        color_str("logs", "cyan"),
-        color_str("inspect", "cyan"),
-        color_str("resume", "cyan"),
-        color_str("detach", "cyan"),
-        color_str("send", "cyan"),
-        color_str("wait", "cyan"),
-        color_str("tick", "cyan"),
-        color_str("help", "cyan"),
-    )
+    let cmd = <Commands as clap::Subcommand>::augment_subcommands(clap::Command::new("saisonnier"));
+    COMMAND_GROUPS
+        .iter()
+        .map(|(heading, names)| {
+            let mut section = color_str(heading, "bold");
+            for &name in *names {
+                let sub = cmd.find_subcommand(name);
+                let about = sub
+                    .and_then(|s| s.get_about())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        if name == "help" {
+                            "Print this message or the help of the given subcommand(s)".to_string()
+                        } else {
+                            String::new()
+                        }
+                    });
+                let aliases: Vec<&str> = sub
+                    .map(|s| s.get_visible_aliases().collect())
+                    .unwrap_or_default();
+                let alias_suffix = match aliases.as_slice() {
+                    [] => String::new(),
+                    [single] => format!(" [alias: {}]", single),
+                    many => format!(" [aliases: {}]", many.join(", ")),
+                };
+                section.push_str(&format!(
+                    "\n  {:<10} {}{}",
+                    color_str(name, "cyan"),
+                    about,
+                    alias_suffix
+                ));
+            }
+            section
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn status_format_and_symbols_help_section() -> String {
@@ -234,7 +245,7 @@ pub enum Commands {
     /// Inspect a queued task or run receipt, prompt, and trailing log output
     Inspect(InspectArgs),
 
-    /// Resume a past run or attach to an active run (follows live logs for active one-shot runs)
+    /// Attach to a running worker or resume a finished run in tmux (follows live logs for active one-shot runs)
     #[command(visible_alias = "attach")]
     Resume(ResumeArgs),
 
@@ -487,6 +498,65 @@ mod tests {
     #[test]
     fn test_cli_debug_assert() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn test_grouped_commands_help_covers_all_visible_subcommands() {
+        let rendered = grouped_commands_help();
+        let grouped_names: Vec<&str> = COMMAND_GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+
+        let cmd = Cli::command();
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            if sub.is_hide_set() {
+                assert!(
+                    !grouped_names.contains(&name),
+                    "hidden subcommand '{}' should not be in COMMAND_GROUPS",
+                    name
+                );
+                continue;
+            }
+            assert!(
+                grouped_names.contains(&name),
+                "visible subcommand '{}' missing from COMMAND_GROUPS",
+                name
+            );
+            let about = sub
+                .get_about()
+                .expect("visible subcommand must have about text")
+                .to_string();
+            assert!(
+                rendered.contains(&about),
+                "grouped_commands_help missing about text for '{}': {}",
+                name,
+                about
+            );
+            let aliases: Vec<&str> = sub.get_visible_aliases().collect();
+            match aliases.as_slice() {
+                [] => {}
+                [single] => assert!(rendered.contains(&format!("[alias: {}]", single))),
+                many => assert!(rendered.contains(&format!("[aliases: {}]", many.join(", ")))),
+            }
+        }
+        for (idx, &name) in grouped_names.iter().enumerate() {
+            assert!(
+                !grouped_names[..idx].contains(&name),
+                "duplicate subcommand '{}' in COMMAND_GROUPS",
+                name
+            );
+            if name != "help" {
+                assert!(
+                    cmd.find_subcommand(name).is_some(),
+                    "COMMAND_GROUPS entry '{}' does not exist on Cli",
+                    name
+                );
+            }
+        }
+        assert!(grouped_names.contains(&"help"));
+        assert!(rendered.contains("Print this message or the help of the given subcommand(s)"));
     }
 
     #[test]
