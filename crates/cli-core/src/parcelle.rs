@@ -2,10 +2,11 @@ use crate::config::{
     atomic_write_file, discover_global_config_paths, load_toml_file, PathExpandContext,
 };
 use crate::error::{CliError, Result};
+use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
 
 pub const VIGNOBLE_APP_NAME: &str = "vignoble";
@@ -218,10 +219,103 @@ pub fn derive_remote_parcelle_name(ssh_host: &str, remote_repo_path: &str) -> Re
     Ok(candidate)
 }
 
-/// Resolve a parcelle query across four steps: exact match, unique repository suffix match, unique host prefix match, or error.
-pub fn resolve_parcelle<'a>(
+/// Return true when `raw` starts with a Windows drive prefix (`[A-Za-z]:[/\\]`).
+pub fn is_windows_drive_path(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+/// Return true when `raw` starts with an explicit local path prefix (`.`, `..`, `~`, `/`, or a Windows drive letter).
+pub fn has_explicit_local_prefix(raw: &str) -> bool {
+    if matches!(raw, "." | ".." | "~")
+        || raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with('/')
+        || raw.starts_with("~/")
+        || raw.starts_with(".\\")
+        || raw.starts_with("..\\")
+        || raw.starts_with("~\\")
+    {
+        return true;
+    }
+
+    is_windows_drive_path(raw)
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Expand `query` into a local filesystem candidate path when `query` has an explicit local prefix,
+/// expands to an absolute path, or exists on disk relative to `cwd`.
+pub fn expand_local_query_path(
+    query: &str,
+    cwd: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Option<PathBuf> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let expanded = match expand_ctx {
+        Some(ctx) => ctx.expand_path(trimmed),
+        None => PathBuf::from(trimmed),
+    };
+    let candidate = if expanded.is_absolute() {
+        expanded.clone()
+    } else if let Some(dir) = cwd {
+        dir.join(&expanded)
+    } else {
+        expanded.clone()
+    };
+    if has_explicit_local_prefix(trimmed) || expanded.is_absolute() || candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn normalize_remote_rel_path(path: &str) -> &str {
+    let mut s = path.trim().trim_end_matches('/');
+    loop {
+        if let Some(rest) = s.strip_prefix("~/") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    if matches!(s, "~" | ".") {
+        ""
+    } else {
+        s
+    }
+}
+
+/// Resolve a parcelle query across registered parcelles using optional `cwd` and `~` expansion context.
+pub fn resolve_parcelle_with_context<'a>(
     parcelles: &'a BTreeMap<String, ParcelleConfig>,
     query: &str,
+    cwd: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
 ) -> Result<(&'a str, &'a ParcelleConfig)> {
     let query = query.trim();
     if query.is_empty() {
@@ -272,6 +366,147 @@ pub fn resolve_parcelle<'a>(
         )));
     }
 
+    if !has_explicit_local_prefix(query) {
+        if let Some((q_host, q_path)) = query.split_once(':') {
+            let q_host = q_host.trim();
+            let q_path = q_path.trim();
+            if !q_host.is_empty() && !q_path.is_empty() {
+                let q_path_trimmed = q_path.trim_end_matches('/');
+                let normalized_rel_path = normalize_remote_rel_path(q_path);
+                let derived_name = derive_remote_parcelle_name(q_host, q_path).ok();
+                let q_short_host = short_host_label(q_host);
+
+                let mut path_matches: Vec<(&'a str, &'a ParcelleConfig)> = Vec::new();
+                let mut derived_matches: Vec<(&'a str, &'a ParcelleConfig)> = Vec::new();
+
+                for (name, cfg) in parcelles {
+                    let Some(cfg_host) =
+                        cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty())
+                    else {
+                        continue;
+                    };
+                    let host_matches = cfg_host == q_host
+                        || (!q_short_host.is_empty() && short_host_label(cfg_host) == q_short_host);
+                    if !host_matches {
+                        continue;
+                    }
+
+                    let cfg_path_trimmed = cfg.path.trim().trim_end_matches('/');
+                    let is_exact_path =
+                        !q_path_trimmed.is_empty() && cfg_path_trimmed == q_path_trimmed;
+                    let is_rel_suffix = !normalized_rel_path.is_empty()
+                        && (cfg_path_trimmed.ends_with(&format!("/{normalized_rel_path}"))
+                            || normalize_remote_rel_path(cfg_path_trimmed) == normalized_rel_path);
+
+                    if is_exact_path || is_rel_suffix {
+                        path_matches.push((name.as_str(), cfg));
+                    } else if derived_name.as_deref() == Some(name.as_str()) {
+                        derived_matches.push((name.as_str(), cfg));
+                    }
+                }
+
+                let remote_matches = if !path_matches.is_empty() {
+                    path_matches
+                } else {
+                    derived_matches
+                };
+
+                if remote_matches.len() == 1 {
+                    return Ok(remote_matches[0]);
+                }
+                if remote_matches.len() > 1 {
+                    let names: Vec<&str> = remote_matches.iter().map(|(n, _)| *n).collect();
+                    return Err(CliError::Parcelle(format!(
+                        "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+                        names.join(", ")
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(candidate) = expand_local_query_path(query, cwd, expand_ctx) {
+        let mut local_candidates: Vec<PathBuf> = Vec::new();
+        let mut push_candidate = |p: &Path| {
+            let lexical = normalize_lexical_path(p);
+            if !local_candidates.contains(&lexical) {
+                local_candidates.push(lexical);
+            }
+            if let Ok(canon) = p.canonicalize() {
+                if !local_candidates.contains(&canon) {
+                    local_candidates.push(canon);
+                }
+            }
+        };
+
+        push_candidate(&candidate);
+
+        if candidate.exists() {
+            let probe_dir = if candidate.is_dir() {
+                Some(candidate.as_path())
+            } else {
+                candidate.parent().filter(|p| p.is_dir())
+            };
+            if let Some(dir) = probe_dir {
+                let git = GitRunner::new(dir, false);
+                if has_explicit_local_prefix(query) {
+                    if let Ok(main_root) = git.main_repo_root() {
+                        push_candidate(&main_root);
+                    }
+                } else if let Ok(wt_top) = git.ensure_git_repository() {
+                    let cand_canon = candidate
+                        .canonicalize()
+                        .unwrap_or_else(|_| candidate.clone());
+                    let top_canon = wt_top.canonicalize().unwrap_or(wt_top);
+                    if cand_canon == top_canon {
+                        if let Ok(main_root) = git.main_repo_root() {
+                            push_candidate(&main_root);
+                        }
+                    }
+                }
+            }
+        }
+
+        let local_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+            .iter()
+            .filter(|(_, cfg)| {
+                if !cfg.is_local() {
+                    return false;
+                }
+                let raw_cfg_path = cfg.path.trim();
+                if raw_cfg_path.is_empty() {
+                    return false;
+                }
+                let expanded_cfg = match expand_ctx {
+                    Some(ctx) => ctx.expand_path(raw_cfg_path),
+                    None => PathBuf::from(raw_cfg_path),
+                };
+                let cfg_lexical = normalize_lexical_path(&expanded_cfg);
+                if local_candidates.contains(&cfg_lexical) {
+                    return true;
+                }
+                if let Ok(cfg_canon) = expanded_cfg.canonicalize() {
+                    if local_candidates.contains(&cfg_canon) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .map(|(name, cfg)| (name.as_str(), cfg))
+            .collect();
+
+        if local_matches.len() == 1 {
+            return Ok(local_matches[0]);
+        }
+        if local_matches.len() > 1 {
+            let names: Vec<&str> = local_matches.iter().map(|(n, _)| *n).collect();
+            return Err(CliError::Parcelle(format!(
+                "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+                names.join(", ")
+            )));
+        }
+    }
+
     if parcelles.is_empty() {
         return Err(CliError::Parcelle(format!(
             "Unknown parcelle '{query}'. Configure [parcelle.{query}] with 'host' and 'path' in ~/.config/vignoble/config.toml."
@@ -285,6 +520,16 @@ pub fn resolve_parcelle<'a>(
     )))
 }
 
+/// Resolve a parcelle query across exact match, unique repository suffix, unique host prefix, remote `[user@]host:path`, or local path.
+pub fn resolve_parcelle<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    let cwd = std::env::current_dir().ok();
+    let expand_ctx = PathExpandContext::from_env().ok();
+    resolve_parcelle_with_context(parcelles, query, cwd.as_deref(), expand_ctx.as_ref())
+}
+
 /// Alias for `resolve_parcelle`.
 pub fn resolve_parcelle_name<'a>(
     parcelles: &'a BTreeMap<String, ParcelleConfig>,
@@ -295,16 +540,35 @@ pub fn resolve_parcelle_name<'a>(
 
 /// Split a `<parcelle>[:<cep>]` target into the parcelle query and optional cep name.
 pub fn parse_parcelle_cep_target(target: &str) -> (&str, Option<&str>) {
-    match target.split_once(':') {
-        Some((parcelle, cep)) => {
-            let cep = cep.trim();
-            (
-                parcelle.trim(),
-                if cep.is_empty() { None } else { Some(cep) },
-            )
-        }
-        None => (target.trim(), None),
+    let trimmed = target.trim();
+    let Some((first_left, first_right)) = trimmed.split_once(':') else {
+        return (trimmed, None);
+    };
+    let first_left = first_left.trim();
+    let first_right = first_right.trim();
+    if first_right.is_empty() {
+        return (first_left, None);
     }
+
+    if let Some((host_and_path, cep)) = trimmed.rsplit_once(':') {
+        if host_and_path.contains(':') {
+            let cep = cep.trim();
+            return (
+                host_and_path.trim(),
+                if cep.is_empty() { None } else { Some(cep) },
+            );
+        }
+    }
+
+    if first_right.contains('/')
+        || first_right.starts_with('~')
+        || first_right.starts_with('.')
+        || first_left.contains('@')
+    {
+        return (trimmed, None);
+    }
+
+    (first_left, Some(first_right))
 }
 
 /// Alias for `parse_parcelle_cep_target`.
@@ -735,6 +999,174 @@ mod tests {
         assert_eq!(
             unknown.to_string(),
             "Unknown parcelle 'nonexistent'. Configured parcelles: devbox/api, devbox/web-ui, staging/web-ui"
+        );
+    }
+
+    #[test]
+    fn test_resolve_parcelle_matches_remote_host_path_and_disambiguates_same_host_basenames() {
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "workspace-w-ouessant/web-ui".to_string(),
+            ParcelleConfig::remote("user@workspace-w-ouessant", "/home/user/dd/web-ui"),
+        );
+
+        assert_eq!(
+            resolve_parcelle(&parcelles, "workspace-w-ouessant:dd/web-ui")
+                .unwrap()
+                .0,
+            "workspace-w-ouessant/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "user@workspace-w-ouessant:/home/user/dd/web-ui")
+                .unwrap()
+                .0,
+            "workspace-w-ouessant/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "workspace-w-ouessant:~/dd/web-ui")
+                .unwrap()
+                .0,
+            "workspace-w-ouessant/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "workspace-w-ouessant:./dd/web-ui/")
+                .unwrap()
+                .0,
+            "workspace-w-ouessant/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&parcelles, "workspace-w-ouessant:~/symlinked/web-ui")
+                .unwrap()
+                .0,
+            "workspace-w-ouessant/web-ui"
+        );
+
+        let mut multi = BTreeMap::new();
+        multi.insert(
+            "host/web-ui".to_string(),
+            ParcelleConfig::remote("user@host", "/home/user/a/web-ui"),
+        );
+        multi.insert(
+            "host/b-web-ui".to_string(),
+            ParcelleConfig::remote("user@host", "/home/user/b/web-ui"),
+        );
+
+        assert_eq!(
+            resolve_parcelle(&multi, "host:a/web-ui").unwrap().0,
+            "host/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&multi, "host:b/web-ui").unwrap().0,
+            "host/b-web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle(&multi, "user@host:~/b/web-ui").unwrap().0,
+            "host/b-web-ui"
+        );
+
+        let ambig = resolve_parcelle(&multi, "host:web-ui").unwrap_err();
+        assert!(
+            ambig
+                .to_string()
+                .contains("Ambiguous parcelle 'host:web-ui'")
+                && ambig.to_string().contains("host/b-web-ui, host/web-ui"),
+            "unexpected error: {ambig}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_parcelle_matches_local_filesystem_paths_and_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let repo_dir = home_dir.join("work").join("web-ui");
+        let subdir = repo_dir.join("packages").join("app");
+        let linked_wt = tmp.path().join("worktrees").join("syrah");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::create_dir_all(linked_wt.parent().unwrap()).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&repo_dir, &["config", "user.name", "Test User"]);
+        run_git(&repo_dir, &["commit", "--allow-empty", "-m", "initial"]);
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                linked_wt.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+
+        let canonical_repo = repo_dir.canonicalize().unwrap();
+        let ctx = PathExpandContext::for_home(&home_dir);
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert(
+            "work/web-ui".to_string(),
+            ParcelleConfig::local(canonical_repo.to_string_lossy().into_owned()),
+        );
+
+        assert_eq!(
+            resolve_parcelle_with_context(&parcelles, ".", Some(&repo_dir), Some(&ctx))
+                .unwrap()
+                .0,
+            "work/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle_with_context(&parcelles, "..", Some(&subdir), Some(&ctx))
+                .unwrap()
+                .0,
+            "work/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle_with_context(
+                &parcelles,
+                "~/work/web-ui",
+                Some(tmp.path()),
+                Some(&ctx)
+            )
+            .unwrap()
+            .0,
+            "work/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle_with_context(
+                &parcelles,
+                "./web-ui",
+                Some(&home_dir.join("work")),
+                Some(&ctx)
+            )
+            .unwrap()
+            .0,
+            "work/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle_with_context(&parcelles, ".", Some(&linked_wt), Some(&ctx))
+                .unwrap()
+                .0,
+            "work/web-ui"
+        );
+        assert_eq!(
+            resolve_parcelle_with_context(
+                &parcelles,
+                linked_wt.to_str().unwrap(),
+                Some(tmp.path()),
+                Some(&ctx),
+            )
+            .unwrap()
+            .0,
+            "work/web-ui"
         );
     }
 

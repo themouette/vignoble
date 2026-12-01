@@ -211,6 +211,10 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
+
     /// Turn on debug output
     #[arg(long = "debug", env = "SAISONNIER_DEBUG", global = true)]
     pub debug: bool,
@@ -293,6 +297,31 @@ impl Commands {
             Commands::Wait(a) => a.parcelle.clone(),
             Commands::Tick(a) => a.parcelle.clone(),
         })
+    }
+
+    fn apply_top_level_parcelle(&mut self, top_parcelle: Option<String>) {
+        let Some(p) = top_parcelle.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        match self {
+            Commands::List(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Run(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Enqueue(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Edit(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Hold(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Unhold(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Label(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Cancel(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Clean(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Logs(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Inspect(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Resume(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Detach(_) => {}
+            Commands::Send(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Wait(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            Commands::Tick(a) if a.parcelle.is_none() => a.parcelle = Some(p),
+            _ => {}
+        }
     }
 
     fn clear_parcelle(&mut self) {
@@ -413,6 +442,7 @@ pub fn run(cli: Cli) -> Result<()> {
     let mut command = cli
         .command
         .unwrap_or_else(|| Commands::List(ListArgs::default()));
+    command.apply_top_level_parcelle(cli.parcelle);
 
     if let Commands::Detach(args) = &command {
         return detach::execute(args);
@@ -423,8 +453,13 @@ pub fn run(cli: Cli) -> Result<()> {
         let git = GitRunner::new(&cwd, cli.debug);
         let main_root = git.main_repo_root().ok();
         let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
-        let (resolved_name, parcelle_cfg) =
-            cli_core::parcelle::resolve_parcelle(&config.parcelles, &parcelle_query)?;
+        let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
+        let (resolved_name, parcelle_cfg) = cli_core::parcelle::resolve_parcelle_with_context(
+            &config.parcelles,
+            &parcelle_query,
+            Some(&cwd),
+            expand_ctx.as_ref(),
+        )?;
         if parcelle_cfg.is_local() {
             let target_path = PathBuf::from(&parcelle_cfg.path);
             let local_ctx = build_local_context_at(&target_path, Some(resolved_name), cli.debug)?;
