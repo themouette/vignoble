@@ -1,6 +1,7 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts, resolve_run_target,
+        is_worktree_owned_by_run, reconcile_running_receipts, resolve_prompt_input,
+        resolve_run_target,
         wait::{self, WaitArgs, WaitUntil},
         ExecutionContext,
     },
@@ -8,14 +9,12 @@ use crate::{
     store::RunStatus,
     tmux,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL};
 use git_core::worktree::{
     clear_agent_marker, list_agent_markers, list_worktrees, set_agent_marker,
 };
-use std::fs;
-use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 #[derive(Args, Debug, Clone)]
@@ -55,51 +54,14 @@ pub struct SendArgs {
     pub parcelle: Option<String>,
 }
 
-fn resolve_prompt(args: &SendArgs) -> Result<String> {
-    if let Some(ref text) = args.prompt {
-        if !text.trim().is_empty() {
-            return Ok(text.clone());
-        }
-    }
-
-    if let Some(ref path) = args.file {
-        let content = if path.as_os_str() == "-" {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("Failed to read prompt from stdin")?;
-            buf
-        } else {
-            fs::read_to_string(path)
-                .with_context(|| format!("Failed to read prompt file {}", path.display()))?
-        };
-        if content.trim().is_empty() {
-            bail!("Prompt file is empty");
-        }
-        return Ok(content);
-    }
-
-    if let Some(ref text) = args.prompt_arg {
-        if !text.trim().is_empty() {
-            return Ok(text.clone());
-        }
-    }
-
-    if !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("Failed to read prompt from stdin")?;
-        if !buf.trim().is_empty() {
-            return Ok(buf);
-        }
-    }
-
-    bail!("No prompt provided. Pass a prompt argument, --prompt, --file, or pipe via stdin.")
-}
-
 pub fn execute(ctx: &ExecutionContext, args: &SendArgs) -> Result<()> {
-    let prompt = resolve_prompt(args)?;
+    let prompt = resolve_prompt_input(
+        args.prompt.as_deref(),
+        args.file.as_deref(),
+        args.prompt_arg.as_deref(),
+        true,
+    )?
+    .unwrap_or_default();
 
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec![
