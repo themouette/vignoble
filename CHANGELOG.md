@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-01
+
 ### Changed
 - `saisonnier`: make `saisonnier attach` and `saisonnier resume` automatically stream live logs (`logs -f`) when targeting an active non-interactive one-shot (`enqueue` / `run -p`) run instead of attaching to a blank `tmux` pane.
 
@@ -108,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/themouette/vignoble/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/themouette/vignoble/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/themouette/vignoble/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/themouette/vignoble/compare/v0.3.2...v0.3.3
