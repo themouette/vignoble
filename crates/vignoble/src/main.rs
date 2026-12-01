@@ -100,18 +100,105 @@ end"#,
     )
 }
 
-/// Render the shell wrapper functions for `cep` (`cep`, `cep-dev`, `cep-debug`) in the target shell.
+fn render_parcelle_bash_zsh_wrapper(bin_name: &str) -> String {
+    format!(
+        r#"{bin}() {{
+  if [ "$1" = "visit" ] && [ -t 1 ]; then
+    local _parcelle_arg _parcelle_eval=1 _parcelle_out
+    for _parcelle_arg in "${{@:2}}"; do
+      case "$_parcelle_arg" in
+        -h|--help|--print-path|--no-cd) _parcelle_eval=0; break ;;
+      esac
+    done
+    if [ "$_parcelle_eval" = 1 ]; then
+      _parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out"
+    else
+      command {bin} "$@"
+    fi
+  elif [ "$1" = "claim" ] && [ -t 1 ]; then
+    local _parcelle_arg _parcelle_eval=1 _parcelle_out
+    for _parcelle_arg in "${{@:2}}"; do
+      case "$_parcelle_arg" in
+        -h|--help|--print-path|--no-cd) _parcelle_eval=0; break ;;
+      esac
+    done
+    if [ "$_parcelle_eval" = 1 ]; then
+      _parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out"
+    else
+      command {bin} "$@"
+    fi
+  else
+    command {bin} "$@"
+  fi
+}}"#,
+        bin = bin_name
+    )
+}
+
+fn render_parcelle_fish_wrapper(bin_name: &str) -> String {
+    format!(
+        r#"function {bin}
+    if test "$argv[1]" = "visit"; and isatty stdout
+        set -l _parcelle_eval 1
+        for _parcelle_arg in $argv[2..-1]
+            switch $_parcelle_arg
+                case -h --help --print-path --no-cd
+                    set _parcelle_eval 0
+                    break
+            end
+        end
+        if test $_parcelle_eval -eq 1
+            set -l _parcelle_out (command {bin} visit --shell-eval $argv[2..-1])
+            and eval $_parcelle_out
+        else
+            command {bin} $argv
+        end
+    else if test "$argv[1]" = "claim"; and isatty stdout
+        set -l _parcelle_eval 1
+        for _parcelle_arg in $argv[2..-1]
+            switch $_parcelle_arg
+                case -h --help --print-path --no-cd
+                    set _parcelle_eval 0
+                    break
+            end
+        end
+        if test $_parcelle_eval -eq 1
+            set -l _parcelle_out (command {bin} claim --shell-eval $argv[2..-1])
+            and eval $_parcelle_out
+        else
+            command {bin} $argv
+        end
+    else
+        command {bin} $argv
+    end
+end"#,
+        bin = bin_name
+    )
+}
+
+/// Render the shell wrapper functions for `cep` and `parcelle` in the target shell.
 pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
-    let bins = ["cep", "cep-dev", "cep-debug"];
+    let cep_bins = ["cep", "cep-dev", "cep-debug"];
+    let parcelle_bins = ["parcelle", "parcelle-dev", "parcelle-debug"];
     let wrapper = match shell {
-        Shell::Bash | Shell::Zsh => bins
+        Shell::Bash | Shell::Zsh => cep_bins
             .iter()
             .map(|b| render_bash_zsh_wrapper(b))
+            .chain(
+                parcelle_bins
+                    .iter()
+                    .map(|b| render_parcelle_bash_zsh_wrapper(b)),
+            )
             .collect::<Vec<_>>()
             .join("\n"),
-        Shell::Fish => bins
+        Shell::Fish => cep_bins
             .iter()
             .map(|b| render_fish_wrapper(b))
+            .chain(
+                parcelle_bins
+                    .iter()
+                    .map(|b| render_parcelle_fish_wrapper(b)),
+            )
             .collect::<Vec<_>>()
             .join("\n"),
     };
@@ -161,7 +248,7 @@ enum Commands {
     /// Ensure suite CLI links (sarment, cep, saisonnier, parcelle) exist and refresh installed agent plugins
     Postinstall(PostinstallArgs),
 
-    /// Output shell integration wrapper for cep and optional tab completions
+    /// Output shell integration wrappers for cep and parcelle and optional tab completions
     ShellInit {
         /// Target shell (auto-detected from $SHELL when omitted)
         #[arg(long, value_enum)]
@@ -512,6 +599,17 @@ mod tests {
             r#"_cep_out="$(command cep claim --shell-eval "${@:2}")" && eval "$_cep_out""#
         ));
         assert!(out.contains(r#"command cep "$@""#));
+
+        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+            assert!(out.contains(&format!("{bin}() {{")));
+            assert!(out.contains(&format!(
+                r#"_parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+            )));
+            assert!(out.contains(&format!(
+                r#"_parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+            )));
+            assert!(out.contains(&format!(r#"command {bin} "$@""#)));
+        }
     }
 
     #[test]
@@ -521,6 +619,17 @@ mod tests {
         assert!(out.contains(r#"eval "$(command cep cd --shell-eval "${@:2}")""#));
         assert!(out.contains(r#"elif [ "$1" = "claim" ] && [ -t 1 ]; then"#));
         assert!(out.contains(r#"command cep "$@""#));
+
+        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+            assert!(out.contains(&format!("{bin}() {{")));
+            assert!(out.contains(&format!(
+                r#"_parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+            )));
+            assert!(out.contains(&format!(
+                r#"_parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+            )));
+            assert!(out.contains(&format!(r#"command {bin} "$@""#)));
+        }
     }
 
     #[test]
@@ -533,6 +642,18 @@ mod tests {
         assert!(out.contains("set -l _cep_out (command cep claim --shell-eval $argv[2..-1])"));
         assert!(out.contains("and eval $_cep_out"));
         assert!(out.contains("command cep $argv"));
+
+        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+            assert!(out.contains(&format!("function {bin}")));
+            assert!(out.contains(&format!(
+                "set -l _parcelle_out (command {bin} visit --shell-eval $argv[2..-1])"
+            )));
+            assert!(out.contains(&format!(
+                "set -l _parcelle_out (command {bin} claim --shell-eval $argv[2..-1])"
+            )));
+            assert!(out.contains("and eval $_parcelle_out"));
+            assert!(out.contains(&format!("command {bin} $argv")));
+        }
     }
 
     #[test]
@@ -544,6 +665,8 @@ mod tests {
             assert!(out.contains("cep"));
             assert!(out.contains("saisonnier"));
             assert!(out.contains("parcelle"));
+            assert!(out.contains("visit"));
+            assert!(out.contains("uproot"));
             assert!(out.contains("filter"));
         }
     }

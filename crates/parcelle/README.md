@@ -10,6 +10,12 @@ curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh
 
 This installs `vignoble`, `sarment`, `cep`, `saisonnier`, and `parcelle` to `~/.local/bin`.
 
+Enable `parcelle visit` and `parcelle claim` shell navigation and tab completions (`~/.zshrc` or `~/.bashrc`):
+
+```bash
+eval "$(vignoble shell-init --with-completion)"
+```
+
 ## Usage
 
 ```bash
@@ -20,6 +26,18 @@ parcelle list --json
 # Filter inventory to a single parcelle (supports 4-step short-name resolution)
 parcelle list web-ui
 parcelle ls devbox --json
+
+# Visit a local or remote parcelle or cep (`cd` locally or interactive `ssh -t` + `tmux` remotely)
+parcelle visit web-ui:syrah
+parcelle visit devbox/web-ui:syrah
+
+# Claim an available cep on a local or remote parcelle and switch into it
+parcelle claim --create -b feat/login -m "working on login" web-ui
+parcelle claim --create devbox/web-ui
+
+# Detach HEAD or release a cep back to the pool on a local or remote parcelle
+parcelle detach web-ui:syrah
+parcelle release --no-tick devbox/web-ui:syrah
 
 # Register the current Git repository in ~/.config/vignoble/parcelles.toml
 # (resolves the canonical main repository root even when invoked inside a linked cep worktree)

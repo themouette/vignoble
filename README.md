@@ -6,7 +6,7 @@ A fast, Git-native workflow suite for managing long-living worktree pools (**`ce
 - **`cep`**: Long-living, reusable worktrees named after French grape varieties (*cépages*) with claim/release exclusivity
 - **`sarment`**: Branch sync status and stage waterfall (`dev` → `staging` → `preprod` → `prod`) with safe cleanup
 - **`saisonnier`**: Self-draining autonomous task queue running configured coding agents across your `cep` pool
-- **`parcelle`**: Multi-repository workspace manager (`list`, `plant`, `uproot`) across local and remote parcelles
+- **`parcelle`**: Multi-repository workspace manager (`list`, `visit`, `claim`, `detach`, `release`, `plant`, `uproot`) across local and remote parcelles
 
 ## Install
 
@@ -14,7 +14,7 @@ A fast, Git-native workflow suite for managing long-living worktree pools (**`ce
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-Enable `cep cd` navigation and tab completions in your shell (`~/.zshrc` or `~/.bashrc`):
+Enable `cep cd` and `parcelle visit` / `parcelle claim` navigation and tab completions in your shell (`~/.zshrc` or `~/.bashrc`):
 
 ```bash
 eval "$(vignoble shell-init --with-completion)"
@@ -76,6 +76,10 @@ saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote p
 ```bash
 parcelle                                            # List ceps and worker status across current, local, and remote parcelles
 parcelle list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
+parcelle visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
+parcelle claim --create -b feat/auth web-ui         # Claim a free cep (creating one if needed) and switch into it
+parcelle detach web-ui:syrah                        # Detach HEAD in a local or remote cep while keeping its claim lock
+parcelle release --no-tick devbox/web-ui:syrah      # Release a local or remote cep back to the pool
 parcelle plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
 parcelle plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
 parcelle plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')

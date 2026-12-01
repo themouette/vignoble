@@ -1463,6 +1463,7 @@ name = "parcelle"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "cep",
  "clap",
  "cli-core",
  "console 0.15.11",

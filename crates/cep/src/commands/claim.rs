@@ -2,7 +2,7 @@ use crate::{
     commands::{ensure_not_managed_saisonnier, ExecutionContext},
     names::pick_unused_cepage,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::{
@@ -55,29 +55,75 @@ pub struct ClaimArgs {
     pub shell_eval: bool,
 }
 
-pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
+#[derive(Debug, Clone)]
+pub struct ClaimWorktreeSpec<'a> {
+    pub target: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub base: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub create: bool,
+    pub force: bool,
+    pub parcelle_label: Option<&'a str>,
+}
+
+/// Claim or create a worktree in `ctx` and return `(short_name, path, pre_claim_worktrees)`.
+pub fn claim_worktree_in_context(
+    ctx: &ExecutionContext,
+    spec: &ClaimWorktreeSpec<'_>,
+) -> Result<(String, PathBuf, Vec<git_core::WorktreeInfo>)> {
     ensure_not_managed_saisonnier("claim")?;
     let worktrees = list_worktrees(&ctx.git)?;
-    let base_ref = ctx.config.resolve_base_ref(&ctx.git, args.base.as_deref());
+    let base_ref = ctx.config.resolve_base_ref(&ctx.git, spec.base);
 
-    let (wt_name, wt_path, was_detached): (String, PathBuf, bool) = match &args.target {
+    let (wt_name, wt_path, was_detached): (String, PathBuf, bool) = match spec.target {
         Some(target) => {
-            let wt = resolve_worktree_target(&ctx.git, &worktrees, target)
-                .ok_or_else(|| anyhow!("No worktree matching '{}'", target))?;
-            if wt.is_main {
-                bail!("Cannot claim the main repository worktree");
-            }
-            if wt.locked.is_some() {
-                if !args.force {
-                    bail!(
-                        "Worktree '{}' is already claimed. Pass '--force' to override.",
-                        wt.short_name
-                    );
+            if let Some(wt) = resolve_worktree_target(&ctx.git, &worktrees, target) {
+                if wt.is_main {
+                    if let Some(parcelle_name) = spec.parcelle_label {
+                        bail!(
+                            "Cannot claim the main repository worktree in parcelle '{}'",
+                            parcelle_name
+                        );
+                    }
+                    bail!("Cannot claim the main repository worktree");
                 }
-                unlock_worktree(&ctx.git, &wt.path)?;
+                if wt.locked.is_some() {
+                    if !spec.force {
+                        if let Some(parcelle_name) = spec.parcelle_label {
+                            bail!(
+                                "Worktree '{}:{}' is already claimed. Pass '--force' to override.",
+                                parcelle_name,
+                                wt.short_name
+                            );
+                        }
+                        bail!(
+                            "Worktree '{}' is already claimed. Pass '--force' to override.",
+                            wt.short_name
+                        );
+                    }
+                    unlock_worktree(&ctx.git, &wt.path)?;
+                }
+                let detached = matches!(wt.head, WorktreeHead::Detached);
+                (wt.short_name, wt.path, detached)
+            } else if spec.create {
+                crate::commands::create::validate_worktree_name(target)?;
+                let new_path = ctx
+                    .config
+                    .resolve_worktree_path(&ctx.main_repo_root, target);
+                if let Some(parent) = new_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
+                (target.to_string(), new_path, true)
+            } else if let Some(parcelle_name) = spec.parcelle_label {
+                bail!(
+                    "No worktree matching '{}' in parcelle '{}'",
+                    target,
+                    parcelle_name
+                );
+            } else {
+                bail!("No worktree matching '{}'", target);
             }
-            let detached = matches!(wt.head, WorktreeHead::Detached);
-            (wt.short_name, wt.path, detached)
         }
         None => {
             let candidate = worktrees
@@ -93,7 +139,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
             if let Some(wt) = candidate {
                 let detached = matches!(wt.head, WorktreeHead::Detached);
                 (wt.short_name.clone(), wt.path.clone(), detached)
-            } else if args.create {
+            } else if spec.create {
                 let existing_names: HashSet<String> =
                     worktrees.iter().map(|wt| wt.short_name.clone()).collect();
                 let new_name = pick_unused_cepage(&existing_names);
@@ -105,6 +151,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
                 }
                 add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
                 (new_name, new_path, true)
+            } else if let Some(parcelle_name) = spec.parcelle_label {
+                bail!(
+                    "No unclaimed worktree available in parcelle '{}'. Pass '--create' to create one.",
+                    parcelle_name
+                );
             } else {
                 bail!(
                     "No unclaimed worktree available in the pool. Run 'cep create' or pass '--create'."
@@ -113,14 +164,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
         }
     };
 
-    let lock_reason = args
-        .reason
-        .as_deref()
-        .or(args.branch.as_deref())
-        .unwrap_or("claimed");
+    let lock_reason = spec.reason.or(spec.branch).unwrap_or("claimed");
     lock_worktree(&ctx.git, &wt_path, Some(lock_reason))?;
 
-    if let Some(branch) = &args.branch {
+    if let Some(branch) = spec.branch {
         let exists = ctx.git.branch_exists(branch, None);
         checkout_branch_in_worktree(&ctx.git, &wt_path, branch, !exists, base_ref.as_deref())?;
     } else if was_detached {
@@ -130,6 +177,21 @@ pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
             }
         }
     }
+
+    Ok((wt_name, wt_path, worktrees))
+}
+
+pub fn execute(ctx: &ExecutionContext, args: &ClaimArgs) -> Result<()> {
+    let spec = ClaimWorktreeSpec {
+        target: args.target.as_deref(),
+        branch: args.branch.as_deref(),
+        base: args.base.as_deref(),
+        reason: args.reason.as_deref(),
+        create: args.create,
+        force: args.force,
+        parcelle_label: None,
+    };
+    let (wt_name, wt_path, worktrees) = claim_worktree_in_context(ctx, &spec)?;
 
     if args.print_path {
         println!("{}", wt_path.display());

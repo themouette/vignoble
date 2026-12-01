@@ -9,6 +9,7 @@ description = "Manage local and remote repositories across your vignoble workspa
 
 [dependencies]
 anyhow.workspace = true
+cep = { path = "../cep" }
 clap.workspace = true
 cli-core = { path = "../cli-core" }
 console.workspace = true
