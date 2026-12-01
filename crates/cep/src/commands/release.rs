@@ -245,16 +245,15 @@ fn read_saisonnier_receipt_raw(git: &GitRunner, run_id: &str) -> Option<String> 
     std::fs::read_to_string(receipt_path).ok()
 }
 
-fn live_saisonnier_tmux_session(git: &GitRunner, run_id: &str) -> Option<String> {
-    let raw = read_saisonnier_receipt_raw(git, run_id)?;
-    let session = extract_json_string_field(&raw, "tmux_session")?;
+fn existing_saisonnier_tmux_session_from_raw(raw: &str) -> Option<String> {
+    let session = extract_json_string_field(raw, "tmux_session")?;
     if session.is_empty() {
         return None;
     }
 
     let socket = cli_core::tmux_socket_name();
     let exact = format!("={}", session);
-    let alive = Command::new("tmux")
+    let exists = Command::new("tmux")
         .env_remove("TMUX")
         .args(["-L", &socket, "has-session", "-t", &exact])
         .stdin(Stdio::null())
@@ -263,22 +262,52 @@ fn live_saisonnier_tmux_session(git: &GitRunner, run_id: &str) -> Option<String>
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if alive {
+    if exists {
         Some(session)
     } else {
         None
     }
 }
 
-fn is_saisonnier_session_alive(git: &GitRunner, run_id: &str) -> bool {
-    if live_saisonnier_tmux_session(git, run_id).is_some() {
-        return true;
+fn is_tmux_session_active(session: &str) -> bool {
+    let socket = cli_core::tmux_socket_name();
+    let target = format!("={}:", session);
+    let output = Command::new("tmux")
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "list-panes",
+            "-t",
+            &target,
+            "-F",
+            "#{pane_dead}\t#{pane_start_command}",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if cli_core::is_tmux_pane_dead_or_resurrected_output(&stdout) {
+                return false;
+            }
+        }
     }
+    true
+}
+
+fn is_saisonnier_session_alive(git: &GitRunner, run_id: &str) -> bool {
     let Some(raw) = read_saisonnier_receipt_raw(git, run_id) else {
         return false;
     };
     if extract_json_string_field(&raw, "status").as_deref() != Some("running") {
         return false;
+    }
+    if let Some(session) = existing_saisonnier_tmux_session_from_raw(&raw) {
+        if is_tmux_session_active(&session) {
+            return true;
+        }
     }
     if let Some(pid) = extract_json_u32_field(&raw, "pid") {
         return is_pid_alive(pid);
@@ -306,7 +335,10 @@ fn is_pid_alive(pid: u32) -> bool {
 }
 
 fn kill_saisonnier_tmux_session_if_alive(git: &GitRunner, run_id: &str) {
-    let Some(session) = live_saisonnier_tmux_session(git, run_id) else {
+    let Some(raw) = read_saisonnier_receipt_raw(git, run_id) else {
+        return;
+    };
+    let Some(session) = existing_saisonnier_tmux_session_from_raw(&raw) else {
         return;
     };
     let socket = cli_core::tmux_socket_name();

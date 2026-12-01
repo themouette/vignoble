@@ -6955,3 +6955,301 @@ run = "echo clean agent exit"
     assert_eq!(syrah.locked, None);
     assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_tmux_resurrect_duplicate_session_retry_and_zombie_pane_reconciliation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::setup(&["syrah"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo '{"event":"saved"}' > "$SAISONNIER_SESSION_PATH"
+'''
+resume = '''
+echo "resumed after collision" > resumed.txt
+git add resumed.txt
+git commit -m "Complete resumed run"
+'''
+"#,
+    );
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/resurrect-collision",
+            "Initial zero-commit run",
+        ])
+        .assert()
+        .success();
+
+    let receipt = env
+        .store()
+        .find_receipt_by_branch("feat/resurrect-collision")
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.status, RunStatus::NoChanges);
+
+    let fake_bin_dir = env._tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let tmux_log = env._tmp.path().join("tmux-resurrect.log");
+    let stale_session_marker = env._tmp.path().join("stale-session-exists");
+    fs::write(&stale_session_marker, "1").unwrap();
+
+    let fake_tmux = fake_bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  has-session)
+    if [ -f '{stale}' ]; then exit 0; fi
+    exit 1
+    ;;
+  kill-session)
+    rm -f '{stale}'
+    exit 0
+    ;;
+  new-session)
+    if [ -f '{stale}' ]; then
+      echo "duplicate session: saisonnier-{run_id}" >&2
+      exit 1
+    fi
+    for last; do :; done
+    exec /bin/sh -c "$last"
+    ;;
+  attach-session|switch-client|set-option|bind-key|list-sessions)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+            log = tmux_log.display(),
+            stale = stale_session_marker.display(),
+            run_id = receipt.run_id,
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path_with_fakes = std::ffi::OsString::from(&fake_bin_dir);
+    path_with_fakes.push(":");
+    path_with_fakes.push(&orig_path);
+
+    // Scenario 1: A finished run has a duplicate resurrected tmux session.
+    // Resuming the run kills the duplicate session, retries new-session, and completes the work.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["resume", "--tmux", &receipt.run_id])
+        .assert()
+        .success();
+
+    let resumed = env.store().read_receipt(&receipt.run_id).unwrap();
+    assert_eq!(resumed.status, RunStatus::Completed);
+    let logged_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(logged_calls.contains(&format!("has-session -t =saisonnier-{}", receipt.run_id)));
+    assert!(logged_calls.contains(&format!("kill-session -t =saisonnier-{}", receipt.run_id)));
+    assert!(logged_calls.contains("set-option -g @continuum-restore off"));
+    assert!(logged_calls.contains("set-option -g @workspaces-restore-state ready"));
+    assert!(logged_calls.contains("set-option -g @resurrect-dir /dev/null"));
+    assert!(logged_calls.contains(&format!(
+        "set-option -t =saisonnier-{}: remain-on-exit off",
+        receipt.run_id
+    )));
+
+    // Scenario 2: A running receipt points to a tmux-resurrect zombie pane.
+    // Listing runs kills the zombie tmux session and reconciles the run as crashed.
+    let zombie_run_id = "20261201-175355988-b4d76f".to_string();
+    let zombie_session = format!("saisonnier-{}", zombie_run_id);
+    let sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: zombie_run_id.clone(),
+            task_id: "20261201-175355988-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/zombie-pane".to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: sha.clone(),
+            end_sha: None,
+            profile: "worker".to_string(),
+            model: None,
+            prompt_file: env.store().prompt_path(&zombie_run_id),
+            log_path: env.store().log_path(&zombie_run_id),
+            session_path: env.store().session_path(&zombie_run_id),
+            session_id: "00000000-0000-4000-8000-000000000099".to_string(),
+            tmux_session: zombie_session.clone(),
+            pid: None,
+            started_at: "2026-12-01T17:53:55Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        })
+        .unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
+    fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
+if [ "$1" = "-L" ]; then shift 2; fi
+case "$1" in
+  has-session) exit 0 ;;
+  list-panes)
+    printf '0\t"sh -c cat\\ /home/bits/.local/share/tmux/servers/0006/resurrect/restore.VxmcCi/pane_contents/pane-saisonnier:1.0; exec /usr/bin/zsh"\n'
+    exit 0
+    ;;
+  kill-session|list-sessions) exit 0 ;;
+esac
+exit 0
+"#,
+            log = tmux_log.display(),
+        ),
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, perms).unwrap();
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["list"])
+        .assert()
+        .success();
+
+    let reconciled_zombie = env.store().read_receipt(&zombie_run_id).unwrap();
+    assert_eq!(reconciled_zombie.status, RunStatus::Crashed);
+    let zombie_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(zombie_calls.contains(&format!("list-panes -t ={}:", zombie_session)));
+    assert!(zombie_calls.contains(&format!("kill-session -t ={}", zombie_session)));
+
+    // Scenario 3: A worktree locked by a finished receipt has a resurrected tmux session.
+    // Releasing the worktree without --force succeeds and kills the leftover tmux session.
+    let finished_id = "20261201-180000000-fin123".to_string();
+    let finished_session = format!("saisonnier-{}", finished_id);
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (feat/finished-lock)", finished_id)),
+    )
+    .unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: finished_id.clone(),
+            task_id: "20261201-180000000-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/finished-lock".to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: sha.clone(),
+            end_sha: Some(sha.clone()),
+            profile: "worker".to_string(),
+            model: None,
+            prompt_file: env.store().prompt_path(&finished_id),
+            log_path: env.store().log_path(&finished_id),
+            session_path: env.store().session_path(&finished_id),
+            session_id: "00000000-0000-4000-8000-000000000100".to_string(),
+            tmux_session: finished_session.clone(),
+            pid: None,
+            started_at: "2026-12-01T18:00:00Z".to_string(),
+            finished_at: Some("2026-12-01T18:01:00Z".to_string()),
+            exit_code: Some(0),
+            status: RunStatus::NoChanges,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        })
+        .unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cep_cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["release", "--no-tick", "syrah"])
+        .assert()
+        .success();
+
+    let release_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(release_calls.contains(&format!("kill-session -t ={}", finished_session)));
+
+    // Scenario 4: A worktree locked by an unreconciled running receipt has only a resurrected pane.
+    // Releasing the worktree without --force succeeds and kills the zombie tmux session.
+    let unreconciled_id = "20261201-180500000-unrec1".to_string();
+    let unreconciled_session = format!("saisonnier-{}", unreconciled_id);
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!(
+            "saisonnier:{} (feat/unreconciled-lock)",
+            unreconciled_id
+        )),
+    )
+    .unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: unreconciled_id.clone(),
+            task_id: "20261201-180500000-task".to_string(),
+            title: None,
+            cep: "syrah".to_string(),
+            branch: "feat/unreconciled-lock".to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: sha,
+            end_sha: None,
+            profile: "worker".to_string(),
+            model: None,
+            prompt_file: env.store().prompt_path(&unreconciled_id),
+            log_path: env.store().log_path(&unreconciled_id),
+            session_path: env.store().session_path(&unreconciled_id),
+            session_id: "00000000-0000-4000-8000-000000000101".to_string(),
+            tmux_session: unreconciled_session.clone(),
+            pid: None,
+            started_at: "2026-12-01T18:05:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        })
+        .unwrap();
+
+    fs::write(&tmux_log, "").unwrap();
+    env.cep_cmd()
+        .env("PATH", &path_with_fakes)
+        .args(["release", "--no-tick", "syrah"])
+        .assert()
+        .success();
+
+    let unreconciled_calls = fs::read_to_string(&tmux_log).unwrap();
+    assert!(unreconciled_calls.contains(&format!("list-panes -t ={}:", unreconciled_session)));
+    assert!(unreconciled_calls.contains(&format!("kill-session -t ={}", unreconciled_session)));
+}

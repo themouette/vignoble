@@ -22,6 +22,28 @@ pub fn tmux_socket_name() -> String {
     tmux_socket_name_from(raw.as_deref())
 }
 
+pub fn is_tmux_pane_dead_or_resurrected_output(output: &str) -> bool {
+    let mut saw_pane = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_pane = true;
+        let (dead_flag, start_cmd) = trimmed
+            .split_once('\t')
+            .map(|(d, c)| (d.trim(), c.trim()))
+            .unwrap_or((trimmed, ""));
+        let is_dead = dead_flag == "1";
+        let is_resurrect_replay =
+            start_cmd.contains("/resurrect/") && start_cmd.contains("/pane_contents/");
+        if !is_dead && !is_resurrect_replay {
+            return false;
+        }
+    }
+    saw_pane
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
