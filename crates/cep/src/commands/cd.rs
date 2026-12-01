@@ -5,12 +5,16 @@ use git_core::worktree::{
     get_history_path, list_worktrees, resolve_worktree_target, set_history_path,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct CdArgs {
-    /// Target worktree name, checked-out branch, path, '-' for previous, or 'main' (defaults to main)
+    /// Target worktree name, checked-out branch, path, '-' for previous, 'main', or '<parcelle>[:<cep>]'
     pub target: Option<String>,
 
-    /// Emit shell `cd '<path>'` command for `eval "$(vignoble shell-init)"`
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
+
+    /// Emit shell `cd '<path>'` or `ssh -t ...` command for `eval "$(vignoble shell-init)"`
     #[arg(long = "shell-eval")]
     pub shell_eval: bool,
 }

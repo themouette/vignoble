@@ -1,23 +1,28 @@
 pub mod commands;
 pub mod config;
 pub mod names;
+pub mod parcelle;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use cli_core::ui::{agent_symbols_help_section, color_str, sync_symbols_help_section};
+use cli_core::{
+    config::PathExpandContext,
+    ui::{agent_symbols_help_section, color_str, sync_symbols_help_section},
+};
 use commands::{
     cd::{self, CdArgs},
     claim::{self, ClaimArgs},
     create::{self, CreateArgs},
     detach::{self, DetachArgs},
-    list,
+    ensure_not_managed_saisonnier,
+    list::{self, ListArgs},
     release::{self, ReleaseArgs},
     remove::{self, RemoveArgs},
     ExecutionContext,
 };
 use config::{discover_config_paths, EffectiveConfig};
 use git_core::GitRunner;
-use std::{env, ffi::OsString};
+use std::{env, ffi::OsString, path::Path};
 
 fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
@@ -30,9 +35,11 @@ fn config_help_section() -> String {
              \x20 No configuration file found (using built-in defaults).\n\
              \x20 You can configure cep in:\n\
              \x20   - {} or {} (global)\n\
+             \x20   - {} (dynamic parcelle registry)\n\
              \x20   - {} or {} (local directory or any parent directory)",
             color_str("~/.config/vignoble/config.toml", "cyan"),
             color_str("~/.config/vignoble.toml", "cyan"),
+            color_str("~/.config/vignoble/parcelles.toml", "cyan"),
             color_str("./.vignoble", "cyan"),
             color_str("./.vignoble.toml", "cyan"),
         )
@@ -56,21 +63,25 @@ fn colored_after_help() -> String {
         "{}\n\n\
          {}\n\n\
          Target resolution precedence:\n\
-         \x20 1. Worktree short name (e.g. 'syrah', 'merlot')\n\
-         \x20 2. Checked-out branch name (e.g. 'feat/login')\n\
-         \x20 3. Filesystem path\n\n\
+         \x20 1. '<parcelle>[:<cep>]' when the target contains ':' and is not a local path\n\
+         \x20 2. Worktree short name (e.g. 'syrah', 'merlot')\n\
+         \x20 3. Checked-out branch name (e.g. 'feat/login')\n\
+         \x20 4. Filesystem path\n\n\
          More usage examples:\n\n\
          \x20 # List all worktrees (including detached/unclaimed pool worktrees)\n\
-         \x20 {bin_name}\n\n\
+         \x20 {bin_name}\n\
+         \x20 {bin_name} list -P web-ui\n\n\
          \x20 # Create a new detached worktree with a random French grape variety name\n\
          \x20 {bin_name} create\n\n\
          \x20 # Claim an available worktree and check out a branch\n\
-         \x20 {bin_name} claim -b feat/login -m \"working on login\"\n\n\
+         \x20 {bin_name} claim -b feat/login -m \"working on login\"\n\
+         \x20 {bin_name} claim --create -b feat/login -P devbox/web-ui\n\n\
          \x20 # Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)\n\
          \x20 {bin_name} release syrah\n\
-         \x20 {bin_name} release --no-tick syrah\n\n\
-         \x20 # Navigate between worktrees (requires `eval \"$(vignoble shell-init)\"`)\n\
+         \x20 {bin_name} release --no-tick devbox/web-ui:syrah\n\n\
+         \x20 # Navigate between worktrees or parcelles (requires `eval \"$(vignoble shell-init)\"`)\n\
          \x20 {bin_name} cd syrah\n\
+         \x20 {bin_name} cd web-ui:syrah\n\
          \x20 {bin_name} cd -\n\n\
          {}",
         sync_symbols_help_section(),
@@ -100,13 +111,13 @@ pub struct Cli {
 pub enum Commands {
     /// List all worktrees (including detached/unclaimed worktrees)
     #[command(visible_alias = "ls")]
-    List,
+    List(ListArgs),
 
     /// Create a new worktree (defaults to random French grape variety in detached HEAD)
     #[command(visible_alias = "new", alias = "add")]
     Create(CreateArgs),
 
-    /// Change directory to a worktree (by name, branch, path, '-' for previous, or main)
+    /// Change directory to a worktree (by name, branch, path, '-' for previous, 'main', or '<parcelle>[:<cep>]')
     Cd(CdArgs),
 
     /// Detach HEAD in a worktree so it points to no branch (preserves claim status)
@@ -118,7 +129,7 @@ pub enum Commands {
     /// Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
     Release(ReleaseArgs),
 
-    /// Remove one or more worktrees by name, branch, or path
+    /// Remove one or more worktrees by name, branch, path, or '<parcelle>:<cep>'
     #[command(visible_alias = "rm")]
     Remove(RemoveArgs),
 }
@@ -127,26 +138,153 @@ pub fn build_cli() -> clap::Command {
     Cli::command()
 }
 
-pub fn run(cli: Cli) -> Result<()> {
-    let cwd = env::current_dir()?;
-    let git = GitRunner::new(&cwd, cli.debug);
+fn build_current_repo_context(cwd: &Path, debug: bool) -> Result<ExecutionContext> {
+    let git = GitRunner::new(cwd, debug);
     let main_repo_root = git.main_repo_root()?;
-    let config = EffectiveConfig::load(&cwd, Some(&main_repo_root))?;
-
-    let ctx = ExecutionContext {
+    let config = EffectiveConfig::load_with_parcelle(cwd, Some(&main_repo_root), None)?;
+    Ok(ExecutionContext {
         git,
         main_repo_root,
         config,
-    };
+    })
+}
 
-    match cli.command.unwrap_or(Commands::List) {
-        Commands::List => list::execute(&ctx),
-        Commands::Create(args) => create::execute(&ctx, &args),
-        Commands::Cd(args) => cd::execute(&ctx, &args),
-        Commands::Detach(args) => detach::execute(&ctx, &args),
-        Commands::Claim(args) => claim::execute(&ctx, &args),
-        Commands::Release(args) => release::execute(&ctx, &args),
-        Commands::Remove(args) => remove::execute(&ctx, &args),
+pub fn run(cli: Cli) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let expand_ctx = PathExpandContext::from_env().ok();
+
+    match cli
+        .command
+        .unwrap_or_else(|| Commands::List(ListArgs::default()))
+    {
+        Commands::List(args) => {
+            if args
+                .parcelle
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+            {
+                return parcelle::execute_parcelle_list(&args, &cwd, cli.debug);
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            list::execute(&ctx)
+        }
+        Commands::Create(mut args) => {
+            let (p_opt, name_opt) = parcelle::resolve_command_parcelle_and_target(
+                args.parcelle.as_deref(),
+                args.name.as_deref(),
+                &cwd,
+                expand_ctx.as_ref(),
+                "create",
+                false,
+            )?;
+            args.name = name_opt;
+            if let Some(p_query) = p_opt {
+                return parcelle::execute_parcelle_create(&p_query, &args, &cwd, cli.debug);
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            create::execute(&ctx, &args)
+        }
+        Commands::Cd(args) => {
+            let (p_opt, cep_opt) = parcelle::resolve_command_parcelle_and_target(
+                args.parcelle.as_deref(),
+                args.target.as_deref(),
+                &cwd,
+                expand_ctx.as_ref(),
+                "cd",
+                false,
+            )?;
+            if let Some(p_query) = p_opt {
+                return parcelle::execute_parcelle_cd(
+                    &p_query,
+                    cep_opt.as_deref(),
+                    args.shell_eval,
+                    &cwd,
+                    cli.debug,
+                );
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            cd::execute(&ctx, &args)
+        }
+        Commands::Detach(args) => {
+            ensure_not_managed_saisonnier("detach")?;
+            let (p_opt, cep_opt) = parcelle::resolve_command_parcelle_and_target(
+                args.parcelle.as_deref(),
+                args.target.as_deref(),
+                &cwd,
+                expand_ctx.as_ref(),
+                "detach",
+                true,
+            )?;
+            if let Some(p_query) = p_opt {
+                let cep = cep_opt.expect("require_cep_when_parcelle guarantees cep");
+                return parcelle::execute_parcelle_detach(&p_query, &cep, &cwd, cli.debug);
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            detach::execute(&ctx, &args)
+        }
+        Commands::Claim(args) => {
+            ensure_not_managed_saisonnier("claim")?;
+            let (p_opt, cep_opt) = parcelle::resolve_command_parcelle_and_target(
+                args.parcelle.as_deref(),
+                args.target.as_deref(),
+                &cwd,
+                expand_ctx.as_ref(),
+                "claim",
+                false,
+            )?;
+            if let Some(p_query) = p_opt {
+                return parcelle::execute_parcelle_claim(
+                    &p_query,
+                    cep_opt.as_deref(),
+                    &args,
+                    &cwd,
+                    cli.debug,
+                );
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            claim::execute(&ctx, &args)
+        }
+        Commands::Release(args) => {
+            ensure_not_managed_saisonnier("release")?;
+            let (p_opt, cep_opt) = parcelle::resolve_command_parcelle_and_target(
+                args.parcelle.as_deref(),
+                args.target.as_deref(),
+                &cwd,
+                expand_ctx.as_ref(),
+                "release",
+                true,
+            )?;
+            if let Some(p_query) = p_opt {
+                let cep = cep_opt.expect("require_cep_when_parcelle guarantees cep");
+                return parcelle::execute_parcelle_release(&p_query, &cep, &args, &cwd, cli.debug);
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            release::execute(&ctx, &args)
+        }
+        Commands::Remove(args) => {
+            let expand_ctx = match expand_ctx {
+                Some(ctx) => ctx,
+                None => PathExpandContext::from_env()?,
+            };
+            let (resolved_parcelle, cep_targets) = parcelle::resolve_remove_parcelle_targets(
+                args.parcelle.as_deref(),
+                &args.targets,
+                &cwd,
+                &expand_ctx,
+                cli.debug,
+            )?;
+            if let Some(ref resolved) = resolved_parcelle {
+                return parcelle::execute_parcelle_remove(
+                    resolved,
+                    cep_targets,
+                    args.force,
+                    &expand_ctx,
+                    cli.debug,
+                );
+            }
+            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            remove::execute(&ctx, &args)
+        }
     }
 }
 
@@ -167,4 +305,39 @@ where
         std::process::exit(1);
     }
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_debug_assert_and_parcelle_flags() {
+        Cli::command().debug_assert();
+
+        let list_p = Cli::try_parse_from(["cep", "list", "-P", "web-ui"]).unwrap();
+        match list_p.command {
+            Some(Commands::List(args)) => assert_eq!(args.parcelle.as_deref(), Some("web-ui")),
+            other => panic!("expected List, got {:?}", other),
+        }
+
+        let claim_p = Cli::try_parse_from([
+            "cep",
+            "claim",
+            "--parcelle",
+            "devbox/web-ui",
+            "-b",
+            "feat/x",
+            "--create",
+        ])
+        .unwrap();
+        match claim_p.command {
+            Some(Commands::Claim(args)) => {
+                assert_eq!(args.parcelle.as_deref(), Some("devbox/web-ui"));
+                assert_eq!(args.branch.as_deref(), Some("feat/x"));
+                assert!(args.create);
+            }
+            other => panic!("expected Claim, got {:?}", other),
+        }
+    }
 }

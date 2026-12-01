@@ -8,9 +8,9 @@ Manage a pool of long-living, reusable Git worktrees named after French grape va
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-This installs `vignoble`, `sarment`, `cep`, `saisonnier`, and `parcelle` to `~/.local/bin`.
+This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 
-For directory navigation (`cep cd`) and tab completions, add shell integration to your `~/.zshrc` or `~/.bashrc`:
+For directory navigation (`cep cd` / `cep claim` and `vignoble visit`) and tab completions, add shell integration to your `~/.zshrc` or `~/.bashrc`:
 
 ```bash
 eval "$(vignoble shell-init --with-completion)"
@@ -21,6 +21,7 @@ eval "$(vignoble shell-init --with-completion)"
 ```bash
 # List all worktrees (main, detached pool worktrees, and claimed worktrees)
 cep
+cep list -P web-ui
 
 # Create a new detached worktree in the pool with a random French grape variety name
 cep create
@@ -31,23 +32,28 @@ cep create syrah -b feat/login
 # Claim an available worktree from the pool (or --create one if none is free)
 cep claim -b feat/payment -m "working on payment"
 cep claim --create --print-path
+cep claim --create -b feat/payment -P devbox/web-ui
 
 # Detach HEAD in a worktree while preserving its claim lock
 cep detach syrah
+cep detach web-ui:syrah
 
 # Release a worktree back to the pool (detaches HEAD, unlocks, and triggers `saisonnier tick`)
 cep release syrah
 cep release --no-tick syrah
+cep release --no-tick devbox/web-ui:syrah
 
-# Navigate between worktrees (by name, branch, path, or '-' for previous)
+# Navigate between worktrees or parcelles (by name, branch, path, '-' for previous, or '<parcelle>[:<cep>]')
 cep cd syrah
 cep cd feat/payment
+cep cd web-ui:syrah
 cep cd -
 cep cd
 
 # Remove one or more worktrees from the pool
 cep remove syrah
 cep rm syrah merlot
+cep rm web-ui:syrah web-ui:merlot
 ```
 
 ### Status Symbols

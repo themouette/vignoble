@@ -16,10 +16,14 @@ use std::process::{Command, Stdio};
 
 const AGENT_QUESTION_SYMBOL: &str = AGENT_BLOCKED_SYMBOL;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct ReleaseArgs {
-    /// Target worktree name, branch, or path (defaults to current worktree)
+    /// Target worktree name, branch, path, or '<parcelle>:<cep>' (defaults to current worktree)
     pub target: Option<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 
     /// Keep the currently checked-out branch instead of detaching HEAD
     #[arg(long = "keep-branch")]

@@ -91,6 +91,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &ClaimArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
                 branch: Some("feat/blocked".to_string()),
                 base: None,
                 reason: None,
@@ -113,6 +114,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &DetachArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
             },
         )
         .unwrap_err()
@@ -127,6 +129,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &ReleaseArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
                 keep_branch: false,
                 no_tick: false,
                 force: false,
@@ -139,6 +142,25 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             "unexpected release error: {}",
             release_err
         );
+
+        // Also verify pre-dispatch guard in cep::run blocks -P and <parcelle>:<cep> before parcelle lookup or SSH.
+        for args in [
+            vec!["cep", "claim", "-P", "nonexistent-parcelle"],
+            vec!["cep", "claim", "devbox/remote:syrah"],
+            vec!["cep", "detach", "-P", "nonexistent-parcelle", "syrah"],
+            vec!["cep", "detach", "devbox/remote:syrah"],
+            vec!["cep", "release", "-P", "nonexistent-parcelle", "syrah"],
+            vec!["cep", "release", "devbox/remote:syrah"],
+        ] {
+            let cli = <cep::Cli as clap::Parser>::try_parse_from(&args).unwrap();
+            let err = cep::run(cli).unwrap_err().to_string();
+            assert!(
+                err.contains("inside a managed saisonnier session (VIGNOBLE_SAISONNIER=1)"),
+                "expected saisonnier guard for {:?}, got: {}",
+                args,
+                err
+            );
+        }
     }
 
     // With VIGNOBLE_SAISONNIER_INTERNAL=1 set alongside VIGNOBLE_SAISONNIER=1, lifecycle commands succeed.
@@ -150,6 +172,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &DetachArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
             },
         )
         .unwrap();
@@ -157,6 +180,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &ReleaseArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
                 keep_branch: false,
                 no_tick: false,
                 force: false,
@@ -167,6 +191,7 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
             &ctx,
             &ClaimArgs {
                 target: Some("syrah".to_string()),
+                parcelle: None,
                 branch: Some("feat/allowed".to_string()),
                 base: Some("main".to_string()),
                 reason: Some("internal-override".to_string()),

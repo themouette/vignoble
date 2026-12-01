@@ -4,10 +4,14 @@ use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::worktree::{detach_worktree_head, list_worktrees, resolve_worktree_target};
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct DetachArgs {
-    /// Target worktree name, branch, or path (defaults to current worktree)
+    /// Target worktree name, branch, path, or '<parcelle>:<cep>' (defaults to current worktree)
     pub target: Option<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &DetachArgs) -> Result<()> {

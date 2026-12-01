@@ -1,4 +1,5 @@
 pub mod agent_state;
+pub mod parcelle;
 pub mod plugin;
 pub mod postinstall;
 pub mod ui;
@@ -8,11 +9,21 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::generate;
 use cli_core::{
-    config::PathExpandContext,
-    parcelle::{load_registered_parcelles, resolve_parcelle, ParcelleConfig},
+    config::{discover_cascading_paths, PathExpandContext},
+    parcelle::{load_registered_parcelles, resolve_parcelle, ParcelleConfig, VIGNOBLE_APP_NAME},
     ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
-    ui::{agent_symbols_help_section, color_str, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL},
+    ui::{
+        agent_symbols_help_section, color_str, sync_symbols_help_section, GREEN_TICK_SYMBOL,
+        RED_CROSS_SYMBOL,
+    },
     update::{self, UpdateArgs},
+};
+use git_core::GitRunner;
+use parcelle::{
+    list::{self, ListArgs},
+    plant::{self, PlantArgs},
+    uproot::{self, UprootArgs},
+    visit::{self, VisitArgs},
 };
 use plugin::PluginCommand;
 use postinstall::PostinstallArgs;
@@ -20,6 +31,8 @@ use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Comman
 use ui::UiArgs;
 
 pub const VERSION: &str = env!("VIGNOBLE_VERSION");
+pub const RETIRED_PARCELLE_ERROR: &str =
+    "'parcelle' has been folded into 'vignoble' and 'cep'. Use 'vignoble list|plant|uproot|visit' and 'cep -P <parcelle>' (or '<parcelle>:<cep>').";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Shell {
@@ -47,11 +60,21 @@ impl Shell {
     }
 }
 
-fn render_bash_zsh_wrapper(bin_name: &str) -> String {
+fn render_cep_bash_zsh_wrapper(bin_name: &str) -> String {
     format!(
         r#"{bin}() {{
-  if [ "$1" = "cd" ]; then
-    eval "$(command {bin} cd --shell-eval "${{@:2}}")"
+  if [ "$1" = "cd" ] && [ -t 1 ]; then
+    local _cep_arg _cep_eval=1 _cep_out
+    for _cep_arg in "${{@:2}}"; do
+      case "$_cep_arg" in
+        -h|--help) _cep_eval=0; break ;;
+      esac
+    done
+    if [ "$_cep_eval" = 1 ]; then
+      _cep_out="$(command {bin} cd --shell-eval "${{@:2}}")" && eval "$_cep_out"
+    else
+      command {bin} "$@"
+    fi
   elif [ "$1" = "claim" ] && [ -t 1 ]; then
     local _cep_arg _cep_eval=1 _cep_out
     for _cep_arg in "${{@:2}}"; do
@@ -72,11 +95,24 @@ fn render_bash_zsh_wrapper(bin_name: &str) -> String {
     )
 }
 
-fn render_fish_wrapper(bin_name: &str) -> String {
+fn render_cep_fish_wrapper(bin_name: &str) -> String {
     format!(
         r#"function {bin}
-    if test "$argv[1]" = "cd"
-        eval (command {bin} cd --shell-eval $argv[2..-1])
+    if test "$argv[1]" = "cd"; and isatty stdout
+        set -l _cep_eval 1
+        for _cep_arg in $argv[2..-1]
+            switch $_cep_arg
+                case -h --help
+                    set _cep_eval 0
+                    break
+            end
+        end
+        if test $_cep_eval -eq 1
+            set -l _cep_out (command {bin} cd --shell-eval $argv[2..-1])
+            and eval (string join \n -- $_cep_out)
+        else
+            command {bin} $argv
+        end
     else if test "$argv[1]" = "claim"; and isatty stdout
         set -l _cep_eval 1
         for _cep_arg in $argv[2..-1]
@@ -88,7 +124,7 @@ fn render_fish_wrapper(bin_name: &str) -> String {
         end
         if test $_cep_eval -eq 1
             set -l _cep_out (command {bin} claim --shell-eval $argv[2..-1])
-            and eval $_cep_out
+            and eval (string join \n -- $_cep_out)
         else
             command {bin} $argv
         end
@@ -100,30 +136,18 @@ end"#,
     )
 }
 
-fn render_parcelle_bash_zsh_wrapper(bin_name: &str) -> String {
+fn render_vignoble_bash_zsh_wrapper(bin_name: &str) -> String {
     format!(
         r#"{bin}() {{
   if [ "$1" = "visit" ] && [ -t 1 ]; then
-    local _parcelle_arg _parcelle_eval=1 _parcelle_out
-    for _parcelle_arg in "${{@:2}}"; do
-      case "$_parcelle_arg" in
-        -h|--help|--print-path|--no-cd) _parcelle_eval=0; break ;;
+    local _v_arg _v_eval=1 _v_out
+    for _v_arg in "${{@:2}}"; do
+      case "$_v_arg" in
+        -h|--help|--print-path|--no-cd) _v_eval=0; break ;;
       esac
     done
-    if [ "$_parcelle_eval" = 1 ]; then
-      _parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out"
-    else
-      command {bin} "$@"
-    fi
-  elif [ "$1" = "claim" ] && [ -t 1 ]; then
-    local _parcelle_arg _parcelle_eval=1 _parcelle_out
-    for _parcelle_arg in "${{@:2}}"; do
-      case "$_parcelle_arg" in
-        -h|--help|--print-path|--no-cd) _parcelle_eval=0; break ;;
-      esac
-    done
-    if [ "$_parcelle_eval" = 1 ]; then
-      _parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out"
+    if [ "$_v_eval" = 1 ]; then
+      _v_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_v_out"
     else
       command {bin} "$@"
     fi
@@ -135,36 +159,21 @@ fn render_parcelle_bash_zsh_wrapper(bin_name: &str) -> String {
     )
 }
 
-fn render_parcelle_fish_wrapper(bin_name: &str) -> String {
+fn render_vignoble_fish_wrapper(bin_name: &str) -> String {
     format!(
         r#"function {bin}
     if test "$argv[1]" = "visit"; and isatty stdout
-        set -l _parcelle_eval 1
-        for _parcelle_arg in $argv[2..-1]
-            switch $_parcelle_arg
+        set -l _v_eval 1
+        for _v_arg in $argv[2..-1]
+            switch $_v_arg
                 case -h --help --print-path --no-cd
-                    set _parcelle_eval 0
+                    set _v_eval 0
                     break
             end
         end
-        if test $_parcelle_eval -eq 1
-            set -l _parcelle_out (command {bin} visit --shell-eval $argv[2..-1])
-            and eval $_parcelle_out
-        else
-            command {bin} $argv
-        end
-    else if test "$argv[1]" = "claim"; and isatty stdout
-        set -l _parcelle_eval 1
-        for _parcelle_arg in $argv[2..-1]
-            switch $_parcelle_arg
-                case -h --help --print-path --no-cd
-                    set _parcelle_eval 0
-                    break
-            end
-        end
-        if test $_parcelle_eval -eq 1
-            set -l _parcelle_out (command {bin} claim --shell-eval $argv[2..-1])
-            and eval $_parcelle_out
+        if test $_v_eval -eq 1
+            set -l _v_out (command {bin} visit --shell-eval $argv[2..-1])
+            and eval (string join \n -- $_v_out)
         else
             command {bin} $argv
         end
@@ -176,28 +185,28 @@ end"#,
     )
 }
 
-/// Render the shell wrapper functions for `cep` and `parcelle` in the target shell.
+/// Render the shell wrapper functions for `cep` and `vignoble` in the target shell.
 pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
     let cep_bins = ["cep", "cep-dev", "cep-debug"];
-    let parcelle_bins = ["parcelle", "parcelle-dev", "parcelle-debug"];
+    let vignoble_bins = ["vignoble", "vignoble-dev", "vignoble-debug"];
     let wrapper = match shell {
         Shell::Bash | Shell::Zsh => cep_bins
             .iter()
-            .map(|b| render_bash_zsh_wrapper(b))
+            .map(|b| render_cep_bash_zsh_wrapper(b))
             .chain(
-                parcelle_bins
+                vignoble_bins
                     .iter()
-                    .map(|b| render_parcelle_bash_zsh_wrapper(b)),
+                    .map(|b| render_vignoble_bash_zsh_wrapper(b)),
             )
             .collect::<Vec<_>>()
             .join("\n"),
         Shell::Fish => cep_bins
             .iter()
-            .map(|b| render_fish_wrapper(b))
+            .map(|b| render_cep_fish_wrapper(b))
             .chain(
-                parcelle_bins
+                vignoble_bins
                     .iter()
-                    .map(|b| render_parcelle_fish_wrapper(b)),
+                    .map(|b| render_vignoble_fish_wrapper(b)),
             )
             .collect::<Vec<_>>()
             .join("\n"),
@@ -222,39 +231,159 @@ pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
     let mut saisonnier_cmd = saisonnier::build_cli();
     generate(clap_shell, &mut saisonnier_cmd, "saisonnier", &mut buf);
 
-    let mut parcelle_cmd = parcelle::build_cli();
-    generate(clap_shell, &mut parcelle_cmd, "parcelle", &mut buf);
-
     let completions = String::from_utf8_lossy(&buf);
     format!("{}\n\n{}", wrapper, completions.trim_end())
+}
+
+fn config_help_section() -> String {
+    let cwd = env::current_dir().unwrap_or_default();
+    let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
+    let active_paths = discover_cascading_paths(VIGNOBLE_APP_NAME, &cwd, main_repo_root.as_deref());
+
+    if active_paths.is_empty() {
+        format!(
+            "Configuration:\n\
+             \x20 No configuration file found (using built-in defaults).\n\
+             \x20 You can configure vignoble in:\n\
+             \x20   - {} or {} (global)\n\
+             \x20   - {} (dynamic parcelle registry)",
+            color_str("~/.config/vignoble/config.toml", "cyan"),
+            color_str("~/.config/vignoble.toml", "cyan"),
+            color_str("~/.config/vignoble/parcelles.toml", "cyan"),
+        )
+    } else {
+        let list = active_paths
+            .iter()
+            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Configuration files in use (lowest to highest precedence):\n{}",
+            list
+        )
+    }
+}
+
+fn grouped_commands_help() -> String {
+    format!(
+        "{}\n\
+         \x20 {:<12} List ceps and worker status across local and remote parcelles (default) [alias: ls]\n\
+         \x20 {:<12} Register a repository in ~/.config/vignoble/parcelles.toml\n\
+         \x20 {:<12} Remove a registered parcelle from ~/.config/vignoble/parcelles.toml [alias: rm]\n\
+         \x20 {:<12} Visit a parcelle or cep (cd locally or open an SSH + tmux session remotely)\n\n\
+         {}\n\
+         \x20 {:<12} Start the web UI to manage the saisonnier queue, review runs, and resume tasks\n\
+         \x20 {:<12} Manage AI coding-agent skills and activity hooks\n\
+         \x20 {:<12} Update vignoble locally or on registered remote parcelles over SSH\n\
+         \x20 {:<12} Output shell integration wrappers for vignoble and cep and optional tab completions\n\
+         \x20 {:<12} Ensure suite CLI links (sarment, cep, saisonnier) exist and refresh installed agent plugins\n\
+         \x20 {:<12} Print this message or the help of the given subcommand(s)",
+        color_str("Parcelle Registry & Navigation:", "bold"),
+        color_str("list", "cyan"),
+        color_str("plant", "cyan"),
+        color_str("uproot", "cyan"),
+        color_str("visit", "cyan"),
+        color_str("Suite & Agent Management:", "bold"),
+        color_str("ui", "cyan"),
+        color_str("plugin", "cyan"),
+        color_str("update", "cyan"),
+        color_str("shell-init", "cyan"),
+        color_str("postinstall", "cyan"),
+        color_str("help", "cyan"),
+    )
+}
+
+fn colored_after_help() -> String {
+    let bin_name = "vignoble";
+
+    format!(
+        "{}\n\n\
+         {}\n\n\
+         Parcelle name resolution precedence:\n\
+         \x20 1. Exact full-name match (e.g. 'web-ui' or 'devbox/web-ui')\n\
+         \x20 2. Unambiguous repository suffix match ('<host>/<query>')\n\
+         \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\n\
+         More usage examples:\n\n\
+         \x20 # List all ceps and worker status across local and remote parcelles\n\
+         \x20 {bin_name}\n\
+         \x20 {bin_name} list --json\n\n\
+         \x20 # Filter inventory to a single parcelle by full or short name\n\
+         \x20 {bin_name} list web-ui\n\n\
+         \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
+         \x20 {bin_name} plant .\n\n\
+         \x20 # Register a remote SSH repository and push ~/.config/vignoble/repos/<repo>.toml\n\
+         \x20 {bin_name} plant --sync-config user@devbox:~/projects/web-ui\n\n\
+         \x20 # Visit a local or remote parcelle or cep (requires `eval \"$({bin_name} shell-init)\"`)\n\
+         \x20 {bin_name} visit web-ui:syrah\n\
+         \x20 {bin_name} visit --claim --create devbox/web-ui\n\n\
+         \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml\n\
+         \x20 {bin_name} uproot web-ui\n\n\
+         {}",
+        sync_symbols_help_section(),
+        agent_symbols_help_section(),
+        config_help_section(),
+        bin_name = bin_name,
+    )
+}
+
+fn top_level_help_template() -> String {
+    format!(
+        "{{about-with-newline}}\n\
+         {{usage-heading}} {{usage}}\n\n\
+         {}\n\n\
+         {}\n{{options}}\n\n\
+         {{after-help}}",
+        grouped_commands_help(),
+        color_str("Options:", "bold"),
+    )
 }
 
 #[derive(Parser, Debug)]
 #[command(
     name = "vignoble",
     version = VERSION,
-    about = "Manage the vignoble git workflow suite (vignoble, sarment, cep, saisonnier, parcelle)"
+    about = "Manage the vignoble git workflow suite (vignoble, sarment, cep, saisonnier) and registered parcelles",
+    help_template = top_level_help_template(),
+    after_help = colored_after_help()
 )]
-struct Cli {
+pub struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    pub command: Option<Commands>,
+
+    /// Turn on debug output
+    #[arg(long = "debug", env = "VIGNOBLE_DEBUG", global = true)]
+    pub debug: bool,
 }
 
 #[derive(Subcommand, Debug)]
-enum Commands {
+pub enum Commands {
+    /// List ceps and worker status across local and remote parcelles (default)
+    #[command(visible_alias = "ls")]
+    List(ListArgs),
+
+    /// Register a repository in ~/.config/vignoble/parcelles.toml
+    Plant(PlantArgs),
+
+    /// Remove a registered parcelle from ~/.config/vignoble/parcelles.toml
+    #[command(visible_alias = "rm")]
+    Uproot(UprootArgs),
+
+    /// Visit a parcelle or cep (cd locally or open an interactive SSH + tmux session remotely)
+    Visit(VisitArgs),
+
     /// Update vignoble locally or on registered remote parcelles over SSH
     Update(UpdateArgs),
 
-    /// Ensure suite CLI links (sarment, cep, saisonnier, parcelle) exist and refresh installed agent plugins
+    /// Ensure suite CLI links (sarment, cep, saisonnier) exist and refresh installed agent plugins
     Postinstall(PostinstallArgs),
 
-    /// Output shell integration wrappers for cep and parcelle and optional tab completions
+    /// Output shell integration wrappers for vignoble and cep and optional tab completions
     ShellInit {
         /// Target shell (auto-detected from $SHELL when omitted)
         #[arg(long, value_enum)]
         shell: Option<Shell>,
 
-        /// Include shell tab completions for vignoble, sarment, cep, saisonnier, and parcelle
+        /// Include shell tab completions for vignoble, sarment, cep, and saisonnier
         #[arg(long)]
         with_completion: bool,
     },
@@ -280,7 +409,7 @@ enum Commands {
     #[command(hide = true)]
     Api(ui::ApiArgs),
 
-    /// Run sarment branch stage commands directly via vignoble
+    /// Run suite subtools (sarment, cep, saisonnier) directly via vignoble
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -301,6 +430,14 @@ pub fn invoked_tool_name(arg0: &Path) -> Option<&str> {
     Some(base)
 }
 
+fn exit_retired_parcelle() -> ! {
+    eprintln!(
+        "{}",
+        color_str(&format!("Error: {}", RETIRED_PARCELLE_ERROR), "red")
+    );
+    std::process::exit(1);
+}
+
 fn main() {
     let args: Vec<OsString> = env::args_os().collect();
     if let Some(first) = args.first() {
@@ -308,21 +445,44 @@ fn main() {
             Some("sarment") => sarment::main_from_args(args),
             Some("cep") => cep::main_from_args(args),
             Some("saisonnier") => saisonnier::main_from_args(args),
-            Some("parcelle") => parcelle::main_from_args(args),
+            Some("parcelle") => exit_retired_parcelle(),
+            _ => {}
+        }
+    }
+
+    if let Some(second) = args.get(1).and_then(|s| s.to_str()) {
+        match second {
+            "sarment" => sarment::main_from_args(args[1..].to_vec()),
+            "cep" => cep::main_from_args(args[1..].to_vec()),
+            "saisonnier" => saisonnier::main_from_args(args[1..].to_vec()),
+            "parcelle" => exit_retired_parcelle(),
             _ => {}
         }
     }
 
     let cli = Cli::parse_from(args);
+    let debug = cli.debug;
 
     if let Err(err) = run(cli) {
-        eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
+        if debug {
+            eprintln!("{:?}", err);
+        } else {
+            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
+        }
         std::process::exit(1);
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
-    match cli.command {
+    let debug = cli.debug;
+    match cli
+        .command
+        .unwrap_or_else(|| Commands::List(ListArgs::default()))
+    {
+        Commands::List(ref args) => list::execute(args, debug),
+        Commands::Plant(ref args) => plant::execute(args, debug),
+        Commands::Uproot(ref args) => uproot::execute(args),
+        Commands::Visit(ref args) => visit::execute(args, debug),
         Commands::Update(ref args) => execute_update(args),
         Commands::Postinstall(ref args) => postinstall::execute(args, VERSION),
         Commands::ShellInit {
@@ -335,9 +495,9 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Commands::Plugin { ref command } => plugin::execute(command, VERSION),
-        Commands::Ui(ref args) => ui::execute(args),
+        Commands::Ui(ref args) => ui::execute(args, debug),
         Commands::AgentState { ref command } => agent_state::execute(command),
-        Commands::Api(ref args) => ui::execute_api(args),
+        Commands::Api(ref args) => ui::execute_api(args, debug),
         Commands::External(ext_args) => {
             let Some((subtool, rest)) = ext_args.split_first() else {
                 anyhow::bail!("Unknown subcommand");
@@ -351,9 +511,9 @@ fn run(cli: Cli) -> Result<()> {
                 "sarment" => sarment::main_from_args(forwarded),
                 "cep" => cep::main_from_args(forwarded),
                 "saisonnier" => saisonnier::main_from_args(forwarded),
-                "parcelle" => parcelle::main_from_args(forwarded),
+                "parcelle" => anyhow::bail!("{}", RETIRED_PARCELLE_ERROR),
                 other => anyhow::bail!(
-                    "Unknown command '{}'. Available suite tools: sarment, cep, saisonnier, parcelle",
+                    "Unknown command '{}'. Available suite tools: sarment, cep, saisonnier",
                     other
                 ),
             }
@@ -589,10 +749,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_cli_debug_assert_and_subcommands() {
+        Cli::command().debug_assert();
+
+        let bare = Cli::try_parse_from(["vignoble"]).unwrap();
+        assert!(bare.command.is_none());
+        assert!(!bare.debug);
+
+        let ls_filtered = Cli::try_parse_from(["vignoble", "ls", "web-ui", "--json"]).unwrap();
+        match ls_filtered.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(args.parcelle.as_deref(), Some("web-ui"));
+                assert!(args.json);
+            }
+            other => panic!("expected List via ls alias, got {:?}", other),
+        }
+
+        let plant_named = Cli::try_parse_from([
+            "vignoble",
+            "plant",
+            "--name",
+            "work/web-ui",
+            "--sync-config",
+            "-y",
+            "user@devbox:repos/web-ui",
+        ])
+        .unwrap();
+        match plant_named.command {
+            Some(Commands::Plant(args)) => {
+                assert_eq!(args.target, "user@devbox:repos/web-ui");
+                assert_eq!(args.name.as_deref(), Some("work/web-ui"));
+                assert!(args.sync_config);
+                assert!(args.yes);
+            }
+            other => panic!("expected Plant, got {:?}", other),
+        }
+
+        let uproot_rm = Cli::try_parse_from(["vignoble", "rm", "web-ui"]).unwrap();
+        match uproot_rm.command {
+            Some(Commands::Uproot(args)) => assert_eq!(args.parcelle, "web-ui"),
+            other => panic!("expected Uproot via rm alias, got {:?}", other),
+        }
+
+        let visit_cmd = Cli::try_parse_from([
+            "vignoble",
+            "visit",
+            "--claim",
+            "--create",
+            "--shell-eval",
+            "devbox/web-ui:syrah",
+        ])
+        .unwrap();
+        match visit_cmd.command {
+            Some(Commands::Visit(args)) => {
+                assert_eq!(args.target, "devbox/web-ui:syrah");
+                assert!(args.claim);
+                assert!(args.create);
+                assert!(args.shell_eval);
+            }
+            other => panic!("expected Visit, got {:?}", other),
+        }
+
+        let debug_ui = Cli::try_parse_from(["vignoble", "--debug", "ui", "--no-open"]).unwrap();
+        assert!(debug_ui.debug);
+        assert!(matches!(debug_ui.command, Some(Commands::Ui(_))));
+
+        let api_debug =
+            Cli::try_parse_from(["vignoble", "api", "--debug", "GET", "/api/state"]).unwrap();
+        assert!(api_debug.debug);
+        assert!(matches!(api_debug.command, Some(Commands::Api(_))));
+    }
+
+    #[test]
     fn test_render_shell_init_bash() {
         let out = render_shell_init(Shell::Bash, false);
         assert!(out.contains("cep() {"));
-        assert!(out.contains(r#"eval "$(command cep cd --shell-eval "${@:2}")""#));
+        assert!(out.contains(r#"if [ "$1" = "cd" ] && [ -t 1 ]; then"#));
+        assert!(out
+            .contains(r#"_cep_out="$(command cep cd --shell-eval "${@:2}")" && eval "$_cep_out""#));
         assert!(out.contains(r#"elif [ "$1" = "claim" ] && [ -t 1 ]; then"#));
         assert!(out.contains(r#"-h|--help|--print-path|--no-cd"#));
         assert!(out.contains(
@@ -600,74 +834,76 @@ mod tests {
         ));
         assert!(out.contains(r#"command cep "$@""#));
 
-        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+        for bin in ["vignoble", "vignoble-dev", "vignoble-debug"] {
             assert!(out.contains(&format!("{bin}() {{")));
             assert!(out.contains(&format!(
-                r#"_parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
-            )));
-            assert!(out.contains(&format!(
-                r#"_parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+                r#"_v_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_v_out""#
             )));
             assert!(out.contains(&format!(r#"command {bin} "$@""#)));
         }
+
+        assert!(!out.contains("parcelle()"));
+        assert!(!out.contains("parcelle-dev()"));
+        assert!(!out.contains("parcelle-debug()"));
     }
 
     #[test]
     fn test_render_shell_init_zsh() {
         let out = render_shell_init(Shell::Zsh, false);
         assert!(out.contains("cep() {"));
-        assert!(out.contains(r#"eval "$(command cep cd --shell-eval "${@:2}")""#));
+        assert!(out
+            .contains(r#"_cep_out="$(command cep cd --shell-eval "${@:2}")" && eval "$_cep_out""#));
         assert!(out.contains(r#"elif [ "$1" = "claim" ] && [ -t 1 ]; then"#));
         assert!(out.contains(r#"command cep "$@""#));
 
-        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+        for bin in ["vignoble", "vignoble-dev", "vignoble-debug"] {
             assert!(out.contains(&format!("{bin}() {{")));
             assert!(out.contains(&format!(
-                r#"_parcelle_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
-            )));
-            assert!(out.contains(&format!(
-                r#"_parcelle_out="$(command {bin} claim --shell-eval "${{@:2}}")" && eval "$_parcelle_out""#
+                r#"_v_out="$(command {bin} visit --shell-eval "${{@:2}}")" && eval "$_v_out""#
             )));
             assert!(out.contains(&format!(r#"command {bin} "$@""#)));
         }
+
+        assert!(!out.contains("parcelle()"));
     }
 
     #[test]
     fn test_render_shell_init_fish() {
         let out = render_shell_init(Shell::Fish, false);
         assert!(out.contains("function cep"));
-        assert!(out.contains("eval (command cep cd --shell-eval $argv[2..-1])"));
+        assert!(out.contains(r#"if test "$argv[1]" = "cd"; and isatty stdout"#));
+        assert!(out.contains("set -l _cep_out (command cep cd --shell-eval $argv[2..-1])"));
+        assert!(out.contains("and eval (string join \\n -- $_cep_out)"));
         assert!(out.contains(r#"else if test "$argv[1]" = "claim"; and isatty stdout"#));
         assert!(out.contains("case -h --help --print-path --no-cd"));
         assert!(out.contains("set -l _cep_out (command cep claim --shell-eval $argv[2..-1])"));
-        assert!(out.contains("and eval $_cep_out"));
         assert!(out.contains("command cep $argv"));
 
-        for bin in ["parcelle", "parcelle-dev", "parcelle-debug"] {
+        for bin in ["vignoble", "vignoble-dev", "vignoble-debug"] {
             assert!(out.contains(&format!("function {bin}")));
             assert!(out.contains(&format!(
-                "set -l _parcelle_out (command {bin} visit --shell-eval $argv[2..-1])"
+                "set -l _v_out (command {bin} visit --shell-eval $argv[2..-1])"
             )));
-            assert!(out.contains(&format!(
-                "set -l _parcelle_out (command {bin} claim --shell-eval $argv[2..-1])"
-            )));
-            assert!(out.contains("and eval $_parcelle_out"));
+            assert!(out.contains("and eval (string join \\n -- $_v_out)"));
             assert!(out.contains(&format!("command {bin} $argv")));
         }
+
+        assert!(!out.contains("function parcelle"));
     }
 
     #[test]
-    fn test_render_shell_init_with_completion_includes_all_suite_tools() {
+    fn test_render_shell_init_with_completion_includes_four_suite_tools() {
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let out = render_shell_init(shell, true);
             assert!(out.contains("vignoble"));
             assert!(out.contains("sarment"));
             assert!(out.contains("cep"));
             assert!(out.contains("saisonnier"));
-            assert!(out.contains("parcelle"));
             assert!(out.contains("visit"));
             assert!(out.contains("uproot"));
             assert!(out.contains("filter"));
+            assert!(!out.contains("_parcelle"));
+            assert!(!out.contains("-c parcelle "));
         }
     }
 

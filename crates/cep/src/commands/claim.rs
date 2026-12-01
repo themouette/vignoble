@@ -1,26 +1,26 @@
-use crate::{
-    commands::{ensure_not_managed_saisonnier, ExecutionContext},
-    names::pick_unused_cepage,
+use crate::commands::{
+    create::create_worktree_in_context, ensure_not_managed_saisonnier, ExecutionContext,
 };
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        add_worktree_detached, checkout_branch_in_worktree, checkout_detached_in_worktree,
-        is_worktree_dirty, list_worktrees, lock_worktree, resolve_worktree_target,
-        set_history_path, unlock_worktree,
+        checkout_branch_in_worktree, checkout_detached_in_worktree, is_worktree_dirty,
+        list_worktrees, lock_worktree, resolve_worktree_target, set_history_path, unlock_worktree,
     },
     WorktreeHead,
 };
-use std::collections::HashSet;
-use std::fs;
 use std::path::PathBuf;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct ClaimArgs {
-    /// Optional target worktree (by name, branch, or path); picks an unclaimed worktree when omitted
+    /// Optional target worktree (by name, branch, path, or '<parcelle>[:<cep>]'); picks an unclaimed worktree when omitted
     pub target: Option<String>,
+
+    /// Target parcelle (by full name, repo short name, or host prefix)
+    #[arg(short = 'P', long = "parcelle")]
+    pub parcelle: Option<String>,
 
     /// Check out (or create) a branch in the claimed worktree
     #[arg(short = 'b', long = "branch")]
@@ -50,7 +50,7 @@ pub struct ClaimArgs {
     #[arg(long = "no-cd")]
     pub no_cd: bool,
 
-    /// Emit shell `cd '<path>'` command for `eval "$(vignoble shell-init)"`
+    /// Emit shell `cd '<path>'` or `ssh -t ...` command for `eval "$(vignoble shell-init)"`
     #[arg(long = "shell-eval", hide = true)]
     pub shell_eval: bool,
 }
@@ -106,15 +106,9 @@ pub fn claim_worktree_in_context(
                 let detached = matches!(wt.head, WorktreeHead::Detached);
                 (wt.short_name, wt.path, detached)
             } else if spec.create {
-                crate::commands::create::validate_worktree_name(target)?;
-                let new_path = ctx
-                    .config
-                    .resolve_worktree_path(&ctx.main_repo_root, target);
-                if let Some(parent) = new_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
-                (target.to_string(), new_path, true)
+                let (wt_name, new_path) =
+                    create_worktree_in_context(ctx, Some(target), None, spec.base)?;
+                (wt_name, new_path, true)
             } else if let Some(parcelle_name) = spec.parcelle_label {
                 bail!(
                     "No worktree matching '{}' in parcelle '{}'",
@@ -140,16 +134,7 @@ pub fn claim_worktree_in_context(
                 let detached = matches!(wt.head, WorktreeHead::Detached);
                 (wt.short_name.clone(), wt.path.clone(), detached)
             } else if spec.create {
-                let existing_names: HashSet<String> =
-                    worktrees.iter().map(|wt| wt.short_name.clone()).collect();
-                let new_name = pick_unused_cepage(&existing_names);
-                let new_path = ctx
-                    .config
-                    .resolve_worktree_path(&ctx.main_repo_root, &new_name);
-                if let Some(parent) = new_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                add_worktree_detached(&ctx.git, &new_path, base_ref.as_deref())?;
+                let (new_name, new_path) = create_worktree_in_context(ctx, None, None, spec.base)?;
                 (new_name, new_path, true)
             } else if let Some(parcelle_name) = spec.parcelle_label {
                 bail!(

@@ -69,7 +69,7 @@ fn test_parcelle_plant_registers_main_repo_root_even_from_linked_worktree() {
         .current_dir(&linked_wt)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "."])
+        .args(["plant", "."])
         .assert()
         .success()
         .stdout(predicate::str::contains("Planted parcelle"))
@@ -90,7 +90,7 @@ fn test_parcelle_plant_registers_main_repo_root_even_from_linked_worktree() {
         .current_dir(&main_repo)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "."])
+        .args(["plant", "."])
         .assert()
         .success();
 
@@ -128,7 +128,7 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
         .current_dir(&first_repo)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "."])
+        .args(["plant", "."])
         .assert()
         .success();
 
@@ -137,7 +137,7 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", second_repo.to_str().unwrap()])
+        .args(["plant", second_repo.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("personal/web-ui"));
@@ -148,7 +148,6 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
         .args([
-            "parcelle",
             "plant",
             "--name",
             "custom/sandbox-ui",
@@ -190,7 +189,7 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "rm", "sandbox-ui"])
+        .args(["rm", "sandbox-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -202,7 +201,7 @@ fn test_parcelle_plant_disambiguates_duplicate_basename_and_supports_custom_name
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "uproot", "personal/web-ui"])
+        .args(["uproot", "personal/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -232,7 +231,7 @@ fn test_parcelle_uproot_rejects_static_config_toml_parcelle_with_actionable_hint
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "uproot", "api"])
+        .args(["uproot", "api"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -251,7 +250,7 @@ fn test_parcelle_uproot_rejects_static_config_toml_parcelle_with_actionable_hint
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "uproot", "api"])
+        .args(["uproot", "api"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -315,7 +314,7 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
             .env("HOME", &home_dir)
             .env("PATH", &path_env)
             .env_remove("XDG_CONFIG_HOME")
-            .args(["parcelle", "plant", "user@devbox:~/does-not-exist"])
+            .args(["plant", "user@devbox:~/does-not-exist"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("does not exist"));
@@ -326,7 +325,7 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
             .env("HOME", &home_dir)
             .env("PATH", &path_env)
             .env_remove("XDG_CONFIG_HOME")
-            .args(["parcelle", "plant", "user@devbox:~/plain-dir"])
+            .args(["plant", "user@devbox:~/plain-dir"])
             .assert()
             .failure()
             .stderr(predicate::str::contains("not a Git repository"));
@@ -337,7 +336,7 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "./does-not-exist"])
+        .args(["plant", "./does-not-exist"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("does not exist."));
@@ -347,7 +346,7 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", plain_dir.to_str().unwrap()])
+        .args(["plant", plain_dir.to_str().unwrap()])
         .assert()
         .failure();
 }
@@ -405,12 +404,11 @@ fn test_parcelle_list_inside_unplanted_repo_shows_implicit_current_parcelle() {
 
     let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
 
-    // Default `parcelle` command inside the linked worktree of an unplanted repository.
+    // Default 0-arg `vignoble` command inside the linked worktree of an unplanted repository.
     Command::new(vignoble_bin)
         .current_dir(&linked_wt)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle"])
         .assert()
         .success()
         .stdout(predicate::str::contains("unplanted-app"))
@@ -426,7 +424,7 @@ fn test_parcelle_list_inside_unplanted_repo_shows_implicit_current_parcelle() {
         .current_dir(&linked_wt)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "list", "--json"])
+        .args(["list", "--json"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -665,7 +663,7 @@ esac
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
         .env("PATH", &path_env)
-        .args(["parcelle", "list"])
+        .args(["list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("web-ui:web-ui"))
@@ -685,7 +683,7 @@ esac
         .stdout(predicate::str::contains("v0.3.0 → v"))
         .stdout(predicate::str::contains("available"))
         .stdout(predicate::str::contains(
-            "🔒 SSH auth required — run 'parcelle visit authbox/secret'",
+            "🔒 SSH auth required — run 'vignoble visit authbox/secret'",
         ))
         .stdout(predicate::str::contains(
             "Remote vignoble is outdated — run 'vignoble update --parcelle legacybox/old'",
@@ -694,13 +692,37 @@ esac
             "Remote vignoble api_version 99 is newer than local (1) — run 'vignoble update'",
         ));
 
+    // Verify full `--json` preserves `auth_required: true` and `version`/`api_version` on IncompatibleApi.
+    let all_json_out = Command::new(vignoble_bin)
+        .current_dir(&local_repo)
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PATH", &path_env)
+        .args(["ls", "--json"])
+        .output()
+        .unwrap();
+    assert!(all_json_out.status.success());
+    let all_envelope: Value = serde_json::from_slice(&all_json_out.stdout).unwrap();
+    let all_parcelles = all_envelope["parcelles"].as_array().unwrap();
+    let auth_p = all_parcelles
+        .iter()
+        .find(|p| p["name"] == "authbox/secret")
+        .unwrap();
+    assert_eq!(auth_p["auth_required"], true);
+    let future_p = all_parcelles
+        .iter()
+        .find(|p| p["name"] == "futurebox/next")
+        .unwrap();
+    assert_eq!(future_p["version"], "9.9.9");
+    assert_eq!(future_p["api_version"], 99);
+
     // Filter by short name `api` with `--json` and verify envelope fields.
     let json_out = Command::new(vignoble_bin)
         .current_dir(&local_repo)
         .env("HOME", &home_dir)
         .env_remove("XDG_CONFIG_HOME")
         .env("PATH", &path_env)
-        .args(["parcelle", "ls", "api", "--json"])
+        .args(["ls", "api", "--json"])
         .output()
         .unwrap();
     assert!(json_out.status.success());
@@ -804,11 +826,7 @@ fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_ro
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "user@devbox.example.com:~/projects/web-ui",
-        ])
+        .args(["plant", "user@devbox.example.com:~/projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -834,11 +852,7 @@ fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_ro
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "user@devbox.example.com:~/worktrees/syrah",
-        ])
+        .args(["plant", "user@devbox.example.com:~/worktrees/syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -851,11 +865,7 @@ fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_ro
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "other@devbox.internal:~/projects/web-ui",
-        ])
+        .args(["plant", "other@devbox.internal:~/projects/web-ui"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -905,7 +915,7 @@ fn test_parcelle_plant_remote_prompts_and_runs_bootstrap_when_vignoble_missing()
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
         .write_stdin("y\n")
-        .args(["parcelle", "plant", "user@devbox:~/projects/web-ui"])
+        .args(["plant", "user@devbox:~/projects/web-ui"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
@@ -933,7 +943,7 @@ fn test_parcelle_plant_remote_prompts_and_runs_bootstrap_when_vignoble_missing()
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
         .write_stdin("n\n")
-        .args(["parcelle", "plant", "user@devbox:~/projects/web-ui"])
+        .args(["plant", "user@devbox:~/projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -947,12 +957,7 @@ fn test_parcelle_plant_remote_prompts_and_runs_bootstrap_when_vignoble_missing()
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "--yes",
-            "user@devbox:~/projects/web-ui",
-        ])
+        .args(["plant", "--yes", "user@devbox:~/projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1010,7 +1015,7 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "--sync-config", "."])
+        .args(["plant", "--sync-config", "."])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
@@ -1024,7 +1029,6 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
         .args([
-            "parcelle",
             "plant",
             "--sync-config",
             "user@devbox:projects/web-ui",
@@ -1046,12 +1050,7 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "--sync-config",
-            "user@devbox:projects/web-ui",
-        ])
+        .args(["plant", "--sync-config", "user@devbox:projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1068,12 +1067,7 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("HOME", &home_dir)
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "parcelle",
-            "plant",
-            "--sync-config",
-            "user@devbox:projects/web-ui",
-        ])
+        .args(["plant", "--sync-config", "user@devbox:projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1090,12 +1084,7 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
         .write_stdin("n\n")
-        .args([
-            "parcelle",
-            "plant",
-            "--sync-config",
-            "user@devbox:projects/web-ui",
-        ])
+        .args(["plant", "--sync-config", "user@devbox:projects/web-ui"])
         .assert()
         .failure()
         .stdout(predicate::str::contains(
@@ -1118,12 +1107,7 @@ fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
         .env("PATH", &path_env)
         .env_remove("XDG_CONFIG_HOME")
         .write_stdin("y\n")
-        .args([
-            "parcelle",
-            "plant",
-            "--sync-config",
-            "user@devbox:projects/web-ui",
-        ])
+        .args(["plant", "--sync-config", "user@devbox:projects/web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains("-default_model = \"sonnet\""))
@@ -1163,10 +1147,20 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
         cmd
     };
 
-    // 1. `parcelle claim --create --shell-eval` on local parcelle `web-ui:syrah` creates and claims `syrah`.
+    // 0. `VIGNOBLE_SAISONNIER=1` blocks `vignoble visit --claim` before parcelle execution.
+    parcelle_cmd()
+        .env("VIGNOBLE_SAISONNIER", "1")
+        .args(["visit", "--claim", "web-ui:syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot run 'cep claim' inside a managed saisonnier session (VIGNOBLE_SAISONNIER=1)",
+        ));
+
+    // 1. `cep claim --create --shell-eval` on local parcelle `web-ui:syrah` creates and claims `syrah`.
     let claim_out = parcelle_cmd()
         .args([
-            "parcelle",
+            "cep",
             "claim",
             "--create",
             "--shell-eval",
@@ -1199,9 +1193,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
     );
     assert!(claim_stderr.contains("Claimed worktree web-ui:syrah"));
 
-    // Verify `syrah` is on `feat/local-claim` and locked in `parcelle list --json`.
+    // Verify `syrah` is on `feat/local-claim` and locked in `vignoble list --json`.
     let list_json = parcelle_cmd()
-        .args(["parcelle", "list", "web-ui", "--json"])
+        .args(["list", "web-ui", "--json"])
         .output()
         .unwrap();
     let parsed: Value = serde_json::from_slice(&list_json.stdout).unwrap();
@@ -1210,9 +1204,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
     assert_eq!(syrah_wt["branch"], "feat/local-claim");
     assert_eq!(syrah_wt["locked"], "working locally");
 
-    // 2. `parcelle visit --shell-eval` resolves both `web-ui:syrah` and main `web-ui`.
+    // 2. `vignoble visit --shell-eval` resolves both `web-ui:syrah` and main `web-ui`.
     parcelle_cmd()
-        .args(["parcelle", "visit", "--shell-eval", "web-ui:syrah"])
+        .args(["visit", "--shell-eval", "web-ui:syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
@@ -1221,7 +1215,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
         )));
 
     parcelle_cmd()
-        .args(["parcelle", "visit", "--shell-eval", "web-ui"])
+        .args(["visit", "--shell-eval", "web-ui"])
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
@@ -1229,15 +1223,15 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
             canonical_local.display()
         )));
 
-    // 3. `parcelle detach web-ui:syrah` detaches HEAD while preserving the claim lock.
+    // 3. `cep detach web-ui:syrah` detaches HEAD while preserving the claim lock.
     parcelle_cmd()
-        .args(["parcelle", "detach", "web-ui:syrah"])
+        .args(["cep", "detach", "web-ui:syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Detached HEAD in worktree syrah"));
 
     let after_detach = parcelle_cmd()
-        .args(["parcelle", "list", "web-ui", "--json"])
+        .args(["list", "web-ui", "--json"])
         .output()
         .unwrap();
     let parsed_detach: Value = serde_json::from_slice(&after_detach.stdout).unwrap();
@@ -1250,15 +1244,15 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
     assert_eq!(syrah_detached["is_detached"], true);
     assert_eq!(syrah_detached["locked"], "working locally");
 
-    // 4. `parcelle release --no-tick web-ui:syrah` unlocks the worktree and returns it to the pool.
+    // 4. `cep release --no-tick web-ui:syrah` unlocks the worktree and returns it to the pool.
     parcelle_cmd()
-        .args(["parcelle", "release", "--no-tick", "web-ui:syrah"])
+        .args(["cep", "release", "--no-tick", "web-ui:syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Released worktree syrah"));
 
     let after_release = parcelle_cmd()
-        .args(["parcelle", "list", "web-ui", "--json"])
+        .args(["list", "web-ui", "--json"])
         .output()
         .unwrap();
     let parsed_release: Value = serde_json::from_slice(&after_release.stdout).unwrap();
@@ -1271,14 +1265,15 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
     assert_eq!(syrah_released["is_detached"], true);
     assert!(syrah_released["locked"].is_null());
 
-    // 5. Pool-based `parcelle claim --print-path web-ui` (without `:<cep>`) claims the released `syrah` worktree.
+    // 5. Pool-based `cep claim --print-path -P web-ui` claims the released `syrah` worktree.
     parcelle_cmd()
         .args([
-            "parcelle",
+            "cep",
             "claim",
             "--print-path",
             "-m",
             "pool-claim",
+            "-P",
             "web-ui",
         ])
         .assert()
@@ -1288,15 +1283,14 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
         ));
 
     parcelle_cmd()
-        .args(["parcelle", "release", "--no-tick", "web-ui:syrah"])
+        .args(["cep", "release", "--no-tick", "web-ui:syrah"])
         .assert()
         .success();
 
-    // 6. `parcelle visit --claim --shell-eval web-ui:syrah` claims `syrah` and emits `cd '<path>'`,
-    // and `parcelle visit --create --print-path web-ui:merlot` creates `merlot` without claiming it.
+    // 6. `vignoble visit --claim --shell-eval web-ui:syrah` claims `syrah` and emits `cd '<path>'`,
+    // and `vignoble visit --create --print-path web-ui:merlot` creates `merlot` without claiming it.
     parcelle_cmd()
         .args([
-            "parcelle",
             "visit",
             "--claim",
             "--shell-eval",
@@ -1317,13 +1311,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_local_parcelle() {
         .join("web-ui-worktrees")
         .join("merlot");
     parcelle_cmd()
-        .args([
-            "parcelle",
-            "visit",
-            "--create",
-            "--print-path",
-            "web-ui:merlot",
-        ])
+        .args(["visit", "--create", "--print-path", "web-ui:merlot"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1423,10 +1411,10 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         cmd
     };
 
-    // 1. `parcelle claim --create --shell-eval` on remote `devbox/api:syrah` claims on remote and emits `ssh -t` + `tmux`.
-    let claim_out = parcelle_cmd()
+    // 1. `cep claim --create --shell-eval` on remote `devbox/api:syrah` emits a single-shot `ssh -t` + `tmux` command.
+    let claim_eval_out = parcelle_cmd()
         .args([
-            "parcelle",
+            "cep",
             "claim",
             "--create",
             "--shell-eval",
@@ -1439,10 +1427,31 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .output()
         .unwrap();
     assert!(
-        claim_out.status.success(),
-        "remote claim failed: {}",
-        String::from_utf8_lossy(&claim_out.stderr)
+        claim_eval_out.status.success(),
+        "remote claim --shell-eval failed: {}",
+        String::from_utf8_lossy(&claim_eval_out.stderr)
     );
+    let claim_stdout = String::from_utf8_lossy(&claim_eval_out.stdout);
+    assert!(claim_stdout.trim().starts_with("ssh -t"));
+    assert!(!claim_stdout.contains("BatchMode=yes"));
+    assert!(claim_stdout.contains("'user@devbox'"));
+    assert!(claim_stdout.contains("tmux -L"));
+    assert!(claim_stdout.contains("new-session -A -s"));
+
+    // Execute interactive `cep claim --create` directly to create and claim `syrah` on the remote host.
+    parcelle_cmd()
+        .args([
+            "cep",
+            "claim",
+            "--create",
+            "-b",
+            "feat/remote-auth",
+            "-m",
+            "remote claim test",
+            "devbox/api:syrah",
+        ])
+        .assert()
+        .success();
 
     let expected_remote_wt = canonical_remote_repo
         .parent()
@@ -1451,15 +1460,6 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .join("syrah")
         .canonicalize()
         .unwrap();
-    let claim_stdout = String::from_utf8_lossy(&claim_out.stdout);
-    let claim_stderr = String::from_utf8_lossy(&claim_out.stderr);
-    assert!(claim_stdout.trim().starts_with("ssh -t"));
-    assert!(claim_stdout.contains("'user@devbox'"));
-    assert!(claim_stdout.contains("tmux -L"));
-    assert!(claim_stdout.contains("new-session -A -s"));
-    assert!(claim_stdout.contains("api/syrah"));
-    assert!(claim_stdout.contains(expected_remote_wt.to_str().unwrap()));
-    assert!(claim_stderr.contains("Claimed worktree devbox/api:syrah"));
 
     // Verify the remote worktree is checked out to `feat/remote-auth` and locked.
     let remote_branch = StdCommand::new("git")
@@ -1488,30 +1488,30 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .unwrap();
     assert!(String::from_utf8_lossy(&porcelain.stdout).contains("locked remote claim test"));
 
-    // 2. `parcelle visit --shell-eval devbox/api:syrah` resolves `syrah` over SSH and emits `ssh -t` + `tmux`.
+    // 2. `vignoble visit --shell-eval api:syrah` emits a single-shot `ssh -t` command without running `BatchMode=yes` pre-flight.
     let visit_eval_out = parcelle_cmd()
-        .args(["parcelle", "visit", "--shell-eval", "api:syrah"])
+        .args(["visit", "--shell-eval", "api:syrah"])
         .output()
         .unwrap();
     assert!(visit_eval_out.status.success());
     let visit_eval_stdout = String::from_utf8_lossy(&visit_eval_out.stdout);
     assert!(visit_eval_stdout.trim().starts_with("ssh -t"));
+    assert!(!visit_eval_stdout.contains("BatchMode=yes"));
     assert!(visit_eval_stdout.contains("'user@devbox'"));
-    assert!(visit_eval_stdout.contains("api/syrah"));
-    assert!(visit_eval_stdout.contains(expected_remote_wt.to_str().unwrap()));
 
-    // Direct `parcelle visit devbox/api:syrah` (without `--shell-eval`) spawns interactive `ssh -t` and runs `tmux`.
+    // Direct `vignoble visit devbox/api:syrah` (without `--shell-eval`) spawns interactive `ssh -t` and runs `tmux`.
+    fs::write(&tmux_log, "").unwrap();
     parcelle_cmd()
-        .args(["parcelle", "visit", "devbox/api:syrah"])
+        .args(["visit", "devbox/api:syrah"])
         .assert()
         .success();
     let tmux_logged = fs::read_to_string(&tmux_log).unwrap();
     assert!(tmux_logged.contains("new-session -A -s api/syrah"));
     assert!(tmux_logged.contains(expected_remote_wt.to_str().unwrap()));
 
-    // 3. `parcelle detach devbox/api:syrah` detaches HEAD on the remote host while preserving the claim lock.
+    // 3. `cep detach devbox/api:syrah` detaches HEAD on the remote host while preserving the claim lock.
     parcelle_cmd()
-        .args(["parcelle", "detach", "devbox/api:syrah"])
+        .args(["cep", "detach", "devbox/api:syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Detached HEAD in worktree syrah"));
@@ -1543,9 +1543,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
     assert!(String::from_utf8_lossy(&porcelain_after_detach.stdout)
         .contains("locked remote claim test"));
 
-    // 4. `parcelle release --no-tick devbox/api:syrah` unlocks the remote worktree over SSH.
+    // 4. `cep release --no-tick devbox/api:syrah` unlocks the remote worktree over SSH.
     parcelle_cmd()
-        .args(["parcelle", "release", "--no-tick", "devbox/api:syrah"])
+        .args(["cep", "release", "--no-tick", "devbox/api:syrah"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Released worktree syrah"));
@@ -1562,10 +1562,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&porcelain_after_release.stdout).contains("locked"));
 
-    // 5. `parcelle visit --claim --print-path devbox/api:syrah` and `parcelle visit --create --print-path devbox/api:merlot` over SSH.
+    // 5. `vignoble visit --claim --print-path devbox/api:syrah` and `vignoble visit --create --print-path devbox/api:merlot` over SSH.
     parcelle_cmd()
         .args([
-            "parcelle",
             "visit",
             "--claim",
             "--print-path",
@@ -1585,13 +1584,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .join("api-worktrees")
         .join("merlot");
     parcelle_cmd()
-        .args([
-            "parcelle",
-            "visit",
-            "--create",
-            "--print-path",
-            "devbox/api:merlot",
-        ])
+        .args(["visit", "--create", "--print-path", "devbox/api:merlot"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
@@ -1602,7 +1595,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
                 .unwrap(),
         ));
 
-    // 6. Inside an unplanted local repo named `api`, `parcelle visit --print-path api` resolves to the local repo
+    // 6. Inside an unplanted local repo named `api`, `vignoble visit --print-path api` resolves to the local repo
     // before falling back to the remote suffix match `devbox/api`.
     let unplanted_local_api = tmp.path().join("local-work").join("api");
     init_git_repo(&unplanted_local_api);
@@ -1614,10 +1607,60 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("VIGNOBLE_SAISONNIER")
         .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
-        .args(["parcelle", "visit", "--print-path", "api"])
+        .args(["visit", "--print-path", "api"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             canonical_unplanted_api.to_str().unwrap(),
         ));
+
+    // 7. Anti-Catch-22 & fallback shell test: when `BatchMode=yes` fails with exit 255 AND `tmux` is not installed,
+    // `vignoble visit devbox/api` still succeeds via single-shot `ssh -t` and falls back to `$SHELL -l`.
+    fs::remove_file(&fake_tmux).unwrap();
+    let fake_login_shell = bin_dir.join("fake-login-shell");
+    let shell_log = tmp.path().join("shell.log");
+    fs::write(
+        &fake_login_shell,
+        format!(
+            "#!/bin/sh\nprintf 'SHELL_ARGS=%s|PWD=%s\\n' \"$*\" \"$(pwd -P)\" >> \"{}\"\nexit 0\n",
+            shell_log.display()
+        ),
+    )
+    .unwrap();
+    let mut sh_perms = fs::metadata(&fake_login_shell).unwrap().permissions();
+    sh_perms.set_mode(0o755);
+    fs::set_permissions(&fake_login_shell, sh_perms).unwrap();
+
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *BatchMode=yes*)\n\
+                 echo 'user@devbox: Permission denied (publickey).' >&2\n\
+                 exit 255\n\
+                 ;;\n\
+             esac\n\
+             for last; do :; done\n\
+             sanitized=$(printf '%s' \"$last\" | sed 's|/opt/homebrew/bin:/usr/local/bin:||g')\n\
+             export HOME=\"{remote_home}\"\n\
+             export PATH=\"{bin_dir}\"\n\
+             export SHELL=\"{fake_login_shell}\"\n\
+             eval \"$sanitized\"\n",
+            remote_home = canonical_remote_home.display(),
+            bin_dir = bin_dir.display(),
+            fake_login_shell = fake_login_shell.display(),
+        ),
+    );
+
+    parcelle_cmd()
+        .args(["visit", "devbox/api"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: tmux not found; starting login shell",
+        ));
+    let shell_logged = fs::read_to_string(&shell_log).unwrap();
+    assert!(shell_logged.contains("SHELL_ARGS=-l"));
+    assert!(shell_logged.contains(&format!("PWD={}", canonical_remote_repo.display())));
 }

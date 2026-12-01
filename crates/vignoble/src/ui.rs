@@ -8,16 +8,17 @@ use cli_core::{
         validate_parcelle_name, ParcelleConfig,
     },
     ssh::{
-        run_ssh_background, run_ssh_background_with_builder, shell_quote, SshCommandBuilder,
-        SshError, SshMode, SshOutput,
+        format_ssh_auth_required, quote_remote_target_dir, run_ssh_background,
+        run_ssh_background_with_builder, shell_quote, SshCommandBuilder, SshError, SshMode,
+        SshOutput,
     },
     ui::color_str,
     version::{compare_remote_version, is_legacy_api_stderr, VersionDrift, API_VERSION},
 };
 use git_core::{
     refs::collect_branches_status_for,
-    worktree::{list_agent_markers, list_worktrees},
-    GitRunner, SyncStatus, WorktreeHead,
+    worktree::{list_agent_markers, list_worktrees, parse_porcelain_worktrees},
+    GitRunner, WorktreeHead,
 };
 use saisonnier::{
     commands::{
@@ -73,10 +74,6 @@ pub struct UiArgs {
     /// Do not open the browser automatically after starting the server
     #[arg(long = "no-open")]
     pub no_open: bool,
-
-    /// Turn on debug output for git commands executed by the UI server
-    #[arg(short = 'd', long = "debug")]
-    pub debug: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -84,10 +81,6 @@ pub struct ApiArgs {
     /// Target repository path (defaults to current working directory)
     #[arg(long = "cwd")]
     pub cwd: Option<PathBuf>,
-
-    /// Print debug output for git commands
-    #[arg(short = 'd', long = "debug")]
-    pub debug: bool,
 
     /// HTTP method (GET, POST, PUT, PATCH, DELETE)
     pub method: String,
@@ -161,7 +154,13 @@ impl ServerState {
     fn build_cep_context(&self) -> Result<cep::commands::ExecutionContext> {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
-        let config = cep::config::EffectiveConfig::load(&self.cwd, Some(&main_repo_root))?;
+        let expand_ctx = self.path_expand_context().ok();
+        let config = cep::config::EffectiveConfig::load_with_context(
+            &self.cwd,
+            Some(&main_repo_root),
+            self.parcelle_name.as_deref(),
+            expand_ctx.as_ref(),
+        )?;
         Ok(cep::commands::ExecutionContext {
             git,
             main_repo_root,
@@ -171,57 +170,68 @@ impl ServerState {
 }
 
 #[derive(Debug, Serialize)]
-struct ProfileView {
-    name: String,
-    model: Option<String>,
-    has_run: bool,
-    has_resume: bool,
+pub(crate) struct ProfileView {
+    pub name: String,
+    pub model: Option<String>,
+    pub has_run: bool,
+    pub has_resume: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct ConfigView {
-    default_profile: Option<String>,
-    default_model: Option<String>,
-    branch_template: String,
-    base: Option<String>,
-    profiles: Vec<ProfileView>,
-    tmux_available: bool,
+pub(crate) struct ConfigView {
+    pub default_profile: Option<String>,
+    pub default_model: Option<String>,
+    pub branch_template: String,
+    pub base: Option<String>,
+    pub profiles: Vec<ProfileView>,
+    pub tmux_available: bool,
 }
 
 #[derive(Debug, Serialize)]
-struct QueuedTaskView {
+pub(crate) struct QueuedTaskView {
     #[serde(flatten)]
-    task: QueuedTask,
-    effective_profile: Option<String>,
-    effective_model: Option<String>,
+    pub task: QueuedTask,
+    pub effective_profile: Option<String>,
+    pub effective_model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct RunView {
+pub(crate) struct RunView {
     #[serde(flatten)]
-    receipt: RunReceipt,
-    marker: Option<String>,
-    elapsed_secs: Option<u64>,
-    duration_label: String,
-    prompt_preview: Option<String>,
-    cep_held: bool,
-    attached: bool,
+    pub receipt: RunReceipt,
+    pub marker: Option<String>,
+    pub elapsed_secs: Option<u64>,
+    pub duration_label: String,
+    pub prompt_preview: Option<String>,
+    pub cep_held: bool,
+    pub attached: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct WorktreeView {
-    short_name: String,
-    path: String,
-    head_sha: String,
-    branch: Option<String>,
-    sync_status: Option<String>,
-    is_detached: bool,
-    is_main: bool,
-    is_current: bool,
-    locked: Option<String>,
-    marker: Option<String>,
-    dirty: bool,
-    attached: bool,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct WorktreeView {
+    pub short_name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub sync_status: Option<String>,
+    #[serde(default)]
+    pub is_detached: bool,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub locked: Option<String>,
+    #[serde(default)]
+    pub marker: Option<String>,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub attached: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,16 +262,16 @@ struct PlantParcelleRequest {
 }
 
 #[derive(Debug, Serialize)]
-struct AppStateResponse {
-    repo_name: String,
-    main_repo_root: String,
-    version: String,
-    api_version: u32,
-    config: ConfigView,
-    queued: Vec<QueuedTaskView>,
-    active: Vec<RunView>,
-    recent: Vec<RunView>,
-    worktrees: Vec<WorktreeView>,
+pub(crate) struct AppStateResponse {
+    pub repo_name: String,
+    pub main_repo_root: String,
+    pub version: String,
+    pub api_version: u32,
+    pub config: ConfigView,
+    pub queued: Vec<QueuedTaskView>,
+    pub active: Vec<RunView>,
+    pub recent: Vec<RunView>,
+    pub worktrees: Vec<WorktreeView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -418,7 +428,7 @@ struct ReleaseWorktreeRequest {
     no_tick: bool,
 }
 
-pub fn execute(args: &UiArgs) -> Result<()> {
+pub fn execute(args: &UiArgs, debug: bool) -> Result<()> {
     let cwd = env::current_dir().context("Could not determine current working directory")?;
     let auth_token = generate_uuid_v4();
 
@@ -426,12 +436,12 @@ pub fn execute(args: &UiArgs) -> Result<()> {
     let bind_addr = format!("127.0.0.1:{}", args.port);
     let listener = TcpListener::bind(&bind_addr)
         .with_context(|| format!("Failed to bind local UI server on {}", bind_addr))?;
-    serve_with_listener(listener, cwd, auth_token, args.debug, !args.no_open)
+    serve_with_listener(listener, cwd, auth_token, debug, !args.no_open)
 }
 
 /// Execute the `vignoble api` subcommand and print the JSON response to stdout.
-pub fn execute_api(args: &ApiArgs) -> Result<()> {
-    match execute_api_inner(args) {
+pub fn execute_api(args: &ApiArgs, debug: bool) -> Result<()> {
+    match execute_api_inner(args, debug) {
         Ok(payload) => {
             println!("{}", serde_json::to_string(&payload)?);
             Ok(())
@@ -450,9 +460,14 @@ pub fn execute_api(args: &ApiArgs) -> Result<()> {
     }
 }
 
-fn execute_api_inner(args: &ApiArgs) -> Result<Value> {
+fn execute_api_inner(args: &ApiArgs, debug: bool) -> Result<Value> {
     let cwd = match &args.cwd {
-        Some(path) => path.clone(),
+        Some(path) => {
+            let raw = path.to_string_lossy();
+            PathExpandContext::from_env()
+                .map(|ctx| ctx.expand_path(&raw))
+                .unwrap_or_else(|_| path.clone())
+        }
         None => env::current_dir().context("Could not determine current working directory")?,
     };
     let method_upper = args.method.trim().to_ascii_uppercase();
@@ -464,7 +479,7 @@ fn execute_api_inner(args: &ApiArgs) -> Result<Value> {
         Vec::new()
     };
     let _guard = StdoutToStderrGuard::redirect();
-    dispatch_api_oneshot(&cwd, args.debug, &args.method, &args.endpoint, &body)
+    dispatch_api_oneshot(&cwd, debug, &args.method, &args.endpoint, &body)
 }
 
 struct StdoutToStderrGuard {
@@ -533,6 +548,30 @@ pub fn dispatch_api_oneshot(
     dispatch_api_oneshot_with_state(&state, method, endpoint, body)
 }
 
+#[derive(Debug, Clone)]
+pub struct ParcelleRpcResponse {
+    pub payload: Value,
+    pub version: Option<String>,
+    pub api_version: Option<u32>,
+    pub version_drift: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParcelleRpcError {
+    #[error("{0}")]
+    AuthRequired(String),
+
+    #[error("{message}")]
+    IncompatibleApi {
+        remote_version: Option<String>,
+        remote_api: Option<u32>,
+        message: String,
+    },
+
+    #[error("{0}")]
+    Other(#[from] anyhow::Error),
+}
+
 /// Execute an API request in-process for a local parcelle or over SSH for a remote parcelle.
 pub fn dispatch_parcelle_api(
     parcelle: &ParcelleConfig,
@@ -566,6 +605,32 @@ pub fn dispatch_parcelle_api_with_ssh(
     ssh_program: Option<&Path>,
     control_dir: Option<&Path>,
 ) -> Result<Value> {
+    dispatch_parcelle_rpc_with_ssh(
+        parcelle,
+        parcelle_name,
+        method,
+        endpoint,
+        body,
+        debug,
+        ssh_program,
+        control_dir,
+    )
+    .map(|resp| resp.payload)
+    .map_err(|err| anyhow::anyhow!("{}", err))
+}
+
+/// Execute a parcelle RPC request and return structured version and auth error details.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_parcelle_rpc_with_ssh(
+    parcelle: &ParcelleConfig,
+    parcelle_name: &str,
+    method: &str,
+    endpoint: &str,
+    body: &[u8],
+    debug: bool,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> std::result::Result<ParcelleRpcResponse, ParcelleRpcError> {
     if let Some(host) = parcelle
         .host
         .as_deref()
@@ -573,20 +638,25 @@ pub fn dispatch_parcelle_api_with_ssh(
         .filter(|h| !h.is_empty())
     {
         if body.len() > MAX_REQUEST_BODY_BYTES {
-            bail!(
+            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
                 "Request body too large ({} bytes exceeds {} byte limit)",
                 body.len(),
                 MAX_REQUEST_BODY_BYTES
-            );
+            )));
         }
         reject_remote_inline_body(body, parcelle_name)?;
         let remote_path = parcelle.path.trim();
         if remote_path.is_empty() {
-            bail!("Parcelle '{}' has an empty remote path", parcelle_name);
+            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
+                "Parcelle '{}' has an empty remote path",
+                parcelle_name
+            )));
         }
         let normalized_method = method.trim().to_ascii_uppercase();
         if normalized_method.is_empty() {
-            bail!("API method cannot be empty");
+            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
+                "API method cannot be empty"
+            )));
         }
         let trimmed_endpoint = endpoint.trim();
         let _ = parse_oneshot_endpoint(trimmed_endpoint)?;
@@ -596,35 +666,46 @@ pub fn dispatch_parcelle_api_with_ssh(
             remote_cmd.push_str(" --debug");
         }
         remote_cmd.push_str(" --cwd ");
-        remote_cmd.push_str(&shell_quote(remote_path));
+        remote_cmd.push_str(&quote_remote_target_dir(remote_path));
         remote_cmd.push_str(" -- ");
         remote_cmd.push_str(&shell_quote(&normalized_method));
         remote_cmd.push(' ');
         remote_cmd.push_str(&shell_quote(trimmed_endpoint));
 
         let stdin_data = if body.is_empty() { None } else { Some(body) };
-        let output = run_parcelle_ssh_background(
+        let output = match run_parcelle_ssh_background(
             host,
             parcelle_name,
             &remote_cmd,
             stdin_data,
             ssh_program,
             control_dir,
-        )?;
+        ) {
+            Ok(out) => out,
+            Err(SshError::AuthRequired { .. }) => {
+                return Err(ParcelleRpcError::AuthRequired(format_ssh_auth_required(
+                    parcelle_name,
+                )));
+            }
+            Err(err) => return Err(ParcelleRpcError::Other(err.into())),
+        };
 
         if !output.status.success() {
             let stderr = output.stderr_lossy();
             let stdout = output.stdout_lossy();
             if is_legacy_api_stderr(&stderr) || is_legacy_api_stderr(&stdout) {
                 if let Some(msg) = VersionDrift::LegacyRemote.error_message(parcelle_name) {
-                    bail!("{}", msg);
+                    return Err(ParcelleRpcError::Other(anyhow::anyhow!("{}", msg)));
                 }
             }
             for candidate in [stdout.trim(), stderr.trim()] {
                 if let Ok(err_json) = serde_json::from_str::<Value>(candidate) {
                     if let Some(err_msg) = err_json.get("error").and_then(Value::as_str) {
                         if !err_msg.trim().is_empty() {
-                            bail!("{}", err_msg.trim());
+                            return Err(ParcelleRpcError::Other(anyhow::anyhow!(
+                                "{}",
+                                err_msg.trim()
+                            )));
                         }
                     }
                 }
@@ -634,12 +715,14 @@ pub fn dispatch_parcelle_api_with_ssh(
             } else {
                 stderr
             };
-            return Err(SshError::CommandFailed {
-                host: host.to_string(),
-                exit_code: output.status.code(),
-                stderr: detail,
-            }
-            .into());
+            return Err(ParcelleRpcError::Other(
+                SshError::CommandFailed {
+                    host: host.to_string(),
+                    exit_code: output.status.code(),
+                    stderr: detail,
+                }
+                .into(),
+            ));
         }
 
         let mut payload: Value = serde_json::from_slice(&output.stdout).with_context(|| {
@@ -648,35 +731,56 @@ pub fn dispatch_parcelle_api_with_ssh(
                 parcelle_name, host
             )
         })?;
-        let remote_version = payload.get("version").and_then(Value::as_str);
+        let remote_version = payload
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let remote_api = payload
             .get("api_version")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let drift = compare_remote_version(crate::VERSION, API_VERSION, remote_version, remote_api);
+        let drift = compare_remote_version(
+            crate::VERSION,
+            API_VERSION,
+            remote_version.as_deref(),
+            remote_api,
+        );
         if !drift.is_compatible() {
-            if let Some(msg) = drift.error_message(parcelle_name) {
-                bail!("{}", msg);
-            }
-            bail!(
-                "Incompatible remote vignoble version on parcelle '{}'",
-                parcelle_name
-            );
+            let message = drift.error_message(parcelle_name).unwrap_or_else(|| {
+                format!(
+                    "Incompatible remote vignoble version on parcelle '{}'",
+                    parcelle_name
+                )
+            });
+            return Err(ParcelleRpcError::IncompatibleApi {
+                remote_version,
+                remote_api,
+                message,
+            });
         }
-        if let Some(badge) = drift.drift_badge() {
+        let version_drift = drift.drift_badge();
+        if let Some(ref badge) = version_drift {
             if let Value::Object(ref mut map) = payload {
                 map.insert("version_drift".to_string(), json!(badge.clone()));
                 if let Some(Value::Object(ref mut state_map)) = map.get_mut("state") {
-                    state_map.insert("version_drift".to_string(), json!(badge));
+                    state_map.insert("version_drift".to_string(), json!(badge.clone()));
                 }
             }
         }
-        return Ok(payload);
+        return Ok(ParcelleRpcResponse {
+            payload,
+            version: remote_version,
+            api_version: remote_api,
+            version_drift,
+        });
     }
 
     let raw_path = parcelle.path.trim();
     if raw_path.is_empty() {
-        bail!("Parcelle '{}' has an empty repository path", parcelle_name);
+        return Err(ParcelleRpcError::Other(anyhow::anyhow!(
+            "Parcelle '{}' has an empty repository path",
+            parcelle_name
+        )));
     }
     let local_path = PathExpandContext::from_env()
         .map(|ctx| ctx.expand_path(raw_path))
@@ -685,7 +789,13 @@ pub fn dispatch_parcelle_api_with_ssh(
     if !parcelle_name.trim().is_empty() {
         state.parcelle_name = Some(parcelle_name.trim().to_string());
     }
-    dispatch_api_oneshot_with_state(&state, method, endpoint, body)
+    let payload = dispatch_api_oneshot_with_state(&state, method, endpoint, body)?;
+    Ok(ParcelleRpcResponse {
+        payload,
+        version: Some(crate::VERSION.to_string()),
+        api_version: Some(API_VERSION),
+        version_drift: None,
+    })
 }
 
 fn run_parcelle_ssh_background(
@@ -1302,90 +1412,57 @@ fn build_remote_api_endpoint(api_segments: &[&str], query: &HashMap<String, Stri
 fn collect_parcelles_response(state: &ServerState) -> Result<ParcellesResponse> {
     let expand_ctx = state.path_expand_context()?;
     let registered = load_registered_parcelles(&expand_ctx)?;
+    let discovered = crate::parcelle::list::discover_target_parcelles(
+        &state.cwd,
+        &expand_ctx,
+        &registered,
+        None,
+        state.debug,
+    )?;
 
-    let git = GitRunner::new(&state.cwd, state.debug);
-    let current_repo_root = git
-        .main_repo_root()
-        .ok()
-        .map(|root| root.canonicalize().unwrap_or(root));
-
-    let mut parcelles = Vec::new();
-    let mut current_planted_name: Option<String> = None;
-
-    if let Some(ref root) = current_repo_root {
-        let matched = registered.iter().find(|(_, cfg)| {
-            if !cfg.is_local() {
-                return false;
-            }
-            let expanded = expand_ctx.expand_path(cfg.path.trim());
-            let canon = expanded.canonicalize().unwrap_or(expanded);
-            canon == *root
-        });
-
-        if let Some((planted_name, _)) = matched {
-            current_planted_name = Some(planted_name.clone());
-            parcelles.push(ParcelleEntryView {
-                id: planted_name.clone(),
-                name: planted_name.clone(),
-                host: None,
-                path: root.display().to_string(),
-                is_current: true,
-                planted: true,
-                is_remote: false,
-                version: Some(crate::VERSION.to_string()),
-                api_version: Some(API_VERSION),
-                version_drift: None,
-            });
-        } else {
-            let repo_name =
-                resolve_repo_name(&state.cwd, Some(root)).unwrap_or_else(|| "current".to_string());
-            parcelles.push(ParcelleEntryView {
-                id: "current".to_string(),
-                name: repo_name,
-                host: None,
-                path: root.display().to_string(),
-                is_current: true,
-                planted: false,
-                is_remote: false,
-                version: Some(crate::VERSION.to_string()),
-                api_version: Some(API_VERSION),
-                version_drift: None,
-            });
-        }
-    }
-
-    for (name, cfg) in registered {
-        if current_planted_name.as_deref() == Some(name.as_str()) {
-            continue;
-        }
-        let is_remote = cfg.is_remote();
-        let display_path = if is_remote {
-            cfg.path.trim().to_string()
-        } else {
-            let expanded = expand_ctx.expand_path(cfg.path.trim());
-            expanded
-                .canonicalize()
-                .unwrap_or(expanded)
-                .display()
-                .to_string()
-        };
-        parcelles.push(ParcelleEntryView {
-            id: name.clone(),
-            name,
-            host: cfg.host.clone(),
-            path: display_path,
-            is_current: false,
-            planted: true,
-            is_remote,
-            version: if is_remote {
-                None
+    let parcelles: Vec<ParcelleEntryView> = discovered
+        .into_iter()
+        .map(|target| {
+            let is_remote = target.config.is_remote();
+            let id = if target.planted {
+                target.name.clone()
             } else {
-                Some(crate::VERSION.to_string())
-            },
-            api_version: if is_remote { None } else { Some(API_VERSION) },
-            version_drift: None,
-        });
-    }
+                "current".to_string()
+            };
+            let name = if target.planted {
+                target.name
+            } else {
+                resolve_repo_name(&state.cwd, Some(Path::new(&target.config.path)))
+                    .unwrap_or(target.name)
+            };
+            let display_path = if is_remote {
+                target.config.path.trim().to_string()
+            } else {
+                let expanded = expand_ctx.expand_path(target.config.path.trim());
+                expanded
+                    .canonicalize()
+                    .unwrap_or(expanded)
+                    .display()
+                    .to_string()
+            };
+            ParcelleEntryView {
+                id,
+                name,
+                host: target.config.host,
+                path: display_path,
+                is_current: target.is_current,
+                planted: target.planted,
+                is_remote,
+                version: if is_remote {
+                    None
+                } else {
+                    Some(crate::VERSION.to_string())
+                },
+                api_version: if is_remote { None } else { Some(API_VERSION) },
+                version_drift: None,
+            }
+        })
+        .collect();
 
     let default_parcelle = parcelles.first().map(|p| p.id.clone());
     Ok(ParcellesResponse {
@@ -1738,6 +1815,7 @@ fn dispatch_local_api(
                 &cep_ctx,
                 &cep::commands::create::CreateArgs {
                     name,
+                    parcelle: None,
                     branch,
                     base,
                     claim: false,
@@ -1762,6 +1840,7 @@ fn dispatch_local_api(
                 &cep_ctx,
                 &cep::commands::release::ReleaseArgs {
                     target: Some((*name).to_string()),
+                    parcelle: None,
                     keep_branch: body.keep_branch,
                     no_tick: body.no_tick,
                     force: body.force,
@@ -1779,6 +1858,14 @@ fn dispatch_local_api(
 }
 
 fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppStateResponse> {
+    collect_app_state_with_current_root(ctx, tmux_bin, None)
+}
+
+pub(crate) fn collect_app_state_with_current_root(
+    ctx: &SaisonnierContext,
+    tmux_bin: &OsStr,
+    current_worktree_root: Option<&Path>,
+) -> Result<AppStateResponse> {
     {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
@@ -1786,7 +1873,14 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
 
     let raw_tasks = ctx.store.list_tasks()?;
     let receipts = ctx.store.list_receipts()?;
-    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let worktrees = match current_worktree_root {
+        Some(cur_root) => ctx
+            .git
+            .git(&["worktree", "list", "--porcelain"])
+            .map(|raw| parse_porcelain_worktrees(&raw, Some(cur_root)))
+            .unwrap_or_default(),
+        None => list_worktrees(&ctx.git).unwrap_or_default(),
+    };
     let markers = list_agent_markers(&ctx.git);
     let session_attachments = tmux::list_session_attachments_with_program(tmux_bin);
     let now = now_unix_secs();
@@ -1916,14 +2010,7 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
             let sync_status = branch
                 .as_deref()
                 .and_then(|b| branch_statuses.get(b))
-                .map(|info| match info.status {
-                    SyncStatus::UpToDate => "up_to_date".to_string(),
-                    SyncStatus::NeedPush => "need_push".to_string(),
-                    SyncStatus::NeedPull => "need_pull".to_string(),
-                    SyncStatus::Diverged => "diverged".to_string(),
-                    SyncStatus::RemoteBranch => "remote_only".to_string(),
-                    SyncStatus::NoRemote => "no_remote".to_string(),
-                });
+                .map(|info| cep::commands::list::sync_status_to_label(info.status).to_string());
             let is_detached = matches!(wt.head, WorktreeHead::Detached);
             let marker = markers.get(&wt.short_name).cloned();
             let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
@@ -4061,8 +4148,13 @@ run = "true"
         .unwrap_err();
         assert_eq!(
             auth_err.to_string(),
-            "🔒 SSH auth required — run 'parcelle visit devbox/web-ui'"
+            "🔒 SSH auth required — run 'vignoble visit devbox/web-ui'"
         );
+
+        assert!(APP_JS.contains("vignoble visit "));
+        assert!(APP_JS.contains("vignoble plant ~/path/to/repo"));
+        assert!(!APP_JS.contains("parcelle visit "));
+        assert!(!APP_JS.contains("parcelle plant "));
 
         // (e) Remote JSON error envelope on non-zero exit (matching `execute_api` stdout output).
         let json_err_ssh = write_fake_ssh(

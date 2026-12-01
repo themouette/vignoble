@@ -1,0 +1,742 @@
+use crate::ui::{
+    collect_app_state_with_current_root, dispatch_parcelle_rpc_with_ssh, AppStateResponse,
+    ParcelleRpcError, WorktreeView,
+};
+use anyhow::Result;
+use cep::commands::list::{
+    format_worktree_row, format_worktree_row_line, sync_status_from_label, FormattedWorktreeRow,
+    WorktreeColumnWidths, WorktreeRowInput,
+};
+pub use cep::parcelle::{discover_target_parcelles, ResolvedParcelle as TargetParcelle};
+use clap::Args;
+use cli_core::{
+    config::{resolve_repo_name, PathExpandContext},
+    parcelle::load_registered_parcelles,
+    ui::{color_str, AGENT_WORKING_SYMBOL},
+    version::API_VERSION,
+};
+use git_core::GitRunner;
+use saisonnier::{
+    commands::ExecutionContext as SaisonnierContext, config::EffectiveConfig as SaisonnierConfig,
+    store::VignobleStore,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    thread,
+};
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct ListArgs {
+    /// Optional parcelle name or short-name filter
+    pub parcelle: Option<String>,
+
+    /// Output machine-readable JSON
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParcelleListResponse {
+    pub version: String,
+    pub api_version: u32,
+    pub parcelles: Vec<ParcelleInventory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParcelleInventory {
+    pub name: String,
+    pub host: Option<String>,
+    pub path: String,
+    pub planted: bool,
+    pub is_current: bool,
+    pub version: Option<String>,
+    pub api_version: Option<u32>,
+    pub version_drift: Option<String>,
+    pub auth_required: bool,
+    pub error: Option<String>,
+    pub active_count: usize,
+    pub queued_count: usize,
+    pub worktrees: Vec<CepView>,
+    pub active: Vec<ActiveRunSummary>,
+    pub queued: Vec<QueuedTaskSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CepView {
+    pub target: String,
+    pub short_name: String,
+    pub path: String,
+    pub head_sha: String,
+    pub branch: Option<String>,
+    pub sync_status: Option<String>,
+    pub is_detached: bool,
+    pub is_main: bool,
+    pub is_current: bool,
+    pub locked: Option<String>,
+    pub marker: Option<String>,
+    pub dirty: bool,
+    pub attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run: Option<ActiveRunSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveRunSummary {
+    pub run_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub cep: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tmux_session: String,
+    #[serde(default)]
+    pub marker: Option<String>,
+    #[serde(default)]
+    pub elapsed_secs: Option<u64>,
+    #[serde(default)]
+    pub duration_label: Option<String>,
+    #[serde(default)]
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedTaskSummary {
+    pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub hold: bool,
+    #[serde(default)]
+    pub effective_profile: Option<String>,
+    #[serde(default)]
+    pub effective_model: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct StateInventoryPayload {
+    #[serde(default)]
+    pub main_repo_root: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub api_version: Option<u32>,
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeView>,
+    #[serde(default)]
+    pub active: Vec<ActiveRunSummary>,
+    #[serde(default)]
+    pub queued: Vec<QueuedTaskSummary>,
+}
+
+impl From<AppStateResponse> for StateInventoryPayload {
+    fn from(state: AppStateResponse) -> Self {
+        let active = state
+            .active
+            .into_iter()
+            .map(|r| ActiveRunSummary {
+                run_id: r.receipt.run_id,
+                task_id: r.receipt.task_id,
+                title: r.receipt.title,
+                cep: r.receipt.cep,
+                branch: r.receipt.branch,
+                profile: r.receipt.profile,
+                model: r.receipt.model,
+                tmux_session: r.receipt.tmux_session,
+                marker: r.marker,
+                elapsed_secs: r.elapsed_secs,
+                duration_label: Some(r.duration_label).filter(|d| !d.is_empty() && d != "-"),
+                attached: r.attached,
+            })
+            .collect();
+
+        let queued = state
+            .queued
+            .into_iter()
+            .map(|q| QueuedTaskSummary {
+                task_id: q.task.task_id,
+                title: q.task.title,
+                prompt: q.task.prompt,
+                branch: q.task.branch,
+                hold: q.task.hold,
+                effective_profile: q.effective_profile,
+                effective_model: q.effective_model,
+            })
+            .collect();
+
+        Self {
+            main_repo_root: state.main_repo_root,
+            version: Some(state.version),
+            api_version: Some(state.api_version),
+            worktrees: state.worktrees,
+            active,
+            queued,
+        }
+    }
+}
+
+fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Collect inventory across all target parcelles in parallel while preserving target order.
+pub fn collect_parcelles_inventory(
+    targets: &[TargetParcelle],
+    process_cwd: &Path,
+    debug: bool,
+) -> Vec<ParcelleInventory> {
+    let current_worktree_root = GitRunner::new(process_cwd, false)
+        .ensure_git_repository()
+        .ok()
+        .map(|p| canonicalize_or_keep(&p));
+
+    thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                let current_wt = current_worktree_root.as_deref();
+                s.spawn(move || collect_single_parcelle(target, current_wt, debug))
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .zip(targets.iter())
+            .map(|(handle, target)| match handle.join() {
+                Ok(inv) => inv,
+                Err(_) => error_inventory(
+                    target,
+                    false,
+                    format!(
+                        "Internal error while collecting parcelle '{}'.",
+                        target.name
+                    ),
+                ),
+            })
+            .collect()
+    })
+}
+
+fn error_inventory(
+    target: &TargetParcelle,
+    auth_required: bool,
+    error_msg: String,
+) -> ParcelleInventory {
+    ParcelleInventory {
+        name: target.name.clone(),
+        host: target.config.host.clone(),
+        path: target.config.path.clone(),
+        planted: target.planted,
+        is_current: target.is_current,
+        version: None,
+        api_version: None,
+        version_drift: None,
+        auth_required,
+        error: Some(error_msg),
+        active_count: 0,
+        queued_count: 0,
+        worktrees: Vec::new(),
+        active: Vec::new(),
+        queued: Vec::new(),
+    }
+}
+
+fn project_state_to_inventory(
+    target: &TargetParcelle,
+    state: StateInventoryPayload,
+    version_drift: Option<String>,
+    is_local: bool,
+) -> ParcelleInventory {
+    let active = state.active;
+    let queued = state.queued;
+    let worktrees: Vec<CepView> = state
+        .worktrees
+        .into_iter()
+        .map(|wt| {
+            let active_run = active.iter().find(|r| r.cep == wt.short_name).cloned();
+            let marker = wt
+                .marker
+                .or_else(|| active_run.as_ref().and_then(|r| r.marker.clone()));
+            let attached = wt.attached || active_run.as_ref().is_some_and(|r| r.attached);
+            CepView {
+                target: format!("{}:{}", target.name, wt.short_name),
+                short_name: wt.short_name,
+                path: wt.path,
+                head_sha: wt.head_sha,
+                branch: wt.branch,
+                sync_status: wt.sync_status,
+                is_detached: wt.is_detached,
+                is_main: wt.is_main,
+                is_current: is_local && wt.is_current,
+                locked: wt.locked,
+                marker,
+                dirty: wt.dirty,
+                attached,
+                active_run,
+            }
+        })
+        .collect();
+
+    let resolved_path = if is_local && !state.main_repo_root.trim().is_empty() {
+        state.main_repo_root
+    } else {
+        target.config.path.trim().to_string()
+    };
+
+    ParcelleInventory {
+        name: target.name.clone(),
+        host: target.config.host.clone(),
+        path: resolved_path,
+        planted: target.planted,
+        is_current: is_local && target.is_current,
+        version: state.version.or_else(|| Some(crate::VERSION.to_string())),
+        api_version: state.api_version.or(Some(API_VERSION)),
+        version_drift,
+        auth_required: false,
+        error: None,
+        active_count: active.len(),
+        queued_count: queued.len(),
+        worktrees,
+        active,
+        queued,
+    }
+}
+
+fn collect_single_parcelle(
+    target: &TargetParcelle,
+    current_worktree_root: Option<&Path>,
+    debug: bool,
+) -> ParcelleInventory {
+    if target.config.is_remote() {
+        collect_remote_parcelle(target, debug)
+    } else {
+        match collect_local_parcelle(target, current_worktree_root, debug) {
+            Ok(inv) => inv,
+            Err(err) => error_inventory(target, false, err.to_string()),
+        }
+    }
+}
+
+fn collect_local_parcelle(
+    target: &TargetParcelle,
+    current_worktree_root: Option<&Path>,
+    debug: bool,
+) -> Result<ParcelleInventory> {
+    let raw_path = target.config.path.trim();
+    let local_path = PathExpandContext::from_env()
+        .map(|ctx| ctx.expand_path(raw_path))
+        .unwrap_or_else(|_| PathBuf::from(raw_path));
+
+    let git = GitRunner::new(&local_path, debug);
+    let main_repo_root = git.main_repo_root()?;
+    let canonical_main = canonicalize_or_keep(&main_repo_root);
+    let common_dir = git.git_common_dir()?;
+    let config = SaisonnierConfig::load_with_parcelle(
+        &canonical_main,
+        Some(&canonical_main),
+        target.planted.then_some(target.name.as_str()),
+    )?;
+    let repo_name = resolve_repo_name(&canonical_main, Some(&canonical_main))
+        .unwrap_or_else(|| "repo".to_string());
+    let store = VignobleStore::from_git_common_dir(&common_dir);
+
+    let ctx = SaisonnierContext {
+        git,
+        main_repo_root: canonical_main,
+        repo_name,
+        store,
+        config,
+    };
+
+    let app_state =
+        collect_app_state_with_current_root(&ctx, OsStr::new("tmux"), current_worktree_root)?;
+    Ok(project_state_to_inventory(
+        target,
+        StateInventoryPayload::from(app_state),
+        None,
+        true,
+    ))
+}
+
+fn collect_remote_parcelle(target: &TargetParcelle, debug: bool) -> ParcelleInventory {
+    let rpc = match dispatch_parcelle_rpc_with_ssh(
+        &target.config,
+        &target.name,
+        "GET",
+        "/api/state",
+        &[],
+        debug,
+        None,
+        None,
+    ) {
+        Ok(resp) => resp,
+        Err(ParcelleRpcError::AuthRequired(msg)) => {
+            return error_inventory(target, true, msg);
+        }
+        Err(ParcelleRpcError::IncompatibleApi {
+            remote_version,
+            remote_api,
+            message,
+        }) => {
+            let mut inv = error_inventory(target, false, message);
+            inv.version = remote_version;
+            inv.api_version = remote_api;
+            return inv;
+        }
+        Err(ParcelleRpcError::Other(err)) => {
+            return error_inventory(target, false, err.to_string());
+        }
+    };
+
+    let mut parsed: StateInventoryPayload = match serde_json::from_value(rpc.payload) {
+        Ok(p) => p,
+        Err(e) => {
+            return error_inventory(
+                target,
+                false,
+                format!(
+                    "Failed to decode state payload from remote parcelle '{}': {}",
+                    target.name, e
+                ),
+            );
+        }
+    };
+    if parsed.version.is_none() {
+        parsed.version = rpc.version;
+    }
+    if parsed.api_version.is_none() {
+        parsed.api_version = rpc.api_version;
+    }
+
+    project_state_to_inventory(target, parsed, rpc.version_drift, false)
+}
+
+fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
+    let effective_marker = cep
+        .marker
+        .as_deref()
+        .or_else(|| cep.active_run.as_ref().and_then(|r| r.marker.as_deref()))
+        .or_else(|| cep.active_run.as_ref().map(|_| AGENT_WORKING_SYMBOL));
+
+    let profile_label = cep
+        .active_run
+        .as_ref()
+        .map(|run| match run.model.as_deref() {
+            Some(model) if !model.is_empty() => format!("{}:{}", run.profile, model),
+            _ => run.profile.clone(),
+        });
+
+    format_worktree_row(&WorktreeRowInput {
+        is_current: cep.is_current,
+        name: &cep.target,
+        head_sha: &cep.head_sha,
+        branch: cep.branch.as_deref(),
+        sync_status: sync_status_from_label(cep.sync_status.as_deref()),
+        is_detached: cep.is_detached,
+        is_main: cep.is_main,
+        locked: cep.locked.as_deref(),
+        marker: effective_marker,
+        attached: cep.attached || cep.active_run.as_ref().is_some_and(|r| r.attached),
+        has_active_run: cep.active_run.is_some(),
+        run_profile_label: profile_label.as_deref(),
+        run_in_tmux: cep
+            .active_run
+            .as_ref()
+            .is_some_and(|r| !r.tmux_session.is_empty()),
+        run_duration_label: cep
+            .active_run
+            .as_ref()
+            .and_then(|r| r.duration_label.as_deref()),
+        path: &cep.path,
+    })
+}
+
+fn format_parcelle_header(parcelle: &ParcelleInventory) -> String {
+    let prefix = if parcelle.is_current {
+        color_str("@", "green")
+    } else {
+        color_str("•", "cyan")
+    };
+    let name = color_str(&parcelle.name, "bold");
+    let location = match &parcelle.host {
+        Some(host) => color_str(&format!("{}:{}", host, parcelle.path), "grey"),
+        None => color_str(&parcelle.path, "grey"),
+    };
+
+    let mut header = format!("{} {}  {}", prefix, name, location);
+
+    if parcelle.is_current && !parcelle.planted {
+        header.push_str(&format!(
+            "  {}",
+            color_str("(current, unplanted)", "yellow")
+        ));
+    } else if parcelle.is_current {
+        header.push_str(&format!("  {}", color_str("(current)", "green")));
+    }
+
+    if parcelle.active_count > 0 || parcelle.queued_count > 0 {
+        header.push_str(&format!(
+            "  {}",
+            color_str(
+                &format!(
+                    "[{} active, {} queued]",
+                    parcelle.active_count, parcelle.queued_count
+                ),
+                "cyan"
+            )
+        ));
+    }
+
+    if let Some(badge) = &parcelle.version_drift {
+        header.push_str(&format!(
+            "  {}",
+            color_str(&format!("({})", badge), "orange")
+        ));
+    }
+
+    header
+}
+
+/// Render the collected parcelle inventory as human-readable terminal text.
+pub fn render_inventory_human(parcelles: &[ParcelleInventory]) -> String {
+    if parcelles.is_empty() {
+        return "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n".to_string();
+    }
+
+    let all_rows: Vec<Vec<FormattedWorktreeRow>> = parcelles
+        .iter()
+        .map(|p| p.worktrees.iter().map(format_cep_row).collect())
+        .collect();
+
+    let widths = WorktreeColumnWidths::from_rows(all_rows.iter().flatten());
+
+    let mut out = String::new();
+    for (idx, (parcelle, rows)) in parcelles.iter().zip(all_rows.iter()).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format_parcelle_header(parcelle));
+        out.push('\n');
+
+        if let Some(err) = &parcelle.error {
+            let colored_err = if parcelle.auth_required {
+                color_str(err, "orange")
+            } else {
+                color_str(err, "red")
+            };
+            out.push_str(&format!("  {}\n", colored_err));
+            continue;
+        }
+
+        for row in rows {
+            out.push_str(&format!(
+                "{}\n",
+                format_worktree_row_line(row, &widths, "  ")
+            ));
+        }
+    }
+
+    out
+}
+
+pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let expand_ctx = PathExpandContext::from_env()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let targets = discover_target_parcelles(
+        &cwd,
+        &expand_ctx,
+        &registered,
+        args.parcelle.as_deref(),
+        debug,
+    )?;
+    let parcelles = collect_parcelles_inventory(&targets, &cwd, debug);
+
+    if args.json {
+        let envelope = ParcelleListResponse {
+            version: crate::VERSION.to_string(),
+            api_version: API_VERSION,
+            parcelles,
+        };
+        println!("{}", serde_json::to_string_pretty(&envelope)?);
+        return Ok(());
+    }
+
+    print!("{}", render_inventory_human(&parcelles));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cli_core::parcelle::ParcelleConfig;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::process::Command as StdCommand;
+    use tempfile::tempdir;
+
+    fn init_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["commit", "--allow-empty", "-m", "initial"]);
+    }
+
+    #[test]
+    fn test_discover_target_parcelles_includes_unplanted_current_repo_first() {
+        let tmp = tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let unplanted_repo = tmp.path().join("unplanted-repo");
+        let planted_repo = tmp.path().join("planted-repo");
+        init_git_repo(&unplanted_repo);
+        init_git_repo(&planted_repo);
+
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "planted-repo".to_string(),
+            ParcelleConfig::local(planted_repo.to_string_lossy().into_owned()),
+        );
+        registered.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/api"),
+        );
+
+        let targets =
+            discover_target_parcelles(&unplanted_repo, &expand_ctx, &registered, None, false)
+                .unwrap();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].name, "unplanted-repo");
+        assert!(!targets[0].planted);
+        assert!(targets[0].is_current);
+
+        assert_eq!(targets[1].name, "devbox/api");
+        assert!(targets[1].planted);
+        assert!(!targets[1].is_current);
+
+        assert_eq!(targets[2].name, "planted-repo");
+        assert!(targets[2].planted);
+        assert!(!targets[2].is_current);
+    }
+
+    #[test]
+    fn test_discover_target_parcelles_deduplicates_planted_current_repo_and_filters_by_short_name()
+    {
+        let tmp = tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let planted_repo = tmp.path().join("web-ui");
+        init_git_repo(&planted_repo);
+
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/api"),
+        );
+        registered.insert(
+            "web-ui".to_string(),
+            ParcelleConfig::local(planted_repo.to_string_lossy().into_owned()),
+        );
+
+        let targets =
+            discover_target_parcelles(&planted_repo, &expand_ctx, &registered, None, false)
+                .unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].name, "web-ui");
+        assert!(targets[0].planted);
+        assert!(targets[0].is_current);
+        assert_eq!(targets[1].name, "devbox/api");
+        assert!(!targets[1].is_current);
+
+        let filtered =
+            discover_target_parcelles(&planted_repo, &expand_ctx, &registered, Some("api"), false)
+                .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "devbox/api");
+
+        let dot_planted =
+            discover_target_parcelles(&planted_repo, &expand_ctx, &registered, Some("."), false)
+                .unwrap();
+        assert_eq!(dot_planted.len(), 1);
+        assert_eq!(dot_planted[0].name, "web-ui");
+        assert!(dot_planted[0].planted);
+        assert!(dot_planted[0].is_current);
+    }
+
+    #[test]
+    fn test_discover_target_parcelles_exact_implicit_name_precedes_remote_suffix_and_dot_outside_repo_errors(
+    ) {
+        let tmp = tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let unplanted_web_ui = tmp.path().join("web-ui");
+        let non_git_dir = tmp.path().join("not-a-repo");
+        init_git_repo(&unplanted_web_ui);
+        fs::create_dir_all(&non_git_dir).unwrap();
+
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/web-ui"),
+        );
+
+        let exact_implicit = discover_target_parcelles(
+            &unplanted_web_ui,
+            &expand_ctx,
+            &registered,
+            Some("web-ui"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(exact_implicit.len(), 1);
+        assert_eq!(exact_implicit[0].name, "web-ui");
+        assert!(!exact_implicit[0].planted);
+        assert!(exact_implicit[0].is_current);
+
+        let dot_unplanted = discover_target_parcelles(
+            &unplanted_web_ui,
+            &expand_ctx,
+            &registered,
+            Some("."),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dot_unplanted.len(), 1);
+        assert_eq!(dot_unplanted[0].name, "web-ui");
+        assert!(!dot_unplanted[0].planted);
+        assert!(dot_unplanted[0].is_current);
+
+        let dot_outside_err =
+            discover_target_parcelles(&non_git_dir, &expand_ctx, &registered, Some("."), false)
+                .unwrap_err();
+        assert!(dot_outside_err
+            .to_string()
+            .contains("is not inside a Git repository"));
+
+        assert_eq!(
+            render_inventory_human(&[]),
+            "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n"
+        );
+    }
+}

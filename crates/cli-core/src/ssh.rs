@@ -70,7 +70,7 @@ impl SshError {
 
 /// Format the user-facing SSH authentication error for a parcelle.
 pub fn format_ssh_auth_required(parcelle_name: &str) -> String {
-    format!("{SSH_AUTH_REQUIRED_PREFIX} — run 'parcelle visit {parcelle_name}'")
+    format!("{SSH_AUTH_REQUIRED_PREFIX} — run 'vignoble visit {parcelle_name}'")
 }
 
 /// Return true when OpenSSH exits with status 255 and stderr reports an authentication or host-key failure.
@@ -218,6 +218,27 @@ pub fn ssh_control_path_option() -> Result<String> {
 /// Quote a string for safe single-quoted POSIX shell interpolation.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Quote a remote directory path while allowing leading `~` or `~/` to expand to `$HOME` on the remote host.
+pub fn quote_remote_target_dir(remote_path: &str) -> String {
+    if remote_path == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = remote_path.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(remote_path)
+    }
+}
+
+/// Build the remote `/bin/sh` script that attaches to or creates a `tmux` session in `dir_expr`,
+/// or starts a login shell in `dir_expr` when `tmux` is not installed.
+pub fn build_remote_tmux_attach_script(dir_expr: &str, session_expr: &str, socket: &str) -> String {
+    let quoted_socket = shell_quote(socket);
+    let sanitized_session = session_expr.replace(['.', ':'], "_");
+    format!(
+        "if command -v tmux >/dev/null 2>&1; then exec tmux -L {quoted_socket} new-session -A -s {sanitized_session} -c {dir_expr}; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- {dir_expr} && exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+    )
 }
 
 /// Wrap a remote command in `/bin/sh -c` with deterministic `PATH` prefixes.
@@ -655,6 +676,26 @@ mod tests {
 
         let invalid = SshCommandBuilder::new("-oProxyCommand=evil", "true").build_args();
         assert!(matches!(invalid, Err(SshError::InvalidHost(_))));
+
+        assert_eq!(quote_remote_target_dir("~"), "\"$HOME\"");
+        assert_eq!(
+            quote_remote_target_dir("~/projects/web ui"),
+            "\"$HOME\"/'projects/web ui'"
+        );
+        assert_eq!(
+            quote_remote_target_dir("/srv/repos/web ui"),
+            "'/srv/repos/web ui'"
+        );
+
+        let attach_script = build_remote_tmux_attach_script(
+            "'/srv/worktrees/api/syrah'",
+            "'api.v2:prod/syrah.1'",
+            "vignoble",
+        );
+        assert_eq!(
+            attach_script,
+            "if command -v tmux >/dev/null 2>&1; then exec tmux -L 'vignoble' new-session -A -s 'api_v2_prod/syrah_1' -c '/srv/worktrees/api/syrah'; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- '/srv/worktrees/api/syrah' && exec \"${SHELL:-/bin/sh}\" -l; fi"
+        );
     }
 
     #[test]
@@ -715,7 +756,7 @@ mod tests {
         assert!(err.is_auth_required());
         assert_eq!(
             err.to_string(),
-            "🔒 SSH auth required — run 'parcelle visit devbox/web-ui'"
+            "🔒 SSH auth required — run 'vignoble visit devbox/web-ui'"
         );
 
         let host_fallback_err = SshError::AuthRequired {
@@ -725,13 +766,13 @@ mod tests {
         };
         assert_eq!(
             host_fallback_err.to_string(),
-            "🔒 SSH auth required — run 'parcelle visit devbox'"
+            "🔒 SSH auth required — run 'vignoble visit devbox'"
         );
         assert_eq!(
             host_fallback_err
                 .with_parcelle_name("devbox/api")
                 .to_string(),
-            "🔒 SSH auth required — run 'parcelle visit devbox/api'"
+            "🔒 SSH auth required — run 'vignoble visit devbox/api'"
         );
     }
 
@@ -807,7 +848,7 @@ mod tests {
         assert!(auth_err.is_auth_required());
         assert_eq!(
             auth_err.to_string(),
-            "🔒 SSH auth required — run 'parcelle visit devbox/web-ui'"
+            "🔒 SSH auth required — run 'vignoble visit devbox/web-ui'"
         );
     }
 

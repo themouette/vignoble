@@ -1,5 +1,9 @@
 use assert_cmd::Command;
 use cep::names::CEPAGES;
+use cli_core::{
+    config::PathExpandContext,
+    parcelle::{default_parcelles_toml_path, upsert_parcelle_in_toml_file, ParcelleConfig},
+};
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -557,8 +561,15 @@ fn test_saisonnier_env_blocks_cep_claim_detach_and_release() {
 
     for (cmd_name, args) in [
         ("claim", vec!["claim", "syrah"]),
+        ("claim", vec!["claim", "-P", "local-p", "syrah"]),
+        ("claim", vec!["claim", "-P", "devbox/remote", "syrah"]),
+        ("claim", vec!["claim", "devbox/remote:syrah"]),
         ("detach", vec!["detach", "syrah"]),
+        ("detach", vec!["detach", "-P", "local-p", "syrah"]),
+        ("detach", vec!["detach", "devbox/remote:syrah"]),
         ("release", vec!["release", "syrah"]),
+        ("release", vec!["release", "-P", "local-p", "syrah"]),
+        ("release", vec!["release", "devbox/remote:syrah"]),
     ] {
         env.cmd()
             .env("VIGNOBLE_SAISONNIER", "1")
@@ -570,4 +581,379 @@ fn test_saisonnier_env_blocks_cep_claim_detach_and_release() {
                 cmd_name
             )));
     }
+}
+
+#[test]
+fn test_cep_parcelle_local_zero_repo_config_isolation_and_disambiguation() {
+    let env = TestGitEnv::setup();
+    let outside_dir = env._tmp.path().join("outside-no-git");
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let second_repo = env._tmp.path().join("work").join("web-ui");
+    fs::create_dir_all(&second_repo).unwrap();
+    run_git(&second_repo, &["init", "-b", "main"]);
+    commit_file(&second_repo, "README.md", "web-ui\n", "Initial web-ui");
+    let canonical_second = second_repo.canonicalize().unwrap();
+
+    let custom_wt_dir = env._tmp.path().join("isolated-wt");
+    let config_dir = env._tmp.path().join(".config").join("vignoble");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[repos.\"web-ui\".cep]\nlocation = \"/nonexistent/basename-pool\"\n\n[repos.\"work/web-ui\".cep]\nlocation = \"{}\"\ntemplate = \"{{name}}\"\n",
+            custom_wt_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let expand_ctx = PathExpandContext::for_home(env._tmp.path());
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "work/web-ui",
+        &ParcelleConfig::local(canonical_second.to_string_lossy().into_owned()),
+    )
+    .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "my-repo",
+        &ParcelleConfig::local(
+            env.local_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+    )
+    .unwrap();
+
+    // 1. Execute `cep create -P web-ui syrah` from outside any Git repository and verify config isolation.
+    env.cmd_in(&outside_dir)
+        .args(["create", "-P", "web-ui", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created worktree syrah"));
+    let expected_syrah = custom_wt_dir.join("syrah");
+    assert!(expected_syrah.is_dir());
+
+    // 2. Claim via `<parcelle>:<cep>` from outside any Git repository.
+    let claim_out = env
+        .cmd_in(&outside_dir)
+        .args([
+            "claim",
+            "--create",
+            "--shell-eval",
+            "-b",
+            "feat/cross-parcelle",
+            "-m",
+            "cross claim",
+            "web-ui:merlot",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        claim_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&claim_out.stderr)
+    );
+    let expected_merlot = custom_wt_dir.join("merlot").canonicalize().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&claim_out.stdout).trim(),
+        format!("cd '{}'", expected_merlot.display())
+    );
+    assert!(
+        String::from_utf8_lossy(&claim_out.stderr).contains("Claimed worktree work/web-ui:merlot")
+    );
+
+    // 3. `cep list -P web-ui` from outside any Git repository lists the parcelle's worktrees.
+    env.cmd_in(&outside_dir)
+        .args(["list", "-P", "web-ui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("syrah"))
+        .stdout(predicate::str::contains("merlot"))
+        .stdout(predicate::str::contains("feat/cross-parcelle"))
+        .stdout(predicate::str::contains("🔒 claimed (cross claim)"));
+
+    // 4. `cep cd` with `<parcelle>:<cep>` and `<parcelle>:` (main worktree).
+    env.cmd_in(&outside_dir)
+        .args(["cd", "--shell-eval", "web-ui:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "cd '{}'",
+            expected_merlot.display()
+        )));
+    env.cmd_in(&outside_dir)
+        .args(["cd", "--shell-eval", "web-ui:"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "cd '{}'",
+            canonical_second.display()
+        )));
+
+    // 5. Disambiguation errors: `-P` + `<parcelle>:<cep>`, missing `<cep>` on detach/release, mixed parcelles on `rm`.
+    env.cmd_in(&outside_dir)
+        .args(["claim", "-P", "web-ui", "web-ui:syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot combine '--parcelle web-ui'",
+        ));
+
+    env.cmd_in(&outside_dir)
+        .args(["detach", "-P", "web-ui"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Missing worktree target"));
+
+    env.cmd_in(&outside_dir)
+        .args(["release", "web-ui:"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("missing cep name"));
+
+    env.cmd_in(&outside_dir)
+        .args(["rm", "web-ui:syrah", "my-repo:merlot"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot remove worktrees across multiple parcelles",
+        ));
+
+    // 6. `cep detach`, `cep release`, and `cep rm` across `<parcelle>:<cep>`.
+    env.cmd_in(&outside_dir)
+        .args(["detach", "web-ui:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Detached HEAD in worktree merlot"));
+
+    env.cmd_in(&outside_dir)
+        .args(["release", "--no-tick", "web-ui:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree merlot"));
+
+    env.cmd_in(&outside_dir)
+        .args(["rm", "web-ui:syrah", "web-ui:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed worktree syrah"))
+        .stdout(predicate::str::contains("Removed worktree merlot"));
+    assert!(!expected_syrah.exists());
+    assert!(!expected_merlot.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestGitEnv::setup();
+    let outside_dir = env._tmp.path().join("outside");
+    let remote_home = env._tmp.path().join("remote-home");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::create_dir_all(&remote_home).unwrap();
+    let canonical_remote_home = remote_home.canonicalize().unwrap();
+
+    let remote_repo = canonical_remote_home.join("srv").join("api");
+    fs::create_dir_all(&remote_repo).unwrap();
+    run_git(&remote_repo, &["init", "-b", "main"]);
+    commit_file(&remote_repo, "README.md", "remote api\n", "Initial remote");
+    let canonical_remote_repo = remote_repo.canonicalize().unwrap();
+
+    let expand_ctx = PathExpandContext::for_home(env._tmp.path());
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/api",
+        &ParcelleConfig::remote("user@devbox", "~/srv/api"),
+    )
+    .unwrap();
+
+    let bin_dir = env._tmp.path().join("bin");
+    let remote_local_dir = canonical_remote_home.join(".local");
+    fs::create_dir_all(&remote_local_dir).unwrap();
+    let _ = std::os::unix::fs::symlink(&bin_dir, remote_local_dir.join("bin"));
+
+    let tmux_log = env._tmp.path().join("tmux.log");
+    let fake_tmux = bin_dir.join("tmux");
+    fs::write(
+        &fake_tmux,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            tmux_log.display()
+        ),
+    )
+    .unwrap();
+    let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+    tmux_perms.set_mode(0o755);
+    fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+    let ssh_log = env._tmp.path().join("ssh.log");
+    let fake_ssh = bin_dir.join("ssh");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{ssh_log}\"\n\
+             for last; do :; done\n\
+             export HOME=\"{remote_home}\"\n\
+             export PATH=\"{bin_dir}:$PATH\"\n\
+             unset VIGNOBLE_SAISONNIER VIGNOBLE_SAISONNIER_INTERNAL\n\
+             eval \"$last\"\n",
+            ssh_log = ssh_log.display(),
+            remote_home = canonical_remote_home.display(),
+            bin_dir = bin_dir.display(),
+        ),
+    )
+    .unwrap();
+    let mut ssh_perms = fs::metadata(&fake_ssh).unwrap().permissions();
+    ssh_perms.set_mode(0o755);
+    fs::set_permissions(&fake_ssh, ssh_perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let remote_cmd = || {
+        let mut cmd = env.cmd_in(&outside_dir);
+        cmd.env("PATH", &path_env);
+        cmd
+    };
+
+    // 1. Remote `cep create -P devbox/api syrah` and `cep list -P devbox/api`.
+    remote_cmd()
+        .args(["create", "-P", "devbox/api", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created worktree syrah"));
+
+    remote_cmd()
+        .args(["list", "-P", "devbox/api"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("syrah"));
+
+    // 2. Reject `cep cd -P devbox/api -` on remote parcelle.
+    remote_cmd()
+        .args(["cd", "-P", "devbox/api", "-"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Cannot use 'cep cd -' on remote parcelle 'devbox/api'",
+        ));
+
+    // 3. `cep cd --shell-eval devbox/api:syrah` emits a single-shot `ssh -t` command without running SSH first.
+    fs::write(&ssh_log, "").unwrap();
+    let cd_eval = remote_cmd()
+        .args(["cd", "--shell-eval", "devbox/api:syrah"])
+        .output()
+        .unwrap();
+    assert!(cd_eval.status.success());
+    assert!(
+        fs::read_to_string(&ssh_log).unwrap().trim().is_empty(),
+        "expected zero background ssh calls during --shell-eval"
+    );
+    let cd_stdout = String::from_utf8_lossy(&cd_eval.stdout);
+    assert!(cd_stdout.trim().starts_with("ssh -t"));
+    assert!(!cd_stdout.contains("BatchMode=yes"));
+    assert!(cd_stdout.contains("tmux -L"));
+
+    // 4. `cep claim --shell-eval` emits a single-shot `ssh -t` command that safely quotes metacharacters in `-m`.
+    let claim_eval = remote_cmd()
+        .args([
+            "claim",
+            "--shell-eval",
+            "--create",
+            "-b",
+            "feat/remote-claim",
+            "-m",
+            "fix 'quotes' & $(echo safe)",
+            "devbox/api:merlot",
+        ])
+        .output()
+        .unwrap();
+    assert!(claim_eval.status.success());
+    assert!(
+        fs::read_to_string(&ssh_log).unwrap().trim().is_empty(),
+        "expected zero background ssh calls during claim --shell-eval"
+    );
+    let claim_eval_stdout = String::from_utf8_lossy(&claim_eval.stdout);
+    assert!(claim_eval_stdout.trim().starts_with("ssh -t"));
+    assert!(!claim_eval_stdout.contains("BatchMode=yes"));
+
+    // Direct interactive `cep claim` (without `--shell-eval`) executes the single-shot `ssh -t` and attaches `tmux`.
+    remote_cmd()
+        .args([
+            "claim",
+            "--create",
+            "-b",
+            "feat/remote-claim",
+            "-m",
+            "fix 'quotes' & $(echo safe)",
+            "devbox/api:merlot",
+        ])
+        .assert()
+        .success();
+    let tmux_logged = fs::read_to_string(&tmux_log).unwrap();
+    assert!(tmux_logged.contains("new-session -A -s api/merlot"));
+
+    // 5. Non-interactive `cep claim --print-path` and `cep claim --no-cd`.
+    let expected_syrah = canonical_remote_repo
+        .parent()
+        .unwrap()
+        .join("api-worktrees")
+        .join("syrah")
+        .canonicalize()
+        .unwrap();
+    remote_cmd()
+        .args([
+            "claim",
+            "--print-path",
+            "-m",
+            "non-interactive",
+            "devbox/api:syrah",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(expected_syrah.to_str().unwrap()));
+
+    remote_cmd()
+        .args([
+            "claim",
+            "--no-cd",
+            "--force",
+            "-m",
+            "reclaimed-no-cd",
+            "devbox/api:syrah",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Claimed worktree devbox/api:syrah",
+        ));
+
+    // 6. Remote `cep detach`, `cep release`, and `cep rm`.
+    remote_cmd()
+        .args(["detach", "devbox/api:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Detached HEAD in worktree merlot"));
+
+    remote_cmd()
+        .args(["release", "--no-tick", "devbox/api:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree merlot"));
+
+    remote_cmd()
+        .args(["rm", "-f", "devbox/api:syrah", "devbox/api:merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed worktree syrah"))
+        .stdout(predicate::str::contains("Removed worktree merlot"));
 }
