@@ -1,10 +1,35 @@
 import type {
   AppStateResponse,
+  ParcelleEntry,
+  ParcellesResponse,
   QueuedTask,
   ResumeBranchAction,
   RunDetailResponse,
   RunReceipt,
 } from "./types";
+
+let activeParcelleId: string | null = null;
+
+export function setActiveParcelleId(parcelleId: string | null): void {
+  activeParcelleId = parcelleId ? parcelleId.trim() || null : null;
+}
+
+export function getActiveParcelleId(): string | null {
+  return activeParcelleId;
+}
+
+function appendParcelleQuery(path: string, parcelleId: string | null): string {
+  if (
+    !parcelleId ||
+    path === "/api/parcelles" ||
+    path.startsWith("/api/parcelles?") ||
+    path === "/api/parcelles/plant"
+  ) {
+    return path;
+  }
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}parcelle=${encodeURIComponent(parcelleId)}`;
+}
 
 function getSessionToken(): string {
   const params = new URLSearchParams(window.location.search);
@@ -31,8 +56,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers.set("X-Vignoble-Token", token);
   }
+  const isParcelleEndpoint =
+    path === "/api/parcelles" ||
+    path.startsWith("/api/parcelles?") ||
+    path === "/api/parcelles/plant";
+  if (activeParcelleId && !isParcelleEndpoint) {
+    headers.set("X-Vignoble-Parcelle", activeParcelleId);
+  }
 
-  const response = await fetch(path, {
+  const targetPath = appendParcelleQuery(path, activeParcelleId);
+  const response = await fetch(targetPath, {
     ...init,
     headers,
   });
@@ -42,6 +75,26 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(data.error || `Request failed (${response.status})`);
   }
   return data as T;
+}
+
+export async function fetchParcelles(): Promise<ParcellesResponse> {
+  return request<ParcellesResponse>("/api/parcelles");
+}
+
+export async function plantCurrentParcelle(payload?: {
+  name?: string;
+}): Promise<{
+  ok: boolean;
+  name: string;
+  parcelle: ParcelleEntry;
+  parcelles: ParcelleEntry[];
+  default_parcelle: string | null;
+  message: string;
+}> {
+  return request("/api/parcelles/plant", {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
 }
 
 export async function fetchAppState(): Promise<AppStateResponse> {

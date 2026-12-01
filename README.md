@@ -83,7 +83,7 @@ parcelle uproot web-ui            # Remove a registered parcelle from parcelles.
 ### `vignoble` — Suite & Agent Plugin Management
 
 ```bash
-vignoble ui                       # Start the web UI on a random port and open the browser
+vignoble ui                       # Start the multi-parcelle web UI on a random port and open the browser
 vignoble update                   # Self-update vignoble, refresh suite links, and upgrade installed plugins
 vignoble postinstall              # Ensure cep, sarment, saisonnier, and parcelle links exist next to vignoble
 vignoble plugin install [agents]  # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe (interactive menu when omitted)

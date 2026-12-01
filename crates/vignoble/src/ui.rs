@@ -2,7 +2,11 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::{
     config::{resolve_repo_name, PathExpandContext},
-    parcelle::ParcelleConfig,
+    parcelle::{
+        default_parcelles_toml_path, derive_local_parcelle_name, discover_parcelles_toml_paths,
+        load_registered_parcelles, resolve_parcelle, upsert_parcelle_in_toml_file,
+        validate_parcelle_name, ParcelleConfig,
+    },
     ssh::{
         is_ssh_auth_failure, run_ssh_background, shell_quote, HostConcurrencyLimiter,
         SshCommandBuilder, SshError, SshMode, SshOutput,
@@ -100,6 +104,9 @@ struct ServerState {
     port: u16,
     tmux_program: PathBuf,
     parcelle_name: Option<String>,
+    expand_ctx: Option<PathExpandContext>,
+    ssh_program: Option<PathBuf>,
+    ssh_control_dir: Option<PathBuf>,
 }
 
 impl ServerState {
@@ -111,6 +118,9 @@ impl ServerState {
             port,
             tmux_program: PathBuf::from("tmux"),
             parcelle_name: None,
+            expand_ctx: None,
+            ssh_program: None,
+            ssh_control_dir: None,
         }
     }
 
@@ -118,14 +128,23 @@ impl ServerState {
         self.tmux_program.as_os_str()
     }
 
+    fn path_expand_context(&self) -> Result<PathExpandContext> {
+        match &self.expand_ctx {
+            Some(ctx) => Ok(ctx.clone()),
+            None => Ok(PathExpandContext::from_env()?),
+        }
+    }
+
     fn build_saisonnier_context(&self) -> Result<SaisonnierContext> {
         let git = GitRunner::new(&self.cwd, self.debug);
         let main_repo_root = git.main_repo_root()?;
         let common_dir = git.git_common_dir()?;
-        let config = SaisonnierConfig::load_with_parcelle(
+        let expand_ctx = self.path_expand_context().ok();
+        let config = SaisonnierConfig::load_with_context(
             &self.cwd,
             Some(&main_repo_root),
             self.parcelle_name.as_deref(),
+            expand_ctx.as_ref(),
         )?;
         let repo_name = resolve_repo_name(&self.cwd, Some(&main_repo_root))
             .unwrap_or_else(|| "repo".to_string());
@@ -203,6 +222,33 @@ struct WorktreeView {
     marker: Option<String>,
     dirty: bool,
     attached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ParcelleEntryView {
+    id: String,
+    name: String,
+    host: Option<String>,
+    path: String,
+    is_current: bool,
+    planted: bool,
+    is_remote: bool,
+    version: Option<String>,
+    api_version: Option<u32>,
+    version_drift: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ParcellesResponse {
+    parcelles: Vec<ParcelleEntryView>,
+    default_parcelle: Option<String>,
+    version: String,
+    api_version: u32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PlantParcelleRequest {
+    name: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -376,9 +422,6 @@ pub fn execute(args: &UiArgs) -> Result<()> {
     let cwd = env::current_dir().context("Could not determine current working directory")?;
     let auth_token = generate_uuid_v4();
 
-    let probe_state = ServerState::new(cwd.clone(), args.debug, auth_token.clone(), args.port);
-    let _initial_ctx = probe_state.build_saisonnier_context()?;
-
     // Bind to 127.0.0.1 only so external network interfaces cannot reach the UI server.
     let bind_addr = format!("127.0.0.1:{}", args.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -536,6 +579,7 @@ pub fn dispatch_parcelle_api_with_ssh(
                 MAX_REQUEST_BODY_BYTES
             );
         }
+        reject_remote_inline_body(body, parcelle_name)?;
         let remote_path = parcelle.path.trim();
         if remote_path.is_empty() {
             bail!("Parcelle '{}' has an empty remote path", parcelle_name);
@@ -817,7 +861,7 @@ pub fn serve_with_listener(
     let port = local_addr.port();
 
     let state = Arc::new(ServerState::new(cwd, debug, auth_token.clone(), port));
-    let initial_ctx = state.build_saisonnier_context()?;
+    let initial_ctx = state.build_saisonnier_context().ok();
 
     let url = format!("http://127.0.0.1:{}/?token={}", port, auth_token);
 
@@ -826,11 +870,18 @@ pub fn serve_with_listener(
         color_str("🍇 Vignoble UI running at", "bold"),
         color_str(&url, "cyan")
     );
-    println!(
-        "   Repository: {} ({})",
-        color_str(&initial_ctx.repo_name, "green"),
-        initial_ctx.main_repo_root.display()
-    );
+    if let Some(ctx) = initial_ctx {
+        println!(
+            "   Repository: {} ({})",
+            color_str(&ctx.repo_name, "green"),
+            ctx.main_repo_root.display()
+        );
+    } else {
+        println!(
+            "   Directory: {} (outside a Git repository)",
+            state.cwd.display()
+        );
+    }
     println!("   Press Ctrl+C to stop the server.");
 
     if open {
@@ -1158,7 +1209,357 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) -> Result<()> {
     }
 }
 
+enum ResolvedParcelleTarget {
+    Local(ServerState),
+    Remote {
+        name: String,
+        config: ParcelleConfig,
+    },
+}
+
+fn reject_remote_inline_body(body: &[u8], parcelle_name: &str) -> Result<()> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) {
+        if map.get("inline").and_then(Value::as_bool) == Some(true)
+            || map.get("mode").and_then(Value::as_str) == Some("inline")
+        {
+            bail!(
+                "Inline execution ('inline: true') is not supported on remote parcelle '{}'",
+                parcelle_name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn requested_parcelle_id(req: &HttpRequest) -> Option<String> {
+    req.query
+        .get("parcelle")
+        .or_else(|| req.headers.get("x-vignoble-parcelle"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_request_parcelle(
+    req: &HttpRequest,
+    state: &ServerState,
+) -> Result<ResolvedParcelleTarget> {
+    let Some(raw_id) = requested_parcelle_id(req) else {
+        return Ok(ResolvedParcelleTarget::Local(state.clone()));
+    };
+
+    if raw_id == "current" {
+        let git = GitRunner::new(&state.cwd, state.debug);
+        let main_root = git.main_repo_root().with_context(|| {
+            format!(
+                "Current working directory '{}' is not inside a Git repository",
+                state.cwd.display()
+            )
+        })?;
+        let canon_root = main_root.canonicalize().unwrap_or(main_root);
+        let mut local_state = state.clone();
+        if let Ok(expand_ctx) = state.path_expand_context() {
+            if let Ok(registered) = load_registered_parcelles(&expand_ctx) {
+                if let Some((planted_name, _)) = registered.into_iter().find(|(_, cfg)| {
+                    if !cfg.is_local() {
+                        return false;
+                    }
+                    let expanded = expand_ctx.expand_path(cfg.path.trim());
+                    expanded.canonicalize().unwrap_or(expanded) == canon_root
+                }) {
+                    local_state.parcelle_name = Some(planted_name);
+                }
+            }
+        }
+        return Ok(ResolvedParcelleTarget::Local(local_state));
+    }
+
+    if raw_id.contains('@') || raw_id.contains('~') {
+        bail!(
+            "Invalid parcelle ID '{}': raw filesystem paths and SSH host strings are not allowed",
+            raw_id
+        );
+    }
+    validate_parcelle_name(&raw_id)?;
+
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let (resolved_name, cfg) = resolve_parcelle(&registered, &raw_id)?;
+    if cfg.is_remote() {
+        return Ok(ResolvedParcelleTarget::Remote {
+            name: resolved_name.to_string(),
+            config: cfg.clone(),
+        });
+    }
+
+    let expanded = expand_ctx.expand_path(cfg.path.trim());
+    let mut local_state = state.clone();
+    local_state.cwd = expanded;
+    local_state.parcelle_name = Some(resolved_name.to_string());
+    Ok(ResolvedParcelleTarget::Local(local_state))
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn build_remote_api_endpoint(api_segments: &[&str], query: &HashMap<String, String>) -> String {
+    let base_path = if api_segments.is_empty() {
+        "/api".to_string()
+    } else {
+        let encoded_segments: Vec<String> = api_segments
+            .iter()
+            .map(|seg| percent_encode_query_component(seg))
+            .collect();
+        format!("/api/{}", encoded_segments.join("/"))
+    };
+    let mut forwarded: Vec<(&String, &String)> = query
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "parcelle" | "token"))
+        .collect();
+    if forwarded.is_empty() {
+        return base_path;
+    }
+    forwarded.sort_by_key(|(a, _)| *a);
+    let qs: Vec<String> = forwarded
+        .into_iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                percent_encode_query_component(k)
+            } else {
+                format!(
+                    "{}={}",
+                    percent_encode_query_component(k),
+                    percent_encode_query_component(v)
+                )
+            }
+        })
+        .collect();
+    format!("{}?{}", base_path, qs.join("&"))
+}
+
+fn collect_parcelles_response(state: &ServerState) -> Result<ParcellesResponse> {
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+
+    let git = GitRunner::new(&state.cwd, state.debug);
+    let current_repo_root = git
+        .main_repo_root()
+        .ok()
+        .map(|root| root.canonicalize().unwrap_or(root));
+
+    let mut parcelles = Vec::new();
+    let mut current_planted_name: Option<String> = None;
+
+    if let Some(ref root) = current_repo_root {
+        let matched = registered.iter().find(|(_, cfg)| {
+            if !cfg.is_local() {
+                return false;
+            }
+            let expanded = expand_ctx.expand_path(cfg.path.trim());
+            let canon = expanded.canonicalize().unwrap_or(expanded);
+            canon == *root
+        });
+
+        if let Some((planted_name, _)) = matched {
+            current_planted_name = Some(planted_name.clone());
+            parcelles.push(ParcelleEntryView {
+                id: planted_name.clone(),
+                name: planted_name.clone(),
+                host: None,
+                path: root.display().to_string(),
+                is_current: true,
+                planted: true,
+                is_remote: false,
+                version: Some(crate::VERSION.to_string()),
+                api_version: Some(API_VERSION),
+                version_drift: None,
+            });
+        } else {
+            let repo_name =
+                resolve_repo_name(&state.cwd, Some(root)).unwrap_or_else(|| "current".to_string());
+            parcelles.push(ParcelleEntryView {
+                id: "current".to_string(),
+                name: repo_name,
+                host: None,
+                path: root.display().to_string(),
+                is_current: true,
+                planted: false,
+                is_remote: false,
+                version: Some(crate::VERSION.to_string()),
+                api_version: Some(API_VERSION),
+                version_drift: None,
+            });
+        }
+    }
+
+    for (name, cfg) in registered {
+        if current_planted_name.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let is_remote = cfg.is_remote();
+        let display_path = if is_remote {
+            cfg.path.trim().to_string()
+        } else {
+            let expanded = expand_ctx.expand_path(cfg.path.trim());
+            expanded
+                .canonicalize()
+                .unwrap_or(expanded)
+                .display()
+                .to_string()
+        };
+        parcelles.push(ParcelleEntryView {
+            id: name.clone(),
+            name,
+            host: cfg.host.clone(),
+            path: display_path,
+            is_current: false,
+            planted: true,
+            is_remote,
+            version: if is_remote {
+                None
+            } else {
+                Some(crate::VERSION.to_string())
+            },
+            api_version: if is_remote { None } else { Some(API_VERSION) },
+            version_drift: None,
+        });
+    }
+
+    let default_parcelle = parcelles.first().map(|p| p.id.clone());
+    Ok(ParcellesResponse {
+        parcelles,
+        default_parcelle,
+        version: crate::VERSION.to_string(),
+        api_version: API_VERSION,
+    })
+}
+
+fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Result<Value> {
+    let body: PlantParcelleRequest = if req.body.is_empty() {
+        PlantParcelleRequest::default()
+    } else {
+        serde_json::from_slice(&req.body).context("Invalid JSON body for parcelle plant")?
+    };
+
+    let git = GitRunner::new(&state.cwd, state.debug);
+    let main_root = git
+        .main_repo_root()
+        .context("Current working directory is not inside a Git repository")?;
+    let repo_root = main_root.canonicalize().unwrap_or(main_root);
+
+    let expand_ctx = state.path_expand_context()?;
+    let registered = load_registered_parcelles(&expand_ctx)?;
+    let normalized_registered: BTreeMap<String, ParcelleConfig> = registered
+        .into_iter()
+        .map(|(k, mut cfg)| {
+            if cfg.is_local() {
+                let expanded = expand_ctx.expand_path(cfg.path.trim());
+                let canon = expanded.canonicalize().unwrap_or(expanded);
+                cfg.path = canon.to_string_lossy().into_owned();
+            }
+            (k, cfg)
+        })
+        .collect();
+
+    let name = match clean_opt(body.name) {
+        Some(custom_name) => {
+            validate_parcelle_name(&custom_name)?;
+            custom_name
+        }
+        None => {
+            if let Some((existing_name, _)) = normalized_registered
+                .iter()
+                .find(|(_, cfg)| cfg.is_local() && Path::new(&cfg.path) == repo_root)
+            {
+                existing_name.clone()
+            } else {
+                derive_local_parcelle_name(&repo_root, &normalized_registered)?
+            }
+        }
+    };
+
+    let parcelles_path = discover_parcelles_toml_paths(&expand_ctx)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| default_parcelles_toml_path(&expand_ctx));
+    let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
+
+    let updated = collect_parcelles_response(state)?;
+    let planted_entry = updated
+        .parcelles
+        .iter()
+        .find(|p| p.id == name)
+        .cloned()
+        .unwrap_or(ParcelleEntryView {
+            id: name.clone(),
+            name: name.clone(),
+            host: None,
+            path: repo_root.display().to_string(),
+            is_current: true,
+            planted: true,
+            is_remote: false,
+            version: Some(crate::VERSION.to_string()),
+            api_version: Some(API_VERSION),
+            version_drift: None,
+        });
+
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "parcelle": planted_entry,
+        "parcelles": updated.parcelles,
+        "default_parcelle": updated.default_parcelle,
+        "message": format!("Planted parcelle '{}' at {}", name, repo_root.display()),
+    }))
+}
+
 fn dispatch_api(req: &HttpRequest, api_segments: &[&str], state: &ServerState) -> Result<Value> {
+    match (req.method.as_str(), api_segments) {
+        ("GET", ["parcelles"]) => {
+            return Ok(serde_json::to_value(collect_parcelles_response(state)?)?)
+        }
+        ("POST", ["parcelles", "plant"]) => return handle_plant_current_parcelle(req, state),
+        _ => {}
+    }
+
+    match resolve_request_parcelle(req, state)? {
+        ResolvedParcelleTarget::Local(local_state) => {
+            dispatch_local_api(req, api_segments, &local_state)
+        }
+        ResolvedParcelleTarget::Remote { name, config } => {
+            reject_remote_inline_body(&req.body, &name)?;
+            let remote_endpoint = build_remote_api_endpoint(api_segments, &req.query);
+            dispatch_parcelle_api_with_ssh(
+                &config,
+                &name,
+                &req.method,
+                &remote_endpoint,
+                &req.body,
+                state.debug,
+                state.ssh_program.as_deref(),
+                state.ssh_control_dir.as_deref(),
+            )
+        }
+    }
+}
+
+fn dispatch_local_api(
+    req: &HttpRequest,
+    api_segments: &[&str],
+    state: &ServerState,
+) -> Result<Value> {
     let tmux_bin = state.tmux_bin();
     match (req.method.as_str(), api_segments) {
         ("GET", ["state"]) => {
@@ -1541,9 +1942,25 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
         }
     }
 
+    let dirty_flags: Vec<bool> = thread::scope(|s| {
+        let handles: Vec<_> = worktrees
+            .iter()
+            .map(|wt| {
+                let git = &ctx.git;
+                let path = &wt.path;
+                s.spawn(move || git_core::worktree::is_worktree_dirty(git, path).unwrap_or(false))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(false))
+            .collect()
+    });
+
     let worktree_views: Vec<WorktreeView> = worktrees
         .into_iter()
-        .map(|wt| {
+        .zip(dirty_flags)
+        .map(|(wt, dirty)| {
             let branch = wt.branch_name().map(String::from);
             let sync_status = branch
                 .as_deref()
@@ -1558,7 +1975,6 @@ fn collect_app_state(ctx: &SaisonnierContext, tmux_bin: &OsStr) -> Result<AppSta
                 });
             let is_detached = matches!(wt.head, WorktreeHead::Detached);
             let marker = markers.get(&wt.short_name).cloned();
-            let dirty = git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(false);
             let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
             let attached = active
                 .iter()
@@ -3722,5 +4138,369 @@ exit 1
             json_err.to_string(),
             "No run receipt found matching 'run-999'"
         );
+    }
+
+    #[test]
+    fn test_ui_server_zero_repo_startup_and_get_parcelles() {
+        let tmp = tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let non_git_cwd = tmp.path().join("not-a-git-repo");
+        let planted_repo = tmp.path().join("planted-local");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&non_git_cwd).unwrap();
+        fs::create_dir_all(&planted_repo).unwrap();
+
+        run_git(&planted_repo, &["init", "--initial-branch=main"]);
+        run_git(&planted_repo, &["config", "user.name", "Test User"]);
+        run_git(&planted_repo, &["config", "user.email", "test@example.com"]);
+        run_git(&planted_repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(planted_repo.join("README.md"), "planted\n").unwrap();
+        run_git(&planted_repo, &["add", "README.md"]);
+        run_git(&planted_repo, &["commit", "-m", "Initial commit"]);
+
+        let expand_ctx = PathExpandContext::for_home(&home_dir);
+        let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "planted-local",
+            &ParcelleConfig::local(planted_repo.display().to_string()),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "devbox/remote-ui",
+            &ParcelleConfig::remote("user@devbox", "/srv/remote-ui"),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = ServerState::new(
+            non_git_cwd.clone(),
+            false,
+            "zero-repo-token".to_string(),
+            port,
+        );
+        state.expand_ctx = Some(expand_ctx);
+        let server_state = Arc::new(state);
+
+        assert!(server_state.build_saisonnier_context().is_err());
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (code, body) = http_call(port, "GET", "/api/parcelles", Some("zero-repo-token"), None);
+        assert_eq!(code, 200, "GET /api/parcelles failed: {}", body);
+        let json_resp: Value = serde_json::from_str(&body).unwrap();
+        let parcelles = json_resp["parcelles"].as_array().unwrap();
+        assert_eq!(parcelles.len(), 2);
+        assert_eq!(parcelles[0]["id"], json!("devbox/remote-ui"));
+        assert_eq!(parcelles[0]["is_current"], json!(false));
+        assert_eq!(parcelles[0]["planted"], json!(true));
+        assert_eq!(parcelles[0]["is_remote"], json!(true));
+        assert_eq!(parcelles[0]["host"], json!("user@devbox"));
+
+        assert_eq!(parcelles[1]["id"], json!("planted-local"));
+        assert_eq!(parcelles[1]["is_current"], json!(false));
+        assert_eq!(parcelles[1]["planted"], json!(true));
+        assert_eq!(parcelles[1]["is_remote"], json!(false));
+        assert!(parcelles[1]["host"].is_null());
+
+        let (current_code, current_body) = http_call(
+            port,
+            "GET",
+            "/api/state?parcelle=current",
+            Some("zero-repo-token"),
+            None,
+        );
+        assert_eq!(
+            current_code, 400,
+            "expected 400 for parcelle=current outside git repo, got: {}",
+            current_body
+        );
+
+        let (state_code, state_body) = http_call(
+            port,
+            "GET",
+            "/api/state?parcelle=planted-local",
+            Some("zero-repo-token"),
+            None,
+        );
+        assert_eq!(state_code, 200, "GET /api/state failed: {}", state_body);
+        let state_json: Value = serde_json::from_str(&state_body).unwrap();
+        assert_eq!(state_json["repo_name"], json!("planted-local"));
+    }
+
+    #[test]
+    fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
+        let tmp = tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let current_repo = tmp.path().join("unplanted-repo");
+        let other_repo = tmp.path().join("other-repo");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&current_repo).unwrap();
+        fs::create_dir_all(&other_repo).unwrap();
+
+        for repo in [&current_repo, &other_repo] {
+            run_git(repo, &["init", "--initial-branch=main"]);
+            run_git(repo, &["config", "user.name", "Test User"]);
+            run_git(repo, &["config", "user.email", "test@example.com"]);
+            run_git(repo, &["config", "commit.gpgsign", "false"]);
+            fs::write(repo.join("README.md"), "init\n").unwrap();
+            run_git(repo, &["add", "README.md"]);
+            run_git(repo, &["commit", "-m", "Initial commit"]);
+        }
+
+        let expand_ctx = PathExpandContext::for_home(&home_dir);
+        let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "other-repo",
+            &ParcelleConfig::local(other_repo.display().to_string()),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = ServerState::new(
+            current_repo.clone(),
+            false,
+            "plant-test-token".to_string(),
+            port,
+        );
+        state.expand_ctx = Some(expand_ctx.clone());
+        let server_state = Arc::new(state);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        let (code, body) = http_call(
+            port,
+            "GET",
+            "/api/parcelles",
+            Some("plant-test-token"),
+            None,
+        );
+        assert_eq!(code, 200);
+        let before_json: Value = serde_json::from_str(&body).unwrap();
+        let before_list = before_json["parcelles"].as_array().unwrap();
+        assert_eq!(before_list.len(), 2);
+        assert_eq!(before_list[0]["id"], json!("current"));
+        assert_eq!(before_list[0]["name"], json!("unplanted-repo"));
+        assert_eq!(before_list[0]["is_current"], json!(true));
+        assert_eq!(before_list[0]["planted"], json!(false));
+        assert_eq!(before_list[1]["id"], json!("other-repo"));
+        assert_eq!(before_list[1]["is_current"], json!(false));
+        assert_eq!(before_list[1]["planted"], json!(true));
+
+        let (plant_code, plant_body) = http_call(
+            port,
+            "POST",
+            "/api/parcelles/plant",
+            Some("plant-test-token"),
+            None,
+        );
+        assert_eq!(plant_code, 200, "plant failed: {}", plant_body);
+        let plant_json: Value = serde_json::from_str(&plant_body).unwrap();
+        assert_eq!(plant_json["ok"], json!(true));
+        assert_eq!(plant_json["name"], json!("unplanted-repo"));
+        assert_eq!(plant_json["parcelle"]["id"], json!("unplanted-repo"));
+        assert_eq!(plant_json["parcelle"]["is_current"], json!(true));
+        assert_eq!(plant_json["parcelle"]["planted"], json!(true));
+
+        let registered = load_registered_parcelles(&expand_ctx).unwrap();
+        assert!(registered.contains_key("unplanted-repo"));
+
+        let (after_code, after_body) = http_call(
+            port,
+            "GET",
+            "/api/parcelles",
+            Some("plant-test-token"),
+            None,
+        );
+        assert_eq!(after_code, 200);
+        let after_json: Value = serde_json::from_str(&after_body).unwrap();
+        let after_list = after_json["parcelles"].as_array().unwrap();
+        assert_eq!(after_list.len(), 2);
+        assert_eq!(after_list[0]["id"], json!("unplanted-repo"));
+        assert_eq!(after_list[0]["is_current"], json!(true));
+        assert_eq!(after_list[0]["planted"], json!(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let primary_repo = tmp.path().join("primary-repo");
+        let second_local = tmp.path().join("second-local");
+        let control_dir = tmp.path().join("ssh-ctrl");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&primary_repo).unwrap();
+        fs::create_dir_all(&second_local).unwrap();
+        fs::create_dir_all(&control_dir).unwrap();
+        fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        for repo in [&primary_repo, &second_local] {
+            run_git(repo, &["init", "--initial-branch=main"]);
+            run_git(repo, &["config", "user.name", "Test User"]);
+            run_git(repo, &["config", "user.email", "test@example.com"]);
+            run_git(repo, &["config", "commit.gpgsign", "false"]);
+            fs::write(repo.join("README.md"), "init\n").unwrap();
+            run_git(repo, &["add", "README.md"]);
+            run_git(repo, &["commit", "-m", "Initial commit"]);
+        }
+
+        let expand_ctx = PathExpandContext::for_home(&home_dir);
+        let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "second-local",
+            &ParcelleConfig::local(second_local.display().to_string()),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "devbox/remote-app",
+            &ParcelleConfig::remote("devbox", "/srv/remote-app"),
+        )
+        .unwrap();
+
+        let ssh_log = tmp.path().join("ssh-route.log");
+        let fake_ssh = tmp.path().join("fake-ssh-route");
+        let fake_ssh_body = format!(
+            "#!/bin/sh\nprintf 'SSH=%s\\n' \"$*\" >> '{}'\nprintf '{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-app\",\"main_repo_root\":\"/srv/remote-app\",\"config\":{{\"default_profile\":\"pi\",\"default_model\":null,\"branch_template\":\"saisonnier/{{run_id}}\",\"base\":\"main\",\"profiles\":[],\"tmux_available\":true}},\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}\\n'\n",
+            ssh_log.display(),
+            API_VERSION
+        );
+        fs::write(&fake_ssh, fake_ssh_body).unwrap();
+        let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ssh, perms).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut state = ServerState::new(
+            primary_repo.clone(),
+            false,
+            "route-test-token".to_string(),
+            port,
+        );
+        state.expand_ctx = Some(expand_ctx);
+        state.ssh_program = Some(fake_ssh);
+        state.ssh_control_dir = Some(control_dir);
+        let server_state = Arc::new(state);
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = handle_connection(stream, &server_state);
+            }
+        });
+
+        // 1. Default and `parcelle=current` route to primary-repo.
+        let (c_code, c_body) = http_call(
+            port,
+            "GET",
+            "/api/state?parcelle=current",
+            Some("route-test-token"),
+            None,
+        );
+        assert_eq!(c_code, 200);
+        let c_json: Value = serde_json::from_str(&c_body).unwrap();
+        assert_eq!(c_json["repo_name"], json!("primary-repo"));
+
+        // 2. `parcelle=second-local` routes in-process to second-local.
+        let (l_code, l_body) = http_call(
+            port,
+            "GET",
+            "/api/state?parcelle=second-local",
+            Some("route-test-token"),
+            None,
+        );
+        assert_eq!(l_code, 200, "second-local failed: {}", l_body);
+        let l_json: Value = serde_json::from_str(&l_body).unwrap();
+        assert_eq!(l_json["repo_name"], json!("second-local"));
+
+        // 2b. `X-Vignoble-Parcelle: second-local` header routes in-process to second-local.
+        let mut hdr_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        hdr_stream
+            .write_all(
+                format!(
+                    "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Vignoble-Token: route-test-token\r\nX-Vignoble-Parcelle: second-local\r\nConnection: close\r\n\r\n",
+                    port
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut hdr_resp = String::new();
+        hdr_stream.read_to_string(&mut hdr_resp).unwrap();
+        assert!(hdr_resp.starts_with("HTTP/1.1 200"));
+        let hdr_body = hdr_resp.split_once("\r\n\r\n").unwrap().1;
+        let hdr_json: Value = serde_json::from_str(hdr_body).unwrap();
+        assert_eq!(hdr_json["repo_name"], json!("second-local"));
+
+        // 3. `parcelle=devbox/remote-app` routes via SSH `vignoble api --cwd /srv/remote-app`.
+        let (r_code, r_body) = http_call(
+            port,
+            "GET",
+            "/api/state?parcelle=devbox%2Fremote-app",
+            Some("route-test-token"),
+            None,
+        );
+        assert_eq!(r_code, 200, "remote-app failed: {}", r_body);
+        let r_json: Value = serde_json::from_str(&r_body).unwrap();
+        assert_eq!(r_json["repo_name"], json!("remote-app"));
+        assert!(r_json["version_drift"]
+            .as_str()
+            .unwrap()
+            .contains("v0.0.1 → v"));
+
+        let ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+        assert!(ssh_logged.contains("vignoble api --cwd"));
+        assert!(ssh_logged.contains("/srv/remote-app"));
+        assert!(ssh_logged.contains("/api/state"));
+
+        // 4. Unknown parcelle IDs, raw filesystem paths, and SSH host specs are rejected with HTTP 400.
+        for bad_parcelle in [
+            "unknown-parcelle",
+            "/tmp/second-local",
+            "../second-local",
+            "~/second-local",
+            "user@devbox:/srv/remote-app",
+            "-oProxyCommand=evil",
+        ] {
+            let encoded = percent_encode_query_component(bad_parcelle);
+            let (bad_code, bad_body) = http_call(
+                port,
+                "GET",
+                &format!("/api/state?parcelle={}", encoded),
+                Some("route-test-token"),
+                None,
+            );
+            assert_eq!(
+                bad_code, 400,
+                "expected 400 for parcelle '{}', got {}: {}",
+                bad_parcelle, bad_code, bad_body
+            );
+        }
+
+        // 5. `inline: true` on a remote parcelle is rejected with HTTP 400.
+        let (inline_code, inline_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks/task-123/unhold?parcelle=devbox%2Fremote-app",
+            Some("route-test-token"),
+            Some(&json!({ "inline": true })),
+        );
+        assert_eq!(inline_code, 400, "expected 400, got: {}", inline_body);
+        assert!(inline_body.contains("inline: true"));
     }
 }

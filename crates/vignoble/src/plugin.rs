@@ -243,6 +243,7 @@ version: {version}
 
 - **Plant a local repository in `~/.config/vignoble/parcelles.toml`:** `parcelle plant [--name <name>] [<path>]` (resolves the canonical main repository root even when invoked inside a linked `cep` worktree and disambiguates duplicate basenames as `<parent>/<repo>`).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `parcelle uproot <parcelle>` (alias: `parcelle rm <parcelle>`; supports 4-step short-name resolution).
+- **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).
 "#,
         working = AGENT_WORKING_SYMBOL,
         blocked = AGENT_BLOCKED_SYMBOL,
