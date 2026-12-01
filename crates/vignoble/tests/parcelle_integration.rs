@@ -262,29 +262,77 @@ fn test_parcelle_uproot_rejects_static_config_toml_parcelle_with_actionable_hint
         ));
 }
 
+#[cfg(unix)]
+fn write_fake_ssh_script(bin_dir: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(bin_dir).unwrap();
+    let ssh_path = bin_dir.join("ssh");
+    fs::write(&ssh_path, body).unwrap();
+    let mut perms = fs::metadata(&ssh_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&ssh_path, perms).unwrap();
+}
+
 #[test]
 fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
     let tmp = tempdir().unwrap();
     let home_dir = tmp.path().join("home");
     let plain_dir = tmp.path().join("plain-dir");
+    let remote_home = tmp.path().join("remote-home");
+    let remote_plain = remote_home.join("plain-dir");
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&plain_dir).unwrap();
+    fs::create_dir_all(&remote_plain).unwrap();
+
+    #[cfg(unix)]
+    let bin_dir = tmp.path().join("bin");
+    #[cfg(unix)]
+    let path_env = {
+        write_fake_ssh_script(
+            &bin_dir,
+            &format!(
+                "#!/bin/sh\n\
+                 for last; do :; done\n\
+                 export HOME=\"{}\"\n\
+                 eval \"$last\"\n",
+                remote_home.display()
+            ),
+        );
+        format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    };
 
     let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
 
-    // Reject a remote host:path target with a clear message before remote support lands.
-    Command::new(vignoble_bin)
-        .current_dir(tmp.path())
-        .env("HOME", &home_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["parcelle", "plant", "user@devbox:repos/web-ui"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "Remote parcelle planting ('user@devbox:repos/web-ui') is not supported yet.",
-        ));
+    #[cfg(unix)]
+    {
+        // Reject a remote path that does not exist on the remote host.
+        Command::new(vignoble_bin)
+            .current_dir(tmp.path())
+            .env("HOME", &home_dir)
+            .env("PATH", &path_env)
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["parcelle", "plant", "user@devbox:~/does-not-exist"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("does not exist"));
 
-    // Reject a path that does not exist on disk.
+        // Reject an existing remote directory that is not a Git repository.
+        Command::new(vignoble_bin)
+            .current_dir(tmp.path())
+            .env("HOME", &home_dir)
+            .env("PATH", &path_env)
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["parcelle", "plant", "user@devbox:~/plain-dir"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not a Git repository"));
+    }
+
+    // Reject a local path that does not exist on disk.
     Command::new(vignoble_bin)
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
@@ -294,7 +342,7 @@ fn test_parcelle_plant_rejects_remote_nonexistent_and_non_git_targets() {
         .failure()
         .stderr(predicate::str::contains("does not exist."));
 
-    // Reject an existing directory that is not a Git repository.
+    // Reject an existing local directory that is not a Git repository.
     Command::new(vignoble_bin)
         .current_dir(tmp.path())
         .env("HOME", &home_dir)
@@ -689,4 +737,399 @@ esac
     assert_eq!(remote_wts[1]["target"], "devbox/api:merlot");
     assert_eq!(remote_wts[1]["marker"], "❓");
     assert_eq!(remote_wts[1]["attached"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_root() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let remote_home = tmp.path().join("remote-home");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&remote_home).unwrap();
+    let canonical_remote_home = remote_home.canonicalize().unwrap();
+
+    let remote_repo = canonical_remote_home.join("projects").join("web-ui");
+    init_git_repo(&remote_repo);
+
+    let remote_wt = canonical_remote_home.join("worktrees").join("syrah");
+    fs::create_dir_all(remote_wt.parent().unwrap()).unwrap();
+    let add_wt = StdCommand::new("git")
+        .args([
+            "worktree",
+            "add",
+            "--detach",
+            remote_wt.to_str().unwrap(),
+            "HEAD",
+        ])
+        .current_dir(&remote_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(add_wt.status.success());
+
+    let bin_dir = tmp.path().join("bin");
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             export HOME=\"{remote_home}\"\n\
+             out=$(eval \"$last\") || exit $?\n\
+             printf '%s\\n' \"$out\" | sed \"s|{remote_home}|/home/user|g\"\n",
+            remote_home = canonical_remote_home.display()
+        ),
+    );
+    // Provide fake `vignoble` and `tmux` in `bin_dir` so remote tool checks succeed.
+    for tool in ["vignoble", "tmux"] {
+        let tool_path = bin_dir.join(tool);
+        fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&tool_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tool_path, perms).unwrap();
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // 1. Plant `user@devbox.example.com:~/projects/web-ui` and verify `~` expands to `/home/user/projects/web-ui`.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "user@devbox.example.com:~/projects/web-ui",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Planted parcelle devbox/web-ui at user@devbox.example.com:/home/user/projects/web-ui",
+        ));
+
+    let expand_ctx = PathExpandContext::for_home(&home_dir);
+    let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+    let raw_toml = fs::read_to_string(&parcelles_path).unwrap();
+    assert!(raw_toml.contains("[parcelle.\"devbox/web-ui\"]"));
+    let loaded = load_parcelles_from_toml_file(&parcelles_path, &expand_ctx).unwrap();
+    assert_eq!(
+        loaded.get("devbox/web-ui"),
+        Some(&ParcelleConfig::remote(
+            "user@devbox.example.com",
+            "/home/user/projects/web-ui"
+        ))
+    );
+
+    // 2. Re-planting via the remote linked worktree `~/worktrees/syrah` resolves to the same main repo root and is idempotent.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "user@devbox.example.com:~/worktrees/syrah",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Planted parcelle devbox/web-ui at user@devbox.example.com:/home/user/projects/web-ui",
+        ));
+
+    // 3. Planting a different remote host that derives the same `devbox/web-ui` name fails with a collision hint.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "other@devbox.internal:~/projects/web-ui",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Parcelle name 'devbox/web-ui' is already in use. Pass '--name <name>'",
+        ));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_parcelle_plant_remote_prompts_and_runs_bootstrap_when_vignoble_missing() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let bin_dir = tmp.path().join("bin");
+    let bootstrap_log = tmp.path().join("bootstrap.log");
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             case \"$last\" in\n\
+               *install.sh*vignoble\\ plugin\\ install*)\n\
+                 printf '%s\\n' \"$last\" >> \"{log}\"\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 printf 'REPO_ROOT=/home/user/projects/web-ui\\nHAS_VIGNOBLE=0\\nHAS_TMUX=0\\n'\n\
+                 exit 0\n\
+                 ;;\n\
+             esac\n",
+            log = bootstrap_log.display()
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // Confirm interactive bootstrap prompt via stdin "y\n" and verify tmux warning + bootstrap execution.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .write_stdin("y\n")
+        .args(["parcelle", "plant", "user@devbox:~/projects/web-ui"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "Warning: 'tmux' was not found on 'user@devbox'",
+        ))
+        .stdout(predicate::str::contains(
+            "'vignoble' is not installed on 'user@devbox'. Install vignoble via install.sh and run 'vignoble plugin install all' on 'user@devbox' now?",
+        ))
+        .stdout(predicate::str::contains(
+            "Installed vignoble and agent plugins on user@devbox",
+        ))
+        .stdout(predicate::str::contains(
+            "Planted parcelle devbox/web-ui at user@devbox:/home/user/projects/web-ui",
+        ));
+
+    let logged = fs::read_to_string(&bootstrap_log).unwrap();
+    assert!(logged.contains("install.sh"));
+    assert!(logged.contains("vignoble plugin install all"));
+
+    // Declining the bootstrap prompt ("n\n") skips remote bootstrap and still plants the parcelle.
+    fs::remove_file(&bootstrap_log).unwrap();
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .write_stdin("n\n")
+        .args(["parcelle", "plant", "user@devbox:~/projects/web-ui"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Planted parcelle devbox/web-ui at user@devbox:/home/user/projects/web-ui",
+        ));
+    assert!(!bootstrap_log.exists());
+
+    // Also verify `--yes` runs bootstrap non-interactively without prompting.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "--yes",
+            "user@devbox:~/projects/web-ui",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Installed vignoble and agent plugins on user@devbox",
+        ));
+    assert!(bootstrap_log.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_parcelle_plant_sync_config_copies_and_diffs_remote_repo_config() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    let remote_home = tmp.path().join("remote-home");
+    let local_repo = tmp.path().join("local-web-ui");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&remote_home).unwrap();
+    init_git_repo(&local_repo);
+    let canonical_remote_home = remote_home.canonicalize().unwrap();
+
+    let remote_repo = canonical_remote_home.join("projects").join("web-ui");
+    init_git_repo(&remote_repo);
+
+    let bin_dir = tmp.path().join("bin");
+    write_fake_ssh_script(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             export HOME=\"{remote_home}\"\n\
+             cd \"$HOME\"\n\
+             eval \"$last\"\n",
+            remote_home = canonical_remote_home.display()
+        ),
+    );
+    for tool in ["vignoble", "tmux"] {
+        let tool_path = bin_dir.join(tool);
+        fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&tool_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tool_path, perms).unwrap();
+    }
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // 1. Reject `--sync-config` when planting a local repository.
+    Command::new(vignoble_bin)
+        .current_dir(&local_repo)
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["parcelle", "plant", "--sync-config", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--sync-config is only supported when planting a remote SSH parcelle.",
+        ));
+
+    // 2. Reject `--sync-config` when local `~/.config/vignoble/repos/web-ui.toml` does not exist.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "--sync-config",
+            "user@devbox:projects/web-ui",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Local repository configuration file '~/.config/vignoble/repos/web-ui.toml' does not exist.",
+        ));
+
+    // 3. Create local `~/.config/vignoble/repos/web-ui.toml` and sync it to the remote host.
+    let local_repo_cfg = home_dir.join(".config/vignoble/repos/web-ui.toml");
+    fs::create_dir_all(local_repo_cfg.parent().unwrap()).unwrap();
+    let initial_toml = "[saisonnier]\ndefault_model = \"sonnet\"\n";
+    fs::write(&local_repo_cfg, initial_toml).unwrap();
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "--sync-config",
+            "user@devbox:projects/web-ui",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Synced ~/.config/vignoble/repos/web-ui.toml to user@devbox",
+        ))
+        .stdout(predicate::str::contains("Planted parcelle devbox/web-ui"));
+
+    let remote_repo_cfg = canonical_remote_home.join(".config/vignoble/repos/web-ui.toml");
+    assert_eq!(fs::read_to_string(&remote_repo_cfg).unwrap(), initial_toml);
+
+    // 4. Re-running with identical contents reports up to date without prompting.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "parcelle",
+            "plant",
+            "--sync-config",
+            "user@devbox:projects/web-ui",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Remote ~/.config/vignoble/repos/web-ui.toml on user@devbox is already up to date",
+        ));
+
+    // 5. Modify local config: declining ("n\n") shows the diff and preserves the remote file.
+    let updated_toml = "[saisonnier]\ndefault_model = \"opus\"\n";
+    fs::write(&local_repo_cfg, updated_toml).unwrap();
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .write_stdin("n\n")
+        .args([
+            "parcelle",
+            "plant",
+            "--sync-config",
+            "user@devbox:projects/web-ui",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "--- user@devbox:~/.config/vignoble/repos/web-ui.toml",
+        ))
+        .stdout(predicate::str::contains(
+            "+++ local:~/.config/vignoble/repos/web-ui.toml",
+        ))
+        .stdout(predicate::str::contains("-default_model = \"sonnet\""))
+        .stdout(predicate::str::contains("+default_model = \"opus\""))
+        .stderr(predicate::str::contains(
+            "Aborted overwriting ~/.config/vignoble/repos/web-ui.toml on 'user@devbox'.",
+        ));
+    assert_eq!(fs::read_to_string(&remote_repo_cfg).unwrap(), initial_toml);
+
+    // 6. Confirming ("y\n") overwrites the remote file with the updated config.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env("PATH", &path_env)
+        .env_remove("XDG_CONFIG_HOME")
+        .write_stdin("y\n")
+        .args([
+            "parcelle",
+            "plant",
+            "--sync-config",
+            "user@devbox:projects/web-ui",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("-default_model = \"sonnet\""))
+        .stdout(predicate::str::contains("+default_model = \"opus\""))
+        .stdout(predicate::str::contains(
+            "Synced ~/.config/vignoble/repos/web-ui.toml to user@devbox",
+        ));
+    assert_eq!(fs::read_to_string(&remote_repo_cfg).unwrap(), updated_toml);
 }

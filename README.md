@@ -74,12 +74,14 @@ saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote p
 ### `parcelle` — Multi-Repository Inventory & Registry
 
 ```bash
-parcelle                          # List ceps and worker status across current, local, and remote parcelles
-parcelle list web-ui --json       # Filter inventory to a single parcelle (by full or short name) as JSON
-parcelle plant .                  # Register the current Git repository in ~/.config/vignoble/parcelles.toml
-parcelle plant ~/personal/web-ui  # Register another repo (disambiguates duplicate basenames as '<parent>/<repo>')
-parcelle plant --name work/ui .   # Register with an explicit parcelle name
-parcelle uproot web-ui            # Remove a registered parcelle from parcelles.toml (alias: rm)
+parcelle                                            # List ceps and worker status across current, local, and remote parcelles
+parcelle list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
+parcelle plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
+parcelle plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
+parcelle plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
+parcelle plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
+parcelle plant --name work/ui .                     # Register with an explicit parcelle name
+parcelle uproot web-ui                              # Remove a registered parcelle from parcelles.toml (alias: rm)
 ```
 
 ### `vignoble` — Suite & Agent Plugin Management

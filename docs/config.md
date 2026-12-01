@@ -358,7 +358,7 @@ PI_AUTOMODE_SETTINGS_JSON = '''
 
 ### `[parcelle.<name>]` Entries (`config.toml` & `parcelles.toml`)
 
-Parcelles can be defined in `~/.config/vignoble/config.toml` or `~/.config/vignoble/parcelles.toml` (`parcelles.toml` entries take precedence over static `config.toml` entries). Every `saisonnier` subcommand accepts `-P <parcelle>` / `--parcelle <parcelle>` and resolves `<parcelle>` across four steps (`exact match` → `unique repository suffix` → `unique host prefix` → `error`).
+Parcelles can be defined in `~/.config/vignoble/config.toml` or registered dynamically in `~/.config/vignoble/parcelles.toml` via `parcelle plant [--name <name>] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (`parcelles.toml` entries take precedence over static `config.toml` entries). When planting a remote SSH target, `parcelle plant` expands `~` on the remote host to the canonical main repository root, checks remote `vignoble` and `tmux` availability (offering `install.sh` + `vignoble plugin install all` bootstrap if `vignoble` is missing), and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed. Every `saisonnier` subcommand accepts `-P <parcelle>` / `--parcelle <parcelle>` and resolves `<parcelle>` across four steps (`exact match` → `unique repository suffix` → `unique host prefix` → `error`).
 
 | Key | Type | Description |
 | :--- | :--- | :--- |

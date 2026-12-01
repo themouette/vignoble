@@ -4,34 +4,54 @@ use cli_core::{
     config::PathExpandContext,
     error::CliError,
     parcelle::{
-        default_parcelles_toml_path, derive_local_parcelle_name, discover_parcelles_toml_paths,
-        load_registered_parcelles, upsert_parcelle_in_toml_file, validate_parcelle_name,
-        validate_parcelle_token, validate_ssh_host, ParcelleConfig,
+        default_parcelles_toml_path, derive_local_parcelle_name, derive_remote_parcelle_name,
+        discover_parcelles_toml_paths, load_registered_parcelles, upsert_parcelle_in_toml_file,
+        validate_parcelle_name, validate_parcelle_token, validate_ssh_host, ParcelleConfig,
+        VIGNOBLE_APP_NAME,
     },
-    ui::{color_str, GREEN_TICK_SYMBOL},
+    ssh::{run_ssh_background, shell_quote, SshError},
+    ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
 };
 use git_core::GitRunner;
 use std::{
     collections::BTreeMap,
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
 
+pub const REMOTE_BOOTSTRAP_COMMAND: &str =
+    "curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash && vignoble plugin install all";
+
 #[derive(Args, Debug, Clone)]
 pub struct PlantArgs {
-    /// Path to the local Git repository to register (defaults to current directory '.')
+    /// Local repository path or remote SSH target ('[user@]host:path') to register (defaults to '.')
     #[arg(default_value = ".")]
     pub target: String,
 
-    /// Custom parcelle name (defaults to '<repo>' or '<parent>/<repo>')
+    /// Custom parcelle name (defaults to '<repo>', '<parent>/<repo>', or '<short-host>/<repo>')
     #[arg(long, short = 'n')]
     pub name: Option<String>,
+
+    /// Push local ~/.config/vignoble/repos/<repo>.toml to the remote host
+    #[arg(long)]
+    pub sync_config: bool,
+
+    /// Automatically confirm interactive prompts (remote tool bootstrap and --sync-config overwrite)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlantTarget {
     Local(PathBuf),
     Remote { host: String, path: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteProbeResult {
+    pub repo_root: String,
+    pub has_vignoble: bool,
+    pub has_tmux: bool,
 }
 
 fn has_explicit_local_prefix(raw: &str) -> bool {
@@ -122,20 +142,429 @@ fn normalize_registered_local_paths(
         .collect()
 }
 
-pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
-    let cwd = env::current_dir()?;
-    let expand_ctx = PathExpandContext::from_env()?;
-    let target = parse_plant_target(&args.target, &cwd, &expand_ctx)?;
+fn quote_remote_target_dir(remote_path: &str) -> String {
+    if remote_path == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = remote_path.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(remote_path)
+    }
+}
 
-    let local_path = match target {
-        PlantTarget::Local(path) => path,
-        PlantTarget::Remote { host, path } => {
+/// Build the remote `/bin/sh` script that resolves the main Git repository root and checks remote tools.
+pub fn build_remote_probe_script(remote_path: &str) -> String {
+    let target_expr = quote_remote_target_dir(remote_path);
+    format!(
+        "target_dir={target_expr}\n\
+         if [ ! -e \"$target_dir\" ]; then\n\
+           echo \"Remote path '$target_dir' does not exist.\" >&2\n\
+           exit 10\n\
+         fi\n\
+         if [ ! -d \"$target_dir\" ]; then\n\
+           echo \"Remote path '$target_dir' is not a directory.\" >&2\n\
+           exit 11\n\
+         fi\n\
+         if ! cd \"$target_dir\" 2>/dev/null; then\n\
+           echo \"Cannot access remote directory '$target_dir'.\" >&2\n\
+           exit 11\n\
+         fi\n\
+         toplevel=$(git rev-parse --show-toplevel 2>/dev/null) || {{\n\
+           echo \"Remote path '$target_dir' is not a Git repository.\" >&2\n\
+           exit 12\n\
+         }}\n\
+         common_dir=$(git rev-parse --git-common-dir 2>/dev/null) || {{\n\
+           echo \"Remote path '$target_dir' is not a Git repository.\" >&2\n\
+           exit 12\n\
+         }}\n\
+         common_abs=$(cd \"$common_dir\" 2>/dev/null && pwd -P) || {{\n\
+           echo \"Failed to resolve Git common directory '$common_dir'.\" >&2\n\
+           exit 12\n\
+         }}\n\
+         if [ \"$(basename \"$common_abs\")\" = \".git\" ]; then\n\
+           repo_root=$(cd \"$common_abs/..\" && pwd -P)\n\
+         else\n\
+           repo_root=$(cd \"$toplevel\" && pwd -P)\n\
+         fi\n\
+         has_vignoble=0\n\
+         if command -v vignoble >/dev/null 2>&1; then\n\
+           has_vignoble=1\n\
+         fi\n\
+         has_tmux=0\n\
+         if command -v tmux >/dev/null 2>&1; then\n\
+           has_tmux=1\n\
+         fi\n\
+         printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=%s\\nHAS_TMUX=%s\\n' \"$repo_root\" \"$has_vignoble\" \"$has_tmux\""
+    )
+}
+
+fn parse_remote_probe_output(
+    stdout: &str,
+    host: &str,
+    remote_path: &str,
+) -> Result<RemoteProbeResult> {
+    let mut repo_root: Option<String> = None;
+    let mut has_vignoble = false;
+    let mut has_tmux = false;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("REPO_ROOT=") {
+            let root = val.trim();
+            if !root.is_empty() {
+                repo_root = Some(root.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("HAS_VIGNOBLE=") {
+            has_vignoble = val.trim() == "1";
+        } else if let Some(val) = trimmed.strip_prefix("HAS_TMUX=") {
+            has_tmux = val.trim() == "1";
+        }
+    }
+
+    let Some(repo_root) = repo_root else {
+        return Err(CliError::Parcelle(format!(
+            "Failed to resolve remote Git repository root for '{host}:{remote_path}'."
+        ))
+        .into());
+    };
+    validate_parcelle_token(&repo_root, "remote repository path")?;
+
+    Ok(RemoteProbeResult {
+        repo_root,
+        has_vignoble,
+        has_tmux,
+    })
+}
+
+fn probe_remote_repo(
+    host: &str,
+    remote_path: &str,
+    parcelle_hint: Option<&str>,
+) -> Result<RemoteProbeResult> {
+    let script = build_remote_probe_script(remote_path);
+    let output = run_ssh_background(host, parcelle_hint, &script, None)?;
+    if !output.status.success() {
+        let stderr = output.stderr_lossy().trim().to_string();
+        if matches!(output.status.code(), Some(10..=12)) && !stderr.is_empty() {
+            return Err(CliError::Parcelle(format!("On '{host}': {stderr}")).into());
+        }
+        return Err(SshError::CommandFailed {
+            host: host.to_string(),
+            exit_code: output.status.code(),
+            stderr,
+        }
+        .into());
+    }
+    parse_remote_probe_output(&output.stdout_lossy(), host, remote_path)
+}
+
+fn extract_remote_repo_basename(canonical_remote_root: &str) -> Result<&str> {
+    let trimmed = canonical_remote_root.trim().trim_end_matches('/');
+    let repo = trimmed.rsplit('/').next().unwrap_or("");
+    if repo.is_empty() || repo == "~" || repo == "." || repo == ".." {
+        return Err(CliError::Parcelle(format!(
+            "Cannot derive repository name from remote path '{canonical_remote_root}'."
+        ))
+        .into());
+    }
+    validate_parcelle_token(repo, "repository name")?;
+    validate_parcelle_name(repo)?;
+    Ok(repo)
+}
+
+fn locate_local_repo_config_path(expand_ctx: &PathExpandContext, repo: &str) -> Result<PathBuf> {
+    let file_name = format!("{repo}.toml");
+    if let Some(xdg) = expand_ctx
+        .env_overrides
+        .get("XDG_CONFIG_HOME")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| expand_ctx.expand_path(v))
+    {
+        let xdg_path = xdg.join(VIGNOBLE_APP_NAME).join("repos").join(&file_name);
+        if xdg_path.is_file() {
+            return Ok(xdg_path);
+        }
+    }
+
+    let primary = expand_ctx
+        .home_dir
+        .join(".config")
+        .join(VIGNOBLE_APP_NAME)
+        .join("repos")
+        .join(&file_name);
+    if primary.is_file() {
+        return Ok(primary);
+    }
+
+    Err(CliError::Parcelle(format!(
+        "Local repository configuration file '~/.config/vignoble/repos/{file_name}' does not exist."
+    ))
+    .into())
+}
+
+/// Build the remote `/bin/sh` script that reads `$HOME/.config/vignoble/repos/<repo>.toml` when present.
+pub fn build_remote_read_repo_config_script(repo: &str) -> String {
+    let quoted_file = shell_quote(&format!("{repo}.toml"));
+    format!(
+        "remote_file=\"$HOME/.config/vignoble/repos/\"{quoted_file}\n\
+         if [ -f \"$remote_file\" ]; then\n\
+           printf 'EXISTS\\n'\n\
+           cat \"$remote_file\"\n\
+         else\n\
+           printf 'MISSING\\n'\n\
+         fi"
+    )
+}
+
+/// Build the remote `/bin/sh` script that writes `$HOME/.config/vignoble/repos/<repo>.toml` atomically from stdin.
+pub fn build_remote_write_repo_config_script(repo: &str) -> String {
+    let quoted_tmp_prefix = shell_quote(&format!(".{repo}.toml.tmp."));
+    let quoted_file = shell_quote(&format!("{repo}.toml"));
+    format!(
+        "mkdir -p \"$HOME/.config/vignoble/repos\" && tmp=\"$HOME/.config/vignoble/repos/\"{quoted_tmp_prefix}\"$$\" && cat > \"$tmp\" && mv \"$tmp\" \"$HOME/.config/vignoble/repos/\"{quoted_file}"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Render a unified diff between `old_text` and `new_text` with the given file header labels.
+pub fn render_unified_diff(
+    old_label: &str,
+    new_label: &str,
+    old_text: &str,
+    new_text: &str,
+) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let m = old_lines.len();
+    let n = new_lines.len();
+
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            if old_lines[i] == new_lines[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut ops = Vec::with_capacity(m + n);
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if old_lines[i] == new_lines[j] {
+            ops.push(DiffOp::Equal(old_lines[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push(DiffOp::Delete(old_lines[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new_lines[j]));
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push(DiffOp::Delete(old_lines[i]));
+        i += 1;
+    }
+    while j < n {
+        ops.push(DiffOp::Insert(new_lines[j]));
+        j += 1;
+    }
+
+    if ops.iter().all(|op| matches!(op, DiffOp::Equal(_))) && old_text != new_text {
+        ops.clear();
+        for line in &old_lines {
+            ops.push(DiffOp::Delete(line));
+        }
+        for line in &new_lines {
+            ops.push(DiffOp::Insert(line));
+        }
+    }
+
+    let old_start = if m == 0 { 0 } else { 1 };
+    let new_start = if n == 0 { 0 } else { 1 };
+    let mut out =
+        format!("--- {old_label}\n+++ {new_label}\n@@ -{old_start},{m} +{new_start},{n} @@\n");
+    for op in ops {
+        match op {
+            DiffOp::Equal(line) => {
+                out.push(' ');
+                out.push_str(line);
+                out.push('\n');
+            }
+            DiffOp::Delete(line) => {
+                out.push('-');
+                out.push_str(line);
+                out.push('\n');
+            }
+            DiffOp::Insert(line) => {
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn check_and_bootstrap_remote_tools(
+    args: &PlantArgs,
+    host: &str,
+    parcelle_name: &str,
+    probe: &RemoteProbeResult,
+) -> Result<()> {
+    if !probe.has_tmux {
+        eprintln!(
+            "Warning: 'tmux' was not found on '{host}'. Install tmux on '{host}' to use interactive remote sessions."
+        );
+    }
+
+    if !probe.has_vignoble {
+        let confirmed = if args.yes {
+            true
+        } else {
+            prompt_yes_no(&format!(
+                "'vignoble' is not installed on '{host}'. Install vignoble via install.sh and run 'vignoble plugin install all' on '{host}' now?"
+            ))?
+        };
+
+        if confirmed {
+            let output =
+                run_ssh_background(host, Some(parcelle_name), REMOTE_BOOTSTRAP_COMMAND, None)?;
+            if !output.status.success() {
+                let stderr = output.stderr_lossy().trim().to_string();
+                return Err(CliError::Parcelle(format!(
+                    "Failed to install vignoble on '{host}'{}: {}",
+                    output
+                        .status
+                        .code()
+                        .map(|c| format!(" (exit code {c})"))
+                        .unwrap_or_default(),
+                    if stderr.is_empty() {
+                        "remote bootstrap command failed"
+                    } else {
+                        &stderr
+                    }
+                ))
+                .into());
+            }
+            println!(
+                "{}Installed vignoble and agent plugins on {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                host
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn sync_repo_config_to_remote(
+    args: &PlantArgs,
+    host: &str,
+    parcelle_name: &str,
+    repo: &str,
+    local_bytes: &[u8],
+) -> Result<()> {
+    let read_script = build_remote_read_repo_config_script(repo);
+    let read_out = run_ssh_background(host, Some(parcelle_name), &read_script, None)?;
+    if !read_out.status.success() {
+        return Err(SshError::CommandFailed {
+            host: host.to_string(),
+            exit_code: read_out.status.code(),
+            stderr: read_out.stderr_lossy(),
+        }
+        .into());
+    }
+
+    let remote_existing: Option<&[u8]> =
+        if let Some(rest) = read_out.stdout.strip_prefix(b"EXISTS\n") {
+            Some(rest)
+        } else if read_out.stdout.starts_with(b"MISSING") {
+            None
+        } else {
             return Err(CliError::Parcelle(format!(
-                "Remote parcelle planting ('{host}:{path}') is not supported yet. Pass a local repository path."
+            "Unexpected response while inspecting ~/.config/vignoble/repos/{repo}.toml on '{host}'."
+        ))
+            .into());
+        };
+
+    if let Some(remote_bytes) = remote_existing {
+        if remote_bytes == local_bytes {
+            println!(
+                "{}Remote ~/.config/vignoble/repos/{repo}.toml on {host} is already up to date",
+                color_str(GREEN_TICK_SYMBOL, "green")
+            );
+            return Ok(());
+        }
+
+        let remote_text = String::from_utf8_lossy(remote_bytes);
+        let local_text = String::from_utf8_lossy(local_bytes);
+        let diff = render_unified_diff(
+            &format!("{host}:~/.config/vignoble/repos/{repo}.toml"),
+            &format!("local:~/.config/vignoble/repos/{repo}.toml"),
+            &remote_text,
+            &local_text,
+        );
+        print!("{diff}");
+
+        let confirmed = if args.yes {
+            true
+        } else {
+            prompt_yes_no(&format!(
+                "Remote ~/.config/vignoble/repos/{repo}.toml on '{host}' differs. Overwrite it?"
+            ))?
+        };
+        if !confirmed {
+            return Err(CliError::Parcelle(format!(
+                "Aborted overwriting ~/.config/vignoble/repos/{repo}.toml on '{host}'."
             ))
             .into());
         }
-    };
+    }
+
+    let write_script = build_remote_write_repo_config_script(repo);
+    let write_out =
+        run_ssh_background(host, Some(parcelle_name), &write_script, Some(local_bytes))?;
+    if !write_out.status.success() {
+        return Err(SshError::CommandFailed {
+            host: host.to_string(),
+            exit_code: write_out.status.code(),
+            stderr: write_out.stderr_lossy(),
+        }
+        .into());
+    }
+
+    println!(
+        "{}Synced ~/.config/vignoble/repos/{repo}.toml to {}",
+        color_str(GREEN_TICK_SYMBOL, "green"),
+        host
+    );
+
+    Ok(())
+}
+
+fn execute_local(
+    args: &PlantArgs,
+    local_path: &Path,
+    expand_ctx: &PathExpandContext,
+    debug: bool,
+) -> Result<()> {
+    if args.sync_config {
+        return Err(CliError::Parcelle(
+            "--sync-config is only supported when planting a remote SSH parcelle.".to_string(),
+        )
+        .into());
+    }
 
     if !local_path.exists() {
         bail!("Path '{}' does not exist.", local_path.display());
@@ -144,11 +573,11 @@ pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
         bail!("Path '{}' is not a directory.", local_path.display());
     }
 
-    let git = GitRunner::new(&local_path, debug);
+    let git = GitRunner::new(local_path, debug);
     let main_root = git.main_repo_root()?;
     let repo_root = main_root.canonicalize().unwrap_or(main_root);
 
-    let registered = load_registered_parcelles(&expand_ctx)?;
+    let registered = load_registered_parcelles(expand_ctx)?;
     let normalized_registered = normalize_registered_local_paths(registered);
 
     let name = match &args.name {
@@ -160,7 +589,7 @@ pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
         None => derive_local_parcelle_name(&repo_root, &normalized_registered)?,
     };
 
-    let parcelles_path = target_parcelles_toml_path(&expand_ctx);
+    let parcelles_path = target_parcelles_toml_path(expand_ctx);
     let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
@@ -172,6 +601,85 @@ pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn execute_remote(
+    args: &PlantArgs,
+    host: &str,
+    remote_path: &str,
+    expand_ctx: &PathExpandContext,
+) -> Result<()> {
+    let custom_name = match &args.name {
+        Some(raw_name) => {
+            let trimmed = raw_name.trim();
+            validate_parcelle_name(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let probe = probe_remote_repo(host, remote_path, custom_name.as_deref())?;
+    let canonical_remote_root = probe.repo_root.clone();
+
+    let name = match custom_name {
+        Some(custom) => custom,
+        None => derive_remote_parcelle_name(host, &canonical_remote_root)?,
+    };
+
+    let registered = load_registered_parcelles(expand_ctx)?;
+    if let Some(existing) = registered.get(&name) {
+        let is_same =
+            existing.host.as_deref() == Some(host) && existing.path == canonical_remote_root;
+        if !is_same {
+            return Err(CliError::Parcelle(format!(
+                "Parcelle name '{name}' is already in use. Pass '--name <name>' to choose a unique parcelle name."
+            ))
+            .into());
+        }
+    }
+
+    let local_sync_payload = if args.sync_config {
+        let repo = extract_remote_repo_basename(&canonical_remote_root)?.to_string();
+        let local_cfg_path = locate_local_repo_config_path(expand_ctx, &repo)?;
+        let bytes = fs::read(&local_cfg_path).map_err(|e| CliError::ConfigLoad {
+            path: local_cfg_path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        Some((repo, bytes))
+    } else {
+        None
+    };
+
+    check_and_bootstrap_remote_tools(args, host, &name, &probe)?;
+
+    if let Some((repo, local_bytes)) = local_sync_payload {
+        sync_repo_config_to_remote(args, host, &name, &repo, &local_bytes)?;
+    }
+
+    let parcelles_path = target_parcelles_toml_path(expand_ctx);
+    let cfg = ParcelleConfig::remote(host.to_string(), canonical_remote_root.clone());
+    upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
+
+    println!(
+        "{}Planted parcelle {} at {}:{}",
+        color_str(GREEN_TICK_SYMBOL, "green"),
+        color_str(&name, "cyan"),
+        host,
+        canonical_remote_root
+    );
+
+    Ok(())
+}
+
+pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
+    let cwd = env::current_dir()?;
+    let expand_ctx = PathExpandContext::from_env()?;
+    let target = parse_plant_target(&args.target, &cwd, &expand_ctx)?;
+
+    match target {
+        PlantTarget::Local(local_path) => execute_local(args, &local_path, &expand_ctx, debug),
+        PlantTarget::Remote { host, path } => execute_remote(args, &host, &path, &expand_ctx),
+    }
 }
 
 #[cfg(test)]
@@ -210,7 +718,7 @@ mod tests {
             PlantTarget::Local(home.join("work/web-ui"))
         );
 
-        // An existing local directory with a colon in its name is treated as a local path.
+        // Treat an existing local directory with ':' in its name as a local path.
         let colon_dir = cwd.join("local:repo");
         fs::create_dir_all(&colon_dir).unwrap();
         assert_eq!(
@@ -219,15 +727,100 @@ mod tests {
         );
 
         assert_eq!(
+            parse_plant_target("devbox:repos/web-ui", &cwd, &ctx).unwrap(),
+            PlantTarget::Remote {
+                host: "devbox".to_string(),
+                path: "repos/web-ui".to_string(),
+            }
+        );
+        assert_eq!(
             parse_plant_target("user@devbox.corp:repos/web-ui", &cwd, &ctx).unwrap(),
             PlantTarget::Remote {
                 host: "user@devbox.corp".to_string(),
                 path: "repos/web-ui".to_string(),
             }
         );
+        assert_eq!(
+            parse_plant_target("user@devbox.example.com:~/projects/web-ui", &cwd, &ctx).unwrap(),
+            PlantTarget::Remote {
+                host: "user@devbox.example.com".to_string(),
+                path: "~/projects/web-ui".to_string(),
+            }
+        );
 
         assert!(parse_plant_target("-oProxyCommand=evil:path", &cwd, &ctx).is_err());
         assert!(parse_plant_target("user@devbox:-badpath", &cwd, &ctx).is_err());
         assert!(parse_plant_target("user@devbox:", &cwd, &ctx).is_err());
+    }
+
+    #[test]
+    fn test_quote_remote_target_dir_and_parse_probe_output() {
+        assert_eq!(quote_remote_target_dir("~"), "\"$HOME\"");
+        assert_eq!(
+            quote_remote_target_dir("~/projects/web-ui"),
+            "\"$HOME\"/'projects/web-ui'"
+        );
+        assert_eq!(
+            quote_remote_target_dir("/srv/repos/web ui"),
+            "'/srv/repos/web ui'"
+        );
+
+        let parsed = parse_remote_probe_output(
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=0\n",
+            "user@devbox",
+            "~/projects/web-ui",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            RemoteProbeResult {
+                repo_root: "/home/user/projects/web-ui".to_string(),
+                has_vignoble: true,
+                has_tmux: false,
+            }
+        );
+
+        assert!(parse_remote_probe_output(
+            "HAS_VIGNOBLE=1\nHAS_TMUX=1\n",
+            "user@devbox",
+            "~/projects/web-ui"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_render_unified_diff_and_locate_local_repo_config() {
+        let diff = render_unified_diff(
+            "user@devbox:~/.config/vignoble/repos/web-ui.toml",
+            "local:~/.config/vignoble/repos/web-ui.toml",
+            "[saisonnier]\ndefault_model = \"sonnet\"\n",
+            "[saisonnier]\ndefault_model = \"opus\"\n",
+        );
+        assert!(diff.contains("--- user@devbox:~/.config/vignoble/repos/web-ui.toml\n"));
+        assert!(diff.contains("+++ local:~/.config/vignoble/repos/web-ui.toml\n"));
+        assert!(diff.contains("-default_model = \"sonnet\"\n"));
+        assert!(diff.contains("+default_model = \"opus\"\n"));
+
+        let tmp = tempdir().unwrap();
+        let ctx = PathExpandContext::for_home(tmp.path());
+        assert!(locate_local_repo_config_path(&ctx, "web-ui").is_err());
+
+        let repo_cfg = tmp.path().join(".config/vignoble/repos/web-ui.toml");
+        fs::create_dir_all(repo_cfg.parent().unwrap()).unwrap();
+        fs::write(&repo_cfg, "[saisonnier]\n").unwrap();
+        assert_eq!(
+            locate_local_repo_config_path(&ctx, "web-ui").unwrap(),
+            repo_cfg
+        );
+
+        let xdg_dir = tmp.path().join("custom-xdg");
+        let xdg_cfg = xdg_dir.join("vignoble/repos/web-ui.toml");
+        fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+        fs::write(&xdg_cfg, "[saisonnier]\ndefault_model = \"opus\"\n").unwrap();
+        let ctx_with_xdg = ctx.with_env("XDG_CONFIG_HOME", xdg_dir.to_string_lossy().into_owned());
+        assert_eq!(
+            locate_local_repo_config_path(&ctx_with_xdg, "web-ui").unwrap(),
+            xdg_cfg
+        );
     }
 }
