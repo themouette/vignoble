@@ -6285,43 +6285,7 @@ fn test_use_main_worktree_claims_main_after_linked_ceps_and_supports_resume_insp
     let env = TestEnv::setup(&["syrah"]);
     let resume_out = env._tmp.path().join("main-resume-out.txt");
 
-    // 1. With default `use_main_worktree = false` and `syrah` locked, `tick` leaves the task queued.
-    env.write_config(&format!(
-        r#"
-[saisonnier]
-default_profile = "worker"
-
-[saisonnier.profiles.worker]
-run = '''
-set -eu
-echo "work $SAISONNIER_BRANCH" > "work-$SAISONNIER_RUN_ID.txt"
-git add "work-$SAISONNIER_RUN_ID.txt"
-git commit -m "Commit $SAISONNIER_BRANCH"
-if [ "${{LEAVE_DIRTY:-0}}" = "1" ]; then
-  echo "uncommitted" > dirty-main.txt
-fi
-'''
-resume = '''
-set -eu
-printf '%s|%s|%s\n' "$SAISONNIER_RUN_ID" "$SAISONNIER_CEP" "$SAISONNIER_BRANCH" >> "{resume_out}"
-rm -f dirty-main.txt
-'''
-"#,
-        resume_out = resume_out.display(),
-    ));
-
-    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("busy-syrah")).unwrap();
-    env.cmd()
-        .env("SAISONNIER_RUNNER", "inline")
-        .args(["enqueue", "-b", "feat/main-fallback", "Task for main"])
-        .assert()
-        .success();
-    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
-    assert!(env.store().list_receipts().unwrap().is_empty());
-
-    // 2. Enable `use_main_worktree = true`. Note that `write_config` writes `.vignoble.toml` in `repo_dir`,
-    //    so remove `.vignoble.toml` and write config to `~/.config/vignoble/config.toml` so `repo_dir` is clean.
-    fs::remove_file(env.repo_dir.join(".vignoble.toml")).unwrap();
+    // 1. With default `cep.use-main-worktree` unset (`false`) and `syrah` locked, `tick` leaves the task queued.
     let global_cfg_dir = env._tmp.path().join(".config/vignoble");
     fs::create_dir_all(&global_cfg_dir).unwrap();
     fs::write(
@@ -6330,7 +6294,6 @@ rm -f dirty-main.txt
             r#"
 [saisonnier]
 default_profile = "worker"
-use_main_worktree = true
 
 [saisonnier.profiles.worker]
 run = '''
@@ -6352,6 +6315,18 @@ rm -f dirty-main.txt
         ),
     )
     .unwrap();
+
+    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("busy-syrah")).unwrap();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/main-fallback", "Task for main"])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+    assert!(env.store().list_receipts().unwrap().is_empty());
+
+    // 2. Enable `cep.use-main-worktree = true` in `<git-common-dir>/config`.
+    git_core::worktree::set_use_main_worktree_config(&env.git(), true).unwrap();
 
     // 3. When `my-repo` has an active agent marker or is dirty, `find_free_ceps` skips it.
     set_agent_marker(&env.git(), "my-repo", "🤖").unwrap();

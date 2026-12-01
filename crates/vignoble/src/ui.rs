@@ -4591,7 +4591,16 @@ exit 1
         run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
         run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
         fs::write(repo_dir.join("README.md"), "init\n").unwrap();
-        run_git(&repo_dir, &["add", "README.md"]);
+        let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+        fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+        run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
         run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4615,6 +4624,20 @@ exit 1
         let init_json: Value = serde_json::from_str(&init_body).unwrap();
         assert_eq!(init_json["config"]["use_main_worktree"], json!(false));
 
+        let (enq_code, enq_body) = http_call(
+            port,
+            "POST",
+            "/api/tasks",
+            Some("main-pool-token"),
+            Some(&json!({
+                "prompt": "Run on main once pool fallback is enabled",
+                "no_tick": true
+            })),
+        );
+        assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+        let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+        assert_eq!(enq_json["state"]["queued"].as_array().unwrap().len(), 1);
+
         let (en_code, en_body) = http_call(
             port,
             "POST",
@@ -4626,6 +4649,8 @@ exit 1
         let en_json: Value = serde_json::from_str(&en_body).unwrap();
         assert_eq!(en_json["ok"], json!(true));
         assert_eq!(en_json["state"]["config"]["use_main_worktree"], json!(true));
+        assert_eq!(en_json["state"]["queued"].as_array().unwrap().len(), 0);
+        assert_eq!(en_json["state"]["recent"].as_array().unwrap().len(), 1);
         let git = GitRunner::new(&repo_dir, false);
         assert_eq!(
             git_core::worktree::get_use_main_worktree_config(&git),

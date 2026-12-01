@@ -1664,3 +1664,93 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
     assert!(shell_logged.contains("SHELL_ARGS=-l"));
     assert!(shell_logged.contains(&format!("PWD={}", canonical_remote_repo.display())));
 }
+
+#[test]
+fn test_parcelle_plant_use_main_and_no_use_main_and_cep_main_parcelle() {
+    let tmp = tempdir().unwrap();
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+
+    let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
+
+    // 1. `vignoble plant --use-main` sets `cep.use-main-worktree = true` and prints the `--disable` hint.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["plant", "--use-main", repo_a.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Planted parcelle repo-a"))
+        .stdout(predicate::str::contains(
+            "Main worktree pool fallback enabled (change anytime with 'cep main -P repo-a --disable')",
+        ));
+
+    let git_a = git_core::GitRunner::new(&repo_a, false);
+    assert_eq!(
+        git_core::worktree::get_use_main_worktree_config(&git_a),
+        Some(true)
+    );
+
+    // 2. `vignoble plant --no-use-main` sets `cep.use-main-worktree = false` and prints the `--enable` hint.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["plant", "--no-use-main", repo_b.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Planted parcelle repo-b"))
+        .stdout(predicate::str::contains(
+            "Main worktree pool fallback disabled (change anytime with 'cep main -P repo-b --enable')",
+        ));
+
+    let git_b = git_core::GitRunner::new(&repo_b, false);
+    assert_eq!(
+        git_core::worktree::get_use_main_worktree_config(&git_b),
+        Some(false)
+    );
+
+    // 3. `vignoble list` renders `(main, pooled)` for `repo-a` and `(main)` for `repo-b`.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["list", "repo-a"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(main, pooled)"));
+
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["list", "repo-b"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(main)"))
+        .stdout(predicate::str::contains("(main, pooled)").not());
+
+    // 4. `cep main -P repo-b --enable` toggles `repo-b` from outside any git repo.
+    Command::new(vignoble_bin)
+        .current_dir(tmp.path())
+        .env("HOME", &home_dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("VIGNOBLE_SAISONNIER")
+        .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+        .args(["cep", "main", "-P", "repo-b", "--enable"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Enabled main worktree pool fallback (cep.use-main-worktree = true)",
+        ));
+    assert_eq!(
+        git_core::worktree::get_use_main_worktree_config(&git_b),
+        Some(true)
+    );
+}
