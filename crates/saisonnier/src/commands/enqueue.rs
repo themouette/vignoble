@@ -201,21 +201,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         if parent.status != crate::store::RunStatus::Running
             && !crate::commands::is_receipt_process_alive(parent)
         {
-            if let Ok(worktrees) = git_core::worktree::list_worktrees(&ctx.git) {
-                if let Some(wt) = worktrees
-                    .iter()
-                    .find(|w| crate::commands::is_worktree_owned_by_run(w, &parent.run_id))
-                {
-                    let dirty =
-                        git_core::worktree::is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
-                    if !dirty
-                        && git_core::worktree::detach_worktree_head(&ctx.git, &wt.path).is_ok()
-                        && git_core::worktree::unlock_worktree(&ctx.git, &wt.path).is_ok()
-                    {
-                        let _ = git_core::worktree::clear_agent_marker(&ctx.git, &wt.short_name);
-                    }
-                }
-            }
+            let _ = crate::commands::try_release_run_worktree(ctx, parent, false);
         }
     }
 

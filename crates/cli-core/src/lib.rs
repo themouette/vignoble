@@ -47,6 +47,30 @@ pub fn is_tmux_pane_dead_or_resurrected_output(output: &str) -> bool {
     saw_pane
 }
 
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +88,13 @@ mod tests {
             tmux_socket_name_from(Some("  custom-sock  ")),
             "custom-sock"
         );
+    }
+
+    #[test]
+    fn test_is_pid_alive() {
+        assert!(!is_pid_alive(0));
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(i32::MAX as u32));
+        assert!(!is_pid_alive(u32::MAX));
     }
 }

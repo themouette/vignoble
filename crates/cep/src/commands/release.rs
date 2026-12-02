@@ -4,13 +4,24 @@ use clap::Args;
 use cli_core::ui::{color_str, AgentMarker, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        clear_agent_marker, detach_worktree_head, extract_saisonnier_run_id, get_agent_marker,
-        is_worktree_dirty, list_worktrees, resolve_worktree_target, unlock_worktree,
+        extract_saisonnier_run_id, get_agent_marker, is_worktree_dirty, list_worktrees,
+        release_worktree_to_pool, resolve_worktree_target,
     },
     GitRunner,
 };
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+struct ReceiptProbe {
+    #[serde(default)]
+    tmux_session: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    pid: Option<u32>,
+}
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct ReleaseArgs {
@@ -114,15 +125,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
         kill_saisonnier_tmux_session_if_alive(&ctx.git, run_id);
     }
 
-    if !args.keep_branch {
-        detach_worktree_head(&ctx.git, &wt.path)?;
-    }
-
-    if wt.locked.is_some() {
-        unlock_worktree(&ctx.git, &wt.path)?;
-    }
-
-    let _ = clear_agent_marker(&ctx.git, &wt.short_name);
+    release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, args.keep_branch)?;
 
     println!(
         "{}Released worktree {}",
@@ -164,17 +167,22 @@ pub fn resolve_saisonnier_tick_command(
     (exe, args)
 }
 
-fn read_saisonnier_receipt_raw(git: &GitRunner, run_id: &str) -> Option<String> {
+fn parse_receipt_probe(raw: &str) -> Option<ReceiptProbe> {
+    serde_json::from_str(raw).ok()
+}
+
+fn read_saisonnier_receipt_probe(git: &GitRunner, run_id: &str) -> Option<ReceiptProbe> {
     let common_dir = git.git_common_dir().ok()?;
     let receipt_path = common_dir
         .join("vignoble")
         .join("runs")
         .join(format!("{}.json", run_id));
-    std::fs::read_to_string(receipt_path).ok()
+    let raw = std::fs::read_to_string(receipt_path).ok()?;
+    parse_receipt_probe(&raw)
 }
 
-fn existing_saisonnier_tmux_session_from_raw(raw: &str) -> Option<String> {
-    let session = extract_json_string_field(raw, "tmux_session")?;
+fn existing_saisonnier_tmux_session(probe: &ReceiptProbe) -> Option<&str> {
+    let session = probe.tmux_session.as_deref()?;
     if session.is_empty() {
         return None;
     }
@@ -226,47 +234,28 @@ fn is_tmux_session_active(session: &str) -> bool {
 }
 
 fn is_saisonnier_session_alive(git: &GitRunner, run_id: &str) -> bool {
-    let Some(raw) = read_saisonnier_receipt_raw(git, run_id) else {
+    let Some(probe) = read_saisonnier_receipt_probe(git, run_id) else {
         return false;
     };
-    if extract_json_string_field(&raw, "status").as_deref() != Some("running") {
+    if probe.status.as_deref() != Some("running") {
         return false;
     }
-    if let Some(session) = existing_saisonnier_tmux_session_from_raw(&raw) {
-        if is_tmux_session_active(&session) {
+    if let Some(session) = existing_saisonnier_tmux_session(&probe) {
+        if is_tmux_session_active(session) {
             return true;
         }
     }
-    if let Some(pid) = extract_json_u32_field(&raw, "pid") {
-        return is_pid_alive(pid);
+    if let Some(pid) = probe.pid {
+        return cli_core::is_pid_alive(pid);
     }
     false
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
-}
-
 fn kill_saisonnier_tmux_session_if_alive(git: &GitRunner, run_id: &str) {
-    let Some(raw) = read_saisonnier_receipt_raw(git, run_id) else {
+    let Some(probe) = read_saisonnier_receipt_probe(git, run_id) else {
         return;
     };
-    let Some(session) = existing_saisonnier_tmux_session_from_raw(&raw) else {
+    let Some(session) = existing_saisonnier_tmux_session(&probe) else {
         return;
     };
     let socket = cli_core::tmux_socket_name();
@@ -278,112 +267,6 @@ fn kill_saisonnier_tmux_session_if_alive(git: &GitRunner, run_id: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-}
-
-fn extract_json_u32_field(raw: &str, field_name: &str) -> Option<u32> {
-    let mut chars = raw.chars().peekable();
-    let mut depth = 0usize;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            '"' => {
-                let s = parse_json_string(&mut chars)?;
-                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                    chars.next();
-                }
-                if depth == 1 && chars.peek() == Some(&':') {
-                    chars.next();
-                    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                        chars.next();
-                    }
-                    if s == field_name {
-                        let mut digits = String::new();
-                        while let Some(&d) = chars.peek() {
-                            if d.is_ascii_digit() {
-                                digits.push(d);
-                                chars.next();
-                            } else {
-                                break;
-                            }
-                        }
-                        if digits.is_empty() {
-                            return None;
-                        }
-                        return digits.parse::<u32>().ok();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn extract_json_string_field(raw: &str, field_name: &str) -> Option<String> {
-    let mut chars = raw.chars().peekable();
-    let mut depth = 0usize;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            '"' => {
-                let s = parse_json_string(&mut chars)?;
-                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                    chars.next();
-                }
-                if depth == 1 && chars.peek() == Some(&':') {
-                    chars.next();
-                    while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
-                        chars.next();
-                    }
-                    if s == field_name {
-                        if chars.next() == Some('"') {
-                            return parse_json_string(&mut chars);
-                        }
-                        return None;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn parse_json_string<I>(chars: &mut std::iter::Peekable<I>) -> Option<String>
-where
-    I: Iterator<Item = char>,
-{
-    let mut out = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'b' => out.push('\u{0008}'),
-                'f' => out.push('\u{000c}'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    if let Some(decoded) = char::from_u32(code) {
-                        out.push(decoded);
-                    }
-                }
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 fn trigger_saisonnier_tick(git: &GitRunner, main_repo_root: &Path) {
@@ -423,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_saisonnier_run_id_and_json_tmux_session() {
+    fn test_extract_saisonnier_run_id_and_receipt_probe_deserialization() {
         assert_eq!(
             extract_saisonnier_run_id("saisonnier:20261128-0001-a1b2c3 (feat/x)"),
             Some("20261128-0001-a1b2c3")
@@ -440,11 +323,44 @@ mod tests {
   "run_id": "20261128-0001-a1b2c3",
   "summary": "mentions \"tmux_session\": \"fake\" inside string",
   "tmux_session": "my-repo/syrah",
-  "status": "running"
+  "status": "running",
+  "pid": 4242
 }"#;
+        let probe = parse_receipt_probe(sample_receipt).unwrap();
         assert_eq!(
-            extract_json_string_field(sample_receipt, "tmux_session").as_deref(),
-            Some("my-repo/syrah")
+            probe,
+            ReceiptProbe {
+                tmux_session: Some("my-repo/syrah".to_string()),
+                status: Some("running".to_string()),
+                pid: Some(4242),
+            }
         );
+
+        let partial_receipt = r#"{
+  "schema_version": 1,
+  "run_id": "20261128-0002-d4e5f6",
+  "status": "completed",
+  "pid": null
+}"#;
+        let partial_probe = parse_receipt_probe(partial_receipt).unwrap();
+        assert_eq!(
+            partial_probe,
+            ReceiptProbe {
+                tmux_session: None,
+                status: Some("completed".to_string()),
+                pid: None,
+            }
+        );
+
+        assert_eq!(parse_receipt_probe("{not valid json"), None);
+        assert_eq!(parse_receipt_probe(r#"{"pid": "not-a-u32"}"#), None);
+    }
+
+    #[test]
+    fn test_is_pid_alive_checks_self_and_invalid_pids() {
+        assert!(!cli_core::is_pid_alive(0));
+        assert!(cli_core::is_pid_alive(std::process::id()));
+        assert!(!cli_core::is_pid_alive(i32::MAX as u32));
+        assert!(!cli_core::is_pid_alive(u32::MAX));
     }
 }
