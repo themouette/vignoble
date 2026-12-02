@@ -313,9 +313,19 @@ echo "uncommitted work" > leftover.txt
 echo "done without committing"
 exit 0
 '''
+
+[saisonnier.profiles.rebase_stuck]
+run = '''
+git_dir="$(git rev-parse --git-dir)"
+mkdir -p "$git_dir/rebase-merge"
+echo "uncommitted during rebase" > rebase-dirty.txt
+exit 2
+'''
 "#,
     );
 
+    // 1. Normal Failed (clean) and Dirty runs auto-stash uncommitted files and release their ceps,
+    //    allowing the 3rd queued task to drain onto the released pool.
     env.cmd()
         .args(["enqueue", "--no-tick", "--profile", "failer", "Task 1 fail"])
         .assert()
@@ -330,30 +340,84 @@ exit 0
             "--no-tick",
             "--profile",
             "failer",
-            "Task 3 blocked",
+            "Task 3 drained after auto-release",
         ])
         .assert()
         .success();
 
     env.cmd().args(["tick", "--inline"]).assert().success();
 
-    // Task 3 must stay queued because both ceps are preserved and tick never auto-creates worktrees.
-    let remaining = env.store().list_tasks().unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].prompt, "Task 3 blocked");
+    assert!(
+        env.store().list_tasks().unwrap().is_empty(),
+        "normal failed and dirty runs auto-release their ceps so Task 3 drains"
+    );
 
     let receipts = env.store().list_receipts().unwrap();
-    assert_eq!(receipts.len(), 2);
-    assert!(receipts
+    assert_eq!(receipts.len(), 3);
+    assert_eq!(
+        receipts
+            .iter()
+            .filter(|r| r.status == RunStatus::Failed && r.exit_code == Some(2))
+            .count(),
+        2
+    );
+    let dirty_receipt = receipts
         .iter()
-        .any(|r| r.status == RunStatus::Failed && r.exit_code == Some(2)));
-    assert!(receipts
-        .iter()
-        .any(|r| r.status == RunStatus::Dirty && r.exit_code == Some(0)));
+        .find(|r| r.status == RunStatus::Dirty && r.exit_code == Some(0))
+        .expect("dirty receipt must exist");
+    assert!(
+        dirty_receipt.paused_stash_sha.is_some(),
+        "dirty run must snapshot uncommitted changes into paused_stash_sha"
+    );
 
     let worktrees = list_worktrees(&env.git()).unwrap();
-    // Main + 2 pool ceps = 3 total (no extra worktree created).
     assert_eq!(worktrees.len(), 3);
+    for name in ["syrah", "merlot"] {
+        let wt = worktrees.iter().find(|w| w.short_name == name).unwrap();
+        assert!(wt.locked.is_none());
+        assert_eq!(get_agent_marker(&env.git(), name), None);
+    }
+
+    // 2. When a snapshot cannot be taken (active interactive rebase), the ceps remain locked with ⚠️
+    //    and halt the queue when the pool is full.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "rebase_stuck",
+            "Task 4 stuck rebase 1",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "rebase_stuck",
+            "Task 5 stuck rebase 2",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "failer",
+            "Task 6 blocked",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    let remaining = env.store().list_tasks().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].prompt, "Task 6 blocked");
+
+    let worktrees = list_worktrees(&env.git()).unwrap();
     for name in ["syrah", "merlot"] {
         let wt = worktrees.iter().find(|w| w.short_name == name).unwrap();
         assert!(wt.locked.is_some());
@@ -372,7 +436,7 @@ exit 0
     let json: Value = serde_json::from_slice(&list_out).unwrap();
     assert_eq!(json["queued"].as_array().unwrap().len(), 1);
     assert_eq!(json["active"].as_array().unwrap().len(), 0);
-    assert_eq!(json["recent"].as_array().unwrap().len(), 2);
+    assert_eq!(json["recent"].as_array().unwrap().len(), 5);
 }
 
 #[test]
@@ -1115,6 +1179,8 @@ resume = "true"
 
 [saisonnier.profiles.dirty]
 run = '''
+git_dir="$(git rev-parse --git-dir)"
+mkdir -p "$git_dir/rebase-merge"
 echo "uncommitted" > dirty.txt
 exit 0
 '''
@@ -1142,7 +1208,7 @@ exit 0
         "syrah"
     };
 
-    // 2. Run a dirty task that claims `initial_cep` and leaves uncommitted changes on it.
+    // 2. Run a dirty task with an active rebase that claims `initial_cep` and keeps it locked.
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args([
@@ -1165,18 +1231,25 @@ exit 0
     assert_eq!(dirty_run.status, RunStatus::Dirty);
     assert_eq!(dirty_run.cep, initial_cep);
 
-    // 3. `resume` enforces the same-cep session history constraint:
-    //    - while `initial_cep` is locked by `dirty_run`, `resume` fails with a clear claimed-worktree error;
-    //    - if a run's original worktree no longer exists, `resume` fails with a clear missing-worktree error.
+    // 3. When `initial_cep` is busy and `alternate_cep` is also locked, `resume` fails with a clear busy-pool error;
+    //    when `alternate_cep` is free, `resume` falls back to `alternate_cep`;
+    //    if a run's original worktree no longer exists, `resume` fails with a clear missing-worktree error.
+    lock_worktree(&env.git(), &env.cep_path(alternate_cep), Some("busy-other")).unwrap();
     let expected_busy_err = format!(
-        "Cannot resume '{}': worktree '{}' is required for this session's history, but it is currently claimed (saisonnier:{} (feat/dirty)). Wait for it to finish or release it with 'cep release {}'.",
-        completed_run.run_id, initial_cep, dirty_run.run_id, initial_cep
+        "Cannot resume '{}': worktree '{}' is currently claimed (saisonnier:{} (feat/dirty)) and no other free cep worktrees are available.",
+        completed_run.run_id, initial_cep, dirty_run.run_id
     );
     env.cmd()
         .args(["resume", "--inline", &completed_run.run_id])
         .assert()
         .failure()
         .stderr(predicate::str::contains(&expected_busy_err));
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path(alternate_cep)).unwrap();
+
+    env.cmd()
+        .args(["resume", "--inline", &completed_run.run_id])
+        .assert()
+        .success();
 
     let missing_cep_run_id = "20261128-090001-missing".to_string();
     let missing_cep_receipt = RunReceipt {
@@ -1752,7 +1825,29 @@ git commit -m "Commit from queued task triggered by cep release"
 "#,
     );
 
-    // 1. Run a dirty task that claims syrah and leaves wip.txt uncommitted.
+    // 1. Run a dirty task that leaves wip.txt during an interrupted rebase (so syrah stays locked with ⚠️).
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "dirty"
+
+[saisonnier.profiles.dirty]
+run = '''
+git_dir="$(git rev-parse --git-dir)"
+mkdir -p "$git_dir/rebase-merge"
+echo "wip" > wip.txt
+exit 0
+'''
+
+[saisonnier.profiles.committer]
+run = '''
+echo "second task done" > second.txt
+git add second.txt
+git commit -m "Commit from queued task triggered by cep release"
+'''
+"#,
+    );
+
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args([
@@ -1774,6 +1869,7 @@ git commit -m "Commit from queued task triggered by cep release"
         .find(|r| r.branch == "feat/manual-finish")
         .unwrap();
     assert_eq!(dirty_receipt.status, RunStatus::Dirty);
+    assert_eq!(dirty_receipt.paused_stash_sha, None);
     assert_eq!(
         dirty_receipt.end_sha.as_deref(),
         Some(dirty_receipt.start_sha.as_str())
@@ -1794,8 +1890,15 @@ git commit -m "Commit from queued task triggered by cep release"
         .success();
     assert_eq!(env.store().list_tasks().unwrap().len(), 1);
 
-    // 3. Simulate an active saisonnier marker (🤖 or ❓) on syrah: `cep release syrah` refuses without `--force`.
+    // 3. Clear the rebase dir, commit wip.txt manually, and verify `cep release syrah` refuses active markers (🤖 or ❓) without `--force`.
     let syrah_path = env.cep_path("syrah");
+    let syrah_git_dir = PathBuf::from(run_git(&syrah_path, &["rev-parse", "--git-dir"]));
+    let syrah_git_dir = if syrah_git_dir.is_absolute() {
+        syrah_git_dir
+    } else {
+        syrah_path.join(syrah_git_dir)
+    };
+    let _ = fs::remove_dir_all(syrah_git_dir.join("rebase-merge"));
     run_git(&syrah_path, &["add", "wip.txt"]);
     run_git(&syrah_path, &["commit", "-m", "Finish work manually"]);
     let manual_commit_sha = run_git(&syrah_path, &["rev-parse", "HEAD"]);
@@ -5272,13 +5375,12 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         .iter()
         .any(|r| r.branch == "feat/run-billing-ok" && r.status == RunStatus::Completed));
 
-    // 7. `saisonnier rm -a -f feature:auth` removes the failed `feature:auth` run and releases its cep.
+    // 7. `saisonnier rm -a -f feature:auth` removes the failed `feature:auth` run.
     //    It leaves the `feature:billing` run intact.
     env.cmd()
         .args(["rm", "-a", "-f", "feature:auth"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Released worktree"))
         .stdout(predicate::str::contains("Removed run"));
 
     let receipts_after_rm_all = env.store().list_receipts().unwrap();
@@ -5683,7 +5785,7 @@ echo "agent should never run" > "{agent_marker_file}"
     let receipt = &receipts[0];
     assert_eq!(receipt.status, RunStatus::Failed);
     assert_eq!(receipt.exit_code, Some(42));
-    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
     let log_content = fs::read_to_string(&receipt.log_path).unwrap();
     assert!(log_content.contains("pre-flight check failed"));
 
@@ -5988,7 +6090,7 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         reconciled.labels.values_of("triaged"),
         Some(&["on_failed".to_string()][..])
     );
-    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 
     let recovery_receipt = env
         .store()
@@ -5996,7 +6098,6 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         .unwrap()
         .unwrap();
     assert_eq!(recovery_receipt.status, RunStatus::Completed);
-    assert_eq!(recovery_receipt.cep, "merlot");
 
     let dump = fs::read_to_string(&crash_env_dump).unwrap();
     let syrah_canon = syrah_path.canonicalize().unwrap();
@@ -6386,9 +6487,10 @@ rm -f dirty-main.txt
         .unwrap();
     assert_eq!(main_receipt.cep, "my-repo");
     assert_eq!(main_receipt.status, RunStatus::Dirty);
-    assert!(env.repo_dir.join(".git/vignoble/main.locked").is_file());
+    assert!(main_receipt.paused_stash_sha.is_some());
+    assert!(!env.repo_dir.join(".git/vignoble/main.locked").exists());
 
-    // `saisonnier inspect main` and `saisonnier inspect my-repo` both resolve the held main checkout run.
+    // `saisonnier inspect main` and `saisonnier inspect my-repo` both resolve the main checkout run via the unlocked cep fallback.
     env.cmd()
         .args(["inspect", "main"])
         .assert()
@@ -6568,6 +6670,13 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         &syrah_path,
         &["checkout", "-b", "feat/orphaned-dirty", &base_sha],
     );
+    let syrah_git_dir = PathBuf::from(run_git(&syrah_path, &["rev-parse", "--git-dir"]));
+    let syrah_git_dir = if syrah_git_dir.is_absolute() {
+        syrah_git_dir
+    } else {
+        syrah_path.join(syrah_git_dir)
+    };
+    fs::create_dir_all(syrah_git_dir.join("rebase-merge")).unwrap();
     fs::write(syrah_path.join("untracked-dirty.txt"), "dirty\n").unwrap();
     lock_worktree(
         &env.git(),
@@ -6586,6 +6695,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
     dirty_orphan_receipt.end_sha = Some(base_sha.clone());
     env.store().write_receipt(&dirty_orphan_receipt).unwrap();
 
+    // While rebase-merge is active, snapshot fails and syrah remains locked with ⚠️.
     env.cmd().args(["list"]).assert().success();
     let wts = list_worktrees(&env.git()).unwrap();
     let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
@@ -6593,10 +6703,21 @@ git commit -m "Complete $SAISONNIER_BRANCH"
     assert!(syrah.locked.is_some());
     assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
 
-    fs::remove_file(syrah_path.join("untracked-dirty.txt")).unwrap();
-    git_core::worktree::detach_worktree_head(&env.git(), &syrah_path).unwrap();
-    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
-    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
+    // Once rebase-merge is cleared, reconciliation snapshots untracked-dirty.txt and releases syrah.
+    fs::remove_dir_all(syrah_git_dir.join("rebase-merge")).unwrap();
+    env.cmd().args(["list"]).assert().success();
+    let wts = list_worktrees(&env.git()).unwrap();
+    let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
+    assert_eq!(syrah.head, WorktreeHead::Detached);
+    assert!(syrah.locked.is_none());
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+    assert!(env
+        .store()
+        .read_receipt(&dirty_orphan_id)
+        .unwrap()
+        .paused_stash_sha
+        .is_some());
+    git_core::worktree::delete_paused_worktree_ref(&env.git(), &dirty_orphan_id);
     env.store().remove_receipt(&dirty_orphan_id).unwrap();
 
     let wrong_branch_id = "20261201-010004-wrongbranch".to_string();
@@ -6871,7 +6992,7 @@ git commit -m "Commit $SAISONNIER_BRANCH"
     assert_eq!(syrah.locked, None);
     assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
 
-    // Scenario: a post_run hook leaves uncommitted files after a clean run, keeping the worktree locked with ⚠️.
+    // Scenario: a post_run hook leaves uncommitted files after a clean run; exec auto-stashes and releases the worktree.
     env.write_config(
         r#"
 [saisonnier]
@@ -6904,20 +7025,15 @@ run = "echo clean agent exit"
         .unwrap()
         .unwrap();
     assert_eq!(dirty_hook_receipt.status, RunStatus::NoChanges);
-    let dirty_hook_log = fs::read_to_string(&dirty_hook_receipt.log_path).unwrap();
-    assert!(dirty_hook_log
-        .contains("has uncommitted changes after lifecycle hooks; keeping worktree locked"));
+    assert!(dirty_hook_receipt.paused_stash_sha.is_some());
     let wts = list_worktrees(&env.git()).unwrap();
     let syrah = wts.iter().find(|w| w.short_name == "syrah").unwrap();
-    assert_eq!(syrah.branch_name(), Some("feat/hook-dirtied"));
-    assert!(syrah.locked.is_some());
-    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+    assert_eq!(syrah.head, WorktreeHead::Detached);
+    assert!(syrah.locked.is_none());
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+    git_core::worktree::delete_paused_worktree_ref(&env.git(), &dirty_hook_receipt.run_id);
 
     let syrah_path = env.cep_path("syrah");
-    fs::remove_file(syrah_path.join("hook-dirty.txt")).unwrap();
-    git_core::worktree::detach_worktree_head(&env.git(), &syrah_path).unwrap();
-    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
-    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
 
     // Scenario: persistent index.lock during post-hook release keeps syrah locked with ⚠️,
     // and removing index.lock allows subsequent reconciliation to self-heal syrah.
@@ -8617,4 +8733,122 @@ sleep 60
         .git()
         .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
         .is_err());
+}
+
+#[test]
+fn test_continue_from_in_place_handoff_when_parent_still_owns_locked_cep() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "handoff_worker"
+
+[saisonnier.profiles.handoff_worker]
+run = '''
+set -eu
+if [ "$SAISONNIER_BRANCH" = "feat/unrelated-queued" ]; then
+    echo "unrelated work" > unrelated.txt
+    git add unrelated.txt
+    git commit -m "Commit unrelated queued task"
+    exit 0
+fi
+
+git_dir="$(git rev-parse --git-dir)"
+if [ -z "${SAISONNIER_CONTINUE_FROM:-}" ]; then
+    mkdir -p "$git_dir/rebase-merge"
+    printf "in-place tracked edit\n" >> README.md
+    printf "in-place untracked file\n" > in-place-untracked.txt
+    printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Parent failed with locked cep"}]}}\n' >> "$SAISONNIER_SESSION_PATH"
+    exit 2
+else
+    rm -rf "$git_dir/rebase-merge"
+    grep -q "in-place tracked edit" README.md
+    test "$(cat in-place-untracked.txt)" = "in-place untracked file"
+    grep -q "Parent failed with locked cep" "$SAISONNIER_SESSION_PATH"
+    git add README.md in-place-untracked.txt
+    git commit -m "Recover in-place uncommitted work"
+fi
+'''
+"#,
+    );
+
+    // 1. Run parent task on `syrah`: it leaves `rebase-merge` and uncommitted files, so `syrah` stays locked by the parent run.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/in-place-handoff",
+            "Start parent task that leaves cep locked",
+        ])
+        .assert()
+        .success();
+
+    let parent_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/in-place-handoff")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent_receipt.status, RunStatus::Failed);
+    assert_eq!(parent_receipt.paused_stash_sha, None);
+
+    let syrah_before = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_before
+        .locked
+        .as_deref()
+        .unwrap_or_default()
+        .contains(&parent_receipt.run_id));
+    assert_eq!(syrah_before.branch_name(), Some("feat/in-place-handoff"));
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("⚠️"));
+
+    // 2. Enqueue an unrelated task first (which cannot run while `syrah` is locked),
+    //    then enqueue a continuation task for `parent_receipt` and drain with `tick --inline`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/unrelated-queued",
+            "Unrelated task waiting for free cep",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_receipt.run_id,
+            "Continue in-place and commit dirty files",
+        ])
+        .assert()
+        .success();
+
+    // 3. The continuation task claimed `syrah` in-place, preserved uncommitted changes, committed them,
+    //    released `syrah`, and allowed `feat/unrelated-queued` to drain on the next loop iteration.
+    assert!(env.store().list_tasks().unwrap().is_empty());
+
+    let receipts = env.store().list_receipts().unwrap();
+    let child_receipt = receipts
+        .iter()
+        .find(|r| r.branch == "feat/in-place-handoff" && r.run_id != parent_receipt.run_id)
+        .expect("continuation receipt must exist");
+    assert_eq!(child_receipt.status, RunStatus::Completed);
+    assert_eq!(child_receipt.cep, "syrah");
+    assert_eq!(
+        child_receipt.continue_from.as_deref(),
+        Some(parent_receipt.run_id.as_str())
+    );
+
+    let unrelated_receipt = receipts
+        .iter()
+        .find(|r| r.branch == "feat/unrelated-queued")
+        .expect("unrelated receipt must exist");
+    assert_eq!(unrelated_receipt.status, RunStatus::Completed);
 }

@@ -2090,6 +2090,46 @@ echo "uncommitted worker edit" >> README.md
         .into_iter()
         .find(|w| w.short_name == "syrah")
         .unwrap();
+    assert!(syrah_wt.locked.is_none());
+
+    let (stashed_code, stashed_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("lock-test-token"),
+        None,
+    );
+    assert_eq!(stashed_code, 200, "stashed detail failed: {}", stashed_body);
+    let stashed_json: Value = serde_json::from_str(&stashed_body).unwrap();
+    assert_eq!(stashed_json["cep_held"], json!(false));
+    assert!(stashed_json["receipt"]["paused_stash_sha"]
+        .as_str()
+        .is_some());
+    assert!(stashed_json["worktree_status"]
+        .as_str()
+        .unwrap()
+        .contains("README.md"));
+    assert!(stashed_json["diff"]
+        .as_str()
+        .unwrap()
+        .contains("uncommitted worker edit"));
+
+    git_core::worktree::checkout_branch_in_worktree(
+        &git,
+        &syrah_wt.path,
+        "feat/dirty-held",
+        false,
+        None,
+    )
+    .unwrap();
+    git_core::worktree::lock_worktree(
+        &git,
+        &syrah_wt.path,
+        Some(&format!("saisonnier:{} (feat/dirty-held)", run_id)),
+    )
+    .unwrap();
+    fs::write(syrah_wt.path.join("README.md"), "uncommitted worker edit\n").unwrap();
+
     let wt_git_dir = PathBuf::from(
         git.git(&[
             "-C",

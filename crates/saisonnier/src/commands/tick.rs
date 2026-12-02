@@ -1,5 +1,8 @@
 use crate::{
-    commands::{exec, reconcile_running_receipts_with_inline, ExecutionContext},
+    commands::{
+        exec, find_worktree_owned_by_run, is_receipt_process_alive,
+        reconcile_running_receipts_with_inline, ExecutionContext,
+    },
     parcelle,
     store::{
         generate_sortable_id, generate_uuid_v4, normalize_title, now_iso8601_utc, QueuedTask,
@@ -18,6 +21,7 @@ use git_core::{
     },
     WorktreeHead, WorktreeInfo,
 };
+use std::collections::HashSet;
 use std::env;
 
 #[derive(Args, Debug, Clone, Default)]
@@ -65,26 +69,42 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 break;
             }
 
+            let all_worktrees = list_worktrees(&ctx.git)?;
             let mut free_ceps = find_free_ceps(ctx)?;
-            if free_ceps.is_empty() {
-                break;
-            }
+            let mut claimed_in_place: HashSet<String> = HashSet::new();
 
-            let limit = if inline {
-                1
-            } else {
-                tasks.len().min(free_ceps.len())
-            };
-
-            let mut started = Vec::with_capacity(limit);
-            for task in tasks.into_iter().take(limit) {
-                let cep_idx = task
+            let mut started = Vec::new();
+            for task in tasks {
+                let parent_id = task
                     .continue_from
                     .as_deref()
-                    .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok())
-                    .and_then(|parent| free_ceps.iter().position(|wt| wt.short_name == parent.cep))
-                    .unwrap_or(0);
-                let cep = free_ceps.remove(cep_idx);
+                    .or(task.paused_from_run.as_deref());
+                let parent_receipt = parent_id.and_then(|id| ctx.store.read_receipt(id).ok());
+
+                let in_place_cep = parent_receipt.as_ref().and_then(|parent| {
+                    if parent.status == RunStatus::Running || is_receipt_process_alive(parent) {
+                        return None;
+                    }
+                    find_worktree_owned_by_run(&all_worktrees, parent)
+                        .filter(|wt| !claimed_in_place.contains(&wt.short_name))
+                        .cloned()
+                });
+
+                let cep = if let Some(wt) = in_place_cep {
+                    claimed_in_place.insert(wt.short_name.clone());
+                    wt
+                } else if !free_ceps.is_empty() {
+                    let cep_idx = parent_receipt
+                        .as_ref()
+                        .and_then(|parent| {
+                            free_ceps.iter().position(|wt| wt.short_name == parent.cep)
+                        })
+                        .unwrap_or(0);
+                    free_ceps.remove(cep_idx)
+                } else {
+                    continue;
+                };
+
                 let receipt = claim_and_prepare(ctx, &task, &cep, inline, args.model.as_deref())?;
                 if !inline {
                     let exe_path = env::current_exe()?;
@@ -110,12 +130,24 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                         failed.finished_at = Some(now_iso8601_utc());
                         failed.summary = Some(format!("Failed to start tmux session: {}", err));
                         let _ = ctx.store.write_receipt(&failed);
-                        let _ =
-                            release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
+                        if let Some(ref prev_lock) = cep.locked {
+                            let _ = unlock_worktree(&ctx.git, &cep.path);
+                            let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));
+                        } else {
+                            let _ = release_worktree_to_pool(
+                                &ctx.git,
+                                &cep.path,
+                                &cep.short_name,
+                                false,
+                            );
+                        }
                         return Err(err);
                     }
                 }
                 started.push(receipt.run_id);
+                if inline {
+                    break;
+                }
             }
             started
         };
@@ -250,19 +282,34 @@ pub(crate) fn claim_and_prepare(
         }
     };
 
+    let prior_lock = cep.locked.clone();
     let lock_reason = format!("saisonnier:{} ({})", run_id, branch);
-    lock_worktree(&ctx.git, &cep.path, Some(&lock_reason))?;
-
-    let branch_exists = ctx.git.branch_exists(&branch, None);
-    if let Err(err) = checkout_branch_in_worktree(
-        &ctx.git,
-        &cep.path,
-        &branch,
-        !branch_exists,
-        base.as_deref(),
-    ) {
-        let _ = unlock_worktree(&ctx.git, &cep.path);
+    if prior_lock.is_some() {
+        unlock_worktree(&ctx.git, &cep.path)?;
+    }
+    if let Err(err) = lock_worktree(&ctx.git, &cep.path, Some(&lock_reason)) {
+        if let Some(ref prev) = prior_lock {
+            let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
+        }
         return Err(err.into());
+    }
+
+    let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
+    if !already_on_branch {
+        let branch_exists = ctx.git.branch_exists(&branch, None);
+        if let Err(err) = checkout_branch_in_worktree(
+            &ctx.git,
+            &cep.path,
+            &branch,
+            !branch_exists,
+            base.as_deref(),
+        ) {
+            let _ = unlock_worktree(&ctx.git, &cep.path);
+            if let Some(ref prev) = prior_lock {
+                let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
+            }
+            return Err(err.into());
+        }
     }
 
     if task.paused_stash_sha.is_some()

@@ -13,7 +13,8 @@ use clap::Args;
 use cli_core::ui::{AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL};
 use git_core::worktree::{
     clear_agent_marker, detach_worktree_head_with_retry, get_pause_request, is_worktree_dirty,
-    list_worktrees, set_agent_marker, unlock_worktree, worktree_head_sha,
+    list_worktrees, set_agent_marker, snapshot_and_clean_worktree, unlock_worktree,
+    worktree_head_sha,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -205,6 +206,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                     receipt.labels = latest.labels;
                     receipt.seen = receipt.seen || latest.seen;
                     receipt.pr_urls = latest.pr_urls;
+                    if latest.paused_stash_sha.is_some() {
+                        receipt.paused_stash_sha = latest.paused_stash_sha;
+                    }
                 }
                 None
             }
@@ -442,6 +446,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             receipt.labels = latest.labels;
             receipt.seen = receipt.seen || latest.seen;
             receipt.pr_urls = latest.pr_urls;
+            if latest.paused_stash_sha.is_some() {
+                receipt.paused_stash_sha = latest.paused_stash_sha;
+            }
         }
 
         receipt.finished_at = Some(now_iso8601_utc());
@@ -463,10 +470,6 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         };
         crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
         ctx.store.write_receipt(&receipt)?;
-
-        if matches!(receipt.status, RunStatus::Dirty | RunStatus::Failed) {
-            let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-        }
     }
 
     run_terminal_hooks(
@@ -477,56 +480,80 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         inline,
     );
 
-    {
+    let worktree_released = {
         let _lock = ctx.store.acquire_tick_lock()?;
-        if receipt.pid.take().is_some() && ctx.store.read_receipt(&receipt.run_id).is_ok() {
+        let pid_cleared = receipt.pid.take().is_some();
+        let receipt_exists = ctx.store.read_receipt(&receipt.run_id).is_ok();
+        if receipt_exists {
             refresh_receipt_metadata(ctx, &mut receipt);
+        }
+
+        let still_dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
+        let can_release = if !still_dirty {
+            true
+        } else {
+            match snapshot_and_clean_worktree(&ctx.git, &cep.path, &receipt.run_id) {
+                Ok(stash_sha) => {
+                    if let Some(sha) = stash_sha {
+                        receipt.paused_stash_sha = Some(sha);
+                    }
+                    true
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Warning: failed to snapshot worktree '{}' for run '{}': {}; keeping worktree locked\n",
+                        receipt.cep, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
+                    false
+                }
+            }
+        };
+
+        if receipt_exists && (pid_cleared || receipt.paused_stash_sha.is_some()) {
             let _ = ctx.store.write_receipt(&receipt);
         }
-        if exit_code == 0 && !dirty {
-            if is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true) {
-                let msg = format!(
-                    "Warning: worktree '{}' for run '{}' has uncommitted changes after lifecycle hooks; keeping worktree locked\n",
-                    receipt.cep, receipt.run_id
-                );
-                eprint!("{}", msg);
-                append_to_log_file(&receipt.log_path, msg.as_bytes());
-                let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-            } else {
-                match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
-                    Ok(()) => {
-                        if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
-                            let msg = format!(
-                                "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
-                                receipt.cep, receipt.run_id, err
-                            );
-                            eprint!("{}", msg);
-                            append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        }
-                        if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
-                            let msg = format!(
-                                "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
-                                receipt.cep, receipt.run_id, err
-                            );
-                            eprint!("{}", msg);
-                            append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        }
-                    }
-                    Err(err) => {
+
+        if can_release {
+            match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
+                Ok(()) => {
+                    if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
                         let msg = format!(
-                            "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                            "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
                             receipt.cep, receipt.run_id, err
                         );
                         eprint!("{}", msg);
                         append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
                     }
+                    if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
+                        let msg = format!(
+                            "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
+                            receipt.cep, receipt.run_id, err
+                        );
+                        eprint!("{}", msg);
+                        append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    }
+                    true
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                        receipt.cep, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
+                    false
                 }
             }
+        } else {
+            false
         }
-    }
+    };
 
-    if exit_code == 0 && !dirty {
+    if worktree_released && !args.inline {
         tick::execute(
             ctx,
             &TickArgs {
@@ -535,8 +562,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 inline,
             },
         )?;
-        Ok(())
-    } else if exit_code == 0 || (inline && !args.resume) {
+    }
+
+    if exit_code == 0 || (inline && !args.resume) {
         Ok(())
     } else {
         bail!(
@@ -610,6 +638,9 @@ pub(crate) fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut Run
         receipt.labels = latest.labels;
         receipt.seen = receipt.seen || latest.seen;
         receipt.pr_urls = latest.pr_urls;
+        if latest.paused_stash_sha.is_some() {
+            receipt.paused_stash_sha = latest.paused_stash_sha;
+        }
     }
 }
 
