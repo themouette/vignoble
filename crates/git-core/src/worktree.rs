@@ -540,12 +540,121 @@ fn worktree_git_dir(git: &GitRunner, worktree_path: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn snapshot_and_clean_worktree(
+#[derive(Debug)]
+pub struct StashLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for StashLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn is_pid_alive_local(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn is_stash_lock_stale(lock_path: &Path, stale_age: std::time::Duration) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(lock_path) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if !is_pid_alive_local(pid) {
+                return true;
+            }
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(lock_path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(elapsed) = modified.elapsed() {
+                if elapsed >= stale_age {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Acquire `<git-common-dir>/vignoble/stash.lock` to serialize `refs/stash@{0}` operations across processes.
+pub fn acquire_stash_lock(git: &GitRunner) -> Result<StashLockGuard> {
+    let lock_path = git.git_common_dir()?.join("vignoble").join("stash.lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    const STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+    const MAX_ATTEMPTS: usize = 400;
+
+    for attempt in 0..MAX_ATTEMPTS {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.sync_all();
+                return Ok(StashLockGuard { path: lock_path });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_stash_lock_stale(&lock_path, STALE_LOCK_AGE) {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if attempt + 1 == MAX_ATTEMPTS {
+                    return Err(err.into());
+                }
+                std::thread::sleep(RETRY_DELAY);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("Timed out acquiring stash lock at {}", lock_path.display()),
+    )
+    .into())
+}
+
+pub fn resolve_paused_stash_commit(git: &GitRunner, run_id: &str) -> Option<String> {
+    let ref_name = paused_worktree_ref_name(run_id).ok()?;
+    let ref_commit_spec = format!("{}^{{commit}}", ref_name);
+    git.git(&["rev-parse", "--verify", "--quiet", &ref_commit_spec])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+fn prepare_worktree_for_stash(
     git: &GitRunner,
     worktree_path: &Path,
-    run_id: &str,
-) -> Result<Option<String>> {
-    let ref_name = paused_worktree_ref_name(run_id)?;
+    action: &str,
+) -> Result<Option<PathBuf>> {
     let wt_git_dir = worktree_git_dir(git, worktree_path)?;
 
     let index_lock = wt_git_dir.join("index.lock");
@@ -557,7 +666,8 @@ pub fn snapshot_and_clean_worktree(
         return Err(crate::GitError::CommandFailed {
             command: "stash push --include-untracked".to_string(),
             stderr: format!(
-                "Cannot snapshot worktree '{}': interactive rebase is in progress",
+                "Cannot {} worktree '{}': interactive rebase is in progress",
+                action,
                 worktree_path.display()
             ),
         });
@@ -567,37 +677,37 @@ pub fn snapshot_and_clean_worktree(
         return Ok(None);
     }
 
-    let wt_str = worktree_path.to_string_lossy();
-    let prev_stash_sha = git
-        .git(&[
-            "-C",
-            wt_str.as_ref(),
-            "rev-parse",
-            "--verify",
-            "refs/stash@{0}",
-        ])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    Ok(Some(wt_git_dir))
+}
 
-    let stash_msg = format!("saisonnier-pause:{}", run_id);
+fn stash_push_with_conflict_reset(
+    git: &GitRunner,
+    worktree_path: &Path,
+    wt_git_dir: &Path,
+    user_name: &str,
+    user_email: &str,
+    stash_msg: &str,
+) -> Result<()> {
+    let wt_str = worktree_path.to_string_lossy();
+    let user_name_cfg = format!("user.name={}", user_name);
+    let user_email_cfg = format!("user.email={}", user_email);
     let stash_push = || -> Result<String> {
         git.git(&[
-            "-c",
-            "user.name=Vignoble Saisonnier",
-            "-c",
-            "user.email=saisonnier@vignoble.local",
             "-c",
             "commit.gpgsign=false",
             "-c",
             "tag.gpgsign=false",
+            "-c",
+            &user_name_cfg,
+            "-c",
+            &user_email_cfg,
             "-C",
             wt_str.as_ref(),
             "stash",
             "push",
             "--include-untracked",
             "-m",
-            &stash_msg,
+            stash_msg,
         ])
     };
 
@@ -618,6 +728,76 @@ pub fn snapshot_and_clean_worktree(
         git.git(&["-C", wt_str.as_ref(), "reset", "--mixed", "HEAD"])?;
         stash_push()?;
     }
+
+    Ok(())
+}
+
+pub fn stash_and_clean_manual_worktree(
+    git: &GitRunner,
+    worktree_path: &Path,
+    short_name: &str,
+) -> Result<bool> {
+    let _stash_lock = acquire_stash_lock(git)?;
+    let Some(wt_git_dir) = prepare_worktree_for_stash(git, worktree_path, "stash")? else {
+        return Ok(false);
+    };
+
+    let stash_msg = format!("cep-release:{}", short_name);
+    stash_push_with_conflict_reset(
+        git,
+        worktree_path,
+        &wt_git_dir,
+        "Vignoble Cep",
+        "cep@vignoble.local",
+        &stash_msg,
+    )?;
+
+    if is_worktree_dirty(git, worktree_path)? {
+        return Err(crate::GitError::CommandFailed {
+            command: "stash push --include-untracked".to_string(),
+            stderr: format!(
+                "Worktree '{}' is still dirty after stash",
+                worktree_path.display()
+            ),
+        });
+    }
+
+    Ok(true)
+}
+
+pub fn snapshot_and_clean_worktree(
+    git: &GitRunner,
+    worktree_path: &Path,
+    run_id: &str,
+) -> Result<Option<String>> {
+    let ref_name = paused_worktree_ref_name(run_id)?;
+    let _stash_lock = acquire_stash_lock(git)?;
+    let Some(wt_git_dir) = prepare_worktree_for_stash(git, worktree_path, "snapshot")? else {
+        return Ok(None);
+    };
+
+    let wt_str = worktree_path.to_string_lossy();
+    let prev_stash_sha = git
+        .git(&[
+            "-C",
+            wt_str.as_ref(),
+            "rev-parse",
+            "--verify",
+            "refs/stash@{0}",
+        ])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let stash_msg = format!("saisonnier-pause:{}", run_id);
+    stash_push_with_conflict_reset(
+        git,
+        worktree_path,
+        &wt_git_dir,
+        "Vignoble Saisonnier",
+        "saisonnier@vignoble.local",
+        &stash_msg,
+    )?;
 
     let new_stash_sha = git
         .git(&[
@@ -1633,5 +1813,39 @@ detached
                 &format!("refs/vignoble/paused/{}", run_id),
             ])
             .is_err());
+    }
+
+    #[test]
+    fn test_acquire_stash_lock_recovers_stale_dead_pid_and_stash_manual_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        let git = init_test_repo(&repo_dir);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        crate::refs::tests::run_git(&repo_dir, &["add", "README.md"]);
+        crate::refs::tests::run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let lock_path = git.git_common_dir().unwrap().join("vignoble/stash.lock");
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        std::fs::write(&lock_path, format!("{}\n", i32::MAX)).unwrap();
+
+        let guard = acquire_stash_lock(&git).unwrap();
+        assert!(lock_path.is_file());
+        drop(guard);
+        assert!(!lock_path.exists());
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/manual", true, Some("main")).unwrap();
+        assert!(!stash_and_clean_manual_worktree(&git, &wt_dir, "syrah").unwrap());
+
+        std::fs::write(wt_dir.join("README.md"), "manual tracked edit\n").unwrap();
+        std::fs::write(wt_dir.join("untracked.txt"), "manual untracked\n").unwrap();
+        assert!(stash_and_clean_manual_worktree(&git, &wt_dir, "syrah").unwrap());
+        assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert!(!wt_dir.join("untracked.txt").exists());
+
+        let stash_list = git.git(&["stash", "list"]).unwrap();
+        assert!(stash_list.contains("cep-release:syrah"));
+        let paused_refs = git.git(&["for-each-ref", "refs/vignoble/paused"]).unwrap();
+        assert!(paused_refs.trim().is_empty());
     }
 }

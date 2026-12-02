@@ -5,7 +5,8 @@ use cli_core::ui::{color_str, AgentMarker, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
         extract_saisonnier_run_id, get_agent_marker, is_worktree_dirty, list_worktrees,
-        release_worktree_to_pool, resolve_worktree_target,
+        release_worktree_to_pool, resolve_worktree_target, snapshot_and_clean_worktree,
+        stash_and_clean_manual_worktree,
     },
     GitRunner,
 };
@@ -123,6 +124,21 @@ pub fn execute(ctx: &ExecutionContext, args: &ReleaseArgs) -> Result<()> {
 
     if let Some(ref run_id) = saisonnier_run_id {
         kill_saisonnier_tmux_session_if_alive(&ctx.git, run_id);
+    }
+
+    if args.force && !args.keep_branch && is_worktree_dirty(&ctx.git, &wt.path)? {
+        if let Some(ref run_id) = saisonnier_run_id {
+            if is_saisonnier_session_alive(&ctx.git, run_id) {
+                bail!(
+                    "Worktree '{}' still has a live saisonnier worker for run '{}' after waiting for shutdown.",
+                    wt.short_name,
+                    run_id
+                );
+            }
+            snapshot_and_clean_worktree(&ctx.git, &wt.path, run_id)?;
+        } else {
+            stash_and_clean_manual_worktree(&ctx.git, &wt.path, &wt.short_name)?;
+        }
     }
 
     release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, args.keep_branch)?;
@@ -255,18 +271,34 @@ fn kill_saisonnier_tmux_session_if_alive(git: &GitRunner, run_id: &str) {
     let Some(probe) = read_saisonnier_receipt_probe(git, run_id) else {
         return;
     };
-    let Some(session) = existing_saisonnier_tmux_session(&probe) else {
-        return;
-    };
-    let socket = cli_core::tmux_socket_name();
-    let exact = format!("={}", session);
-    let _ = Command::new("tmux")
-        .env_remove("TMUX")
-        .args(["-L", &socket, "kill-session", "-t", &exact])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if let Some(session) = existing_saisonnier_tmux_session(&probe) {
+        let socket = cli_core::tmux_socket_name();
+        let exact = format!("={}", session);
+        let _ = Command::new("tmux")
+            .env_remove("TMUX")
+            .args(["-L", &socket, "kill-session", "-t", &exact])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if let Some(pid) = probe.pid {
+        if pid != std::process::id() && cli_core::is_pid_alive(pid) {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while is_saisonnier_session_alive(git, run_id) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn trigger_saisonnier_tick(git: &GitRunner, main_repo_root: &Path) {

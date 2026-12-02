@@ -9110,3 +9110,88 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
             "does not have a live tmux session",
         ));
 }
+
+#[test]
+fn test_reconcile_released_receipt_branch_preserves_dirty_status_when_paused_stash_exists() {
+    let env = TestEnv::setup(&["syrah"]);
+    let syrah_path = env.cep_path("syrah");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // Create a branch with a new commit AND uncommitted changes, locked by a Dirty receipt
+    // where `paused_stash_sha` is initially `None` and `end_sha` is `start_sha`.
+    let run_id = "20261202-100000-dirty-stash".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/dirty-force-release"]);
+    fs::write(syrah_path.join("committed.txt"), "committed work\n").unwrap();
+    run_git(&syrah_path, &["add", "committed.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Commit before dirty stop"]);
+    let commit_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    assert_ne!(commit_sha, start_sha);
+
+    fs::write(
+        syrah_path.join("uncommitted.txt"),
+        "stashed on force release\n",
+    )
+    .unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/dirty-force-release)", run_id)),
+    )
+    .unwrap();
+
+    let receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: run_id.clone(),
+        task_id: "20261202-100000-task".to_string(),
+        title: Some("Dirty force-released run".to_string()),
+        cep: "syrah".to_string(),
+        branch: "feat/dirty-force-release".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha,
+        end_sha: None,
+        profile: "pi".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&run_id),
+        log_path: env.store().log_path(&run_id),
+        session_path: env.store().session_path(&run_id),
+        session_id: "00000000-0000-4000-8000-000000000601".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-02T10:00:00Z".to_string(),
+        finished_at: Some("2026-12-02T10:01:00Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Dirty,
+        summary: Some("Stopped with uncommitted changes".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&receipt).unwrap();
+
+    // Force-release `syrah`: snapshots `uncommitted.txt` to `refs/vignoble/paused/<run_id>` and cleans `syrah`.
+    env.cep_cmd()
+        .args(["release", "-f", "--no-tick", "syrah"])
+        .assert()
+        .success();
+
+    let paused_ref = format!("refs/vignoble/paused/{}", run_id);
+    let expected_stash_sha = env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .unwrap();
+
+    // Reconciling via `saisonnier list` backfills `paused_stash_sha` and preserves `RunStatus::Dirty`
+    // (does not flip to `Completed` even though `feat/dirty-force-release` advanced past `start_sha`).
+    env.cmd().arg("list").assert().success();
+
+    let reconciled = env.store().read_receipt(&run_id).unwrap();
+    assert_eq!(reconciled.status, RunStatus::Dirty);
+    assert_eq!(
+        reconciled.paused_stash_sha.as_deref(),
+        Some(expected_stash_sha.as_str())
+    );
+}
