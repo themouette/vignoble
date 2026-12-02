@@ -72,36 +72,122 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
             let all_worktrees = list_worktrees(&ctx.git)?;
             let mut free_ceps = find_free_ceps(ctx)?;
             let mut claimed_in_place: HashSet<String> = HashSet::new();
+            let mut reserved_branches: HashSet<String> = HashSet::new();
+
+            let parent_receipts: Vec<Option<RunReceipt>> = tasks
+                .iter()
+                .map(|task| {
+                    task.continue_from
+                        .as_deref()
+                        .or(task.paused_from_run.as_deref())
+                        .and_then(|id| ctx.store.read_receipt(id).ok())
+                })
+                .collect();
+
+            let known_branches: Vec<Option<String>> = tasks
+                .iter()
+                .zip(parent_receipts.iter())
+                .map(|(task, parent)| {
+                    task.branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            parent
+                                .as_ref()
+                                .map(|p| p.branch.trim().to_string())
+                                .filter(|b| !b.is_empty())
+                        })
+                })
+                .collect();
+
+            let has_branch_collision = |branch: Option<&str>,
+                                        candidate_cep: &WorktreeInfo,
+                                        reserved: &HashSet<String>|
+             -> bool {
+                let Some(b) = branch else {
+                    return false;
+                };
+                if reserved.contains(b) {
+                    return true;
+                }
+                all_worktrees.iter().any(|wt| {
+                    wt.short_name != candidate_cep.short_name && wt.branch_name() == Some(b)
+                })
+            };
+
+            let mut assigned_ceps: Vec<Option<WorktreeInfo>> = vec![None; tasks.len()];
+
+            for idx in 0..tasks.len() {
+                if tasks[idx].continue_from.is_none() && tasks[idx].paused_from_run.is_none() {
+                    continue;
+                }
+                let Some(ref parent) = parent_receipts[idx] else {
+                    continue;
+                };
+                let branch = known_branches[idx].as_deref();
+
+                if parent.status != RunStatus::Running && !is_receipt_process_alive(parent) {
+                    if let Some(wt) = find_worktree_owned_by_run(&all_worktrees, parent)
+                        .filter(|wt| !claimed_in_place.contains(&wt.short_name))
+                    {
+                        if !has_branch_collision(branch, wt, &reserved_branches) {
+                            claimed_in_place.insert(wt.short_name.clone());
+                            if let Some(b) = branch {
+                                reserved_branches.insert(b.to_string());
+                            }
+                            assigned_ceps[idx] = Some(wt.clone());
+                            continue;
+                        }
+                    }
+                }
+
+                if let Some(pos) = free_ceps.iter().position(|wt| {
+                    wt.short_name == parent.cep || (wt.is_main && parent.cep == "main")
+                }) {
+                    if !has_branch_collision(branch, &free_ceps[pos], &reserved_branches) {
+                        let wt = free_ceps.remove(pos);
+                        if let Some(b) = branch {
+                            reserved_branches.insert(b.to_string());
+                        }
+                        assigned_ceps[idx] = Some(wt);
+                    }
+                }
+            }
+
+            for idx in 0..tasks.len() {
+                if assigned_ceps[idx].is_some() {
+                    continue;
+                }
+                if free_ceps.is_empty() {
+                    break;
+                }
+                let branch = known_branches[idx].as_deref();
+                let preferred_pos = branch
+                    .and_then(|b| {
+                        free_ceps.iter().position(|wt| {
+                            wt.branch_name() == Some(b)
+                                && !has_branch_collision(branch, wt, &reserved_branches)
+                        })
+                    })
+                    .or_else(|| {
+                        free_ceps
+                            .iter()
+                            .position(|wt| !has_branch_collision(branch, wt, &reserved_branches))
+                    });
+                if let Some(pos) = preferred_pos {
+                    let wt = free_ceps.remove(pos);
+                    if let Some(b) = branch {
+                        reserved_branches.insert(b.to_string());
+                    }
+                    assigned_ceps[idx] = Some(wt);
+                }
+            }
 
             let mut started = Vec::new();
-            for task in tasks {
-                let parent_id = task
-                    .continue_from
-                    .as_deref()
-                    .or(task.paused_from_run.as_deref());
-                let parent_receipt = parent_id.and_then(|id| ctx.store.read_receipt(id).ok());
-
-                let in_place_cep = parent_receipt.as_ref().and_then(|parent| {
-                    if parent.status == RunStatus::Running || is_receipt_process_alive(parent) {
-                        return None;
-                    }
-                    find_worktree_owned_by_run(&all_worktrees, parent)
-                        .filter(|wt| !claimed_in_place.contains(&wt.short_name))
-                        .cloned()
-                });
-
-                let cep = if let Some(wt) = in_place_cep {
-                    claimed_in_place.insert(wt.short_name.clone());
-                    wt
-                } else if !free_ceps.is_empty() {
-                    let cep_idx = parent_receipt
-                        .as_ref()
-                        .and_then(|parent| {
-                            free_ceps.iter().position(|wt| wt.short_name == parent.cep)
-                        })
-                        .unwrap_or(0);
-                    free_ceps.remove(cep_idx)
-                } else {
+            for (task, cep_opt) in tasks.into_iter().zip(assigned_ceps) {
+                let Some(cep) = cep_opt else {
                     continue;
                 };
 
@@ -194,6 +280,9 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
             }
             continue;
         }
+        if is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true) {
+            continue;
+        }
         if matches!(wt.head, WorktreeHead::Detached) {
             detached.push(wt);
         } else {
@@ -263,7 +352,17 @@ pub(crate) fn claim_and_prepare(
         _ => generate_uuid_v4(),
     };
     let base = ctx.config.resolve_base_ref(&ctx.git, task.base.as_deref());
-    let branch = match task.branch.as_deref().filter(|b| !b.is_empty()) {
+    let branch = match task
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .or_else(|| {
+            parent_receipt
+                .as_ref()
+                .map(|p| p.branch.trim())
+                .filter(|b| !b.is_empty())
+        }) {
         Some(explicit) => explicit.to_string(),
         None => {
             let slug_source = task
@@ -294,129 +393,137 @@ pub(crate) fn claim_and_prepare(
         return Err(err.into());
     }
 
-    let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
-    if !already_on_branch {
-        let branch_exists = ctx.git.branch_exists(&branch, None);
-        if let Err(err) = checkout_branch_in_worktree(
-            &ctx.git,
-            &cep.path,
-            &branch,
-            !branch_exists,
-            base.as_deref(),
-        ) {
-            let _ = unlock_worktree(&ctx.git, &cep.path);
-            if let Some(ref prev) = prior_lock {
-                let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
-            }
-            return Err(err.into());
+    let prep_result: Result<RunReceipt> = (|| {
+        let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
+        if !already_on_branch {
+            let branch_exists = ctx.git.branch_exists(&branch, None);
+            checkout_branch_in_worktree(
+                &ctx.git,
+                &cep.path,
+                &branch,
+                !branch_exists,
+                base.as_deref(),
+            )?;
         }
-    }
 
-    if task.paused_stash_sha.is_some()
-        || task.paused_from_run.is_some()
-        || parent_receipt
-            .as_ref()
-            .is_some_and(|p| p.paused_stash_sha.is_some())
-    {
-        if let Some(parent_id) = task
-            .paused_from_run
-            .as_deref()
-            .or(task.continue_from.as_deref())
-            .or_else(|| parent_receipt.as_ref().map(|p| p.run_id.as_str()))
+        let start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
+        let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
+        let log_path = ctx.store.log_path(&run_id);
+        let session_path = ctx.store.session_path(&run_id);
+        if let Some(ref parent) = parent_receipt {
+            crate::agent::copy_or_migrate_session_for_continuation(
+                &ctx.config,
+                parent,
+                &session_path,
+                &cep.path,
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to copy or migrate parent session for '{}' to {}",
+                    parent.run_id,
+                    session_path.display()
+                )
+            })?;
+        }
+
+        if task.paused_stash_sha.is_some()
+            || task.paused_from_run.is_some()
+            || parent_receipt
+                .as_ref()
+                .is_some_and(|p| p.paused_stash_sha.is_some())
         {
-            let stash_sha = task.paused_stash_sha.as_deref().or_else(|| {
-                parent_receipt
-                    .as_ref()
-                    .and_then(|p| p.paused_stash_sha.as_deref())
-            });
-            match restore_paused_worktree_snapshot(&ctx.git, &cep.path, parent_id, stash_sha) {
-                Ok(_) => {
-                    if let Some(ref mut parent) = parent_receipt {
-                        if parent.paused_stash_sha.take().is_some() {
-                            let _ = ctx.store.write_receipt(parent);
-                        }
-                    } else if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
-                        if parent.paused_stash_sha.take().is_some() {
-                            let _ = ctx.store.write_receipt(&parent);
+            if let Some(parent_id) = task
+                .paused_from_run
+                .as_deref()
+                .or(task.continue_from.as_deref())
+                .or_else(|| parent_receipt.as_ref().map(|p| p.run_id.as_str()))
+            {
+                let stash_sha = task.paused_stash_sha.as_deref().or_else(|| {
+                    parent_receipt
+                        .as_ref()
+                        .and_then(|p| p.paused_stash_sha.as_deref())
+                });
+                match restore_paused_worktree_snapshot(&ctx.git, &cep.path, parent_id, stash_sha) {
+                    Ok(_) => {
+                        if let Some(ref mut parent) = parent_receipt {
+                            if parent.paused_stash_sha.take().is_some() {
+                                let _ = ctx.store.write_receipt(parent);
+                            }
+                        } else if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
+                            if parent.paused_stash_sha.take().is_some() {
+                                let _ = ctx.store.write_receipt(&parent);
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "Warning: failed to restore paused worktree snapshot for '{}': {}",
-                        parent_id, err
-                    );
+                    Err(err) => {
+                        eprintln!(
+                            "Warning: failed to restore paused worktree snapshot for '{}': {}",
+                            parent_id, err
+                        );
+                    }
                 }
             }
         }
+        let tmux_session = if inline {
+            String::new()
+        } else {
+            tmux::run_session_name(&run_id)
+        };
+        let pid = if inline {
+            Some(std::process::id())
+        } else {
+            None
+        };
+
+        let receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.clone(),
+            task_id: task.task_id.clone(),
+            title: normalize_title(task.title.as_deref()),
+            cep: cep.short_name.clone(),
+            branch,
+            base,
+            start_sha,
+            end_sha: None,
+            profile: profile_name,
+            model,
+            prompt_file,
+            log_path,
+            session_path,
+            session_id,
+            tmux_session,
+            pid,
+            started_at: now_iso8601_utc(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+            seen: false,
+            labels: task.labels.clone(),
+            interactive: task.interactive,
+            continue_from: task.continue_from.clone(),
+            pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: None,
+        };
+
+        ctx.store.write_receipt(&receipt)?;
+        ctx.store.remove_task(&task.task_id)?;
+
+        Ok(receipt)
+    })();
+
+    if let Err(err) = prep_result {
+        if let Some(ref prev) = prior_lock {
+            let _ = unlock_worktree(&ctx.git, &cep.path);
+            let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
+        } else {
+            let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
+        }
+        return Err(err);
     }
 
-    let start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
-    let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
-    let log_path = ctx.store.log_path(&run_id);
-    let session_path = ctx.store.session_path(&run_id);
-    if let Some(ref parent) = parent_receipt {
-        crate::agent::copy_or_migrate_session_for_continuation(
-            &ctx.config,
-            parent,
-            &session_path,
-            &cep.path,
-        )
-        .with_context(|| {
-            format!(
-                "Failed to copy or migrate parent session for '{}' to {}",
-                parent.run_id,
-                session_path.display()
-            )
-        })?;
-    }
-    let tmux_session = if inline {
-        String::new()
-    } else {
-        tmux::run_session_name(&run_id)
-    };
-    let pid = if inline {
-        Some(std::process::id())
-    } else {
-        None
-    };
-
-    let receipt = RunReceipt {
-        schema_version: SCHEMA_VERSION,
-        run_id: run_id.clone(),
-        task_id: task.task_id.clone(),
-        title: normalize_title(task.title.as_deref()),
-        cep: cep.short_name.clone(),
-        branch,
-        base,
-        start_sha,
-        end_sha: None,
-        profile: profile_name,
-        model,
-        prompt_file,
-        log_path,
-        session_path,
-        session_id,
-        tmux_session,
-        pid,
-        started_at: now_iso8601_utc(),
-        finished_at: None,
-        exit_code: None,
-        status: RunStatus::Running,
-        summary: None,
-        seen: false,
-        labels: task.labels.clone(),
-        interactive: task.interactive,
-        continue_from: task.continue_from.clone(),
-        pr_urls: Vec::new(),
-        pause_requested: false,
-        paused_stash_sha: None,
-    };
-
-    ctx.store.write_receipt(&receipt)?;
-    ctx.store.remove_task(&task.task_id)?;
-
-    Ok(receipt)
+    prep_result
 }
 
 /// If a branch prefix `a/b` already exists as a local branch ref (`refs/heads/a/b`),

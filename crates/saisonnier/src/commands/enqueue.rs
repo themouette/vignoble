@@ -241,7 +241,7 @@ pub fn execute_with_options(
         .and_then(|p| p.paused_stash_sha.clone());
     let task_id = generate_sortable_id();
 
-    let task = QueuedTask {
+    let mut task = QueuedTask {
         schema_version: SCHEMA_VERSION,
         task_id: task_id.clone(),
         created_at: now_iso8601_utc(),
@@ -259,25 +259,63 @@ pub fn execute_with_options(
         paused_from_run: None,
     };
 
-    ctx.store.write_task(&task)?;
-
-    if let Some(ref parent) = parent_receipt {
-        if let Ok(tasks) = ctx.store.list_tasks() {
-            for existing in tasks {
-                if existing.task_id != task.task_id
-                    && existing.hold
-                    && (existing.paused_from_run.as_deref() == Some(parent.run_id.as_str())
-                        || existing.continue_from.as_deref() == Some(parent.run_id.as_str()))
-                {
-                    let _ = ctx.store.remove_task(&existing.task_id);
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        if let Some(mut parent) = parent_receipt {
+            if let Ok(latest) = ctx.store.read_receipt(&parent.run_id) {
+                parent = latest;
+                if task.paused_stash_sha.is_none() {
+                    task.paused_stash_sha = parent.paused_stash_sha.clone();
                 }
             }
-        }
-        if args.hold
-            && parent.status != crate::store::RunStatus::Running
-            && !crate::commands::is_receipt_process_alive(parent)
-        {
-            let _ = crate::commands::try_release_run_worktree(ctx, parent, false);
+            if (args.no_tick || args.hold)
+                && parent.status != crate::store::RunStatus::Running
+                && !crate::commands::is_receipt_process_alive(&parent)
+            {
+                let worktrees = git_core::worktree::list_worktrees(&ctx.git).unwrap_or_default();
+                if let Some(wt) = crate::commands::find_worktree_owned_by_run(&worktrees, &parent) {
+                    if let Ok(stash_sha) = git_core::worktree::snapshot_and_clean_worktree(
+                        &ctx.git,
+                        &wt.path,
+                        &parent.run_id,
+                    ) {
+                        if let Some(sha) = stash_sha {
+                            parent.paused_stash_sha = Some(sha.clone());
+                            let _ = ctx.store.write_receipt(&parent);
+                            task.paused_stash_sha = Some(sha);
+                        }
+                        let _ = git_core::worktree::release_worktree_to_pool(
+                            &ctx.git,
+                            &wt.path,
+                            &wt.short_name,
+                            false,
+                        );
+                    }
+                }
+            }
+            if task.paused_stash_sha.is_none() {
+                if let Some(sha) =
+                    git_core::worktree::resolve_paused_stash_commit(&ctx.git, &parent.run_id)
+                {
+                    task.paused_stash_sha = Some(sha);
+                }
+            }
+
+            ctx.store.write_task(&task)?;
+
+            if let Ok(tasks) = ctx.store.list_tasks() {
+                for existing in tasks {
+                    if existing.task_id != task.task_id
+                        && existing.hold
+                        && (existing.paused_from_run.as_deref() == Some(parent.run_id.as_str())
+                            || existing.continue_from.as_deref() == Some(parent.run_id.as_str()))
+                    {
+                        let _ = ctx.store.remove_task(&existing.task_id);
+                    }
+                }
+            }
+        } else {
+            ctx.store.write_task(&task)?;
         }
     }
 
