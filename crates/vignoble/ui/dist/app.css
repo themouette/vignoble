@@ -81,9 +81,9 @@ pre {
 .topbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: 12px 16px;
   padding: 12px 20px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
@@ -96,6 +96,7 @@ pre {
   gap: 12px;
   min-width: 0;
   flex: 1 1 auto;
+  margin-right: auto;
 }
 
 .brand-logo {
@@ -198,6 +199,7 @@ pre {
 .topbar-stats {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 10px;
   flex-shrink: 0;
@@ -245,6 +247,7 @@ pre {
 .topbar-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
@@ -1899,10 +1902,7 @@ pre {
 
   .topbar-actions {
     width: 100%;
-  }
-
-  .topbar-actions .btn {
-    flex: 1 1 auto;
+    justify-content: flex-end;
   }
 
   .detail-pane {
