@@ -202,6 +202,59 @@ fn test_agent_state_integration_with_cep_list() {
         .assert()
         .success()
         .stdout(predicate::str::contains("🤖").not());
+
+    // Without an active pause request, `check-pause` exits 1 with empty stderr and `post-tool` is silent.
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .args(["agent-state", "check-pause"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::is_empty());
+
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .env("VIGNOBLE_SAISONNIER", "1")
+        .args(["agent-state", "post-tool"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    // When `cep.state.my-repo.pause` is set, `check-pause` exits 0 and `post-tool` emits stop JSON only under VIGNOBLE_SAISONNIER=1.
+    let git = git_core::GitRunner::new(&repo_dir, false);
+    git_core::worktree::set_pause_request(&git, "my-repo", "20261201-0001-run").unwrap();
+
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .args(["agent-state", "check-pause"])
+        .assert()
+        .success();
+
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .env_remove("VIGNOBLE_SAISONNIER")
+        .args(["agent-state", "post-tool"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .env("VIGNOBLE_SAISONNIER", "1")
+        .args(["agent-state", "post-tool"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            r#"{"continue": false, "stopReason": "Paused by saisonnier hold"}"#,
+        ));
+
+    git_core::worktree::clear_pause_request(&git, "my-repo").unwrap();
+
+    Command::new(vignoble_bin)
+        .current_dir(&repo_dir)
+        .args(["agent-state", "check-pause"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::is_empty());
 }
 
 #[test]
