@@ -255,6 +255,8 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         labels,
         hold: args.hold,
         interactive: false,
+        paused_stash_sha: None,
+        paused_from_run: None,
     };
 
     ctx.store.write_task(&task)?;

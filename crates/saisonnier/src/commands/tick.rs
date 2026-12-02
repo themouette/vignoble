@@ -308,6 +308,8 @@ pub(crate) fn claim_and_prepare(
         interactive: task.interactive,
         continue_from: task.continue_from.clone(),
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
 
     ctx.store.write_receipt(&receipt)?;

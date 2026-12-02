@@ -159,6 +159,10 @@ pub struct QueuedTask {
     pub hold: bool,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_stash_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_from_run: Option<String>,
 }
 
 #[cfg(test)]
@@ -178,6 +182,8 @@ impl QueuedTask {
             labels: Labels::default(),
             hold: false,
             interactive: false,
+            paused_stash_sha: None,
+            paused_from_run: None,
         }
     }
 }
@@ -186,6 +192,7 @@ impl QueuedTask {
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Running,
+    Paused,
     Completed,
     NoChanges,
     Dirty,
@@ -198,6 +205,7 @@ impl RunStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Paused => "paused",
             Self::Completed => "completed",
             Self::NoChanges => "no_changes",
             Self::Dirty => "dirty",
@@ -210,6 +218,7 @@ impl RunStatus {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Running => AGENT_WORKING_SYMBOL,
+            Self::Paused => "⏸",
             Self::Completed => "✔",
             Self::NoChanges => AGENT_WAITING_SYMBOL,
             Self::Dirty | Self::Crashed => AGENT_WARNING_SYMBOL,
@@ -221,7 +230,7 @@ impl RunStatus {
         match self {
             Self::Running => "cyan",
             Self::Completed => "green",
-            Self::NoChanges => "yellow",
+            Self::NoChanges | Self::Paused => "yellow",
             Self::Dirty | Self::Crashed => "orange",
             Self::Failed | Self::Cancelled => "red",
         }
@@ -265,6 +274,10 @@ pub struct RunReceipt {
     pub continue_from: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_urls: Vec<String>,
+    #[serde(default)]
+    pub pause_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_stash_sha: Option<String>,
 }
 
 impl RunReceipt {
@@ -316,6 +329,8 @@ impl RunReceipt {
             interactive: false,
             continue_from: None,
             pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: None,
         }
     }
 }
@@ -1086,6 +1101,9 @@ impl VignobleStore {
     }
 
     pub fn find_receipt(&self, id: &str) -> Result<Option<RunReceipt>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
         let receipts = self.list_receipts()?;
         find_receipt_in(&receipts, id)
     }
@@ -1095,12 +1113,19 @@ impl VignobleStore {
             return Ok(None);
         }
         let receipts = self.list_receipts()?;
-        find_receipt_matching(
-            &receipts,
-            |r| r.task_id == task_id_prefix,
-            |r| r.task_id.starts_with(task_id_prefix),
-            &format!("Task ID prefix '{}' is ambiguous", task_id_prefix),
-        )
+        if let Some(exact_task) = newest_receipt_for_exact_task_id(&receipts, task_id_prefix) {
+            return Ok(Some(exact_task.clone()));
+        }
+        let matches = deduplicate_latest_by_task_id(
+            receipts
+                .iter()
+                .filter(|r| r.task_id.starts_with(task_id_prefix)),
+        );
+        match matches.as_slice() {
+            [only] => Ok(Some((*only).clone())),
+            [] => Ok(None),
+            _ => bail!("Task ID prefix '{}' is ambiguous", task_id_prefix),
+        }
     }
 
     pub fn find_receipt_by_branch(&self, branch: &str) -> Result<Option<RunReceipt>> {
@@ -1113,29 +1138,64 @@ impl VignobleStore {
 }
 
 pub fn find_receipt_in(receipts: &[RunReceipt], id: &str) -> Result<Option<RunReceipt>> {
-    find_receipt_matching(
-        receipts,
-        |r| r.run_id == id || r.task_id == id,
-        |r| r.run_id.starts_with(id) || r.task_id.starts_with(id),
-        &format!("Run ID prefix '{}' is ambiguous", id),
+    if id.is_empty() {
+        return Ok(None);
+    }
+    if let Some(exact_run) = receipts.iter().find(|r| r.run_id == id) {
+        return Ok(Some(exact_run.clone()));
+    }
+    if let Some(exact_task) = newest_receipt_for_exact_task_id(receipts, id) {
+        return Ok(Some(exact_task.clone()));
+    }
+    let run_prefix_matches: Vec<&RunReceipt> = receipts
+        .iter()
+        .filter(|r| r.run_id.starts_with(id))
+        .collect();
+    match run_prefix_matches.as_slice() {
+        [only] => return Ok(Some((*only).clone())),
+        [] => {}
+        _ => bail!("Run ID prefix '{}' is ambiguous", id),
+    }
+    let task_prefix_matches =
+        deduplicate_latest_by_task_id(receipts.iter().filter(|r| r.task_id.starts_with(id)));
+    match task_prefix_matches.as_slice() {
+        [only] => Ok(Some((*only).clone())),
+        [] => Ok(None),
+        _ => bail!("Run ID prefix '{}' is ambiguous", id),
+    }
+}
+
+fn receipt_recency_key(r: &RunReceipt) -> (bool, &str, &str) {
+    (
+        r.status == RunStatus::Running,
+        r.started_at.as_str(),
+        r.run_id.as_str(),
     )
 }
 
-fn find_receipt_matching(
-    receipts: &[RunReceipt],
-    is_exact: impl Fn(&RunReceipt) -> bool,
-    is_prefix: impl Fn(&RunReceipt) -> bool,
-    ambiguous_error: &str,
-) -> Result<Option<RunReceipt>> {
-    if let Some(exact) = receipts.iter().find(|r| is_exact(r)) {
-        return Ok(Some(exact.clone()));
+fn newest_receipt_for_exact_task_id<'a>(
+    receipts: &'a [RunReceipt],
+    task_id: &str,
+) -> Option<&'a RunReceipt> {
+    receipts
+        .iter()
+        .filter(|r| r.task_id == task_id)
+        .max_by(|a, b| receipt_recency_key(a).cmp(&receipt_recency_key(b)))
+}
+
+fn deduplicate_latest_by_task_id<'a>(
+    receipts: impl Iterator<Item = &'a RunReceipt>,
+) -> Vec<&'a RunReceipt> {
+    let mut by_task: BTreeMap<&'a str, &'a RunReceipt> = BTreeMap::new();
+    for receipt in receipts {
+        match by_task.get(receipt.task_id.as_str()) {
+            Some(existing) if receipt_recency_key(existing) >= receipt_recency_key(receipt) => {}
+            _ => {
+                by_task.insert(receipt.task_id.as_str(), receipt);
+            }
+        }
     }
-    let matches: Vec<&RunReceipt> = receipts.iter().filter(|r| is_prefix(r)).collect();
-    match matches.as_slice() {
-        [only] => Ok(Some((*only).clone())),
-        [] => Ok(None),
-        _ => bail!("{}", ambiguous_error),
-    }
+    by_task.into_values().collect()
 }
 
 pub fn select_most_recent_branch_receipt(
@@ -1406,6 +1466,8 @@ mod tests {
         assert_eq!(task.title, None);
         assert!(task.labels.is_empty());
         assert!(!task.hold);
+        assert_eq!(task.paused_stash_sha, None);
+        assert_eq!(task.paused_from_run, None);
 
         let receipt_json = r#"{
             "schema_version": 1,
@@ -1432,6 +1494,8 @@ mod tests {
         assert_eq!(receipt.title, None);
         assert!(receipt.labels.is_empty());
         assert!(receipt.pr_urls.is_empty());
+        assert!(!receipt.pause_requested);
+        assert_eq!(receipt.paused_stash_sha, None);
         assert_eq!(normalize_title(None), None);
         assert_eq!(normalize_title(Some("")), None);
         assert_eq!(normalize_title(Some("   \n\t  ")), None);
@@ -1894,6 +1958,169 @@ mod tests {
         assert!(complete_label_input(&catalog, "feature:,a").is_empty());
         assert!(complete_label_input(&catalog, "feature:auth,,a").is_empty());
         assert!(complete_label_input(&catalog, "unknown:a").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_status_paused_serde_and_badge() {
+        assert_eq!(RunStatus::Paused.as_str(), "paused");
+        assert_eq!(RunStatus::Paused.badge(), "⏸");
+        assert_eq!(RunStatus::Paused.color(), "yellow");
+
+        let json = serde_json::to_string(&RunStatus::Paused).unwrap();
+        assert_eq!(json, "\"paused\"");
+        let parsed: RunStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, RunStatus::Paused);
+
+        let mut task = QueuedTask::sample_for_test("20261201-0001-paused", "Resume paused work");
+        let default_task_val = serde_json::to_value(&task).unwrap();
+        assert!(default_task_val.get("paused_stash_sha").is_none());
+        assert!(default_task_val.get("paused_from_run").is_none());
+
+        task.paused_stash_sha = Some("deadbeef".to_string());
+        task.paused_from_run = Some("20261201-0001-run1".to_string());
+        let populated_task_val = serde_json::to_value(&task).unwrap();
+        assert_eq!(populated_task_val["paused_stash_sha"], "deadbeef");
+        assert_eq!(populated_task_val["paused_from_run"], "20261201-0001-run1");
+        let task_roundtrip: QueuedTask = serde_json::from_value(populated_task_val).unwrap();
+        assert_eq!(task_roundtrip, task);
+
+        let mut receipt = RunReceipt::sample_for_test(
+            "20261201-0001-run1",
+            "syrah",
+            "feat/paused",
+            RunStatus::Paused,
+        );
+        let default_receipt_val = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(default_receipt_val["status"], "paused");
+        assert_eq!(default_receipt_val["pause_requested"], false);
+        assert!(default_receipt_val.get("paused_stash_sha").is_none());
+
+        receipt.pause_requested = true;
+        receipt.paused_stash_sha = Some("cafebabe".to_string());
+        let populated_receipt_val = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(populated_receipt_val["pause_requested"], true);
+        assert_eq!(populated_receipt_val["paused_stash_sha"], "cafebabe");
+        let receipt_roundtrip: RunReceipt = serde_json::from_value(populated_receipt_val).unwrap();
+        assert_eq!(receipt_roundtrip, receipt);
+    }
+
+    #[test]
+    fn test_find_receipt_prioritizes_exact_run_id_and_deduplicates_shared_task_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "saisonnier-store-find-receipt-test-{}",
+            generate_sortable_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = VignobleStore::from_git_common_dir(&dir);
+        store.ensure_dirs().unwrap();
+
+        let shared_task_id = "20261201-0010-shared-task";
+
+        let mut paused_run = RunReceipt::sample_for_test(
+            "20261201-0010-run1",
+            "syrah",
+            "feat/shared",
+            RunStatus::Paused,
+        );
+        paused_run.task_id = shared_task_id.to_string();
+        paused_run.started_at = "2026-12-01T00:10:00Z".to_string();
+
+        let mut resumed_run = RunReceipt::sample_for_test(
+            "20261201-0020-run2",
+            "merlot",
+            "feat/shared",
+            RunStatus::Completed,
+        );
+        resumed_run.task_id = shared_task_id.to_string();
+        resumed_run.started_at = "2026-12-01T00:20:00Z".to_string();
+
+        let mut exact_run_collision = RunReceipt::sample_for_test(
+            shared_task_id,
+            "pinot",
+            "feat/collision",
+            RunStatus::Completed,
+        );
+        exact_run_collision.task_id = "20261201-0099-other-task".to_string();
+        exact_run_collision.started_at = "2026-12-01T00:05:00Z".to_string();
+
+        store.write_receipt(&paused_run).unwrap();
+        store.write_receipt(&resumed_run).unwrap();
+        store.write_receipt(&exact_run_collision).unwrap();
+
+        assert!(store.find_receipt("").unwrap().is_none());
+        assert!(find_receipt_in(&store.list_receipts().unwrap(), "")
+            .unwrap()
+            .is_none());
+
+        // Tier 1: Exact run_id match wins over exact task_id match.
+        let by_exact_run = store.find_receipt(shared_task_id).unwrap().unwrap();
+        assert_eq!(by_exact_run.run_id, exact_run_collision.run_id);
+
+        store.remove_receipt(&exact_run_collision.run_id).unwrap();
+
+        // Tier 2: Exact task_id match returns the newest receipt across shared task_id runs.
+        let by_exact_task = store.find_receipt(shared_task_id).unwrap().unwrap();
+        assert_eq!(by_exact_task.run_id, resumed_run.run_id);
+        let by_task_helper = store
+            .find_receipt_by_task_id(shared_task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_task_helper.run_id, resumed_run.run_id);
+
+        // A Running receipt on the shared task_id wins even if its timestamp is older.
+        let mut paused_running = paused_run.clone();
+        paused_running.status = RunStatus::Running;
+        store.write_receipt(&paused_running).unwrap();
+        assert_eq!(
+            store.find_receipt(shared_task_id).unwrap().unwrap().run_id,
+            paused_run.run_id
+        );
+        store.write_receipt(&paused_run).unwrap();
+
+        // Tier 3: Unique run_id prefix resolves before task_id prefix.
+        assert_eq!(
+            store
+                .find_receipt("20261201-0010-run")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            paused_run.run_id
+        );
+
+        // Tier 4: A task_id prefix deduplicates receipts that share the same task_id.
+        let by_task_prefix = store.find_receipt("20261201-0010-shared").unwrap().unwrap();
+        assert_eq!(by_task_prefix.run_id, resumed_run.run_id);
+        let by_task_prefix_helper = store
+            .find_receipt_by_task_id("20261201-0010-shared")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_task_prefix_helper.run_id, resumed_run.run_id);
+
+        // Distinct task_ids with the same prefix report an ambiguity error.
+        let mut second_task_run = RunReceipt::sample_for_test(
+            "20261201-0030-run3",
+            "syrah",
+            "feat/shared-2",
+            RunStatus::Completed,
+        );
+        second_task_run.task_id = "20261201-0010-shared-other".to_string();
+        second_task_run.started_at = "2026-12-01T00:30:00Z".to_string();
+        store.write_receipt(&second_task_run).unwrap();
+
+        let err = store.find_receipt("20261201-0010-shared").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Run ID prefix '20261201-0010-shared' is ambiguous"
+        );
+        let task_err = store
+            .find_receipt_by_task_id("20261201-0010-shared")
+            .unwrap_err();
+        assert_eq!(
+            task_err.to_string(),
+            "Task ID prefix '20261201-0010-shared' is ambiguous"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

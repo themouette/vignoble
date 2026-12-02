@@ -790,7 +790,7 @@ pub fn run_terminal_hooks_with_options(
                 }
             }
         }
-        RunStatus::NoChanges | RunStatus::Running | RunStatus::Cancelled => {}
+        RunStatus::NoChanges | RunStatus::Running | RunStatus::Paused | RunStatus::Cancelled => {}
     }
 
     if let Some(ref spec) = ctx.config.hooks.post_run {

@@ -472,6 +472,8 @@ echo "line 4"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&unowned_crashed_receipt).unwrap();
     env.cmd().args(["list"]).assert().success();
@@ -523,6 +525,8 @@ echo "line 4"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -584,6 +588,8 @@ echo "line 4"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -643,6 +649,8 @@ echo "line 4"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1198,6 +1206,8 @@ exit 0
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&missing_cep_receipt).unwrap();
 
@@ -1344,6 +1354,8 @@ resume = "true"
         interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1401,6 +1413,8 @@ resume = "true"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1495,6 +1509,8 @@ resume = "true"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1573,6 +1589,8 @@ resume = "true"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1683,6 +1701,8 @@ resume = "true"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -2916,6 +2936,8 @@ git commit -m "Commit from queued task after resume auto-release"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&crashed_resume_receipt).unwrap();
 
@@ -3141,6 +3163,8 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&other_receipt).unwrap();
 
@@ -3219,6 +3243,8 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&inspect_crash_receipt).unwrap();
 
@@ -3260,6 +3286,8 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&cancel_crash_receipt).unwrap();
 
@@ -3313,6 +3341,8 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&cancel_cep_receipt).unwrap();
 
@@ -3429,6 +3459,8 @@ exit 0
                 interactive: true,
                 continue_from: None,
                 pr_urls: Vec::new(),
+                pause_requested: false,
+                paused_stash_sha: None,
             })
             .unwrap();
     }
@@ -3617,6 +3649,8 @@ exit 0
                 interactive: false,
                 continue_from: None,
                 pr_urls: Vec::new(),
+                pause_requested: false,
+                paused_stash_sha: None,
             })
             .unwrap();
 
@@ -4009,6 +4043,8 @@ git commit -m "Resume print run"
         interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&live_receipt).unwrap();
 
@@ -4196,6 +4232,8 @@ git commit -m "Resume print run"
         interactive: true,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -4397,6 +4435,8 @@ path = "/work/repo"
                 interactive: true,
                 continue_from: None,
                 pr_urls: Vec::new(),
+                pause_requested: false,
+                paused_stash_sha: None,
             })
             .unwrap();
     }
@@ -5283,6 +5323,8 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -5899,6 +5941,8 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store()
         .write_prompt(&crashed_run_id, "Run step 1 before crash")
@@ -6098,6 +6142,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&list_crash_receipt).unwrap();
 
@@ -6187,6 +6233,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&clean_crash_receipt).unwrap();
 
@@ -6429,6 +6477,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&no_changes_receipt).unwrap();
 
@@ -6485,6 +6535,8 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&completed_receipt).unwrap();
 
@@ -7082,6 +7134,8 @@ exit 0
             interactive: false,
             continue_from: None,
             pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: None,
         })
         .unwrap();
 
@@ -7163,6 +7217,8 @@ exit 0
             interactive: false,
             continue_from: None,
             pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: None,
         })
         .unwrap();
 
@@ -7218,6 +7274,8 @@ exit 0
             interactive: false,
             continue_from: None,
             pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: None,
         })
         .unwrap();
 
@@ -7319,6 +7377,8 @@ exit 0
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&oneshot_receipt).unwrap();
 
@@ -7775,6 +7835,8 @@ resume = "echo resumed"
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&live_attn_receipt).unwrap();
 
@@ -7975,6 +8037,8 @@ fn test_complete_labels_discovers_task_and_receipt_labels_and_handles_parcelles_
         interactive: false,
         continue_from: None,
         pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
     };
     env.store().write_receipt(&receipt).unwrap();
 
