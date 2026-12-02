@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `saisonnier`: configure `extended-keys on` (`extended-keys-format csi-u`), `set-clipboard on`, `allow-passthrough on`, and `terminal-features` (`*:clipboard`, `xterm-kitty:extkeys`, `screen*:extkeys`, `tmux*:extkeys`) on the managed `tmux -L vignoble` server, and set `PI_CLIPBOARD_OSC52 = "1"` by default in `[saisonnier.profiles.pi.env]`.
 
 ### Fixed
+- `vignoble`: make `#<number>` PR badges in `vignoble ui` sidebar run cards and the run inspector header clickable `<a>` links that open the GitHub PR in a new tab without intercepting sidebar card selection, and render Markdown links and raw `http(s)://` URLs in worker summaries, task prompts, and commit subjects as clickable links.
 - `vignoble` / `saisonnier`: decouple `/api/parcelles` discovery from `/api/state` polling and parcelle switching in `vignoble ui`, skip redundant state reloads when inspecting already-seen runs, reuse canonicalized local parcelle paths during discovery and routing, and skip `.jsonl` / `.log` transcript rescans and `tmux has-session` checks for terminal receipts during `saisonnier` reconciliation.
 
 ## [0.5.2] - 2026-12-02

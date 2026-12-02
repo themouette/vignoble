@@ -111,6 +111,94 @@ function GitHubMarkIcon(): React.ReactElement {
   );
 }
 
+function splitUrlTrailingPunctuation(rawUrl: string): {
+  url: string;
+  trailing: string;
+} {
+  let url = rawUrl;
+  let trailing = "";
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if (/[.,;:!?]/.test(last)) {
+      url = url.slice(0, -1);
+      trailing = last + trailing;
+      continue;
+    }
+    if (last === ")") {
+      const openCount = (url.match(/\(/g) ?? []).length;
+      const closeCount = (url.match(/\)/g) ?? []).length;
+      if (closeCount > openCount) {
+        url = url.slice(0, -1);
+        trailing = last + trailing;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+function renderLinkedText(text: string): React.ReactNode {
+  if (!text) return text;
+  const linkPattern =
+    /\[([^\]\n]+)\]\((https?:\/\/[^\s<>)\]]+)\)|(https?:\/\/[^\s<>[\]"'`]+)/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+
+  while ((match = linkPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(text.slice(lastIndex, match.index));
+    }
+
+    if (match[1] !== undefined && match[2] !== undefined) {
+      const label = match[1];
+      const href = match[2];
+      nodes.push(
+        <a
+          key={`link-${keyIdx++}`}
+          href={href}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-link"
+          title={href}
+        >
+          {label}
+        </a>
+      );
+    } else if (match[3] !== undefined) {
+      const { url, trailing } = splitUrlTrailingPunctuation(match[3]);
+      if (url) {
+        nodes.push(
+          <a
+            key={`link-${keyIdx++}`}
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-link"
+          >
+            {url}
+          </a>
+        );
+      }
+      if (trailing) {
+        nodes.push(trailing);
+      }
+    }
+
+    lastIndex = linkPattern.lastIndex;
+  }
+
+  if (nodes.length === 0) {
+    return text;
+  }
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
 function firstLine(text: string, maxLen = 85): string {
   const line =
     text
@@ -1106,11 +1194,21 @@ export function App(): React.ReactElement {
       selection?.kind === "run" && selection.id === run.run_id;
     const prs = parsePrEntries(run.pr_urls);
     return (
-      <button
+      <div
         key={run.run_id}
-        type="button"
+        role="button"
+        tabIndex={0}
         className={`list-card ${isSelected ? "selected" : ""}`}
         onClick={() => setSelection({ kind: "run", id: run.run_id })}
+        onKeyDown={(e) => {
+          if (
+            e.target === e.currentTarget &&
+            (e.key === "Enter" || e.key === " ")
+          ) {
+            e.preventDefault();
+            setSelection({ kind: "run", id: run.run_id });
+          }
+        }}
       >
         <div className="card-row-top">
           <span className="status-badge badge-cyan">
@@ -1121,10 +1219,19 @@ export function App(): React.ReactElement {
             {run.attached ? " 👀 attached" : " (detached)"}
           </span>
           {prs.map((pr) => (
-            <span key={pr.url} className="pr-tag">
+            <a
+              key={pr.url}
+              href={pr.url}
+              target="_blank"
+              rel="noreferrer"
+              className="pr-tag pr-tag-interactive"
+              title={`Open PR #${pr.number} (${pr.url})`}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
               <GitHubMarkIcon />
               <span>#{pr.number}</span>
-            </span>
+            </a>
           ))}
           <span className="duration-tag">{run.duration_label}</span>
         </div>
@@ -1144,7 +1251,7 @@ export function App(): React.ReactElement {
             {run.model ? `:${run.model}` : ""}
           </span>
         </div>
-      </button>
+      </div>
     );
   };
 
@@ -1153,11 +1260,21 @@ export function App(): React.ReactElement {
       selection?.kind === "task" && selection.id === task.task_id;
     const queuePos = queueIndexById.get(task.task_id) ?? fallbackIdx + 1;
     return (
-      <button
+      <div
         key={task.task_id}
-        type="button"
+        role="button"
+        tabIndex={0}
         className={`list-card ${isSelected ? "selected" : ""}`}
         onClick={() => setSelection({ kind: "task", id: task.task_id })}
+        onKeyDown={(e) => {
+          if (
+            e.target === e.currentTarget &&
+            (e.key === "Enter" || e.key === " ")
+          ) {
+            e.preventDefault();
+            setSelection({ kind: "task", id: task.task_id });
+          }
+        }}
       >
         <div className="card-row-top">
           <span className="status-badge badge-yellow">#{queuePos} queued</span>
@@ -1180,7 +1297,7 @@ export function App(): React.ReactElement {
           <code>{task.branch ?? "(auto branch)"}</code>
           <span className="mono-id">{task.task_id}</span>
         </div>
-      </button>
+      </div>
     );
   };
 
@@ -1190,13 +1307,23 @@ export function App(): React.ReactElement {
     const meta = statusMeta(run.status);
     const prs = parsePrEntries(run.pr_urls);
     return (
-      <button
+      <div
         key={run.run_id}
-        type="button"
+        role="button"
+        tabIndex={0}
         className={`list-card ${isSelected ? "selected" : ""} ${
           !run.seen ? "unread-card" : ""
         }`}
         onClick={() => setSelection({ kind: "run", id: run.run_id })}
+        onKeyDown={(e) => {
+          if (
+            e.target === e.currentTarget &&
+            (e.key === "Enter" || e.key === " ")
+          ) {
+            e.preventDefault();
+            setSelection({ kind: "run", id: run.run_id });
+          }
+        }}
       >
         <div className="card-row-top">
           <span className={`status-badge badge-${meta.tone}`}>
@@ -1208,10 +1335,19 @@ export function App(): React.ReactElement {
             {run.cep_held ? " 🔒" : ""}
           </span>
           {prs.map((pr) => (
-            <span key={pr.url} className="pr-tag">
+            <a
+              key={pr.url}
+              href={pr.url}
+              target="_blank"
+              rel="noreferrer"
+              className="pr-tag pr-tag-interactive"
+              title={`Open PR #${pr.number} (${pr.url})`}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+            >
               <GitHubMarkIcon />
               <span>#{pr.number}</span>
-            </span>
+            </a>
           ))}
           <span className="duration-tag">{run.duration_label}</span>
         </div>
@@ -1235,7 +1371,7 @@ export function App(): React.ReactElement {
               : "no commits"}
           </span>
         </div>
-      </button>
+      </div>
     );
   };
 
@@ -3083,10 +3219,16 @@ function RunInspector({
             <code className="branch-pill">{receipt.branch}</code>
             {prEntries.map(({ url: prUrl, number }) => (
               <span key={prUrl} className="pr-tag-wrapper">
-                <span className="pr-tag pr-tag-interactive" tabIndex={0}>
+                <a
+                  href={prUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="pr-tag pr-tag-interactive"
+                  title={`Open PR #${number} (${prUrl})`}
+                >
                   <GitHubMarkIcon />
                   <span>#{number}</span>
-                </span>
+                </a>
                 <div className="pr-tag-popover" role="tooltip">
                   <a
                     href={prUrl}
@@ -3410,7 +3552,9 @@ function RunInspector({
                   )}
                 </button>
                 {summaryExpanded && (
-                  <p className="summary-body">{receipt.summary}</p>
+                  <p className="summary-body">
+                    {renderLinkedText(receipt.summary)}
+                  </p>
                 )}
               </div>
             )}
@@ -3515,7 +3659,9 @@ function RunInspector({
                   {detail.commits.map((c) => (
                     <div key={c.sha} className="commit-row">
                       <code className="commit-sha">{c.short_sha}</code>
-                      <span className="commit-subject">{c.subject}</span>
+                      <span className="commit-subject">
+                        {renderLinkedText(c.subject)}
+                      </span>
                       <span className="commit-meta">
                         {c.author} • {c.relative_time}
                       </span>
@@ -3598,7 +3744,9 @@ function RunInspector({
                   Copy Prompt
                 </button>
               </div>
-              <pre className="code-block prompt-block">{detail.prompt}</pre>
+              <pre className="code-block prompt-block">
+                {renderLinkedText(detail.prompt)}
+              </pre>
             </div>
 
             <div className="panel-card">
