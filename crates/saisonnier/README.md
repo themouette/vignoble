@@ -40,8 +40,8 @@ saisonnier unhold -f feature:auth
 # Send a follow-up prompt to a running session and wait for its turn to finish
 saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
 
-# Wait for a target (or any active run) to enter blocked (❓), waiting (💬), or finished
-saisonnier wait [<cep|branch|run-id>] [--until blocked|waiting|finished] [--timeout <secs>]
+# Wait for target(s), label filter (-f / -l), or active/queued tasks to enter blocked (❓), waiting (💬), or finished (--first for first finished)
+saisonnier wait [<cep|branch|task-or-run-id>...] [-f <filter>] [--until blocked|waiting|finished] [--first] [--timeout <secs>]
 
 # Edit a queued task in $EDITOR or via flags (or batch-edit by label filter with -f)
 saisonnier edit <task-id>

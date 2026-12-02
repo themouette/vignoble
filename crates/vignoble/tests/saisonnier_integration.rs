@@ -7380,3 +7380,515 @@ exit 0
     let resumed_tmux_calls = fs::read_to_string(&tmux_log).unwrap();
     assert!(resumed_tmux_calls.contains("attach-session -t =saisonnier-20261130-090001-oneshot"));
 }
+
+#[test]
+fn test_wait_supports_queued_tasks_label_filters_multiple_targets_and_first() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "prompt: $SAISONNIER_PROMPT" > "work-$SAISONNIER_RUN_ID.txt"
+git add "work-$SAISONNIER_RUN_ID.txt"
+git commit -m "Commit for $SAISONNIER_RUN_ID"
+'''
+resume = "echo resumed"
+"#,
+    );
+
+    // 1. Enqueue an on-hold task and verify `saisonnier wait <task-id> --timeout 0` times out while on hold.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/wait-queued",
+            "-l",
+            "feature:wait-stack",
+            "First queued task",
+        ])
+        .assert()
+        .success();
+
+    let tasks = env.store().list_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task_1_id = tasks[0].task_id.clone();
+
+    env.cmd()
+        .args(["wait", &task_1_id, "--timeout", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Timed out after 0s waiting for task '{}'.",
+            task_1_id
+        )));
+
+    let spawn_after_wait_started = |store: &VignobleStore, f: Box<dyn FnOnce() + Send>| {
+        let tick_lock = store.tick_lock_path();
+        let _ = fs::remove_file(&tick_lock);
+        let store_clone = store.clone();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !tick_lock.is_file() && start.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _lock = store_clone.acquire_tick_lock().unwrap();
+            drop(_lock);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            f();
+        })
+    };
+
+    // 2. `saisonnier wait <task-id> --until finished` waits while held, then returns once unheld and completed.
+    let bin_for_unhold = env.saisonnier_bin.clone();
+    let repo_for_unhold = env.repo_dir.clone();
+    let home_for_unhold = env._tmp.path().to_path_buf();
+    let socket_for_unhold = env.tmux_socket.clone();
+    let task_1_for_unhold = task_1_id.clone();
+    let unhold_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let status = StdCommand::new(bin_for_unhold)
+                .current_dir(repo_for_unhold)
+                .env("HOME", home_for_unhold)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", socket_for_unhold)
+                .args(["unhold", "--inline", &task_1_for_unhold])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }),
+    );
+
+    let wait_out = env
+        .cmd()
+        .args([
+            "wait",
+            &task_1_id,
+            "--until",
+            "finished",
+            "--timeout",
+            "10",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    unhold_thread.join().unwrap();
+
+    let wait_json: Value = serde_json::from_slice(&wait_out).unwrap();
+    assert_eq!(wait_json["task_id"], json!(task_1_id));
+    assert_eq!(wait_json["branch"], json!("feat/wait-queued"));
+    assert_eq!(wait_json["state"], json!("completed"));
+    let run_1_id = wait_json["run_id"].as_str().unwrap().to_string();
+
+    // Passing `<task-id>` after the task has already finished resolves to its RunReceipt.
+    env.cmd()
+        .args(["wait", &task_1_id, "--until", "finished", "--timeout", "2"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&run_1_id))
+        .stdout(predicate::str::contains("completed"));
+
+    // 3. `saisonnier wait <branch> --until finished` prefers a newly queued task on `<branch>` over the older finished receipt.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/wait-queued",
+            "-l",
+            "feature:wait-stack",
+            "Second task on same branch",
+        ])
+        .assert()
+        .success();
+
+    let task_2_id = env.store().list_tasks().unwrap()[0].task_id.clone();
+    let bin_for_branch = env.saisonnier_bin.clone();
+    let repo_for_branch = env.repo_dir.clone();
+    let home_for_branch = env._tmp.path().to_path_buf();
+    let socket_for_branch = env.tmux_socket.clone();
+    let task_2_for_branch = task_2_id.clone();
+    let branch_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let status = StdCommand::new(bin_for_branch)
+                .current_dir(repo_for_branch)
+                .env("HOME", home_for_branch)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", socket_for_branch)
+                .args(["unhold", "--inline", &task_2_for_branch])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }),
+    );
+
+    let branch_wait_out = env
+        .cmd()
+        .args([
+            "wait",
+            "feat/wait-queued",
+            "--until",
+            "finished",
+            "--timeout",
+            "10",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    branch_thread.join().unwrap();
+
+    let branch_wait_json: Value = serde_json::from_slice(&branch_wait_out).unwrap();
+    assert_eq!(branch_wait_json["task_id"], json!(task_2_id));
+    assert_ne!(branch_wait_json["run_id"], json!(run_1_id));
+
+    // 4. `saisonnier wait -l feature:wait-stack --until finished --first` returns on the first finished run,
+    //    and `saisonnier wait -l feature:wait-stack --until finished` waits until all matching tasks finish
+    //    (ignoring historical finished receipts from earlier runs).
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/stack-part-1",
+            "-l",
+            "feature:wait-stack",
+            "Stack part 1",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/stack-part-2",
+            "-l",
+            "feature:wait-stack",
+            "Stack part 2",
+        ])
+        .assert()
+        .success();
+
+    let queued = env.store().list_tasks().unwrap();
+    assert_eq!(queued.len(), 2);
+    let part_1_task_id = queued[0].task_id.clone();
+    let part_2_task_id = queued[1].task_id.clone();
+
+    let bin_for_first = env.saisonnier_bin.clone();
+    let repo_for_first = env.repo_dir.clone();
+    let home_for_first = env._tmp.path().to_path_buf();
+    let socket_for_first = env.tmux_socket.clone();
+    let p1_for_first = part_1_task_id.clone();
+    let first_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let status = StdCommand::new(bin_for_first)
+                .current_dir(repo_for_first)
+                .env("HOME", home_for_first)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", socket_for_first)
+                .args(["unhold", "--inline", &p1_for_first])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }),
+    );
+
+    let first_wait_out = env
+        .cmd()
+        .args([
+            "wait",
+            "-l",
+            "feature:wait-stack",
+            "--until",
+            "finished",
+            "--first",
+            "--timeout",
+            "10",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    first_thread.join().unwrap();
+
+    let first_wait_json: Value = serde_json::from_slice(&first_wait_out).unwrap();
+    assert_eq!(first_wait_json["task_id"], json!(part_1_task_id));
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    // Default `wait -l feature:wait-stack --until finished` waits for the remaining held task `part_2_task_id`.
+    let bin_for_all = env.saisonnier_bin.clone();
+    let repo_for_all = env.repo_dir.clone();
+    let home_for_all = env._tmp.path().to_path_buf();
+    let socket_for_all = env.tmux_socket.clone();
+    let p2_for_all = part_2_task_id.clone();
+    let all_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let status = StdCommand::new(bin_for_all)
+                .current_dir(repo_for_all)
+                .env("HOME", home_for_all)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", socket_for_all)
+                .args(["unhold", "--inline", &p2_for_all])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }),
+    );
+
+    let all_wait_out = env
+        .cmd()
+        .args([
+            "wait",
+            "-l",
+            "feature:wait-stack",
+            "--until",
+            "finished",
+            "--timeout",
+            "10",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    all_thread.join().unwrap();
+
+    let all_wait_json: Value = serde_json::from_slice(&all_wait_out).unwrap();
+    assert_eq!(all_wait_json["task_id"], json!(part_2_task_id));
+
+    // 5. `saisonnier wait -l feature:attn` wakes immediately when one matching run enters `waiting` (💬) or `blocked` (❓)
+    //    even while another `feature:attn` task is still queued on hold.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/attn-queued",
+            "-l",
+            "feature:attn",
+            "Queued behind active run",
+        ])
+        .assert()
+        .success();
+
+    let mut attn_labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_spec(&mut attn_labels, "feature:attn").unwrap();
+    let live_attn_id = "20261201-090000-attnrun".to_string();
+    lock_worktree(
+        &env.git(),
+        &env.cep_path("syrah"),
+        Some(&format!("saisonnier:{} (feat/attn-live)", live_attn_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+    let mut sleeper = StdCommand::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let live_attn_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: live_attn_id.clone(),
+        task_id: format!("{}-task", live_attn_id),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/attn-live".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&live_attn_id),
+        log_path: env.store().log_path(&live_attn_id),
+        session_path: env.store().session_path(&live_attn_id),
+        session_id: "00000000-0000-4000-8000-000000000201".to_string(),
+        tmux_session: String::new(),
+        pid: Some(sleeper.id()),
+        started_at: "2026-12-01T09:00:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: attn_labels,
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+    };
+    env.store().write_receipt(&live_attn_receipt).unwrap();
+
+    let git_for_attn = env.git();
+    let attn_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            set_agent_marker(&git_for_attn, "syrah", "❓").unwrap();
+        }),
+    );
+
+    env.cmd()
+        .args(["wait", "-l", "feature:attn", "--timeout", "10"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&live_attn_id))
+        .stdout(predicate::str::contains("blocked"));
+    attn_thread.join().unwrap();
+
+    // Clean up the synthetic running receipt and queued task.
+    env.cmd()
+        .args(["cancel", "-f", "feature:attn", "--release"])
+        .assert()
+        .success();
+    let _ = sleeper.wait();
+
+    // 6. `saisonnier wait <task-id>` fails cleanly when the queued task is cancelled before starting.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "-b",
+            "feat/cancel-me",
+            "Task that will be cancelled",
+        ])
+        .assert()
+        .success();
+    let cancel_task_id = env.store().list_tasks().unwrap()[0].task_id.clone();
+
+    let bin_for_cancel = env.saisonnier_bin.clone();
+    let repo_for_cancel = env.repo_dir.clone();
+    let home_for_cancel = env._tmp.path().to_path_buf();
+    let socket_for_cancel = env.tmux_socket.clone();
+    let cancel_id_for_thread = cancel_task_id.clone();
+    let cancel_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let status = StdCommand::new(bin_for_cancel)
+                .current_dir(repo_for_cancel)
+                .env("HOME", home_for_cancel)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", socket_for_cancel)
+                .args(["cancel", &cancel_id_for_thread])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }),
+    );
+
+    env.cmd()
+        .args(["wait", &cancel_task_id, "--timeout", "10"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "Queued task '{}' was cancelled before starting.",
+            cancel_task_id
+        )));
+    cancel_thread.join().unwrap();
+
+    // 7. Multiple positional `<target>...` arguments wait for all specified targets to finish.
+    env.cmd()
+        .args(["enqueue", "--hold", "-b", "feat/multi-1", "Multi target 1"])
+        .assert()
+        .success();
+    env.cmd()
+        .args(["enqueue", "--hold", "-b", "feat/multi-2", "Multi target 2"])
+        .assert()
+        .success();
+    let multi_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(multi_tasks.len(), 2);
+    let multi_1_id = multi_tasks[0].task_id.clone();
+    let multi_2_id = multi_tasks[1].task_id.clone();
+
+    let bin_for_multi = env.saisonnier_bin.clone();
+    let repo_for_multi = env.repo_dir.clone();
+    let home_for_multi = env._tmp.path().to_path_buf();
+    let socket_for_multi = env.tmux_socket.clone();
+    let m1_for_thread = multi_1_id.clone();
+    let m2_for_thread = multi_2_id.clone();
+    let multi_thread = spawn_after_wait_started(
+        &env.store(),
+        Box::new(move || {
+            let s1 = StdCommand::new(&bin_for_multi)
+                .current_dir(&repo_for_multi)
+                .env("HOME", &home_for_multi)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", &socket_for_multi)
+                .args(["unhold", "--inline", &m1_for_thread])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(s1.success());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let s2 = StdCommand::new(&bin_for_multi)
+                .current_dir(&repo_for_multi)
+                .env("HOME", &home_for_multi)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("VIGNOBLE_TMUX_SOCKET", &socket_for_multi)
+                .args(["unhold", "--inline", &m2_for_thread])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(s2.success());
+        }),
+    );
+
+    let multi_wait_out = env
+        .cmd()
+        .args([
+            "wait",
+            &multi_1_id,
+            "feat/multi-2",
+            "--until",
+            "finished",
+            "--timeout",
+            "10",
+            "--json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    multi_thread.join().unwrap();
+
+    let multi_wait_json: Value = serde_json::from_slice(&multi_wait_out).unwrap();
+    assert_eq!(multi_wait_json["task_id"], json!(multi_2_id));
+}

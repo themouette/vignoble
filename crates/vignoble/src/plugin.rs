@@ -229,7 +229,7 @@ version: {version}
 - **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:v1,v2>] [-H|--hold] "<prompt>"` (or `-f <file>`).
 - **Hold or unhold queued tasks:** `saisonnier hold [<target>...] [-f <label-filter>]` and `saisonnier unhold [<target>...] [-f <label-filter>] [--no-tick]`.
 - **Send a prompt to an active session:** `saisonnier send [-w] [--until <blocked|waiting|finished>] <cep|branch|run-id> "<prompt>"` (alias: `saisonnier prompt`).
-- **Wait for a worker to request input or finish:** `saisonnier wait [--until <blocked|waiting|finished>] [--timeout <secs>] [--json] [<cep|branch|run-id>]`
+- **Wait for queued tasks or active workers to request input or finish:** `saisonnier wait [-f|-l <label-filter>] [--until <blocked|waiting|finished>] [--first] [--timeout <secs>] [--json] [<cep|branch|task-or-run-id>...]` (polls queued/on-hold tasks until popped into runs, wakes immediately on `{blocked}`/`{waiting}`, and waits for all matched tasks/runs to finish by default or the first when `--first` / `--any` is passed).
 - **Edit a queued task or run:** `saisonnier edit [<task-id>] [-f <label-filter>]` (`$EDITOR` or `-t` / `-p` / `-F` / `-b` / `--base` / `--profile` / `-m` / `-l` / `--hold` / `--unhold`).
 - **Add, update, or remove labels on tasks or runs:** `saisonnier label [<cep|branch|task-or-run-id>...] [-f <label-filter>] <spec>...` (supports `key:v1,v2`, `+key:v1,v2`, `-key:v1,v2`, `-key`).
 - **View or follow logs:** `saisonnier logs [-f] [-n <lines>] [--raw] <cep|branch|run-id>`

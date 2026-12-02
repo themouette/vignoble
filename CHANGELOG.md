@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `saisonnier`: support queued and on-hold task targets, multiple `<target>...` arguments, `-f` / `--filter` (`-l` / `--label`) label filtering, and `--first` (`--any`) in `saisonnier wait`.
+
 ## [0.5.1] - 2026-12-01
 
 ### Changed
