@@ -2273,6 +2273,7 @@ git commit -q -m "Worker commit"
     let (js_code, js_bundle) = http_call(port, "GET", "/app.js", None, None);
     assert_eq!(js_code, 200);
     assert!(js_bundle.contains("Hold & Release Cep"));
+    assert!(js_bundle.contains("Retry failed turn"));
 
     let (wt_code, _) = http_call(
         port,
