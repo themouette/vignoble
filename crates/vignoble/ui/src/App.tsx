@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -255,6 +256,285 @@ function sortedLabelEntries(
     }
   }
   return entries;
+}
+
+function compareLabelKeys(a: string, b: string): number {
+  if (a === "feature" && b !== "feature") return -1;
+  if (b === "feature" && a !== "feature") return 1;
+  return a.localeCompare(b);
+}
+
+function addLabelsToCatalog(
+  byKey: Map<string, Set<string>>,
+  labels: Record<string, string[]> | undefined | null
+): void {
+  if (!labels) return;
+  for (const [rawKey, rawVal] of Object.entries(labels)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    let bucket = byKey.get(key);
+    if (!bucket) {
+      bucket = new Set<string>();
+      byKey.set(key, bucket);
+    }
+    for (const val of normalizeLabelValues(rawVal)) {
+      bucket.add(val);
+    }
+  }
+}
+
+function finalizeLabelCatalog(
+  byKey: Map<string, Set<string>>
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const sortedKeys = Array.from(byKey.keys()).sort(compareLabelKeys);
+  for (const key of sortedKeys) {
+    out[key] = Array.from(byKey.get(key) ?? []).sort((a, b) =>
+      a.localeCompare(b)
+    );
+  }
+  return out;
+}
+
+function collectExistingLabels(
+  state: AppStateResponse | null | undefined,
+  extraLabels?: Record<string, string[]> | null
+): Record<string, string[]> {
+  const byKey = new Map<string, Set<string>>();
+  for (const t of state?.queued ?? []) {
+    addLabelsToCatalog(byKey, t.labels);
+  }
+  for (const r of state?.active ?? []) {
+    addLabelsToCatalog(byKey, r.labels);
+  }
+  for (const r of state?.recent ?? []) {
+    addLabelsToCatalog(byKey, r.labels);
+  }
+  addLabelsToCatalog(byKey, extraLabels);
+  return finalizeLabelCatalog(byKey);
+}
+
+function mergeExistingLabels(
+  base: Record<string, string[]>,
+  extra?: Record<string, string[]> | null
+): Record<string, string[]> {
+  if (!extra || Object.keys(extra).length === 0) {
+    return base;
+  }
+  const byKey = new Map<string, Set<string>>();
+  addLabelsToCatalog(byKey, base);
+  addLabelsToCatalog(byKey, extra);
+  return finalizeLabelCatalog(byKey);
+}
+
+interface LabelAutocompleteSuggestion {
+  id: string;
+  stage: "key" | "value";
+  displayKey: string;
+  value?: string;
+  hint?: string;
+  nextInput: string;
+}
+
+interface ParsedActiveLabelSegment {
+  stage: "key" | "value";
+  head: string;
+  leadingSpace: string;
+  sign: string;
+  keyQuery: string;
+  rawKey: string;
+  sep: string;
+  valQuery: string;
+  priorValues: string[];
+  isMultiValueContinuation: boolean;
+  isIncomplete: boolean;
+}
+
+function findLabelSeparatorIndex(text: string): number {
+  const colonIdx = text.indexOf(":");
+  const eqIdx = text.indexOf("=");
+  if (colonIdx >= 0 && eqIdx >= 0) {
+    return Math.min(colonIdx, eqIdx);
+  }
+  return Math.max(colonIdx, eqIdx);
+}
+
+function parseActiveLabelSegment(rawInput: string): ParsedActiveLabelSegment {
+  const lastCommaIdx = rawInput.lastIndexOf(",");
+  const head = lastCommaIdx >= 0 ? rawInput.slice(0, lastCommaIdx + 1) : "";
+  const tail = lastCommaIdx >= 0 ? rawInput.slice(lastCommaIdx + 1) : rawInput;
+  const leadingSpaceMatch = tail.match(/^\s*/);
+  const leadingSpace = leadingSpaceMatch ? leadingSpaceMatch[0] : "";
+  const trimmedTail = tail.slice(leadingSpace.length);
+
+  let sign = "";
+  let rest = trimmedTail;
+  if (rest.startsWith("+") || rest.startsWith("-")) {
+    sign = rest[0];
+    rest = rest.slice(1);
+  }
+
+  const sepIdx = findLabelSeparatorIndex(rest);
+  if (sepIdx >= 0) {
+    const rawKey = rest.slice(0, sepIdx).trim();
+    const sep = rest[sepIdx];
+    const valQuery = rest.slice(sepIdx + 1).trim();
+    return {
+      stage: "value",
+      head,
+      leadingSpace,
+      sign,
+      keyQuery: "",
+      rawKey,
+      sep,
+      valQuery,
+      priorValues: [],
+      isMultiValueContinuation: false,
+      isIncomplete: !rawKey || valQuery.length === 0,
+    };
+  }
+
+  if (lastCommaIdx >= 0 && leadingSpace === "" && sign === "") {
+    const rawParts = rawInput.slice(0, lastCommaIdx).split(",");
+    for (let i = rawParts.length - 1; i >= 0; i -= 1) {
+      const part = rawParts[i].trim();
+      const partStartsSpec =
+        part.startsWith("+") ||
+        part.startsWith("-") ||
+        part.includes(":") ||
+        part.includes("=");
+      if (!partStartsSpec) {
+        continue;
+      }
+      let partSign = "";
+      let partRest = part;
+      if (partRest.startsWith("+") || partRest.startsWith("-")) {
+        partSign = partRest[0];
+        partRest = partRest.slice(1);
+      }
+      const partSepIdx = findLabelSeparatorIndex(partRest);
+      if (partSepIdx >= 0) {
+        const rawKey = partRest.slice(0, partSepIdx).trim();
+        const sep = partRest[partSepIdx];
+        const firstVal = partRest.slice(partSepIdx + 1).trim();
+        const priorValues = [
+          firstVal,
+          ...rawParts.slice(i + 1).map((p) => p.trim()),
+        ].filter((v) => v.length > 0);
+        const valQuery = rest.trim();
+        return {
+          stage: "value",
+          head,
+          leadingSpace: "",
+          sign: partSign,
+          keyQuery: "",
+          rawKey,
+          sep,
+          valQuery,
+          priorValues,
+          isMultiValueContinuation: true,
+          isIncomplete: !rawKey || valQuery.length === 0,
+        };
+      }
+      break;
+    }
+  }
+
+  const keyQuery = rest.trim();
+  const isRemovalKeyOnly = sign === "-" && keyQuery.length > 0;
+  return {
+    stage: "key",
+    head,
+    leadingSpace,
+    sign,
+    keyQuery,
+    rawKey: "",
+    sep: ":",
+    valQuery: "",
+    priorValues: [],
+    isMultiValueContinuation: false,
+    isIncomplete: !isRemovalKeyOnly,
+  };
+}
+
+function getLabelAutocompleteSuggestions(
+  rawInput: string,
+  existingLabels: Record<string, string[]>
+): LabelAutocompleteSuggestion[] {
+  const parsed = parseActiveLabelSegment(rawInput);
+
+  if (parsed.stage === "key") {
+    const keyQuery = parsed.keyQuery.toLowerCase();
+    const matchedKeys = Object.keys(existingLabels)
+      .filter((k) => !keyQuery || k.toLowerCase().includes(keyQuery))
+      .sort((a, b) => {
+        if (keyQuery) {
+          const aPrefix = a.toLowerCase().startsWith(keyQuery);
+          const bPrefix = b.toLowerCase().startsWith(keyQuery);
+          if (aPrefix !== bPrefix) return aPrefix ? -1 : 1;
+        }
+        return compareLabelKeys(a, b);
+      });
+
+    return matchedKeys.map((key) => {
+      const vals = existingLabels[key] ?? [];
+      return {
+        id: `key:${parsed.sign}${key}`,
+        stage: "key",
+        displayKey: `${parsed.sign}${key}:`,
+        hint: vals.length > 0 ? vals.join(", ") : undefined,
+        nextInput: `${parsed.head}${parsed.leadingSpace}${parsed.sign}${key}:`,
+      };
+    });
+  }
+
+  if (!parsed.rawKey) return [];
+  const valQueryLower = parsed.valQuery.toLowerCase();
+  const priorSet = new Set(parsed.priorValues.map((v) => v.toLowerCase()));
+
+  const canonicalKey =
+    parsed.rawKey in existingLabels
+      ? parsed.rawKey
+      : Object.keys(existingLabels).find(
+          (k) => k.toLowerCase() === parsed.rawKey.toLowerCase()
+        ) ?? parsed.rawKey;
+  const values = existingLabels[canonicalKey] ?? [];
+
+  const matchedValues = values
+    .filter(
+      (v) =>
+        !priorSet.has(v.toLowerCase()) &&
+        (!valQueryLower || v.toLowerCase().includes(valQueryLower))
+    )
+    .sort((a, b) => {
+      if (valQueryLower) {
+        const aPrefix = a.toLowerCase().startsWith(valQueryLower);
+        const bPrefix = b.toLowerCase().startsWith(valQueryLower);
+        if (aPrefix !== bPrefix) return aPrefix ? -1 : 1;
+      }
+      return a.localeCompare(b);
+    });
+
+  const suggestions: LabelAutocompleteSuggestion[] = matchedValues.map(
+    (val) => ({
+      id: `val:${parsed.sign}${canonicalKey}${parsed.sep}${val}`,
+      stage: "value",
+      displayKey: `${parsed.sign}${canonicalKey}${parsed.sep}`,
+      value: val,
+      nextInput: parsed.isMultiValueContinuation
+        ? `${parsed.head}${val}`
+        : `${parsed.head}${parsed.leadingSpace}${parsed.sign}${canonicalKey}${parsed.sep}${val}`,
+    })
+  );
+
+  if (
+    suggestions.length === 1 &&
+    suggestions[0].nextInput.trim() === rawInput.trim()
+  ) {
+    return [];
+  }
+
+  return suggestions;
 }
 
 function applyLabelSpecsClient(
@@ -895,24 +1175,12 @@ export function App(): React.ReactElement {
     return state.queued.find((t) => t.task_id === selection.id) ?? null;
   }, [state, selection]);
 
-  const discoveredLabelKeys = useMemo(() => {
-    if (!state) return [];
-    const keys = new Set<string>();
-    for (const t of state.queued) {
-      Object.keys(t.labels ?? {}).forEach((k) => keys.add(k));
-    }
-    for (const r of state.active) {
-      Object.keys(r.labels ?? {}).forEach((k) => keys.add(k));
-    }
-    for (const r of state.recent) {
-      Object.keys(r.labels ?? {}).forEach((k) => keys.add(k));
-    }
-    return Array.from(keys).sort((a, b) => {
-      if (a === "feature") return -1;
-      if (b === "feature") return 1;
-      return a.localeCompare(b);
-    });
-  }, [state]);
+  const existingLabels = useMemo(() => collectExistingLabels(state), [state]);
+
+  const discoveredLabelKeys = useMemo(
+    () => Object.keys(existingLabels),
+    [existingLabels]
+  );
 
   const effectiveGroupBy = useMemo(() => {
     if (userGroupBy !== null) {
@@ -2052,6 +2320,7 @@ export function App(): React.ReactElement {
               key={selectedTask.task_id}
               task={selectedTask}
               state={state}
+              existingLabels={existingLabels}
               activeFilter={searchQuery.trim()}
               onFilterLabel={handleFilterByLabel}
               onStateUpdate={(next) => setState(next)}
@@ -2084,6 +2353,7 @@ export function App(): React.ReactElement {
               }
               loading={detailLoading}
               state={state}
+              existingLabels={existingLabels}
               activeParcelle={activeParcelle}
               activeFilter={searchQuery.trim()}
               onFilterLabel={handleFilterByLabel}
@@ -2150,6 +2420,7 @@ export function App(): React.ReactElement {
       {showEnqueueModal && state && (
         <EnqueueModal
           state={state}
+          existingLabels={existingLabels}
           initialLabels={enqueueInitialLabels}
           onClose={() => setShowEnqueueModal(false)}
           onCreated={(nextState) => {
@@ -2276,11 +2547,224 @@ function LabelChips({
   );
 }
 
+interface LabelAutocompleteInputProps {
+  value: string;
+  onChange: (next: string) => void;
+  existingLabels: Record<string, string[]>;
+  onCommit?: (val: string) => void;
+  onBlurCommit?: (val: string) => void;
+  onEscapeClose?: () => void;
+  disabled?: boolean;
+  autoFocus?: boolean;
+  className?: string;
+  placeholder?: string;
+  ariaLabel?: string;
+}
+
+function LabelAutocompleteInput({
+  value,
+  onChange,
+  existingLabels,
+  onCommit,
+  onBlurCommit,
+  onEscapeClose,
+  disabled = false,
+  autoFocus = false,
+  className,
+  placeholder,
+  ariaLabel,
+}: LabelAutocompleteInputProps): React.ReactElement {
+  const listboxId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [open, setOpen] = useState<boolean>(false);
+  const [activeIndex, setActiveIndex] = useState<number>(-1);
+
+  const suggestions = useMemo(
+    () => getLabelAutocompleteSuggestions(value, existingLabels),
+    [value, existingLabels]
+  );
+
+  const isOpen = open && !disabled && suggestions.length > 0;
+
+  useEffect(() => {
+    if (!isOpen || activeIndex < 0 || !menuRef.current) return;
+    const activeEl = menuRef.current.children[activeIndex] as
+      | HTMLElement
+      | undefined;
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [isOpen, activeIndex]);
+
+  const applySuggestion = (s: LabelAutocompleteSuggestion) => {
+    onChange(s.nextInput);
+    if (s.stage === "key") {
+      setOpen(true);
+      setActiveIndex(-1);
+    } else {
+      setOpen(false);
+      setActiveIndex(-1);
+    }
+    inputRef.current?.focus();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      if (suggestions.length > 0) {
+        e.preventDefault();
+        setOpen(true);
+        setActiveIndex((prev) => (prev + 1) % suggestions.length);
+      }
+      return;
+    }
+
+    if (e.key === "ArrowUp") {
+      if (suggestions.length > 0) {
+        e.preventDefault();
+        setOpen(true);
+        setActiveIndex((prev) =>
+          prev <= 0 ? suggestions.length - 1 : prev - 1
+        );
+      }
+      return;
+    }
+
+    if (e.key === "Tab") {
+      if (isOpen && suggestions.length > 0) {
+        e.preventDefault();
+        const target = suggestions[activeIndex >= 0 ? activeIndex : 0];
+        if (target) {
+          applySuggestion(target);
+        }
+      }
+      return;
+    }
+
+    if (e.key === "Enter") {
+      const { isIncomplete } = parseActiveLabelSegment(value);
+
+      if (
+        isOpen &&
+        suggestions.length > 0 &&
+        (activeIndex >= 0 || isIncomplete)
+      ) {
+        e.preventDefault();
+        const target = suggestions[activeIndex >= 0 ? activeIndex : 0];
+        if (target) {
+          applySuggestion(target);
+        }
+        return;
+      }
+
+      setOpen(false);
+      setActiveIndex(-1);
+      if (onCommit) {
+        e.preventDefault();
+        onCommit(value);
+      }
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if (isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        setActiveIndex(-1);
+        return;
+      }
+      if (onEscapeClose) {
+        e.preventDefault();
+        e.stopPropagation();
+        onEscapeClose();
+      }
+    }
+  };
+
+  return (
+    <div className="label-autocomplete">
+      <input
+        ref={inputRef}
+        type="text"
+        className={className ?? "input"}
+        disabled={disabled}
+        autoFocus={autoFocus}
+        autoComplete="off"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? listboxId : undefined}
+        aria-activedescendant={
+          isOpen && activeIndex >= 0
+            ? `${listboxId}-opt-${activeIndex}`
+            : undefined
+        }
+        aria-label={ariaLabel}
+        placeholder={placeholder}
+        value={value}
+        onFocus={() => {
+          setOpen(true);
+          setActiveIndex(-1);
+        }}
+        onChange={(e) => {
+          onChange(e.target.value);
+          setOpen(true);
+          setActiveIndex(-1);
+        }}
+        onBlur={() => {
+          setOpen(false);
+          setActiveIndex(-1);
+          onBlurCommit?.(value);
+        }}
+        onKeyDown={handleKeyDown}
+      />
+      {isOpen && (
+        <div
+          ref={menuRef}
+          id={listboxId}
+          className="label-autocomplete-menu"
+          role="listbox"
+        >
+          {suggestions.map((s, idx) => (
+            <button
+              key={s.id}
+              id={`${listboxId}-opt-${idx}`}
+              type="button"
+              role="option"
+              aria-selected={idx === activeIndex}
+              className={`label-autocomplete-item ${
+                idx === activeIndex ? "label-autocomplete-item-active" : ""
+              }`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+              }}
+              onMouseEnter={() => setActiveIndex(idx)}
+              onClick={() => applySuggestion(s)}
+            >
+              <span className="label-autocomplete-main">
+                <span className="label-autocomplete-key">{s.displayKey}</span>
+                {s.value !== undefined && (
+                  <span className="label-autocomplete-val">{s.value}</span>
+                )}
+              </span>
+              {s.hint && (
+                <span className="label-autocomplete-hint" title={s.hint}>
+                  {s.hint}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface LabelEditorProps {
   labels: Record<string, string[]>;
   onChange: (next: Record<string, string[]>) => void;
   pendingInput: string;
   onPendingInputChange: (val: string) => void;
+  existingLabels: Record<string, string[]>;
   disabled?: boolean;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
@@ -2290,10 +2774,15 @@ function LabelEditor({
   onChange,
   pendingInput,
   onPendingInputChange,
+  existingLabels,
   disabled = false,
   notify,
 }: LabelEditorProps): React.ReactElement {
   const entries = useMemo(() => sortedLabelEntries(labels), [labels]);
+  const mergedExistingLabels = useMemo(
+    () => mergeExistingLabels(existingLabels, labels),
+    [existingLabels, labels]
+  );
 
   const commitInput = (raw: string) => {
     const trimmed = raw.trim();
@@ -2340,26 +2829,22 @@ function LabelEditor({
         </div>
       )}
       <div className="label-editor-input-row">
-        <input
-          type="text"
+        <LabelAutocompleteInput
           className="input"
           disabled={disabled}
+          ariaLabel="Add label"
           placeholder="Add label (e.g. feature:auth, env=staging) and press Enter…"
           value={pendingInput}
-          onChange={(e) => onPendingInputChange(e.target.value)}
-          onBlur={() => {
-            const trimmed = pendingInput.trim();
+          onChange={onPendingInputChange}
+          existingLabels={mergedExistingLabels}
+          onCommit={(val) => commitInput(val)}
+          onBlurCommit={(val) => {
+            const trimmed = val.trim();
             if (!trimmed) return;
             const { next, error } = applyLabelSpecsClient(labels, trimmed);
             if (!error) {
               onChange(next);
               onPendingInputChange("");
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commitInput(pendingInput);
             }
           }}
         />
@@ -2383,6 +2868,7 @@ function LabelEditor({
 interface QueuedTaskInspectorProps {
   task: QueuedTask;
   state: AppStateResponse;
+  existingLabels: Record<string, string[]>;
   activeFilter: string;
   onFilterLabel: (spec: string) => void;
   onStateUpdate: (state: AppStateResponse) => void;
@@ -2395,6 +2881,7 @@ interface QueuedTaskInspectorProps {
 function QueuedTaskInspector({
   task,
   state,
+  existingLabels,
   activeFilter,
   onFilterLabel,
   onStateUpdate,
@@ -2624,21 +3111,18 @@ function QueuedTaskInspector({
                   void handleAddTaskLabel(newLabelInput);
                 }}
               >
-                <input
-                  type="text"
+                <LabelAutocompleteInput
                   className="input input-xs run-label-input"
                   autoFocus
                   disabled={saving}
-                  aria-label="Add label to task"
+                  ariaLabel="Add label to task"
                   placeholder="key:value…"
                   value={newLabelInput}
-                  onChange={(e) => setNewLabelInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      e.preventDefault();
-                      setShowAddLabel(false);
-                      setNewLabelInput("");
-                    }
+                  onChange={setNewLabelInput}
+                  existingLabels={existingLabels}
+                  onEscapeClose={() => {
+                    setShowAddLabel(false);
+                    setNewLabelInput("");
                   }}
                 />
                 <button
@@ -2835,6 +3319,7 @@ interface RunInspectorProps {
   detail: RunDetailResponse | null;
   loading: boolean;
   state: AppStateResponse | null;
+  existingLabels: Record<string, string[]>;
   activeParcelle: ParcelleEntry | null;
   activeFilter: string;
   onFilterLabel: (spec: string) => void;
@@ -2951,6 +3436,7 @@ function RunInspector({
   detail,
   loading,
   state,
+  existingLabels,
   activeParcelle,
   activeFilter,
   onFilterLabel,
@@ -2980,6 +3466,10 @@ function RunInspector({
   const [summaryExpanded, setSummaryExpanded] = useState<boolean>(true);
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
+  const mergedExistingLabels = useMemo(
+    () => mergeExistingLabels(existingLabels, detail?.receipt.labels),
+    [existingLabels, detail?.receipt.labels]
+  );
 
   useEffect(() => {
     setSummaryExpanded(true);
@@ -3484,14 +3974,14 @@ function RunInspector({
                 void handleAddRunLabel(labelInput);
               }}
             >
-              <input
-                type="text"
+              <LabelAutocompleteInput
                 className="input input-xs run-label-input"
                 disabled={busy}
-                aria-label="Add label to run"
+                ariaLabel="Add label to run"
                 placeholder="Add key:value…"
                 value={labelInput}
-                onChange={(e) => setLabelInput(e.target.value)}
+                onChange={setLabelInput}
+                existingLabels={mergedExistingLabels}
               />
               <button
                 type="submit"
@@ -4185,6 +4675,7 @@ function DiffViewer({ diff }: { diff: string }): React.ReactElement {
 
 interface EnqueueModalProps {
   state: AppStateResponse;
+  existingLabels: Record<string, string[]>;
   initialLabels?: Record<string, string[]>;
   onClose: () => void;
   onCreated: (nextState: AppStateResponse) => void;
@@ -4193,6 +4684,7 @@ interface EnqueueModalProps {
 
 function EnqueueModal({
   state,
+  existingLabels,
   initialLabels,
   onClose,
   onCreated,
@@ -4218,7 +4710,7 @@ function EnqueueModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !submitting) {
+      if (e.key === "Escape" && !e.defaultPrevented && !submitting) {
         onClose();
       }
     };
@@ -4382,6 +4874,7 @@ function EnqueueModal({
               onChange={setLabels}
               pendingInput={pendingLabelInput}
               onPendingInputChange={setPendingLabelInput}
+              existingLabels={existingLabels}
               disabled={submitting}
               notify={notify}
             />
