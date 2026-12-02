@@ -190,6 +190,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("Inspect run "));
     assert!(js_bundle.contains("sidebar-loading"));
     assert!(js_bundle.contains("Fetching active workers, queued tasks, and recent runs"));
+    assert!(js_bundle.contains("Hold & Release Cep"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -2128,4 +2129,427 @@ echo "uncommitted worker edit" >> README.md
         .unwrap()
         .contains("uncommitted worker edit"));
     assert_eq!(fs::read(&index_lock).unwrap(), b"active-index-lock");
+}
+
+fn make_test_receipt(
+    ctx: &saisonnier::commands::ExecutionContext,
+    run_id: &str,
+    cep: &str,
+    branch: &str,
+    status: saisonnier::store::RunStatus,
+    start_sha: &str,
+    prompt_text: &str,
+) -> saisonnier::store::RunReceipt {
+    let prompt_file = ctx.store.write_prompt(run_id, prompt_text).unwrap();
+    saisonnier::store::RunReceipt {
+        schema_version: saisonnier::store::SCHEMA_VERSION,
+        run_id: run_id.to_string(),
+        task_id: format!("task-{}", run_id),
+        title: None,
+        cep: cep.to_string(),
+        branch: branch.to_string(),
+        base: Some("main".to_string()),
+        start_sha: start_sha.to_string(),
+        end_sha: if status == saisonnier::store::RunStatus::Running {
+            None
+        } else {
+            Some(start_sha.to_string())
+        },
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file,
+        log_path: ctx.store.log_path(run_id),
+        session_path: ctx.store.session_path(run_id),
+        session_id: format!("session-{}", run_id),
+        tmux_session: String::new(),
+        pid: if status == saisonnier::store::RunStatus::Running {
+            Some(std::process::id())
+        } else {
+            None
+        },
+        started_at: "2026-12-02T12:00:00Z".to_string(),
+        finished_at: if status == saisonnier::store::RunStatus::Running {
+            None
+        } else {
+            Some("2026-12-02T12:05:00Z".to_string())
+        },
+        exit_code: if status == saisonnier::store::RunStatus::Running {
+            None
+        } else {
+            Some(0)
+        },
+        status,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    }
+}
+
+#[test]
+fn test_ui_api_hold_running_worker_creates_paused_receipt_and_held_task() {
+    std::env::remove_var("VIGNOBLE_SAISONNIER");
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("hold-ui-repo");
+    init_repo(&repo_dir);
+
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "completed $SAISONNIER_PROMPT" >> README.md
+git add -A
+git commit -q -m "Worker commit"
+'''
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+    run_git(&repo_dir, &["add", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "--amend", "-m", "Initial commit"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_state = Arc::new(ServerState::new(
+        repo_dir.clone(),
+        false,
+        "hold-test-token".to_string(),
+        port,
+    ));
+
+    let ctx = server_state.build_saisonnier_context().unwrap();
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (js_code, js_bundle) = http_call(port, "GET", "/app.js", None, None);
+    assert_eq!(js_code, 200);
+    assert!(js_bundle.contains("Hold & Release Cep"));
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("hold-test-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    let syrah_wt = list_worktrees(&ctx.git)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    let start_sha = git_core::worktree::worktree_head_sha(&ctx.git, &syrah_wt.path).unwrap();
+
+    let run_id = "20261202-120000000-hold01";
+    git_core::worktree::lock_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        Some(&format!("saisonnier:{} (feat/pause-ui)", run_id)),
+    )
+    .unwrap();
+    git_core::worktree::checkout_branch_in_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        "feat/pause-ui",
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    fs::write(syrah_wt.path.join("README.md"), "# Modified before hold\n").unwrap();
+    fs::write(syrah_wt.path.join("untracked_note.txt"), "untracked wip\n").unwrap();
+    git_core::worktree::set_agent_marker(&ctx.git, "syrah", "💬").unwrap();
+
+    let receipt = make_test_receipt(
+        &ctx,
+        run_id,
+        "syrah",
+        "feat/pause-ui",
+        saisonnier::store::RunStatus::Running,
+        &start_sha,
+        "Original worker prompt",
+    );
+    ctx.store.write_receipt(&receipt).unwrap();
+
+    let (hold_code, hold_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/hold", run_id),
+        Some("hold-test-token"),
+        Some(&json!({ "now": true, "no_tick": true })),
+    );
+    assert_eq!(hold_code, 200, "hold failed: {}", hold_body);
+    let hold_json: Value = serde_json::from_str(&hold_body).unwrap();
+    assert_eq!(hold_json["ok"], json!(true));
+    assert_eq!(hold_json["state"]["active"].as_array().unwrap().len(), 0);
+    assert_eq!(hold_json["state"]["recent"][0]["run_id"], json!(run_id));
+    assert_eq!(hold_json["state"]["recent"][0]["status"], json!("paused"));
+    assert_eq!(hold_json["state"]["recent"][0]["cep_held"], json!(false));
+    assert!(hold_json["state"]["recent"][0]["paused_stash_sha"]
+        .as_str()
+        .is_some());
+
+    let queued = hold_json["state"]["queued"].as_array().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["hold"], json!(true));
+    assert_eq!(queued[0]["paused_from_run"], json!(run_id));
+    assert_eq!(queued[0]["continue_from"], json!(run_id));
+    assert_eq!(queued[0]["branch"], json!("feat/pause-ui"));
+
+    let (fup_code, fup_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("hold-test-token"),
+        Some(&json!({
+            "mode": "followup",
+            "follow_up_prompt": "Finish after pause",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(fup_code, 200, "followup failed: {}", fup_body);
+    let fup_json: Value = serde_json::from_str(&fup_body).unwrap();
+    let fup_queued = fup_json["state"]["queued"].as_array().unwrap();
+    assert_eq!(fup_queued.len(), 1);
+    assert_eq!(fup_queued[0]["hold"], json!(false));
+    assert_eq!(fup_queued[0]["continue_from"], json!(run_id));
+    assert!(fup_queued[0]["paused_from_run"].is_null());
+
+    let run_id_2 = "20261202-120100000-hold02";
+    git_core::worktree::lock_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        Some(&format!("saisonnier:{} (feat/pause-alias)", run_id_2)),
+    )
+    .unwrap();
+    git_core::worktree::checkout_branch_in_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        "feat/pause-alias",
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    git_core::worktree::set_agent_marker(&ctx.git, "syrah", "❓").unwrap();
+    let receipt_2 = make_test_receipt(
+        &ctx,
+        run_id_2,
+        "syrah",
+        "feat/pause-alias",
+        saisonnier::store::RunStatus::Running,
+        &start_sha,
+        "Second worker",
+    );
+    ctx.store.write_receipt(&receipt_2).unwrap();
+
+    let (pause_code, pause_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/pause", run_id_2),
+        Some("hold-test-token"),
+        Some(&json!({ "now": true, "timeout": 1, "inline": true })),
+    );
+    assert_eq!(pause_code, 200, "pause alias failed: {}", pause_body);
+    let pause_json: Value = serde_json::from_str(&pause_body).unwrap();
+    assert_eq!(pause_json["ok"], json!(true));
+    let recent_runs = pause_json["state"]["recent"].as_array().unwrap();
+    assert!(recent_runs
+        .iter()
+        .any(|r| r["run_id"] == json!(run_id_2) && r["status"] == json!("paused")));
+    assert!(recent_runs
+        .iter()
+        .any(|r| r["branch"] == json!("feat/pause-ui") && r["status"] == json!("completed")));
+}
+
+#[test]
+fn test_collect_git_review_info_renders_paused_stash_diff_when_cep_released() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("stash-review-repo");
+    init_repo(&repo_dir);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_state = Arc::new(ServerState::new(
+        repo_dir.clone(),
+        false,
+        "stash-review-token".to_string(),
+        port,
+    ));
+    let ctx = server_state.build_saisonnier_context().unwrap();
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("stash-review-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    let syrah_wt = list_worktrees(&ctx.git)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    let start_sha = git_core::worktree::worktree_head_sha(&ctx.git, &syrah_wt.path).unwrap();
+
+    let run_id_1 = "20261202-130000000-stash1";
+    git_core::worktree::checkout_branch_in_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        "feat/stash-only",
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    fs::write(
+        syrah_wt.path.join("README.md"),
+        "# Stashed tracked change\n",
+    )
+    .unwrap();
+    fs::write(
+        syrah_wt.path.join("new_untracked.rs"),
+        "pub fn stashed_helper() {}\n",
+    )
+    .unwrap();
+    let stash_sha_1 =
+        git_core::worktree::snapshot_and_clean_worktree(&ctx.git, &syrah_wt.path, run_id_1)
+            .unwrap()
+            .expect("expected stash sha");
+    git_core::worktree::release_worktree_to_pool(&ctx.git, &syrah_wt.path, "syrah", false).unwrap();
+
+    let mut receipt_1 = make_test_receipt(
+        &ctx,
+        run_id_1,
+        "syrah",
+        "feat/stash-only",
+        saisonnier::store::RunStatus::Paused,
+        &start_sha,
+        "Stash only run",
+    );
+    receipt_1.paused_stash_sha = Some(stash_sha_1);
+    ctx.store.write_receipt(&receipt_1).unwrap();
+
+    let (code_1, body_1) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id_1),
+        Some("stash-review-token"),
+        None,
+    );
+    assert_eq!(code_1, 200, "detail 1 failed: {}", body_1);
+    let json_1: Value = serde_json::from_str(&body_1).unwrap();
+    assert_eq!(json_1["cep_held"], json!(false));
+    assert!(json_1["worktree_status"]
+        .as_str()
+        .unwrap()
+        .contains("README.md"));
+    assert!(json_1["worktree_status"]
+        .as_str()
+        .unwrap()
+        .contains("new_untracked.rs"));
+    assert!(json_1["diff_stat"]
+        .as_str()
+        .unwrap()
+        .contains("new_untracked.rs"));
+    let diff_1 = json_1["diff"].as_str().unwrap();
+    assert!(diff_1.contains("# Stashed tracked change"));
+    assert!(diff_1.contains("pub fn stashed_helper() {}"));
+
+    let run_id_2 = "20261202-130100000-stash2";
+    git_core::worktree::checkout_branch_in_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        "feat/commit-and-stash",
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    fs::write(syrah_wt.path.join("committed.txt"), "committed line\n").unwrap();
+    run_git(&syrah_wt.path, &["add", "committed.txt"]);
+    run_git(&syrah_wt.path, &["commit", "-m", "Add committed.txt"]);
+    let end_sha_2 = git_core::worktree::worktree_head_sha(&ctx.git, &syrah_wt.path).unwrap();
+
+    fs::write(syrah_wt.path.join("wip_after_commit.txt"), "stashed wip\n").unwrap();
+    let stash_sha_2 =
+        git_core::worktree::snapshot_and_clean_worktree(&ctx.git, &syrah_wt.path, run_id_2)
+            .unwrap()
+            .expect("expected stash sha 2");
+    git_core::worktree::release_worktree_to_pool(&ctx.git, &syrah_wt.path, "syrah", false).unwrap();
+
+    let mut receipt_2 = make_test_receipt(
+        &ctx,
+        run_id_2,
+        "syrah",
+        "feat/commit-and-stash",
+        saisonnier::store::RunStatus::Paused,
+        &start_sha,
+        "Commit and stash run",
+    );
+    receipt_2.end_sha = Some(end_sha_2);
+    receipt_2.paused_stash_sha = Some(stash_sha_2);
+    ctx.store.write_receipt(&receipt_2).unwrap();
+
+    let (code_2, body_2) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id_2),
+        Some("stash-review-token"),
+        None,
+    );
+    assert_eq!(code_2, 200, "detail 2 failed: {}", body_2);
+    let json_2: Value = serde_json::from_str(&body_2).unwrap();
+    assert_eq!(json_2["cep_held"], json!(false));
+    assert_eq!(json_2["commits"].as_array().unwrap().len(), 1);
+    assert!(json_2["diff_stat"]
+        .as_str()
+        .unwrap()
+        .contains("committed.txt"));
+    assert!(json_2["diff_stat"]
+        .as_str()
+        .unwrap()
+        .contains("wip_after_commit.txt"));
+    let diff_2 = json_2["diff"].as_str().unwrap();
+    assert!(diff_2.contains("committed line"));
+    assert!(diff_2.contains("stashed wip"));
+
+    let run_id_3 = "20261202-130200000-stash3";
+    let mut receipt_3 = make_test_receipt(
+        &ctx,
+        run_id_3,
+        "syrah",
+        "feat/stash-only",
+        saisonnier::store::RunStatus::Paused,
+        &start_sha,
+        "Unsafe stash sha run",
+    );
+    receipt_3.paused_stash_sha = Some("--stat".to_string());
+    ctx.store.write_receipt(&receipt_3).unwrap();
+
+    let (code_3, body_3) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id_3),
+        Some("stash-review-token"),
+        None,
+    );
+    assert_eq!(code_3, 200, "detail 3 failed: {}", body_3);
+    let json_3: Value = serde_json::from_str(&body_3).unwrap();
+    assert_eq!(json_3["worktree_status"], json!(""));
+    assert_eq!(json_3["diff"], json!(""));
 }

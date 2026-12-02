@@ -1,5 +1,6 @@
 export type RunStatus =
   | "running"
+  | "paused"
   | "completed"
   | "no_changes"
   | "dirty"
@@ -34,8 +35,11 @@ export interface QueuedTask {
   base: string | null;
   profile: string | null;
   model: string | null;
+  continue_from?: string | null;
   labels: Record<string, string[]>;
   hold: boolean;
+  paused_stash_sha?: string | null;
+  paused_from_run?: string | null;
   effective_profile: string | null;
   effective_model: string | null;
 }
@@ -65,7 +69,10 @@ export interface RunReceipt {
   summary: string | null;
   seen: boolean;
   labels: Record<string, string[]>;
+  continue_from?: string | null;
   pr_urls?: string[];
+  pause_requested?: boolean;
+  paused_stash_sha?: string | null;
 }
 
 export interface RunView extends RunReceipt {

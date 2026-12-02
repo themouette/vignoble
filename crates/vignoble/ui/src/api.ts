@@ -199,6 +199,16 @@ export async function runTaskNow(
   });
 }
 
+export async function holdRun(
+  runId: string,
+  payload?: { now?: boolean; timeout?: number; no_tick?: boolean }
+): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
+  return request(`/api/runs/${encodeURIComponent(runId)}/hold`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
 export async function cancelRun(
   runId: string,
   release: boolean

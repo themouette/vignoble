@@ -16,6 +16,7 @@ import {
   fetchAppState,
   fetchParcelles,
   fetchRunDetail,
+  holdRun,
   holdTask,
   plantCurrentParcelle,
   releaseWorktree,
@@ -51,6 +52,8 @@ function statusMeta(status: RunStatus): {
   switch (status) {
     case "running":
       return { badge: "🤖", label: "running", tone: "cyan" };
+    case "paused":
+      return { badge: "⏸", label: "paused", tone: "yellow" };
     case "completed":
       return { badge: "✔", label: "completed", tone: "green" };
     case "no_changes":
@@ -1555,6 +1558,9 @@ export function App(): React.ReactElement {
           <span className="status-badge badge-cyan">
             {run.marker ?? "🤖"} running
           </span>
+          {run.pause_requested && (
+            <span className="status-badge badge-yellow">⏸ pausing</span>
+          )}
           <span className="cep-tag">
             🌿 {run.cep}
             {run.attached ? " 👀 attached" : " (detached)"}
@@ -1729,6 +1735,7 @@ export function App(): React.ReactElement {
       {[
         { id: "all", label: "All" },
         { id: "unread", label: "✨ Unread" },
+        { id: "paused", label: "⏸ Paused" },
         { id: "completed", label: "✔ Completed" },
         { id: "no_changes", label: "💬 No Changes" },
         { id: "dirty", label: "⚠️ Dirty" },
@@ -2530,6 +2537,9 @@ export function App(): React.ReactElement {
                 )
               }
               onRefreshDetail={() => void refreshRunDetail(selection.id, false)}
+              onSelectTask={(taskId) =>
+                setSelection({ kind: "task", id: taskId })
+              }
               onRemoved={() => {
                 setSelection(null);
                 setMobilePane("list");
@@ -3491,6 +3501,7 @@ interface RunInspectorProps {
   onStateUpdate: (state: AppStateResponse) => void;
   onReceiptUpdated: (receipt: RunReceipt) => void;
   onRefreshDetail: () => void;
+  onSelectTask: (taskId: string) => void;
   onRemoved: () => void;
   onBackToList: () => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
@@ -3608,6 +3619,7 @@ function RunInspector({
   onStateUpdate,
   onReceiptUpdated,
   onRefreshDetail,
+  onSelectTask,
   onRemoved,
   onBackToList,
   notify,
@@ -3781,6 +3793,29 @@ function RunInspector({
     }
   };
 
+  const handleHoldRun = async (now = false) => {
+    setBusy(true);
+    try {
+      const res = await holdRun(receipt.run_id, { now });
+      onStateUpdate(res.state);
+      const heldTask = res.state.queued.find(
+        (t) =>
+          t.paused_from_run === receipt.run_id ||
+          t.continue_from === receipt.run_id
+      );
+      if (heldTask) {
+        onSelectTask(heldTask.task_id);
+      } else {
+        onRefreshDetail();
+      }
+      notify(res.message, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleStopRun = async (release: boolean) => {
     setBusy(true);
     try {
@@ -3946,6 +3981,9 @@ function RunInspector({
               >
                 {detail.attached ? "👀 attached" : "detached"}
               </span>
+            )}
+            {isRunning && receipt.pause_requested && (
+              <span className="badge badge-yellow">⏸ pause requested</span>
             )}
             <span className="cep-tag">
               🌿 {receipt.cep}
@@ -4162,6 +4200,34 @@ function RunInspector({
         <div className="detail-actions">
           {isRunning ? (
             <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() =>
+                  void handleHoldRun(Boolean(receipt.pause_requested))
+                }
+                title={
+                  receipt.pause_requested
+                    ? "Pause already requested; click to interrupt immediately and release the cep back to the pool"
+                    : "Pause the worker at the next checkpoint (or after timeout), snapshot uncommitted changes, and release the cep back to the pool"
+                }
+              >
+                {receipt.pause_requested
+                  ? "⏸ Hold Immediately & Release Cep"
+                  : "⏸ Hold & Release Cep"}
+              </button>
+              {!receipt.pause_requested && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onClick={() => void handleHoldRun(true)}
+                  title="Interrupt the worker immediately, snapshot uncommitted changes, and release the cep back to the pool"
+                >
+                  ⏸ Hold Now
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-secondary"
