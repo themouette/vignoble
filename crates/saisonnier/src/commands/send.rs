@@ -155,8 +155,10 @@ pub fn execute(ctx: &ExecutionContext, args: &SendArgs) -> Result<()> {
     wait::execute(
         ctx,
         &WaitArgs {
-            target: Some(receipt.run_id),
+            targets: vec![receipt.run_id],
+            filter: Vec::new(),
             until: args.until.clone(),
+            first: false,
             timeout: args.timeout,
             json: args.json,
             parcelle: None,

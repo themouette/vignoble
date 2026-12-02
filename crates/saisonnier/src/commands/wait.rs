@@ -1,16 +1,22 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts, resolve_run_target, ExecutionContext,
+        extract_saisonnier_run_id, is_worktree_owned_by_run, match_queued_tasks_by_target,
+        push_unique_run, push_unique_task, reconcile_running_receipts, ExecutionContext,
+        ResolvedTargets,
     },
     parcelle,
-    store::{RunReceipt, RunStatus},
+    store::{
+        find_receipt_in, matches_label_filters, parse_label_filters,
+        select_most_recent_branch_receipt, LabelFilter, Labels, QueuedTask, RunReceipt, RunStatus,
+        VignobleStore,
+    },
 };
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
 use cli_core::ui::{color_str, AgentMarker};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,12 +39,28 @@ impl WaitUntil {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct WaitArgs {
-    /// Target cep, branch, or run ID to wait for (waits for any active run when omitted)
-    pub target: Option<String>,
+    /// Target cep, branch, queued task ID, or run ID to wait for (waits for active and queued tasks when omitted)
+    #[arg(value_name = "TARGET")]
+    pub targets: Vec<String>,
+
+    /// Filter queued tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        short_alias = 'l',
+        long = "filter",
+        visible_alias = "label",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
 
     /// Condition(s) to wait for: blocked (❓), waiting (💬), or finished
     #[arg(long = "until", value_enum, value_delimiter = ',')]
     pub until: Vec<WaitUntil>,
+
+    /// Return as soon as the first matching run finishes (instead of waiting for all matched tasks/runs to finish)
+    #[arg(long = "first", visible_alias = "any")]
+    pub first: bool,
 
     /// Maximum time in seconds to wait before failing
     #[arg(long = "timeout")]
@@ -64,29 +86,48 @@ pub struct WaitOutcome {
     pub marker: Option<String>,
 }
 
+fn until_accepts_finished(until: &[WaitUntil]) -> bool {
+    until.is_empty() || until.contains(&WaitUntil::Finished)
+}
+
+fn build_forwarded_wait_args(args: &WaitArgs) -> Vec<String> {
+    let mut forwarded = vec!["wait".to_string()];
+    for filter in &args.filter {
+        forwarded.push("--filter".to_string());
+        forwarded.push(filter.clone());
+    }
+    if !args.until.is_empty() {
+        let joined = args
+            .until
+            .iter()
+            .map(|u| u.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        forwarded.push("--until".to_string());
+        forwarded.push(joined);
+    }
+    if args.first {
+        forwarded.push("--first".to_string());
+    }
+    if let Some(timeout) = args.timeout {
+        forwarded.push("--timeout".to_string());
+        forwarded.push(timeout.to_string());
+    }
+    if args.json {
+        forwarded.push("--json".to_string());
+    }
+    if !args.targets.is_empty() {
+        forwarded.push("--".to_string());
+        forwarded.extend(args.targets.iter().cloned());
+    }
+    forwarded
+}
+
 pub fn execute(ctx: &ExecutionContext, args: &WaitArgs) -> Result<()> {
+    let _ = parse_label_filters(&args.filter)?;
+
     if let Some(ref parcelle_name) = args.parcelle {
-        let mut forwarded = vec!["wait".to_string()];
-        if let Some(ref target) = args.target {
-            forwarded.push(target.clone());
-        }
-        if !args.until.is_empty() {
-            let joined = args
-                .until
-                .iter()
-                .map(|u| u.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            forwarded.push("--until".to_string());
-            forwarded.push(joined);
-        }
-        if let Some(timeout) = args.timeout {
-            forwarded.push("--timeout".to_string());
-            forwarded.push(timeout.to_string());
-        }
-        if args.json {
-            forwarded.push("--json".to_string());
-        }
+        let forwarded = build_forwarded_wait_args(args);
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
@@ -95,119 +136,389 @@ pub fn execute(ctx: &ExecutionContext, args: &WaitArgs) -> Result<()> {
     Ok(())
 }
 
+pub fn resolve_wait_targets_in(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    targets: &[String],
+    label_filters: &[LabelFilter],
+    until: &[WaitUntil],
+) -> Result<ResolvedTargets> {
+    let all_tasks = store.list_tasks()?;
+    let all_receipts = store.list_receipts()?;
+    resolve_wait_targets_from_snapshot(
+        store,
+        worktrees,
+        &all_tasks,
+        &all_receipts,
+        targets,
+        label_filters,
+        until,
+    )
+}
+
+fn resolve_wait_targets_from_snapshot(
+    store: &VignobleStore,
+    worktrees: &[git_core::WorktreeInfo],
+    all_tasks: &[QueuedTask],
+    all_receipts: &[RunReceipt],
+    targets: &[String],
+    label_filters: &[LabelFilter],
+    until: &[WaitUntil],
+) -> Result<ResolvedTargets> {
+    let matches_filters =
+        |labels: &Labels| label_filters.is_empty() || matches_label_filters(labels, label_filters);
+
+    if targets.is_empty() {
+        let tasks: Vec<QueuedTask> = all_tasks
+            .iter()
+            .filter(|t| matches_filters(&t.labels))
+            .cloned()
+            .collect();
+        let mut runs: Vec<RunReceipt> = all_receipts
+            .iter()
+            .filter(|r| r.status == RunStatus::Running && matches_filters(&r.labels))
+            .cloned()
+            .collect();
+
+        if tasks.is_empty() && runs.is_empty() {
+            if !label_filters.is_empty() {
+                if until_accepts_finished(until) {
+                    let finished_matches: Vec<RunReceipt> = all_receipts
+                        .iter()
+                        .filter(|r| r.status != RunStatus::Running && matches_filters(&r.labels))
+                        .cloned()
+                        .collect();
+                    if let Some(latest) =
+                        select_last_finished_receipt(&finished_matches, &HashMap::new())
+                    {
+                        runs.push(latest.clone());
+                        return Ok(ResolvedTargets { tasks, runs });
+                    }
+                }
+                bail!("No queued tasks or active saisonnier runs found matching label filter");
+            }
+            bail!("No active saisonnier runs found.");
+        }
+
+        return Ok(ResolvedTargets { tasks, runs });
+    }
+
+    let running_receipts: Vec<RunReceipt> = all_receipts
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .cloned()
+        .collect();
+    let mut tasks = Vec::new();
+    let mut runs = Vec::new();
+
+    for target in targets {
+        if target.is_empty() {
+            bail!("No run or queued task found matching ''");
+        }
+
+        let pool_wt = worktrees
+            .iter()
+            .find(|wt| wt.short_name == *target || (wt.is_main && target == "main"));
+
+        if let Some(wt) = pool_wt {
+            if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
+                if let Ok(receipt) = store.read_receipt(run_id) {
+                    if matches_filters(&receipt.labels) {
+                        push_unique_run(&mut runs, receipt);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let branch_receipt = select_most_recent_branch_receipt(all_receipts, target);
+        let running_branch_receipt = branch_receipt
+            .as_ref()
+            .filter(|r| r.status == RunStatus::Running)
+            .cloned();
+
+        // When a branch has both a running receipt and queued tasks, track both.
+        if let Some(receipt) = running_branch_receipt {
+            if matches_filters(&receipt.labels) {
+                push_unique_run(&mut runs, receipt);
+            }
+            for task in all_tasks
+                .iter()
+                .filter(|t| t.branch.as_deref() == Some(target.as_str()))
+            {
+                if matches_filters(&task.labels) {
+                    push_unique_task(&mut tasks, task.clone());
+                }
+            }
+            continue;
+        }
+
+        if let Some(receipt) = find_receipt_in(&running_receipts, target)? {
+            if matches_filters(&receipt.labels) {
+                push_unique_run(&mut runs, receipt);
+            }
+            continue;
+        }
+
+        // Prefer a queued task over a finished receipt on the same branch.
+        let matched_tasks = match_queued_tasks_by_target(all_tasks, target)?;
+        if !matched_tasks.is_empty() {
+            for task in matched_tasks {
+                if matches_filters(&task.labels) {
+                    push_unique_task(&mut tasks, task);
+                }
+            }
+            continue;
+        }
+
+        if let Some(receipt) = branch_receipt {
+            if matches_filters(&receipt.labels) {
+                push_unique_run(&mut runs, receipt);
+            }
+            continue;
+        }
+
+        if let Some(receipt) = find_receipt_in(all_receipts, target)? {
+            if matches_filters(&receipt.labels) {
+                push_unique_run(&mut runs, receipt);
+            }
+            continue;
+        }
+
+        if pool_wt.is_some() {
+            bail!(
+                "Worktree '{}' is not currently claimed by any saisonnier run.",
+                target
+            );
+        }
+
+        bail!("No run or queued task found matching '{}'", target);
+    }
+
+    if tasks.is_empty() && runs.is_empty() {
+        bail!("No queued tasks or runs found matching targets and label filter");
+    }
+
+    Ok(ResolvedTargets { tasks, runs })
+}
+
+fn select_last_finished_receipt<'a>(
+    receipts: &'a [RunReceipt],
+    finished_epochs: &HashMap<String, usize>,
+) -> Option<&'a RunReceipt> {
+    receipts
+        .iter()
+        .filter(|r| r.status != RunStatus::Running)
+        .max_by(|a, b| {
+            let a_epoch = finished_epochs.get(&a.run_id).copied().unwrap_or(0);
+            let b_epoch = finished_epochs.get(&b.run_id).copied().unwrap_or(0);
+            let a_finished = a.finished_at.as_deref().unwrap_or(&a.started_at);
+            let b_finished = b.finished_at.as_deref().unwrap_or(&b.started_at);
+            a_epoch
+                .cmp(&b_epoch)
+                .then_with(|| a_finished.cmp(b_finished))
+                .then_with(|| a.started_at.cmp(&b.started_at))
+                .then_with(|| a.run_id.cmp(&b.run_id))
+        })
+}
+
 pub fn wait_for_target(
     ctx: &ExecutionContext,
     args: &WaitArgs,
     poll_interval: Duration,
 ) -> Result<WaitOutcome> {
+    wait_for_target_with_hook(ctx, args, poll_interval, |_| {})
+}
+
+fn wait_for_target_with_hook<F>(
+    ctx: &ExecutionContext,
+    args: &WaitArgs,
+    poll_interval: Duration,
+    mut on_poll: F,
+) -> Result<WaitOutcome>
+where
+    F: FnMut(usize),
+{
+    let label_filters = parse_label_filters(&args.filter)?;
     let start = Instant::now();
 
-    if let Some(ref target_str) = args.target {
-        let initial_receipt = {
-            let _lock = ctx.store.acquire_tick_lock()?;
-            reconcile_running_receipts(ctx)?;
-            resolve_run_target(ctx, target_str)?
-        };
+    let (mut tracked_task_ids, mut tracked_run_ids, initial_receipt_ids) = {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        reconcile_running_receipts(ctx)?;
+        let all_tasks = ctx.store.list_tasks()?;
+        let all_receipts = ctx.store.list_receipts()?;
+        let initial_receipt_ids: HashSet<String> =
+            all_receipts.iter().map(|r| r.run_id.clone()).collect();
+        let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+        let resolved = resolve_wait_targets_from_snapshot(
+            &ctx.store,
+            &worktrees,
+            &all_tasks,
+            &all_receipts,
+            &args.targets,
+            &label_filters,
+            &args.until,
+        )?;
+        let task_ids: Vec<String> = resolved.tasks.into_iter().map(|t| t.task_id).collect();
+        let run_ids: Vec<String> = resolved.runs.into_iter().map(|r| r.run_id).collect();
+        (task_ids, run_ids, initial_receipt_ids)
+    };
 
-        loop {
-            if let Ok(_lock) = ctx.store.acquire_tick_lock() {
-                let _ = reconcile_running_receipts(ctx);
+    let mut poll_epoch: usize = 0;
+    let mut finished_epochs: HashMap<String, usize> = HashMap::new();
+
+    loop {
+        on_poll(poll_epoch);
+        let tracked_receipts = {
+            let _lock = ctx.store.acquire_tick_lock().ok();
+            let _ = reconcile_running_receipts(ctx);
+
+            // Check find_receipt_by_task_id before task_path so a task popped by tick is not reported as cancelled.
+            let mut remaining_tasks = Vec::with_capacity(tracked_task_ids.len());
+            for task_id in &tracked_task_ids {
+                if let Some(receipt) = ctx.store.find_receipt_by_task_id(task_id)? {
+                    if !tracked_run_ids.contains(&receipt.run_id) {
+                        tracked_run_ids.push(receipt.run_id);
+                    }
+                } else if ctx.store.task_path(task_id).is_file() {
+                    remaining_tasks.push(task_id.clone());
+                } else if let Some(receipt) = ctx.store.find_receipt_by_task_id(task_id)? {
+                    if !tracked_run_ids.contains(&receipt.run_id) {
+                        tracked_run_ids.push(receipt.run_id);
+                    }
+                } else {
+                    bail!("Queued task '{}' was cancelled before starting.", task_id);
+                }
             }
+            tracked_task_ids = remaining_tasks;
 
-            let receipt = ctx.store.read_receipt(&initial_receipt.run_id)?;
-            let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
-            let markers = list_agent_markers(&ctx.git);
-            let marker = resolve_receipt_marker(&receipt, &worktrees, &markers);
-
-            if let Some(outcome) =
-                evaluate_receipt_wait_state(&receipt, marker.as_deref(), &args.until)
-            {
-                return Ok(outcome);
-            }
-
-            if receipt.status != RunStatus::Running {
-                bail!(
-                    "Run '{}' finished with status '{}' before reaching requested --until condition.",
-                    receipt.run_id,
-                    receipt.status.as_str()
-                );
-            }
-
-            if let Some(timeout_secs) = args.timeout {
-                if start.elapsed() >= Duration::from_secs(timeout_secs) {
-                    bail!(
-                        "Timed out after {}s waiting for run '{}'.",
-                        timeout_secs,
-                        receipt.run_id
-                    );
+            if args.targets.is_empty() {
+                let matches_filters = |labels: &Labels| {
+                    label_filters.is_empty() || matches_label_filters(labels, &label_filters)
+                };
+                let all_receipts = ctx.store.list_receipts()?;
+                for r in &all_receipts {
+                    if (r.status == RunStatus::Running || !initial_receipt_ids.contains(&r.run_id))
+                        && matches_filters(&r.labels)
+                        && !tracked_run_ids.contains(&r.run_id)
+                    {
+                        tracked_run_ids.push(r.run_id.clone());
+                        tracked_task_ids.retain(|tid| tid != &r.task_id);
+                    }
+                }
+                for t in ctx.store.list_tasks()? {
+                    let already_promoted = all_receipts.iter().any(|r| r.task_id == t.task_id);
+                    if matches_filters(&t.labels)
+                        && !already_promoted
+                        && !tracked_task_ids.contains(&t.task_id)
+                    {
+                        tracked_task_ids.push(t.task_id);
+                    }
                 }
             }
 
-            thread::sleep(poll_interval);
-        }
-    }
+            let mut receipts = Vec::with_capacity(tracked_run_ids.len());
+            for run_id in &tracked_run_ids {
+                receipts.push(ctx.store.read_receipt(run_id)?);
+            }
+            receipts
+        };
 
-    let mut tracked_ids: Vec<String> = {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        reconcile_running_receipts(ctx)?;
-        ctx.store
-            .list_receipts()?
-            .into_iter()
-            .filter(|r| r.status == RunStatus::Running)
-            .map(|r| r.run_id)
-            .collect()
-    };
-
-    if tracked_ids.is_empty() {
-        bail!("No active saisonnier runs found.");
-    }
-
-    loop {
-        if let Ok(_lock) = ctx.store.acquire_tick_lock() {
-            let _ = reconcile_running_receipts(ctx);
-        }
-
-        let receipts = ctx.store.list_receipts()?;
-        for r in &receipts {
-            if r.status == RunStatus::Running && !tracked_ids.contains(&r.run_id) {
-                tracked_ids.push(r.run_id.clone());
+        for receipt in &tracked_receipts {
+            if receipt.status != RunStatus::Running {
+                finished_epochs
+                    .entry(receipt.run_id.clone())
+                    .or_insert(poll_epoch);
             }
         }
 
         let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
         let markers = list_agent_markers(&ctx.git);
 
-        let mut any_still_running = false;
-        for run_id in &tracked_ids {
-            let Some(receipt) = receipts.iter().find(|r| &r.run_id == run_id) else {
-                continue;
-            };
+        for receipt in &tracked_receipts {
             if receipt.status == RunStatus::Running {
-                any_still_running = true;
-            }
-            let marker = resolve_receipt_marker(receipt, &worktrees, &markers);
-            if let Some(outcome) =
-                evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
-            {
-                return Ok(outcome);
+                let marker = resolve_receipt_marker(receipt, &worktrees, &markers);
+                if let Some(outcome) =
+                    evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
+                {
+                    return Ok(outcome);
+                }
             }
         }
 
-        if !any_still_running {
+        if args.first && until_accepts_finished(&args.until) {
+            for receipt in &tracked_receipts {
+                if receipt.status != RunStatus::Running {
+                    let marker = resolve_receipt_marker(receipt, &worktrees, &markers);
+                    if let Some(outcome) =
+                        evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
+                    {
+                        return Ok(outcome);
+                    }
+                }
+            }
+        }
+
+        let all_done = tracked_task_ids.is_empty()
+            && !tracked_receipts.is_empty()
+            && tracked_receipts
+                .iter()
+                .all(|r| r.status != RunStatus::Running);
+
+        if all_done {
+            if until_accepts_finished(&args.until) {
+                if let Some(last_receipt) =
+                    select_last_finished_receipt(&tracked_receipts, &finished_epochs)
+                {
+                    let marker = resolve_receipt_marker(last_receipt, &worktrees, &markers);
+                    if let Some(outcome) =
+                        evaluate_receipt_wait_state(last_receipt, marker.as_deref(), &args.until)
+                    {
+                        return Ok(outcome);
+                    }
+                }
+            }
+
+            if let [only] = tracked_receipts.as_slice() {
+                bail!(
+                    "Run '{}' finished with status '{}' before reaching requested --until condition.",
+                    only.run_id,
+                    only.status.as_str()
+                );
+            }
             bail!(
-                "All active saisonnier runs finished before reaching requested --until condition."
+                "All matching saisonnier runs finished before reaching requested --until condition."
             );
         }
 
         if let Some(timeout_secs) = args.timeout {
             if start.elapsed() >= Duration::from_secs(timeout_secs) {
-                bail!(
-                    "Timed out after {}s waiting for saisonnier runs.",
-                    timeout_secs
-                );
+                match (tracked_task_ids.as_slice(), tracked_run_ids.as_slice()) {
+                    ([], [run_id]) => {
+                        bail!(
+                            "Timed out after {}s waiting for run '{}'.",
+                            timeout_secs,
+                            run_id
+                        );
+                    }
+                    ([task_id], []) => {
+                        bail!(
+                            "Timed out after {}s waiting for task '{}'.",
+                            timeout_secs,
+                            task_id
+                        );
+                    }
+                    _ => {
+                        bail!(
+                            "Timed out after {}s waiting for saisonnier runs.",
+                            timeout_secs
+                        );
+                    }
+                }
             }
         }
 
+        poll_epoch += 1;
         thread::sleep(poll_interval);
     }
 }
@@ -362,5 +673,468 @@ mod tests {
             assert!(evaluate_receipt_wait_state(&finished, None, &[WaitUntil::Finished]).is_some());
             assert!(evaluate_receipt_wait_state(&finished, None, &[WaitUntil::Waiting]).is_none());
         }
+    }
+
+    #[test]
+    fn test_resolve_wait_targets_precedence_and_label_filters() {
+        use crate::store::{apply_label_spec, generate_sortable_id};
+        use git_core::{WorktreeHead, WorktreeInfo};
+        use std::fs;
+        use std::path::PathBuf;
+
+        let dir = std::env::temp_dir().join(format!(
+            "saisonnier-wait-resolve-test-{}",
+            generate_sortable_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = VignobleStore::from_git_common_dir(&dir);
+        store.ensure_dirs().unwrap();
+
+        let make_labels = |pairs: &[(&str, &str)]| -> Labels {
+            let mut labels = Labels::new();
+            for (k, v) in pairs {
+                apply_label_spec(&mut labels, &format!("{}:{}", k, v)).unwrap();
+            }
+            labels
+        };
+
+        // Historical finished receipt on branch `feat/requeued` with label `feature:stack`.
+        let mut r_old = RunReceipt::sample_for_test(
+            "20261201-0001-old",
+            "syrah",
+            "feat/requeued",
+            RunStatus::Completed,
+        );
+        r_old.task_id = "20261201-0000-old-task".to_string();
+        r_old.started_at = "2026-12-01T00:01:00Z".to_string();
+        r_old.finished_at = Some("2026-12-01T00:02:00Z".to_string());
+        r_old.labels = make_labels(&[("feature", "stack")]);
+        store.write_receipt(&r_old).unwrap();
+
+        // Running receipt on branch `feat/active` with a queued follow-up on the same branch.
+        let mut r_active = RunReceipt::sample_for_test(
+            "20261201-0002-active",
+            "syrah",
+            "feat/active",
+            RunStatus::Running,
+        );
+        r_active.task_id = "20261201-0002-active-task".to_string();
+        r_active.started_at = "2026-12-01T00:03:00Z".to_string();
+        r_active.labels = make_labels(&[("feature", "stack")]);
+        store.write_receipt(&r_active).unwrap();
+
+        // Queued task on `feat/requeued` (should win over `r_old` when targeting `feat/requeued`).
+        let t_requeued = QueuedTask {
+            created_at: "2026-12-01T00:04:00Z".to_string(),
+            branch: Some("feat/requeued".to_string()),
+            labels: make_labels(&[("feature", "stack")]),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0004-requeued", "Requeued task")
+        };
+        store.write_task(&t_requeued).unwrap();
+
+        // Queued follow-up task on `feat/active` (should be tracked alongside `r_active`).
+        let t_active_followup = QueuedTask {
+            created_at: "2026-12-01T00:05:00Z".to_string(),
+            branch: Some("feat/active".to_string()),
+            labels: make_labels(&[("feature", "stack")]),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0005-followup", "Followup on active branch")
+        };
+        store.write_task(&t_active_followup).unwrap();
+
+        let worktrees = vec![
+            WorktreeInfo {
+                path: PathBuf::from("/tmp/syrah"),
+                short_name: "syrah".to_string(),
+                head_sha: "1111111".to_string(),
+                head: WorktreeHead::Detached,
+                is_current: false,
+                is_main: false,
+                locked: Some("saisonnier:20261201-0002-active (feat/active)".to_string()),
+                prunable: None,
+            },
+            WorktreeInfo {
+                path: PathBuf::from("/tmp/merlot"),
+                short_name: "merlot".to_string(),
+                head_sha: "1111111".to_string(),
+                head: WorktreeHead::Detached,
+                is_current: false,
+                is_main: false,
+                locked: None,
+                prunable: None,
+            },
+        ];
+
+        // 1. Branch with both a historical finished receipt and a queued task resolves to the queued task.
+        let by_requeued_branch = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &["feat/requeued".to_string()],
+            &[],
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(by_requeued_branch.tasks, vec![t_requeued.clone()]);
+        assert!(by_requeued_branch.runs.is_empty());
+
+        // 2. Branch with both a Running receipt and a queued task tracks both.
+        let by_active_branch = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &["feat/active".to_string()],
+            &[],
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(by_active_branch.runs, vec![r_active.clone()]);
+        assert_eq!(by_active_branch.tasks, vec![t_active_followup.clone()]);
+
+        // 3. Passing task_id of a task that already started or finished resolves to its RunReceipt.
+        let by_started_task_id = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &["20261201-0002-active-task".to_string()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(by_started_task_id.tasks.is_empty());
+        assert_eq!(by_started_task_id.runs, vec![r_active.clone()]);
+
+        let by_finished_task_id = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &["20261201-0000-old".to_string()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(by_finished_task_id.tasks.is_empty());
+        assert_eq!(by_finished_task_id.runs, vec![r_old.clone()]);
+
+        // 4. Label filter without explicit targets ignores historical finished receipts when queued/running exist.
+        let stack_filter = parse_label_filters(["feature:stack"]).unwrap();
+        let by_filter = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &[],
+            &stack_filter,
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(by_filter.tasks.len(), 2);
+        assert_eq!(by_filter.runs, vec![r_active]);
+
+        // 5. Unclaimed pool worktree preserves the clear error message.
+        let unclaimed_err =
+            resolve_wait_targets_in(&store, &worktrees, &["merlot".to_string()], &[], &[])
+                .unwrap_err();
+        assert_eq!(
+            unclaimed_err.to_string(),
+            "Worktree 'merlot' is not currently claimed by any saisonnier run."
+        );
+
+        // 6. When no queued or running items match a label filter, fallback returns the latest finished receipt if until accepts Finished.
+        store.remove_task(&t_requeued.task_id).unwrap();
+        store.remove_task(&t_active_followup.task_id).unwrap();
+        store.remove_receipt("20261201-0002-active").unwrap();
+
+        let fallback_finished = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &[],
+            &stack_filter,
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(fallback_finished.runs, vec![r_old]);
+
+        // If until does not accept Finished, bail with the filter error.
+        let waiting_only_err = resolve_wait_targets_in(
+            &store,
+            &worktrees,
+            &[],
+            &stack_filter,
+            &[WaitUntil::Waiting],
+        )
+        .unwrap_err();
+        assert_eq!(
+            waiting_only_err.to_string(),
+            "No queued tasks or active saisonnier runs found matching label filter"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wait_for_target_queued_promotion_first_all_cancel_and_timeout() {
+        use crate::config::EffectiveConfig;
+        use crate::store::{apply_label_spec, generate_sortable_id};
+        use git_core::GitRunner;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "saisonnier-wait-loop-test-{}",
+            generate_sortable_id()
+        ));
+        let repo_dir = dir.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "init"]).unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir.clone(),
+            repo_name: "repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        let mut stack_labels = Labels::new();
+        apply_label_spec(&mut stack_labels, "feature:xxx").unwrap();
+
+        // 1. Timeout while a single queued task is on hold formats task timeout cleanly.
+        let held_task = QueuedTask {
+            branch: Some("feat/held-1".to_string()),
+            labels: stack_labels.clone(),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0100-held", "Held task")
+        };
+        store.write_task(&held_task).unwrap();
+
+        let timeout_err = wait_for_target(
+            &ctx,
+            &WaitArgs {
+                targets: vec![held_task.task_id.clone()],
+                timeout: Some(0),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+        )
+        .unwrap_err();
+        assert_eq!(
+            timeout_err.to_string(),
+            format!(
+                "Timed out after 0s waiting for task '{}'.",
+                held_task.task_id
+            )
+        );
+
+        // 2. Cancelling a queued task before starting fails cleanly.
+        let store_for_cancel = store.clone();
+        let task_id_for_cancel = held_task.task_id.clone();
+        let cancel_err = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                targets: vec![held_task.task_id.clone()],
+                until: vec![WaitUntil::Finished],
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch| {
+                if epoch == 1 {
+                    store_for_cancel.remove_task(&task_id_for_cancel).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            cancel_err.to_string(),
+            format!(
+                "Queued task '{}' was cancelled before starting.",
+                held_task.task_id
+            )
+        );
+
+        // 3. Queued task promoted into a RunReceipt and completed resolves wait <task-id> --until finished.
+        store.write_task(&held_task).unwrap();
+        let store_for_promote = store.clone();
+        let task_id_for_promote = held_task.task_id.clone();
+        let labels_for_promote = stack_labels.clone();
+        let promoted_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                targets: vec![held_task.task_id.clone()],
+                until: vec![WaitUntil::Finished],
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch| {
+                if epoch == 1 {
+                    let mut receipt = RunReceipt::sample_for_test(
+                        "20261201-0101-run1",
+                        "syrah",
+                        "feat/held-1",
+                        RunStatus::Completed,
+                    );
+                    receipt.task_id = task_id_for_promote.clone();
+                    receipt.started_at = "2026-12-01T00:01:00Z".to_string();
+                    receipt.finished_at = Some("2026-12-01T00:01:10Z".to_string());
+                    receipt.labels = labels_for_promote.clone();
+                    store_for_promote.write_receipt(&receipt).unwrap();
+                    store_for_promote.remove_task(&task_id_for_promote).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(promoted_outcome.receipt.run_id, "20261201-0101-run1");
+        assert_eq!(promoted_outcome.state, "completed");
+
+        // 4. Filtered wait (--first vs default all) with dynamic discovery of newly enqueued tasks.
+        let t_first = QueuedTask {
+            branch: Some("feat/stack-1".to_string()),
+            labels: stack_labels.clone(),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0201-t1", "Stack task 1")
+        };
+        let t_second = QueuedTask {
+            branch: Some("feat/stack-2".to_string()),
+            labels: stack_labels.clone(),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0202-t2", "Stack task 2")
+        };
+        store.write_task(&t_first).unwrap();
+        store.write_task(&t_second).unwrap();
+
+        let store_for_first = store.clone();
+        let t1_id = t_first.task_id.clone();
+        let labels_for_first = stack_labels.clone();
+        // With --first, wait returns as soon as r1 finishes even though t_second is still queued.
+        let first_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                filter: vec!["feature:xxx".to_string()],
+                until: vec![WaitUntil::Finished],
+                first: true,
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch| {
+                if epoch == 1 {
+                    let mut r1 = RunReceipt::sample_for_test(
+                        "20261201-0211-r1",
+                        "syrah",
+                        "feat/stack-1",
+                        RunStatus::Completed,
+                    );
+                    r1.task_id = t1_id.clone();
+                    r1.started_at = "2026-12-01T00:02:00Z".to_string();
+                    r1.finished_at = Some("2026-12-01T00:02:10Z".to_string());
+                    r1.labels = labels_for_first.clone();
+                    store_for_first.write_receipt(&r1).unwrap();
+                    store_for_first.remove_task(&t1_id).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(first_outcome.receipt.run_id, "20261201-0211-r1");
+        assert!(store.task_path(&t_second.task_id).is_file());
+
+        // Without --first, wait tracks t_second AND dynamically discovers newly enqueued t_third,
+        // returning the last-finished receipt (r3).
+        let store_for_all = store.clone();
+        let t2_id = t_second.task_id.clone();
+        let labels_for_all = stack_labels.clone();
+        let all_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                filter: vec!["feature:xxx".to_string()],
+                until: vec![WaitUntil::Finished],
+                first: false,
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch| match epoch {
+                1 => {
+                    let t_third = QueuedTask {
+                        branch: Some("feat/stack-3".to_string()),
+                        labels: labels_for_all.clone(),
+                        hold: false,
+                        ..QueuedTask::sample_for_test("20261201-0203-t3", "Stack task 3")
+                    };
+                    store_for_all.write_task(&t_third).unwrap();
+                }
+                2 => {
+                    let mut r2 = RunReceipt::sample_for_test(
+                        "20261201-0212-r2",
+                        "syrah",
+                        "feat/stack-2",
+                        RunStatus::Completed,
+                    );
+                    r2.task_id = t2_id.clone();
+                    r2.started_at = "2026-12-01T00:03:00Z".to_string();
+                    r2.finished_at = Some("2026-12-01T00:03:10Z".to_string());
+                    r2.labels = labels_for_all.clone();
+                    store_for_all.write_receipt(&r2).unwrap();
+                    store_for_all.remove_task(&t2_id).unwrap();
+                }
+                3 => {
+                    let mut r3 = RunReceipt::sample_for_test(
+                        "20261201-0213-r3",
+                        "syrah",
+                        "feat/stack-3",
+                        RunStatus::Completed,
+                    );
+                    r3.task_id = "20261201-0203-t3".to_string();
+                    r3.started_at = "2026-12-01T00:04:00Z".to_string();
+                    r3.finished_at = Some("2026-12-01T00:04:10Z".to_string());
+                    r3.labels = labels_for_all.clone();
+                    store_for_all.write_receipt(&r3).unwrap();
+                    store_for_all.remove_task("20261201-0203-t3").unwrap();
+                }
+                _ => {}
+            },
+        )
+        .unwrap();
+        assert_eq!(all_outcome.receipt.run_id, "20261201-0213-r3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_forwarded_wait_args_serializes_filters_first_and_targets() {
+        let forwarded = build_forwarded_wait_args(&WaitArgs {
+            targets: vec!["20261201-0001".to_string(), "feat/stack".to_string()],
+            filter: vec!["feature:xxx".to_string(), "-env:prod".to_string()],
+            until: vec![WaitUntil::Waiting, WaitUntil::Finished],
+            first: true,
+            timeout: Some(30),
+            json: true,
+            parcelle: Some("remote".to_string()),
+        });
+
+        assert_eq!(
+            forwarded,
+            vec![
+                "wait",
+                "--filter",
+                "feature:xxx",
+                "--filter",
+                "-env:prod",
+                "--until",
+                "waiting,finished",
+                "--first",
+                "--timeout",
+                "30",
+                "--json",
+                "--",
+                "20261201-0001",
+                "feat/stack",
+            ]
+        );
     }
 }

@@ -458,7 +458,10 @@ pub fn resolve_target(ctx: &ExecutionContext, target: &str) -> Result<Option<Res
     resolve_target_in(&ctx.store, &worktrees, target)
 }
 
-fn find_queued_tasks_by_target(all_tasks: &[QueuedTask], target: &str) -> Result<Vec<QueuedTask>> {
+pub(crate) fn match_queued_tasks_by_target(
+    all_tasks: &[QueuedTask],
+    target: &str,
+) -> Result<Vec<QueuedTask>> {
     if let Some(exact) = all_tasks.iter().find(|t| t.task_id == target) {
         return Ok(vec![exact.clone()]);
     }
@@ -478,12 +481,23 @@ fn find_queued_tasks_by_target(all_tasks: &[QueuedTask], target: &str) -> Result
         .collect();
     match prefix_matches.as_slice() {
         [only] => Ok(vec![(*only).clone()]),
-        [] => bail!("No queued task found matching '{}'", target),
+        [] => Ok(Vec::new()),
         _ => bail!("Task ID prefix '{}' is ambiguous", target),
     }
 }
 
-fn push_unique_task(tasks: &mut Vec<QueuedTask>, task: QueuedTask) {
+pub(crate) fn find_queued_tasks_by_target(
+    all_tasks: &[QueuedTask],
+    target: &str,
+) -> Result<Vec<QueuedTask>> {
+    let matched = match_queued_tasks_by_target(all_tasks, target)?;
+    if matched.is_empty() {
+        bail!("No queued task found matching '{}'", target);
+    }
+    Ok(matched)
+}
+
+pub(crate) fn push_unique_task(tasks: &mut Vec<QueuedTask>, task: QueuedTask) {
     if !tasks
         .iter()
         .any(|existing| existing.task_id == task.task_id)
@@ -492,7 +506,7 @@ fn push_unique_task(tasks: &mut Vec<QueuedTask>, task: QueuedTask) {
     }
 }
 
-fn push_unique_run(runs: &mut Vec<RunReceipt>, receipt: RunReceipt) {
+pub(crate) fn push_unique_run(runs: &mut Vec<RunReceipt>, receipt: RunReceipt) {
     if !runs
         .iter()
         .any(|existing| existing.run_id == receipt.run_id)

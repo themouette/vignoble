@@ -980,18 +980,20 @@ impl VignobleStore {
 
     pub fn find_receipt(&self, id: &str) -> Result<Option<RunReceipt>> {
         let receipts = self.list_receipts()?;
-        if let Some(exact) = receipts.iter().find(|r| r.run_id == id || r.task_id == id) {
-            return Ok(Some(exact.clone()));
+        find_receipt_in(&receipts, id)
+    }
+
+    pub fn find_receipt_by_task_id(&self, task_id_prefix: &str) -> Result<Option<RunReceipt>> {
+        if task_id_prefix.is_empty() {
+            return Ok(None);
         }
-        let matches: Vec<&RunReceipt> = receipts
-            .iter()
-            .filter(|r| r.run_id.starts_with(id) || r.task_id.starts_with(id))
-            .collect();
-        match matches.as_slice() {
-            [only] => Ok(Some((*only).clone())),
-            [] => Ok(None),
-            _ => bail!("Run ID prefix '{}' is ambiguous", id),
-        }
+        let receipts = self.list_receipts()?;
+        find_receipt_matching(
+            &receipts,
+            |r| r.task_id == task_id_prefix,
+            |r| r.task_id.starts_with(task_id_prefix),
+            &format!("Task ID prefix '{}' is ambiguous", task_id_prefix),
+        )
     }
 
     pub fn find_receipt_by_branch(&self, branch: &str) -> Result<Option<RunReceipt>> {
@@ -1000,6 +1002,32 @@ impl VignobleStore {
         }
         let receipts = self.list_receipts()?;
         Ok(select_most_recent_branch_receipt(&receipts, branch))
+    }
+}
+
+pub fn find_receipt_in(receipts: &[RunReceipt], id: &str) -> Result<Option<RunReceipt>> {
+    find_receipt_matching(
+        receipts,
+        |r| r.run_id == id || r.task_id == id,
+        |r| r.run_id.starts_with(id) || r.task_id.starts_with(id),
+        &format!("Run ID prefix '{}' is ambiguous", id),
+    )
+}
+
+fn find_receipt_matching(
+    receipts: &[RunReceipt],
+    is_exact: impl Fn(&RunReceipt) -> bool,
+    is_prefix: impl Fn(&RunReceipt) -> bool,
+    ambiguous_error: &str,
+) -> Result<Option<RunReceipt>> {
+    if let Some(exact) = receipts.iter().find(|r| is_exact(r)) {
+        return Ok(Some(exact.clone()));
+    }
+    let matches: Vec<&RunReceipt> = receipts.iter().filter(|r| is_prefix(r)).collect();
+    match matches.as_slice() {
+        [only] => Ok(Some((*only).clone())),
+        [] => Ok(None),
+        _ => bail!("{}", ambiguous_error),
     }
 }
 
@@ -1556,5 +1584,71 @@ mod tests {
         );
         assert_eq!(first_line_preview("1234567890", 5), "12345...");
         assert_eq!(first_line_preview("   \n\t ", 10), "");
+    }
+
+    #[test]
+    fn test_find_receipt_by_task_id_exact_unique_prefix_and_ambiguous_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "saisonnier-store-task-id-test-{}",
+            generate_sortable_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = VignobleStore::from_git_common_dir(&dir);
+        store.ensure_dirs().unwrap();
+
+        let mut r1 = RunReceipt::sample_for_test(
+            "20261201-0100-run1",
+            "syrah",
+            "feat/one",
+            RunStatus::Running,
+        );
+        r1.task_id = "20261201-0001-task-alpha".to_string();
+
+        let mut r2 = RunReceipt::sample_for_test(
+            "20261201-0200-run2",
+            "merlot",
+            "feat/two",
+            RunStatus::Completed,
+        );
+        r2.task_id = "20261201-0001-task-beta".to_string();
+
+        store.write_receipt(&r1).unwrap();
+        store.write_receipt(&r2).unwrap();
+
+        // Exact task_id match.
+        let exact = store
+            .find_receipt_by_task_id("20261201-0001-task-alpha")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.run_id, r1.run_id);
+
+        // Unique task_id prefix match.
+        let by_prefix = store
+            .find_receipt_by_task_id("20261201-0001-task-b")
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_prefix.run_id, r2.run_id);
+
+        // Ambiguous task_id prefix error.
+        let ambig_err = store
+            .find_receipt_by_task_id("20261201-0001-task")
+            .unwrap_err();
+        assert_eq!(
+            ambig_err.to_string(),
+            "Task ID prefix '20261201-0001-task' is ambiguous"
+        );
+
+        // Does not match run_id (unlike find_receipt).
+        assert!(store
+            .find_receipt_by_task_id("20261201-0100")
+            .unwrap()
+            .is_none());
+        assert!(store.find_receipt_by_task_id("").unwrap().is_none());
+        assert_eq!(
+            store.find_receipt("20261201-0100").unwrap().unwrap().run_id,
+            r1.run_id
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

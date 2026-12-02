@@ -704,17 +704,45 @@ mod tests {
             "saisonnier",
             "wait",
             "syrah",
+            "merlot",
+            "-f",
+            "feature:auth",
+            "-l",
+            "-env:prod",
             "--until",
             "blocked",
+            "--first",
             "--timeout",
             "15",
         ])
         .unwrap();
         match wait_cmd.command {
             Some(Commands::Wait(args)) => {
-                assert_eq!(args.target.as_deref(), Some("syrah"));
+                assert_eq!(args.targets, vec!["syrah", "merlot"]);
+                assert_eq!(args.filter, vec!["feature:auth", "-env:prod"]);
                 assert_eq!(args.until, vec![wait::WaitUntil::Blocked]);
+                assert!(args.first);
                 assert_eq!(args.timeout, Some(15));
+            }
+            other => panic!("expected Wait, got {:?}", other),
+        }
+
+        let wait_alias_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "wait",
+            "--label",
+            "feature:stack",
+            "--any",
+            "--until",
+            "finished",
+        ])
+        .unwrap();
+        match wait_alias_cmd.command {
+            Some(Commands::Wait(args)) => {
+                assert!(args.targets.is_empty());
+                assert_eq!(args.filter, vec!["feature:stack"]);
+                assert!(args.first);
+                assert_eq!(args.until, vec![wait::WaitUntil::Finished]);
             }
             other => panic!("expected Wait, got {:?}", other),
         }
