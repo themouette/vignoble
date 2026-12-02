@@ -28,6 +28,7 @@ vignoble plugin install       # 1. Install agent skill + status hooks and set de
 
 # Create a worktree if you do not already have one
 cep create                    # 2. Add a worktree to the pool
+cep ls
 
 # Create your first async worker
 saisonnier enqueue "say hi"   # 3. Enqueue your first task
