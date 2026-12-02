@@ -105,6 +105,17 @@ struct HoldTaskRequest {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct HoldRunRequest {
+    #[serde(default)]
+    now: bool,
+    timeout: Option<u64>,
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct UpdateLabelsRequest {
     #[serde(default)]
     labels: Option<Labels>,
@@ -413,6 +424,39 @@ fn dispatch_local_api(
                 serde_json::from_slice(&req.body).context("Invalid JSON body for run labels")?;
             let ctx = state.build_saisonnier_context()?;
             handle_update_run_labels(&ctx, run_id, body, tmux_bin)
+        }
+        ("POST", ["runs", run_id, "hold"]) | ("POST", ["runs", run_id, "pause"]) => {
+            let body: HoldRunRequest = if req.body.is_empty() {
+                HoldRunRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run hold")?
+            };
+            let ctx = state.build_saisonnier_context()?;
+            let mut hold_args = HoldArgs {
+                targets: vec![(*run_id).to_string()],
+                now: body.now,
+                no_tick: true,
+                ..Default::default()
+            };
+            if let Some(timeout) = body.timeout {
+                hold_args.timeout = timeout;
+            }
+            hold::execute_hold(&ctx, &hold_args)?;
+            if !body.no_tick {
+                tick::execute(
+                    &ctx,
+                    &TickArgs {
+                        model: None,
+                        parcelle: None,
+                        inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    },
+                )?;
+            }
+            Ok(json!({
+                "ok": true,
+                "message": format!("Paused run {}", run_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
         }
         ("POST", ["runs", run_id, "cancel"]) => {
             let body: CancelRequest = if req.body.is_empty() {
@@ -909,6 +953,16 @@ fn handle_resume_run(
 
         // Release a clean worktree held by this finished run so the follow-up task can claim it.
         let _ = try_release_run_worktree(ctx, &receipt, false);
+        if let Ok(tasks) = ctx.store.list_tasks() {
+            for existing in tasks {
+                if existing.hold
+                    && (existing.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
+                        || existing.continue_from.as_deref() == Some(receipt.run_id.as_str()))
+                {
+                    let _ = ctx.store.remove_task(&existing.task_id);
+                }
+            }
+        }
 
         enqueue::execute(
             ctx,
