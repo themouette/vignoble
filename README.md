@@ -91,7 +91,7 @@ saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run recei
 # Worker & Run Execution
 saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)
 saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
-saisonnier send <target> "Update tests too"   # Send a prompt to a live interactive worker (pass -w to wait for turn)
+saisonnier send <target> "Update tests too"   # Send a prompt to a live worker or continue a finished/failed/paused run (pass -w to wait)
 saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active tasks need input (❓/💬) or finish (--first for first finished)
 saisonnier logs -f <cep|branch|run-id>        # View or follow (-f) output logs (pass --raw to disable Markdown)
 saisonnier inspect <cep|branch|id>            # Inspect a queued task or run receipt, prompt, and log tail

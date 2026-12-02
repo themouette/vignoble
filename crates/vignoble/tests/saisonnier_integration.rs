@@ -8852,3 +8852,261 @@ fi
         .expect("unrelated receipt must exist");
     assert_eq!(unrelated_receipt.status, RunStatus::Completed);
 }
+
+#[test]
+fn test_failed_run_with_dirty_and_untracked_files_auto_stashes_releases_cep_and_restores_on_send() {
+    let env = TestEnv::setup(&["syrah"]);
+    let send_prompt_log = env._tmp.path().join("send-recovery-prompt.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "recover_worker"
+
+[saisonnier.profiles.recover_worker]
+run = '''
+if [ -z "${{SAISONNIER_CONTINUE_FROM:-}}" ]; then
+    printf "failed tracked edit\n" >> README.md
+    printf "failed staged file\n" > staged-fail.txt
+    git add staged-fail.txt
+    printf "failed untracked file\n" > untracked-fail.txt
+    printf '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"First attempt before failure"}}]}}}}\n' >> "$SAISONNIER_SESSION_PATH"
+    echo "test failure on first attempt" >&2
+    exit 1
+else
+    set -eu
+    printf "%s" "$SAISONNIER_PROMPT" > "{send_prompt_log}"
+    grep -q "failed tracked edit" README.md
+    test "$(cat staged-fail.txt)" = "failed staged file"
+    test "$(cat untracked-fail.txt)" = "failed untracked file"
+    git diff --cached --name-only | grep -q "^staged-fail.txt$"
+    grep -q "First attempt before failure" "$SAISONNIER_SESSION_PATH"
+    git add README.md staged-fail.txt untracked-fail.txt
+    git commit -m "Recover and commit stashed work from failed run"
+fi
+'''
+"#,
+        send_prompt_log = send_prompt_log.display(),
+    ));
+
+    // 1. Enqueue a task that modifies tracked, staged, and untracked files and fails.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/failed-dirty",
+            "-l",
+            "feature:recovery",
+            "Attempt 1 that fails with dirty files",
+        ])
+        .assert()
+        .success();
+
+    let failed_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/failed-dirty")
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_receipt.status, RunStatus::Failed);
+    assert_eq!(failed_receipt.exit_code, Some(1));
+    assert!(failed_receipt.paused_stash_sha.is_some());
+
+    let paused_ref = format!("refs/vignoble/paused/{}", failed_receipt.run_id);
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .is_ok());
+
+    // The terminal cleanup detaches, unlocks, and clears the marker on `syrah`.
+    let syrah_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert_eq!(syrah_wt.head, WorktreeHead::Detached);
+    assert!(syrah_wt.locked.is_none());
+    assert!(!git_core::worktree::is_worktree_dirty(&env.git(), &syrah_wt.path).unwrap());
+    assert_eq!(get_agent_marker(&env.git(), "syrah"), None);
+
+    // `saisonnier inspect syrah` and `saisonnier logs syrah` resolve the failed receipt when `syrah` is unlocked.
+    env.cmd()
+        .args(["inspect", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&failed_receipt.run_id));
+    env.cmd()
+        .args(["logs", "--raw", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("First attempt before failure"));
+
+    // 2. `saisonnier send syrah "..." --wait` continues the failed run on `syrah` and restores the stashed changes.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "send",
+            "--wait",
+            "syrah",
+            "Fix the failure and commit the changes",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("completed"));
+
+    assert_eq!(
+        fs::read_to_string(&send_prompt_log).unwrap(),
+        "Fix the failure and commit the changes"
+    );
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
+        .is_err());
+
+    let parent_after = env.store().read_receipt(&failed_receipt.run_id).unwrap();
+    assert_eq!(parent_after.paused_stash_sha, None);
+
+    let cont_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/failed-dirty")
+        .unwrap()
+        .unwrap();
+    assert_ne!(cont_receipt.run_id, failed_receipt.run_id);
+    assert_eq!(cont_receipt.status, RunStatus::Completed);
+    assert_eq!(
+        cont_receipt.continue_from.as_deref(),
+        Some(failed_receipt.run_id.as_str())
+    );
+    assert_eq!(
+        cont_receipt.labels.values_of("feature"),
+        Some(&["recovery".to_string()][..])
+    );
+}
+
+#[test]
+fn test_send_on_finished_run_enqueues_continuation_and_waits() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "send_worker"
+
+[saisonnier.profiles.send_worker]
+run = '''
+set -eu
+printf '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Handled: %s"}]}}\n' "$SAISONNIER_PROMPT" >> "$SAISONNIER_SESSION_PATH"
+printf "%s\n" "$SAISONNIER_PROMPT" >> history.txt
+git add history.txt
+git commit -q -m "Turn: $SAISONNIER_PROMPT"
+'''
+"#,
+    );
+
+    // 1. Run an initial completed task on `feat/send-cont`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-t",
+            "Initial feature title",
+            "-b",
+            "feat/send-cont",
+            "-l",
+            "feature:send-cont",
+            "Turn 1",
+        ])
+        .assert()
+        .success();
+
+    let first_run = env
+        .store()
+        .find_receipt_by_branch("feat/send-cont")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_run.status, RunStatus::Completed);
+
+    // Stage a held pause task for `first_run.run_id`. `saisonnier send` replaces this held task.
+    let held_pause_task = saisonnier::store::QueuedTask {
+        schema_version: SCHEMA_VERSION,
+        task_id: "20261202-090000-heldpause".to_string(),
+        created_at: "2026-12-02T09:00:00Z".to_string(),
+        title: None,
+        prompt: "Old held pause prompt".to_string(),
+        branch: Some("feat/send-cont".to_string()),
+        base: None,
+        profile: None,
+        model: None,
+        continue_from: Some(first_run.run_id.clone()),
+        labels: Default::default(),
+        hold: true,
+        interactive: false,
+        paused_stash_sha: None,
+        paused_from_run: Some(first_run.run_id.clone()),
+    };
+    env.store().write_task(&held_pause_task).unwrap();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    // 2. `saisonnier send --wait --json` removes the held task, runs the continuation, and prints valid JSON.
+    let send_out = env
+        .cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["send", "--wait", "--json", "feat/send-cont", "Turn 2"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let outcome_json: Value =
+        serde_json::from_slice(&send_out).expect("send --wait --json output must be valid JSON");
+    assert_eq!(outcome_json["state"], json!("completed"));
+    assert_eq!(outcome_json["branch"], json!("feat/send-cont"));
+    assert_eq!(outcome_json["title"], json!("Initial feature title"));
+    assert_eq!(outcome_json["continue_from"], json!(first_run.run_id));
+    assert_eq!(outcome_json["labels"]["feature"], json!(["send-cont"]));
+    assert!(env.store().list_tasks().unwrap().is_empty());
+
+    // 3. Check that a live inline run without a tmux session rejects `saisonnier send`.
+    let live_inline_id = "20261202-095000-liveinline".to_string();
+    let live_inline_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: live_inline_id.clone(),
+        task_id: "20261202-095000-task".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/live-inline".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: first_run.start_sha.clone(),
+        end_sha: None,
+        profile: "send_worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&live_inline_id),
+        log_path: env.store().log_path(&live_inline_id),
+        session_path: env.store().session_path(&live_inline_id),
+        session_id: "00000000-0000-4000-8000-000000000555".to_string(),
+        tmux_session: String::new(),
+        pid: Some(std::process::id()),
+        started_at: "2026-12-02T09:50:00Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&live_inline_receipt).unwrap();
+
+    env.cmd()
+        .args(["send", &live_inline_id, "Do not race live inline worker"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "does not have a live tmux session",
+        ));
+}
