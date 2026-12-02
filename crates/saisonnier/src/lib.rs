@@ -153,7 +153,7 @@ fn colored_after_help() -> String {
          \x20 {bin_name} enqueue \"Add unit tests for auth token refresh\"\n\n\
          \x20 # Send a follow-up prompt and wait for the worker to respond or finish\n\
          \x20 {bin_name} send <cep|branch|run-id> \"Now update the integration tests\" --wait\n\
-         \x20 {bin_name} wait [<cep|branch|run-id>]\n\n\
+         \x20 {bin_name} wait [<cep|branch|task-or-run-id>...] [-f <filter>] [--first]\n\n\
          \x20 # Edit a queued task in $EDITOR or via flags\n\
          \x20 {bin_name} edit <task-id> -b feat/new-branch\n\n\
          \x20 # Follow live logs or inspect a run by cep, branch, or run ID\n\
@@ -256,7 +256,7 @@ pub enum Commands {
     #[command(visible_alias = "prompt")]
     Send(SendArgs),
 
-    /// Wait for a running saisonnier to finish or request input
+    /// Wait for queued tasks or running saisonniers to finish or request input
     Wait(WaitArgs),
 
     /// Claim available ceps for queued tasks and reconcile crashed sessions
