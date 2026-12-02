@@ -181,8 +181,34 @@ pub fn reconcile_running_receipts_with_inline(
     let all_receipts = ctx.store.list_receipts()?;
     let mut crashed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
     let mut completed_for_hooks: Vec<(RunReceipt, PathBuf)> = Vec::new();
+    let mut cached_origin_repo: Option<Option<(String, String)>> = None;
 
     for mut receipt in all_receipts.clone() {
+        if receipt.status != RunStatus::Running {
+            let mut orphaned_released = false;
+            if matches!(receipt.status, RunStatus::Completed | RunStatus::NoChanges)
+                && reconcile_orphaned_finished_worktree(ctx, &worktrees, &receipt)
+            {
+                worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                orphaned_released = true;
+            }
+
+            let prev_status = receipt.status;
+            let branch_updated =
+                reconcile_released_receipt_branch(ctx, &worktrees, &all_receipts, &mut receipt)?;
+            if branch_updated || orphaned_released {
+                reconciled += 1;
+            }
+            if branch_updated
+                && prev_status != RunStatus::Completed
+                && receipt.status == RunStatus::Completed
+            {
+                let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
+                completed_for_hooks.push((receipt, wt_path));
+            }
+            continue;
+        }
+
         let mut session_id_updated = false;
         if let Some(session_path) = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
         {
@@ -196,38 +222,13 @@ pub fn reconcile_running_receipts_with_inline(
             }
         }
 
+        let origin_repo = cached_origin_repo
+            .get_or_insert_with(|| crate::agent::resolve_origin_github_repo(&ctx.git))
+            .as_ref()
+            .map(|(owner, repo)| (owner.as_str(), repo.as_str()));
         let pr_urls_updated =
-            crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
+            crate::agent::sync_receipt_pr_urls_with_origin(&ctx.config, origin_repo, &mut receipt);
         let metadata_updated = session_id_updated || pr_urls_updated;
-
-        if receipt.status != RunStatus::Running {
-            let mut orphaned_released = false;
-            if matches!(receipt.status, RunStatus::Completed | RunStatus::NoChanges)
-                && !is_receipt_process_alive(&receipt)
-                && reconcile_orphaned_finished_worktree(ctx, &worktrees, &receipt)
-            {
-                worktrees = list_worktrees(&ctx.git).unwrap_or_default();
-                orphaned_released = true;
-            }
-
-            let prev_status = receipt.status;
-            let branch_updated =
-                reconcile_released_receipt_branch(ctx, &worktrees, &all_receipts, &mut receipt)?;
-            if metadata_updated && !branch_updated {
-                ctx.store.write_receipt(&receipt)?;
-            }
-            if branch_updated || metadata_updated || orphaned_released {
-                reconciled += 1;
-            }
-            if branch_updated
-                && prev_status != RunStatus::Completed
-                && receipt.status == RunStatus::Completed
-            {
-                let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
-                completed_for_hooks.push((receipt, wt_path));
-            }
-            continue;
-        }
 
         let alive = is_receipt_process_alive(&receipt);
 
@@ -287,9 +288,13 @@ pub fn reconcile_running_receipts_with_inline(
                 false,
             );
             exec::refresh_receipt_metadata(ctx, &mut receipt);
-            if crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt) {
-                let _ = ctx.store.write_receipt(&receipt);
-            }
+        }
+        let origin_repo = cached_origin_repo
+            .get_or_insert_with(|| crate::agent::resolve_origin_github_repo(&ctx.git))
+            .as_ref()
+            .map(|(owner, repo)| (owner.as_str(), repo.as_str()));
+        if crate::agent::sync_receipt_pr_urls_with_origin(&ctx.config, origin_repo, &mut receipt) {
+            let _ = ctx.store.write_receipt(&receipt);
         }
     }
 
@@ -864,6 +869,9 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
     let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) else {
         return false;
     };
+    if is_receipt_process_alive(receipt) {
+        return false;
+    }
 
     let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
     let head_matches = match receipt.end_sha.as_deref() {

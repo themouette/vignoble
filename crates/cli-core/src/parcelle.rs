@@ -674,9 +674,7 @@ pub fn find_local_parcelle_name(
             return None;
         }
         let cfg_path = Path::new(&cfg.path);
-        let matches = cfg_path == main_repo_root
-            || cfg_path == target_canon
-            || canonicalize_or_keep(cfg_path) == target_canon;
+        let matches = cfg_path == main_repo_root || cfg_path == target_canon;
         matches.then_some(name.clone())
     })
 }

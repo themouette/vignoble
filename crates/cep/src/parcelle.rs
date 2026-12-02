@@ -249,7 +249,7 @@ pub fn discover_target_parcelles(
     if let Some(raw_filter) = filter.map(str::trim).filter(|f| !f.is_empty()) {
         if raw_filter == "." {
             if let Some(ref cur_name) = planted_current_name {
-                if let Some(cfg) = registered.get(cur_name) {
+                if let Some(cfg) = normalized_registered.get(cur_name) {
                     return Ok(vec![ResolvedParcelle {
                         name: cur_name.clone(),
                         config: cfg.clone(),
@@ -267,7 +267,7 @@ pub fn discover_target_parcelles(
             );
         }
 
-        if !registered.contains_key(raw_filter) {
+        if !normalized_registered.contains_key(raw_filter) {
             if let Some(implicit) = implicit_current {
                 if implicit.name == raw_filter {
                     return Ok(vec![implicit]);
@@ -275,8 +275,12 @@ pub fn discover_target_parcelles(
             }
         }
 
-        let (resolved_name, cfg) =
-            resolve_parcelle_with_context(registered, raw_filter, Some(cwd), Some(expand_ctx))?;
+        let (resolved_name, cfg) = resolve_parcelle_with_context(
+            &normalized_registered,
+            raw_filter,
+            Some(cwd),
+            Some(expand_ctx),
+        )?;
         let is_current = planted_current_name.as_deref() == Some(resolved_name);
         return Ok(vec![ResolvedParcelle {
             name: resolved_name.to_string(),
@@ -290,7 +294,7 @@ pub fn discover_target_parcelles(
     if let Some(implicit) = implicit_current {
         targets.push(implicit);
     } else if let Some(ref cur_name) = planted_current_name {
-        if let Some(cfg) = registered.get(cur_name) {
+        if let Some(cfg) = normalized_registered.get(cur_name) {
             targets.push(ResolvedParcelle {
                 name: cur_name.clone(),
                 config: cfg.clone(),
@@ -300,7 +304,7 @@ pub fn discover_target_parcelles(
         }
     }
 
-    for (name, cfg) in registered {
+    for (name, cfg) in &normalized_registered {
         if planted_current_name.as_deref() == Some(name.as_str()) {
             continue;
         }

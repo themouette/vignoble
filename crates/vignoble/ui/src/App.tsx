@@ -394,20 +394,27 @@ function matchesSearchAndLabels(
 export function App(): React.ReactElement {
   const [parcelles, setParcelles] = useState<ParcelleEntry[]>([]);
   const [parcellesLoaded, setParcellesLoaded] = useState<boolean>(false);
+  const parcellesLoadedRef = useRef<boolean>(false);
   const [serverVersion, setServerVersion] = useState<string>("");
   const [selectedParcelleId, setSelectedParcelleId] = useState<string | null>(
     () => {
       const raw = new URLSearchParams(window.location.search).get("parcelle");
-      return raw ? raw.trim() || null : null;
+      const initial = raw ? raw.trim() || null : null;
+      setActiveParcelleId(initial);
+      return initial;
     }
   );
   const selectedParcelleIdRef = useRef<string | null>(selectedParcelleId);
   selectedParcelleIdRef.current = selectedParcelleId;
-  const loadStateInFlightRef = useRef(false);
+  const loadStateInFlightParcelleRef = useRef<string | null>(null);
   const loadStatePendingRef = useRef(false);
+  const loadStateSeqRef = useRef(0);
+  const loadParcellesInFlightRef = useRef(false);
   const refreshDetailInFlightRef = useRef<string | null>(null);
 
   const [state, setState] = useState<AppStateResponse | null>(null);
+  const stateRef = useRef<AppStateResponse | null>(null);
+  stateRef.current = state;
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
@@ -447,69 +454,138 @@ export function App(): React.ReactElement {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const loadState = useCallback(async () => {
-    if (loadStateInFlightRef.current) {
+  const loadState = useCallback(async (options?: { force?: boolean }) => {
+    const targetId = selectedParcelleIdRef.current;
+    if (!targetId) {
+      setState(null);
+      setError(null);
+      if (parcellesLoadedRef.current) {
+        setLoading(false);
+      }
+      return;
+    }
+
+    const force = options?.force ?? false;
+    if (
+      !force &&
+      loadStateInFlightParcelleRef.current !== null &&
+      loadStateInFlightParcelleRef.current === targetId
+    ) {
       loadStatePendingRef.current = true;
       return;
     }
-    loadStateInFlightRef.current = true;
-    let targetId: string | null = selectedParcelleIdRef.current;
+
+    loadStatePendingRef.current = false;
+    loadStateInFlightParcelleRef.current = targetId;
+    const seq = ++loadStateSeqRef.current;
+    setActiveParcelleId(targetId);
 
     try {
-      const parcellesResp = await fetchParcelles();
-      setParcelles(parcellesResp.parcelles);
-      setServerVersion(parcellesResp.version);
-      setParcellesLoaded(true);
-
-      targetId = selectedParcelleIdRef.current;
-      if (
-        !targetId ||
-        !parcellesResp.parcelles.some((p) => p.id === targetId)
-      ) {
-        const currentEntry = parcellesResp.parcelles.find((p) => p.is_current);
-        targetId =
-          currentEntry?.id ??
-          parcellesResp.default_parcelle ??
-          parcellesResp.parcelles[0]?.id ??
-          null;
-        selectedParcelleIdRef.current = targetId;
-        setSelectedParcelleId(targetId);
-      }
-      setActiveParcelleId(targetId);
-
-      if (!targetId) {
-        setState(null);
-        setError(null);
-        return;
-      }
-
       const next = await fetchAppState();
-      if (selectedParcelleIdRef.current !== targetId) {
+      if (
+        seq !== loadStateSeqRef.current ||
+        selectedParcelleIdRef.current !== targetId
+      ) {
         return;
       }
       setState(next);
       setError(null);
     } catch (err) {
-      if (!targetId || selectedParcelleIdRef.current === targetId) {
+      if (
+        seq === loadStateSeqRef.current &&
+        selectedParcelleIdRef.current === targetId
+      ) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      loadStateInFlightRef.current = false;
-      if (loadStatePendingRef.current) {
-        loadStatePendingRef.current = false;
-        void loadState();
-      } else if (!targetId || selectedParcelleIdRef.current === targetId) {
-        setLoading(false);
+      if (seq === loadStateSeqRef.current) {
+        loadStateInFlightParcelleRef.current = null;
+        if (
+          loadStatePendingRef.current &&
+          selectedParcelleIdRef.current === targetId
+        ) {
+          loadStatePendingRef.current = false;
+          void loadState();
+        } else if (selectedParcelleIdRef.current === targetId) {
+          setLoading(false);
+        }
       }
     }
   }, []);
+
+  const loadParcelles = useCallback(async () => {
+    if (loadParcellesInFlightRef.current) {
+      return;
+    }
+    loadParcellesInFlightRef.current = true;
+    const prevTargetId = selectedParcelleIdRef.current;
+
+    try {
+      const parcellesResp = await fetchParcelles();
+      setParcelles(parcellesResp.parcelles);
+      setServerVersion(parcellesResp.version);
+      parcellesLoadedRef.current = true;
+      setParcellesLoaded(true);
+
+      const currentTargetId = selectedParcelleIdRef.current;
+      let resolvedId = currentTargetId;
+      if (
+        !resolvedId ||
+        !parcellesResp.parcelles.some((p) => p.id === resolvedId)
+      ) {
+        const currentEntry = parcellesResp.parcelles.find((p) => p.is_current);
+        resolvedId =
+          currentEntry?.id ??
+          parcellesResp.default_parcelle ??
+          parcellesResp.parcelles[0]?.id ??
+          null;
+        selectedParcelleIdRef.current = resolvedId;
+        setSelectedParcelleId(resolvedId);
+        setActiveParcelleId(resolvedId);
+      }
+
+      if (!resolvedId) {
+        loadStateSeqRef.current += 1;
+        loadStateInFlightParcelleRef.current = null;
+        loadStatePendingRef.current = false;
+        setState(null);
+        setError(null);
+        setLoading(false);
+        return;
+      }
+
+      if (resolvedId !== currentTargetId || !prevTargetId) {
+        void loadState({ force: true });
+      }
+    } catch (err) {
+      if (!selectedParcelleIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      }
+    } finally {
+      loadParcellesInFlightRef.current = false;
+    }
+  }, [loadState]);
+
+  useEffect(() => {
+    void loadParcelles();
+    const onFocus = () => {
+      void loadParcelles();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [loadParcelles]);
 
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
 
     const poll = async () => {
-      await loadState();
+      if (selectedParcelleIdRef.current) {
+        await loadState();
+      }
       if (!cancelled) {
         timer = window.setTimeout(() => {
           void poll();
@@ -554,18 +630,42 @@ export function App(): React.ReactElement {
 
   const refreshRunDetail = useCallback(
     async (runId: string, markSeen: boolean) => {
-      if (refreshDetailInFlightRef.current === runId) {
+      const targetParcelleId = selectedParcelleIdRef.current;
+      const inFlightKey = `${targetParcelleId ?? ""}:${runId}`;
+      if (refreshDetailInFlightRef.current === inFlightKey) {
         return;
       }
-      refreshDetailInFlightRef.current = runId;
+      refreshDetailInFlightRef.current = inFlightKey;
       try {
         const detail = await fetchRunDetail(runId, markSeen);
-        if (selectedRunIdRef.current !== runId) {
+        if (
+          selectedParcelleIdRef.current !== targetParcelleId ||
+          selectedRunIdRef.current !== runId
+        ) {
           return;
         }
         setRunDetail(detail);
+        if (markSeen && detail.receipt.seen) {
+          setState((prev) => {
+            if (
+              !prev ||
+              !prev.recent.some((r) => r.run_id === runId && !r.seen)
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              recent: prev.recent.map((r) =>
+                r.run_id === runId ? { ...r, seen: true } : r
+              ),
+            };
+          });
+        }
       } catch (err) {
-        if (selectedRunIdRef.current !== runId) {
+        if (
+          selectedParcelleIdRef.current !== targetParcelleId ||
+          selectedRunIdRef.current !== runId
+        ) {
           return;
         }
         notify(
@@ -573,10 +673,13 @@ export function App(): React.ReactElement {
           "error"
         );
       } finally {
-        if (refreshDetailInFlightRef.current === runId) {
+        if (refreshDetailInFlightRef.current === inFlightKey) {
           refreshDetailInFlightRef.current = null;
         }
-        if (selectedRunIdRef.current === runId) {
+        if (
+          selectedParcelleIdRef.current === targetParcelleId &&
+          selectedRunIdRef.current === runId
+        ) {
           setDetailLoading(false);
         }
       }
@@ -594,10 +697,12 @@ export function App(): React.ReactElement {
       prev?.receipt.run_id === selection.id ? prev : null
     );
     setDetailLoading(true);
-    void refreshRunDetail(selection.id, true).then(() => {
-      void loadState();
-    });
-  }, [selection, refreshRunDetail, loadState]);
+    const currentState = stateRef.current;
+    const isUnseen = currentState
+      ? currentState.recent.some((r) => r.run_id === selection.id && !r.seen)
+      : true;
+    void refreshRunDetail(selection.id, isUnseen);
+  }, [selection, refreshRunDetail]);
 
   const isSelectedRunActive = Boolean(
     selection?.kind === "run" &&
@@ -663,7 +768,7 @@ export function App(): React.ReactElement {
       }${window.location.hash}`;
       window.history.replaceState(null, "", nextUrl);
 
-      void loadState();
+      void loadState({ force: true });
     },
     [parcelles, loadState]
   );
@@ -1485,7 +1590,13 @@ export function App(): React.ReactElement {
             <button
               type="button"
               className="btn btn-sm btn-secondary"
-              onClick={() => void loadState()}
+              onClick={() => {
+                if (selectedParcelleIdRef.current) {
+                  void loadState({ force: true });
+                } else {
+                  void loadParcelles();
+                }
+              }}
             >
               Retry
             </button>
@@ -1523,7 +1634,7 @@ export function App(): React.ReactElement {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void loadState()}
+                onClick={() => void loadParcelles()}
               >
                 ↻ Refresh Parcelles
               </button>

@@ -3,7 +3,7 @@ use anyhow::{bail, Context, Result};
 use cli_core::{
     config::resolve_repo_name,
     parcelle::{
-        infer_local_parcelle_name, load_registered_parcelles, resolve_parcelle,
+        infer_local_parcelle_name, load_registered_parcelles, resolve_parcelle_with_context,
         validate_parcelle_name, ParcelleConfig,
     },
     version::API_VERSION,
@@ -209,7 +209,8 @@ pub(super) fn resolve_request_parcelle(
 
     let expand_ctx = state.path_expand_context()?;
     let registered = load_registered_parcelles(&expand_ctx)?;
-    let (resolved_name, cfg) = resolve_parcelle(&registered, &raw_id)?;
+    let (resolved_name, cfg) =
+        resolve_parcelle_with_context(&registered, &raw_id, Some(&state.cwd), Some(&expand_ctx))?;
     if cfg.is_remote() {
         return Ok(ResolvedParcelleTarget::Remote {
             name: resolved_name.to_string(),
@@ -250,16 +251,7 @@ pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<Parcelle
                 resolve_repo_name(&state.cwd, Some(Path::new(&target.config.path)))
                     .unwrap_or(target.name)
             };
-            let display_path = if is_remote {
-                target.config.path.trim().to_string()
-            } else {
-                let expanded = expand_ctx.expand_path(target.config.path.trim());
-                expanded
-                    .canonicalize()
-                    .unwrap_or(expanded)
-                    .display()
-                    .to_string()
-            };
+            let display_path = target.config.path.trim().to_string();
             ParcelleEntryView {
                 id,
                 name,
