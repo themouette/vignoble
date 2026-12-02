@@ -335,8 +335,14 @@ pre {
   padding: 2px 4px;
 }
 
-.btn-link:hover {
+.btn-link:hover:not(:disabled) {
   text-decoration: underline;
+}
+
+.btn-link:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  text-decoration: none;
 }
 
 /* Worktree Drawer */
@@ -572,6 +578,12 @@ pre {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+}
+
+.group-clean-btn {
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 4px;
 }
 
 .group-add-btn {

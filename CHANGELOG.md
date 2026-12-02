@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `vignoble`: add a per-group `🧹` clean icon button to `vignoble ui` sidebar label group headers to remove `completed` and `no_changes` runs in that group.
 - `vignoble`: add two-stage key and value autocomplete for existing labels across all label input fields in `vignoble ui`.
 - `vignoble` / `saisonnier`: add a post-install onboarding walkthrough to the `Quick Start` sections in `README.md` and `crates/saisonnier/README.md`.
 

@@ -450,7 +450,8 @@ fn dispatch_local_api(
             let body: CleanRequest = if req.body.is_empty() {
                 CleanRequest::default()
             } else {
-                serde_json::from_slice(&req.body).unwrap_or_default()
+                serde_json::from_slice(&req.body)
+                    .context("Invalid JSON body for POST /api/clean")?
             };
             let ctx = state.build_saisonnier_context()?;
             clean::execute(
