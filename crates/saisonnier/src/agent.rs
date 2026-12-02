@@ -1863,16 +1863,30 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
 
         let run_git = |args: &[&str]| {
-            let status = Command::new("git")
+            let output = Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
                 .current_dir(&repo_dir)
                 .args(args)
-                .status()
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
                 .unwrap();
-            assert!(status.success(), "git {:?} failed", args);
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         run_git(&["init", "-b", "main"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
         run_git(&[
             "remote",
             "add",

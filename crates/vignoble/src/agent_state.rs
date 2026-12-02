@@ -47,33 +47,50 @@ pub fn execute_in_dir(cwd: &Path, cmd: &AgentStateCommand) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use git_core::worktree::get_agent_marker;
+    use std::fs;
     use std::process::Command;
     use tempfile::tempdir;
 
-    fn init_repo(dir: &Path) {
-        let run = |args: &[&str]| {
-            Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
-        };
-        run(&["init", "-b", "main"]);
-        run(&["config", "user.email", "test@example.com"]);
-        run(&["config", "user.name", "Test User"]);
-        run(&["commit", "--allow-empty", "-m", "initial"]);
+    pub(crate) fn run_git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    pub(crate) fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        run_git(dir, &["init", "-b", "main"]);
+        run_git(dir, &["config", "user.name", "Test User"]);
+        run_git(dir, &["config", "user.email", "test@example.com"]);
+        run_git(dir, &["config", "commit.gpgsign", "false"]);
+        fs::write(dir.join("README.md"), "initial\n").unwrap();
+        run_git(dir, &["add", "README.md"]);
+        run_git(dir, &["commit", "-m", "Initial commit"]);
     }
 
     #[test]
     fn test_agent_state_set_and_clear_in_repo() {
         let tmp = tempdir().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
         init_repo(&repo_dir);
 
         execute_in_dir(

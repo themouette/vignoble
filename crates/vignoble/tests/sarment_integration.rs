@@ -1,9 +1,11 @@
+mod common;
+
 use assert_cmd::Command;
+use common::{commit_file, run_git, TestGitRepo};
 use predicates::prelude::*;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
-use tempfile::{tempdir, TempDir};
+use std::path::PathBuf;
+use tempfile::TempDir;
 
 struct TestGitEnv {
     _tmp: TempDir,
@@ -14,67 +16,17 @@ struct TestGitEnv {
     sarment_bin: PathBuf,
 }
 
-fn run_git(cwd: &Path, args: &[&str]) {
-    let output = StdCommand::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("failed to execute git");
-    assert!(
-        output.status.success(),
-        "git {:?} failed in {:?}: {}",
-        args,
-        cwd,
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn commit_file(cwd: &Path, filename: &str, content: &str, message: &str) {
-    fs::write(cwd.join(filename), content).unwrap();
-    run_git(cwd, &["add", filename]);
-    run_git(cwd, &["commit", "-m", message]);
-}
-
 impl TestGitEnv {
     fn setup() -> Self {
-        let tmp = tempdir().unwrap();
-        let remote_dir = tmp.path().join("remote.git");
-        let local_dir = tmp.path().join("local");
-        let worktrees_dir = tmp.path().join("worktrees");
-        let bin_dir = tmp.path().join("bin");
-
-        fs::create_dir_all(&remote_dir).unwrap();
-        fs::create_dir_all(&local_dir).unwrap();
+        let repo = TestGitRepo::new("local");
+        let worktrees_dir = repo.tmp.path().join("worktrees");
         fs::create_dir_all(&worktrees_dir).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-
-        let vignoble_src = assert_cmd::cargo::cargo_bin!("vignoble");
-        let sarment_bin = bin_dir.join(format!("sarment{}", std::env::consts::EXE_SUFFIX));
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(vignoble_src, &sarment_bin).unwrap();
-        #[cfg(windows)]
-        fs::copy(vignoble_src, &sarment_bin).unwrap();
-
-        run_git(&remote_dir, &["init", "--bare", "--initial-branch=main"]);
-        run_git(&local_dir, &["init", "--initial-branch=main"]);
-        run_git(
-            &local_dir,
-            &["remote", "add", "origin", remote_dir.to_str().unwrap()],
-        );
-
-        commit_file(&local_dir, "README.md", "initial\n", "Initial commit");
-        run_git(&local_dir, &["push", "-u", "origin", "main"]);
+        let sarment_bin = repo.link_subtool("sarment");
 
         Self {
-            _tmp: tmp,
-            remote_dir,
-            local_dir,
+            _tmp: repo.tmp,
+            remote_dir: repo.remote_dir,
+            local_dir: repo.local_dir,
             worktrees_dir,
             sarment_bin,
         }
@@ -84,6 +36,8 @@ impl TestGitEnv {
         let mut cmd = Command::new(&self.sarment_bin);
         cmd.current_dir(&self.local_dir);
         cmd.env("HOME", self._tmp.path());
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         cmd.env_remove("XDG_CONFIG_HOME");
         cmd
     }
@@ -478,15 +432,7 @@ fn test_multi_remote_stage_branches_fetch_and_protect_local_reference_branches()
 
     // Keep local `main` at the `deploy/prod` commit while `deploy/preprod` and `origin/main`
     // advance further, so local `main` would be claimed by `prod` if not registered as a reference.
-    let prod_main_sha = StdCommand::new("git")
-        .args(["rev-parse", "main"])
-        .current_dir(&env.local_dir)
-        .output()
-        .unwrap();
-    let prod_main_sha = String::from_utf8(prod_main_sha.stdout)
-        .unwrap()
-        .trim()
-        .to_string();
+    let prod_main_sha = run_git(&env.local_dir, &["rev-parse", "main"]);
 
     // Feature 2: deployed to `deploy/preprod`.
     run_git(&env.local_dir, &["checkout", "-b", "feat/in-preprod"]);

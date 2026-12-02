@@ -19,6 +19,8 @@ static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
 fn run_git(cwd: &Path, args: &[&str]) {
     let output = StdCommand::new("git")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
         .args(args)
         .current_dir(cwd)
         .env("GIT_AUTHOR_NAME", "Test User")
@@ -68,6 +70,9 @@ fn test_saisonnier_guard_blocks_claim_detach_release_and_allows_internal_overrid
     let repo_dir = tmp.path().join("my-repo");
     fs::create_dir_all(&repo_dir).unwrap();
     run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
     fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
     run_git(&repo_dir, &["add", "README.md"]);
     run_git(&repo_dir, &["commit", "-m", "initial"]);

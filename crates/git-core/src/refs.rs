@@ -341,16 +341,32 @@ pub fn list_branches_by_merge(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use tempfile::TempDir;
 
-    fn run_git(dir: &Path, args: &[&str]) {
-        let runner = GitRunner::new(dir, false);
-        runner
-            .git(args)
-            .unwrap_or_else(|e| panic!("git {:?} failed: {}", args, e));
+    pub(crate) fn run_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-c")
+            .arg("commit.gpgsign=false")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git execution failed");
+        assert!(
+            output.status.success(),
+            "git {:?} failed in {:?}: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     fn init_repo_with_remotes() -> (TempDir, GitRunner) {
