@@ -185,6 +185,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("mobile-back-btn"));
     assert!(js_bundle.contains("mobile-pane-"));
     assert!(js_bundle.contains("label-autocomplete-menu"));
+    assert!(js_bundle.contains("group-clean-btn"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -194,6 +195,8 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".mobile-back-bar"));
     assert!(css_bundle.contains("@media (max-width: 900px)"));
     assert!(css_bundle.contains(".label-autocomplete-menu"));
+    assert!(css_bundle.contains(".group-clean-btn"));
+    assert!(css_bundle.contains(".btn-link:disabled"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
@@ -902,6 +905,176 @@ git commit -m "Labeled worker commit"
     assert_eq!(child_session.lines().count(), 3);
     assert!(child_session.starts_with(&parent_session));
     assert!(child_session.contains("Handled: Add OAuth PKCE test coverage"));
+    let child_run_id = child_run["run_id"].as_str().unwrap().to_string();
+
+    // 7. Clean finished runs by label filter and run ID.
+    let (enq_auth_code, enq_auth_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("label-test-token"),
+        Some(&json!({
+            "title": "Auth Session Cleanup",
+            "prompt": "Clean expired auth sessions",
+            "branch": "feat/auth-cleanup",
+            "labels": { "feature": ["auth"] },
+            "inline": true
+        })),
+    );
+    assert_eq!(
+        enq_auth_code, 200,
+        "auth run enqueue failed: {}",
+        enq_auth_body
+    );
+    let enq_auth_json: Value = serde_json::from_str(&enq_auth_body).unwrap();
+    let auth_run_id = enq_auth_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["branch"] == "feat/auth-cleanup")
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (enq_unlabeled_code, enq_unlabeled_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("label-test-token"),
+        Some(&json!({
+            "title": "Unlabeled Chore",
+            "prompt": "Update docs chore",
+            "branch": "chore/unlabeled-docs",
+            "labels": { "stage": ["qa"] },
+            "inline": true
+        })),
+    );
+    assert_eq!(
+        enq_unlabeled_code, 200,
+        "unlabeled run enqueue failed: {}",
+        enq_unlabeled_body
+    );
+    let enq_unlabeled_json: Value = serde_json::from_str(&enq_unlabeled_body).unwrap();
+    let unlabeled_run_id = enq_unlabeled_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["branch"] == "chore/unlabeled-docs")
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        enq_unlabeled_json["state"]["recent"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    let (bad_clean_code, _) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("label-test-token"),
+        Some(&json!({ "filter": "feature:auth" })),
+    );
+    assert_eq!(bad_clean_code, 400);
+
+    let (clean_auth_code, clean_auth_body) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("label-test-token"),
+        Some(&json!({ "filter": ["feature:auth"] })),
+    );
+    assert_eq!(
+        clean_auth_code, 200,
+        "clean feature:auth failed: {}",
+        clean_auth_body
+    );
+    let clean_auth_json: Value = serde_json::from_str(&clean_auth_body).unwrap();
+    let remaining_after_auth: Vec<&str> = clean_auth_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining_after_auth.len(), 3);
+    assert!(!remaining_after_auth.contains(&auth_run_id.as_str()));
+    assert!(remaining_after_auth.contains(&run_id.as_str()));
+    assert!(remaining_after_auth.contains(&child_run_id.as_str()));
+    assert!(remaining_after_auth.contains(&unlabeled_run_id.as_str()));
+
+    let (clean_oauth_one_code, clean_oauth_one_body) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("label-test-token"),
+        Some(&json!({
+            "filter": ["feature:oauth"],
+            "ids": [run_id]
+        })),
+    );
+    assert_eq!(
+        clean_oauth_one_code, 200,
+        "clean single oauth run failed: {}",
+        clean_oauth_one_body
+    );
+    let clean_oauth_one_json: Value = serde_json::from_str(&clean_oauth_one_body).unwrap();
+    let remaining_after_oauth_one: Vec<&str> = clean_oauth_one_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining_after_oauth_one.len(), 2);
+    assert!(!remaining_after_oauth_one.contains(&run_id.as_str()));
+    assert!(remaining_after_oauth_one.contains(&child_run_id.as_str()));
+    assert!(remaining_after_oauth_one.contains(&unlabeled_run_id.as_str()));
+
+    let (clean_oauth_rest_code, clean_oauth_rest_body) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("label-test-token"),
+        Some(&json!({ "filter": ["feature:oauth"] })),
+    );
+    assert_eq!(
+        clean_oauth_rest_code, 200,
+        "clean remaining feature:oauth failed: {}",
+        clean_oauth_rest_body
+    );
+    let clean_oauth_rest_json: Value = serde_json::from_str(&clean_oauth_rest_body).unwrap();
+    let remaining_after_oauth_rest: Vec<&str> = clean_oauth_rest_json["state"]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["run_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining_after_oauth_rest, vec![unlabeled_run_id.as_str()]);
+
+    let (clean_unlabeled_code, clean_unlabeled_body) = http_call(
+        port,
+        "POST",
+        "/api/clean",
+        Some("label-test-token"),
+        Some(&json!({ "filter": ["-feature"] })),
+    );
+    assert_eq!(
+        clean_unlabeled_code, 200,
+        "clean -feature failed: {}",
+        clean_unlabeled_body
+    );
+    let clean_unlabeled_json: Value = serde_json::from_str(&clean_unlabeled_body).unwrap();
+    assert_eq!(
+        clean_unlabeled_json["state"]["recent"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[test]
