@@ -21,6 +21,28 @@ eval "$(vignoble shell-init --with-completion)"
 
 ## Quick Start
 
+Run your first `saisonnier` in a Git repository:
+
+```bash
+vignoble plugin install       # 1. Install agent skill + status hooks and set default_profile
+
+# Create a worktree if you do not already have one
+cep create                    # 2. Add a worktree to the pool
+
+# Create your first async worker
+saisonnier enqueue "say hi"   # 3. Enqueue your first task
+
+# monitor your worker
+saisonnier ls
+saisonnier logs -f <your saisonnier run id, branch or worktree>
+
+# attach the sessions and make it interactive
+saisonnier resume             # 4. Attach to the session (or run `vignoble ui` to open the web UI)
+
+# Launch the ui to have a view on what is happening
+vignoble ui
+```
+
 ### `cep` — Long-Living Worktrees
 
 ```bash
