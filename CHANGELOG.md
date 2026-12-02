@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `vignoble` / `saisonnier`: add a post-install onboarding walkthrough to the `Quick Start` sections in `README.md` and `crates/saisonnier/README.md`.
 
 ### Changed
+- `vignoble`: make `vignoble ui` responsive across narrow and mobile viewports with master-detail queue/inspector pane navigation (`← Queue & Runs`), wrapping header/toolbar/card controls, horizontally scrollable inspector tabs, single-column form and metadata grids, and viewport-constrained modals.
 - `saisonnier`: configure `extended-keys on` (`extended-keys-format csi-u`), `set-clipboard on`, `allow-passthrough on`, and `terminal-features` (`*:clipboard`, `xterm-kitty:extkeys`, `screen*:extkeys`, `tmux*:extkeys`) on the managed `tmux -L vignoble` server, and set `PI_CLIPBOARD_OSC52 = "1"` by default in `[saisonnier.profiles.pi.env]`.
 
 ### Fixed

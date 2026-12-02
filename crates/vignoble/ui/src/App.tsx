@@ -511,6 +511,10 @@ export function App(): React.ReactElement {
   } | null>(null);
 
   const [selection, setSelection] = useState<SelectionTarget | null>(null);
+  const [mobilePane, setMobilePane] = useState<"list" | "detail">(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("run") || params.get("task") ? "detail" : "list";
+  });
   const [runDetail, setRunDetail] = useState<RunDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState<boolean>(false);
   const selectedRunIdRef = useRef<string | null>(null);
@@ -836,6 +840,7 @@ export function App(): React.ReactElement {
       setSelectedParcelleId(nextId);
       setActiveParcelleId(nextId);
       setSelection(null);
+      setMobilePane("list");
       setRunDetail(null);
       setState(null);
       setError(null);
@@ -1124,6 +1129,7 @@ export function App(): React.ReactElement {
         !res.state.active.some((r) => r.run_id === selection.id)
       ) {
         setSelection(null);
+        setMobilePane("list");
       }
       notify(res.message, "success");
     } catch (err) {
@@ -1199,7 +1205,10 @@ export function App(): React.ReactElement {
         role="button"
         tabIndex={0}
         className={`list-card ${isSelected ? "selected" : ""}`}
-        onClick={() => setSelection({ kind: "run", id: run.run_id })}
+        onClick={() => {
+          setSelection({ kind: "run", id: run.run_id });
+          setMobilePane("detail");
+        }}
         onKeyDown={(e) => {
           if (
             e.target === e.currentTarget &&
@@ -1207,6 +1216,7 @@ export function App(): React.ReactElement {
           ) {
             e.preventDefault();
             setSelection({ kind: "run", id: run.run_id });
+            setMobilePane("detail");
           }
         }}
       >
@@ -1265,7 +1275,10 @@ export function App(): React.ReactElement {
         role="button"
         tabIndex={0}
         className={`list-card ${isSelected ? "selected" : ""}`}
-        onClick={() => setSelection({ kind: "task", id: task.task_id })}
+        onClick={() => {
+          setSelection({ kind: "task", id: task.task_id });
+          setMobilePane("detail");
+        }}
         onKeyDown={(e) => {
           if (
             e.target === e.currentTarget &&
@@ -1273,6 +1286,7 @@ export function App(): React.ReactElement {
           ) {
             e.preventDefault();
             setSelection({ kind: "task", id: task.task_id });
+            setMobilePane("detail");
           }
         }}
       >
@@ -1314,7 +1328,10 @@ export function App(): React.ReactElement {
         className={`list-card ${isSelected ? "selected" : ""} ${
           !run.seen ? "unread-card" : ""
         }`}
-        onClick={() => setSelection({ kind: "run", id: run.run_id })}
+        onClick={() => {
+          setSelection({ kind: "run", id: run.run_id });
+          setMobilePane("detail");
+        }}
         onKeyDown={(e) => {
           if (
             e.target === e.currentTarget &&
@@ -1322,6 +1339,7 @@ export function App(): React.ReactElement {
           ) {
             e.preventDefault();
             setSelection({ kind: "run", id: run.run_id });
+            setMobilePane("detail");
           }
         }}
       >
@@ -1779,7 +1797,7 @@ export function App(): React.ReactElement {
         </main>
       ) : (
       /* Main Split Workspace */
-      <div className="workspace">
+      <div className={`workspace mobile-pane-${mobilePane}`}>
         {/* Left Sidebar: Queue, Active Workers & Run History */}
         <aside className="sidebar">
           <div className="sidebar-Search">
@@ -2044,11 +2062,17 @@ export function App(): React.ReactElement {
                   next.recent.find((r) => r.task_id === taskId);
                 if (started) {
                   setSelection({ kind: "run", id: started.run_id });
+                  setMobilePane("detail");
                 } else if (!next.queued.some((t) => t.task_id === taskId)) {
                   setSelection(null);
+                  setMobilePane("list");
                 }
               }}
-              onDeleted={() => setSelection(null)}
+              onDeleted={() => {
+                setSelection(null);
+                setMobilePane("list");
+              }}
+              onBackToList={() => setMobilePane("list")}
               notify={notify}
             />
           ) : selection?.kind === "run" ? (
@@ -2072,11 +2096,24 @@ export function App(): React.ReactElement {
                 )
               }
               onRefreshDetail={() => void refreshRunDetail(selection.id, false)}
-              onRemoved={() => setSelection(null)}
+              onRemoved={() => {
+                setSelection(null);
+                setMobilePane("list");
+              }}
+              onBackToList={() => setMobilePane("list")}
               notify={notify}
             />
           ) : (
             <div className="empty-inspector">
+              <div className="mobile-back-bar">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm mobile-back-btn"
+                  onClick={() => setMobilePane("list")}
+                >
+                  ← Queue &amp; Runs
+                </button>
+              </div>
               <div className="empty-icon">🍇</div>
               <h2>Select a queued task or run to inspect</h2>
               <p className="muted-text">
@@ -2129,11 +2166,14 @@ export function App(): React.ReactElement {
             );
             if (newRun) {
               setSelection({ kind: "run", id: newRun.run_id });
+              setMobilePane("detail");
             } else if (newTask) {
               setSelection({ kind: "task", id: newTask.task_id });
+              setMobilePane("detail");
             } else if (nextState.queued.length > 0) {
               const newest = nextState.queued[nextState.queued.length - 1];
               setSelection({ kind: "task", id: newest.task_id });
+              setMobilePane("detail");
             }
           }}
           notify={notify}
@@ -2348,6 +2388,7 @@ interface QueuedTaskInspectorProps {
   onStateUpdate: (state: AppStateResponse) => void;
   onRunStarted: (state: AppStateResponse, taskId: string) => void;
   onDeleted: () => void;
+  onBackToList: () => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
 
@@ -2359,6 +2400,7 @@ function QueuedTaskInspector({
   onStateUpdate,
   onRunStarted,
   onDeleted,
+  onBackToList,
   notify,
 }: QueuedTaskInspectorProps): React.ReactElement {
   const [title, setTitle] = useState<string>(task.title ?? "");
@@ -2514,6 +2556,15 @@ function QueuedTaskInspector({
 
   return (
     <div className="detail-pane">
+      <div className="mobile-back-bar">
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm mobile-back-btn"
+          onClick={onBackToList}
+        >
+          ← Queue &amp; Runs
+        </button>
+      </div>
       <div className="detail-header">
         <div>
           <div className="detail-badges">
@@ -2791,6 +2842,7 @@ interface RunInspectorProps {
   onReceiptUpdated: (receipt: RunReceipt) => void;
   onRefreshDetail: () => void;
   onRemoved: () => void;
+  onBackToList: () => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
 
@@ -2906,6 +2958,7 @@ function RunInspector({
   onReceiptUpdated,
   onRefreshDetail,
   onRemoved,
+  onBackToList,
   notify,
 }: RunInspectorProps): React.ReactElement {
   const [activeTab, setActiveTab] = useState<
@@ -2964,6 +3017,15 @@ function RunInspector({
   if (loading && !detail) {
     return (
       <div className="detail-pane">
+        <div className="mobile-back-bar">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm mobile-back-btn"
+            onClick={onBackToList}
+          >
+            ← Queue &amp; Runs
+          </button>
+        </div>
         <div className="empty-inspector">
           <div className="spinner" />
           <p>Loading run {runId}…</p>
@@ -2975,6 +3037,15 @@ function RunInspector({
   if (!detail) {
     return (
       <div className="detail-pane">
+        <div className="mobile-back-bar">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm mobile-back-btn"
+            onClick={onBackToList}
+          >
+            ← Queue &amp; Runs
+          </button>
+        </div>
         <div className="empty-inspector">
           <p>Run {runId} not found.</p>
         </div>
@@ -3196,6 +3267,15 @@ function RunInspector({
 
   return (
     <div className="detail-pane">
+      <div className="mobile-back-bar">
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm mobile-back-btn"
+          onClick={onBackToList}
+        >
+          ← Queue &amp; Runs
+        </button>
+      </div>
       {/* Header */}
       <div className="detail-header">
         <div className="detail-header-main">
