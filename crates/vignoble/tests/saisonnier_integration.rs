@@ -42,6 +42,7 @@ impl TestEnv {
 
         let saisonnier_bin = repo.link_subtool("saisonnier");
         repo.link_subtool("cep");
+        repo.link_subtool("vignoble");
 
         let tmux_socket = format!(
             "vignoble-test-{}-{}",
@@ -8196,4 +8197,424 @@ path = "/srv/repo"
         .success()
         .stdout("")
         .stderr("");
+}
+
+#[test]
+fn test_hold_active_worker_cooperatively_snapshots_dirty_untracked_releases_cep_and_resumes_on_different_cep(
+) {
+    let env = TestEnv::setup(&["syrah"]);
+    let ready_flag = env._tmp.path().join("coop-ready.flag");
+    let resumed_prompt_log = env._tmp.path().join("resumed-prompt.txt");
+    let hook_log = env._tmp.path().join("coop-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "coop_worker"
+
+[saisonnier.hooks]
+on_completed = 'printf "completed:%s\n" "$SAISONNIER_BRANCH" >> "{hook_log}"'
+on_failed = 'printf "failed:%s\n" "$SAISONNIER_BRANCH" >> "{hook_log}"'
+post_run = 'printf "post_run:%s:%s\n" "$SAISONNIER_BRANCH" "$SAISONNIER_STATUS" >> "{hook_log}"'
+
+[saisonnier.profiles.coop_worker]
+run = '''
+if [ "$SAISONNIER_BRANCH" = "feat/other-task" ]; then
+    echo "other task work" > other.txt
+    git add other.txt
+    git commit -m "Other task commit"
+    exit 0
+fi
+
+if [ -z "${{SAISONNIER_CONTINUE_FROM:-}}" ]; then
+    printf "unstaged modification\n" >> README.md
+    printf "staged content\n" > staged.txt
+    git add staged.txt
+    printf "untracked content\n" > untracked.txt
+    printf '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"First turn before pause"}}]}}}}\n' >> "$SAISONNIER_SESSION_PATH"
+    printf "ready\n" > "{ready_flag}"
+    while ! vignoble agent-state check-pause; do
+        sleep 0.05
+    done
+    exit 0
+else
+    printf "%s" "$SAISONNIER_PROMPT" > "{resumed_prompt_log}"
+    grep -q "unstaged modification" README.md
+    test "$(cat staged.txt)" = "staged content"
+    test "$(cat untracked.txt)" = "untracked content"
+    grep -q "First turn before pause" "$SAISONNIER_SESSION_PATH"
+    git diff --cached --name-only | grep -q "^staged.txt$"
+    printf '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed after unhold on %s"}}]}}}}\n' "$SAISONNIER_CEP" >> "$SAISONNIER_SESSION_PATH"
+    git add README.md staged.txt untracked.txt
+    git commit -m "Commit restored paused work"
+fi
+'''
+"#,
+        hook_log = hook_log.display(),
+        ready_flag = ready_flag.display(),
+        resumed_prompt_log = resumed_prompt_log.display(),
+    ));
+
+    // 1. Enqueue the first task with --no-tick, then run `tick --inline` in a background thread.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/paused-work",
+            "Initial specification for paused work",
+        ])
+        .assert()
+        .success();
+
+    let bin_for_worker = env.saisonnier_bin.clone();
+    let repo_for_worker = env.repo_dir.clone();
+    let home_for_worker = env._tmp.path().to_path_buf();
+    let socket_for_worker = env.tmux_socket.clone();
+    let worker_thread = std::thread::spawn(move || {
+        StdCommand::new(bin_for_worker)
+            .current_dir(repo_for_worker)
+            .env("HOME", home_for_worker)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("VIGNOBLE_TMUX_SOCKET", socket_for_worker)
+            .args(["tick", "--inline"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    });
+
+    let wait_start = std::time::Instant::now();
+    while !ready_flag.is_file() {
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(10),
+            "Timed out waiting for cooperative worker to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // 2. Enqueue a second ready task (`feat/other-task`) while `syrah` is busy.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/other-task",
+            "Second ready task waiting for syrah",
+        ])
+        .assert()
+        .success();
+
+    // 3. Pause `syrah` cooperatively (with `SAISONNIER_RUNNER=inline` so post-hold tick drains `feat/other-task` on `syrah`).
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["hold", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Paused run"));
+
+    let worker_status = worker_thread.join().unwrap();
+    assert!(worker_status.success());
+
+    // Verify `on_failed` and `post_run` did NOT fire for `feat/paused-work`, while `feat/other-task` ran and completed on `syrah`!
+    let hooks_after_hold = fs::read_to_string(&hook_log).unwrap_or_default();
+    assert!(!hooks_after_hold.contains("feat/paused-work"));
+    assert!(hooks_after_hold.contains("completed:feat/other-task"));
+
+    let receipts_after_hold = env.store().list_receipts().unwrap();
+    let paused_receipt = receipts_after_hold
+        .iter()
+        .find(|r| r.branch == "feat/paused-work")
+        .expect("paused receipt must exist");
+    assert_eq!(paused_receipt.status, RunStatus::Paused);
+    assert!(!paused_receipt.pause_requested);
+    assert!(paused_receipt.paused_stash_sha.is_some());
+
+    let paused_ref = format!("refs/vignoble/paused/{}", paused_receipt.run_id);
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .is_ok());
+
+    let queued_after_hold = env.store().list_tasks().unwrap();
+    assert_eq!(queued_after_hold.len(), 1);
+    let held_task = &queued_after_hold[0];
+    assert!(held_task.hold);
+    assert_eq!(
+        held_task.continue_from.as_deref(),
+        Some(paused_receipt.run_id.as_str())
+    );
+    assert_eq!(
+        held_task.paused_from_run.as_deref(),
+        Some(paused_receipt.run_id.as_str())
+    );
+    assert_eq!(held_task.paused_stash_sha, paused_receipt.paused_stash_sha);
+
+    // 4. Add a second cep (`merlot`), lock `syrah` so `unhold` must migrate to `merlot`,
+    //    and unhold using the paused `run_id` (`saisonnier unhold --inline <paused_run_id>`).
+    let merlot_path = env.cep_path("merlot");
+    add_worktree_detached(&env.git(), &merlot_path, Some("origin/main")).unwrap();
+    lock_worktree(&env.git(), &env.cep_path("syrah"), Some("manual-busy")).unwrap();
+
+    env.cmd()
+        .args(["unhold", "--inline", &paused_receipt.run_id])
+        .assert()
+        .success();
+
+    // Verify the resumed run executed on `merlot`, restored staged + unstaged + untracked changes,
+    // deleted `refs/vignoble/paused/<run_id>`, cleared `paused_stash_sha` on the parent receipt,
+    // and passed the focused continuation prompt with the worktree relocation notice.
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
+        .is_err());
+    let reloaded_parent = env.store().read_receipt(&paused_receipt.run_id).unwrap();
+    assert_eq!(reloaded_parent.status, RunStatus::Paused);
+    assert_eq!(reloaded_parent.paused_stash_sha, None);
+
+    let final_receipts = env.store().list_receipts().unwrap();
+    let resumed_receipt = final_receipts
+        .iter()
+        .find(|r| r.branch == "feat/paused-work" && r.run_id != paused_receipt.run_id)
+        .expect("resumed receipt must exist");
+    assert_eq!(resumed_receipt.status, RunStatus::Completed);
+    assert_eq!(resumed_receipt.cep, "merlot");
+    assert_eq!(
+        resumed_receipt.continue_from.as_deref(),
+        Some(paused_receipt.run_id.as_str())
+    );
+
+    let recorded_prompt = fs::read_to_string(&resumed_prompt_log).unwrap();
+    assert!(recorded_prompt
+        .contains("Continue working on the task from where this session was paused."));
+    assert!(recorded_prompt.contains("paused in worktree 'syrah' and resumed in worktree 'merlot'"));
+}
+
+#[test]
+fn test_hold_active_worker_now_interrupts_immediately_without_on_failed_hook() {
+    let env = TestEnv::setup(&["syrah"]);
+    let ready_flag = env._tmp.path().join("now-ready.flag");
+    let hook_log = env._tmp.path().join("now-hooks.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "slow_worker"
+
+[saisonnier.hooks]
+on_failed = 'printf "on_failed:%s\n" "$SAISONNIER_RUN_ID" >> "{hook_log}"'
+post_run = 'printf "post_run:%s:%s\n" "$SAISONNIER_RUN_ID" "$SAISONNIER_STATUS" >> "{hook_log}"'
+
+[saisonnier.profiles.slow_worker]
+run = '''
+printf "dirty work before interrupt\n" > dirty_now.txt
+printf "ready\n" > "{ready_flag}"
+sleep 60
+'''
+"#,
+        hook_log = hook_log.display(),
+        ready_flag = ready_flag.display(),
+    ));
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/interrupt-now",
+            "Long-running task to interrupt immediately",
+        ])
+        .assert()
+        .success();
+
+    let bin_for_worker = env.saisonnier_bin.clone();
+    let repo_for_worker = env.repo_dir.clone();
+    let home_for_worker = env._tmp.path().to_path_buf();
+    let socket_for_worker = env.tmux_socket.clone();
+    let worker_thread = std::thread::spawn(move || {
+        let _ = StdCommand::new(bin_for_worker)
+            .current_dir(repo_for_worker)
+            .env("HOME", home_for_worker)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("VIGNOBLE_TMUX_SOCKET", socket_for_worker)
+            .args(["tick", "--inline"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+
+    let wait_start = std::time::Instant::now();
+    while !ready_flag.is_file() {
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(10),
+            "Timed out waiting for slow worker to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Interrupt immediately via `saisonnier pause --now syrah`.
+    env.cmd()
+        .args(["pause", "--now", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Paused run"));
+
+    worker_thread.join().unwrap();
+
+    // Neither `on_failed` nor `post_run` may fire when a worker is paused.
+    assert!(!hook_log.exists());
+
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let paused = &receipts[0];
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert!(paused.paused_stash_sha.is_some());
+
+    let paused_ref = format!("refs/vignoble/paused/{}", paused.run_id);
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .is_ok());
+
+    // Worktree `syrah` is clean and unlocked.
+    let syrah_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_wt.locked.is_none());
+    assert!(!git_core::worktree::is_worktree_dirty(&env.git(), &syrah_wt.path).unwrap());
+
+    // Cancel the held continuation task by the paused `run_id` and verify the stash ref is deleted.
+    env.cmd()
+        .args(["cancel", &paused.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed queued task"));
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
+        .is_err());
+}
+
+#[test]
+fn test_clean_all_preserves_paused_receipt_referenced_by_held_task() {
+    let env = TestEnv::setup(&["syrah"]);
+    let ready_flag = env._tmp.path().join("clean-ready.flag");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "clean_worker"
+
+[saisonnier.profiles.clean_worker]
+run = '''
+if [ "$SAISONNIER_BRANCH" = "feat/done-run" ]; then
+    echo "done" > done.txt
+    git add done.txt
+    git commit -m "Done"
+    exit 0
+fi
+printf "uncommitted\n" > wip.txt
+printf '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Saved session"}}]}}}}\n' >> "$SAISONNIER_SESSION_PATH"
+printf "ready\n" > "{ready_flag}"
+sleep 60
+'''
+"#,
+        ready_flag = ready_flag.display(),
+    ));
+
+    // 1. Run a completed task first.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/done-run", "Completed task"])
+        .assert()
+        .success();
+
+    // 2. Start a second task and pause it with `--now`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/paused-keep",
+            "Paused task",
+        ])
+        .assert()
+        .success();
+
+    let bin_for_worker = env.saisonnier_bin.clone();
+    let repo_for_worker = env.repo_dir.clone();
+    let home_for_worker = env._tmp.path().to_path_buf();
+    let socket_for_worker = env.tmux_socket.clone();
+    let worker_thread = std::thread::spawn(move || {
+        let _ = StdCommand::new(bin_for_worker)
+            .current_dir(repo_for_worker)
+            .env("HOME", home_for_worker)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("VIGNOBLE_TMUX_SOCKET", socket_for_worker)
+            .args(["tick", "--inline"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+
+    let wait_start = std::time::Instant::now();
+    while !ready_flag.is_file() {
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(10),
+            "Timed out waiting for worker to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    env.cmd()
+        .args(["hold", "--now", "syrah"])
+        .assert()
+        .success();
+    worker_thread.join().unwrap();
+
+    let paused_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.branch == "feat/paused-keep")
+        .unwrap();
+    assert_eq!(paused_receipt.status, RunStatus::Paused);
+    assert!(paused_receipt.session_path.is_file());
+    let paused_ref = format!("refs/vignoble/paused/{}", paused_receipt.run_id);
+
+    // 3. `saisonnier clean --all` removes `feat/done-run` but preserves `paused_receipt` and its session file.
+    env.cmd()
+        .args(["clean", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped run"))
+        .stdout(predicate::str::contains(&paused_receipt.run_id));
+
+    let remaining_receipts = env.store().list_receipts().unwrap();
+    assert_eq!(remaining_receipts.len(), 1);
+    assert_eq!(remaining_receipts[0].run_id, paused_receipt.run_id);
+    assert!(paused_receipt.session_path.is_file());
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .is_ok());
+
+    // 4. `saisonnier clean --all --force` removes the paused receipt and cleans up its stash ref.
+    env.cmd()
+        .args(["clean", "--all", "--force"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed run"));
+    assert!(env.store().list_receipts().unwrap().is_empty());
+    assert!(env
+        .git()
+        .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
+        .is_err());
 }

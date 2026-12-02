@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, AGENT_WARNING_SYMBOL, GREEN_TICK_SYMBOL};
-use git_core::worktree::{list_worktrees, set_agent_marker};
+use git_core::worktree::{delete_paused_worktree_ref, list_worktrees, set_agent_marker};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct CancelArgs {
@@ -73,6 +73,24 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
 
     for task in matched.tasks {
         ctx.store.remove_task(&task.task_id)?;
+        if let Some(parent_id) = task
+            .paused_from_run
+            .as_deref()
+            .or(task.continue_from.as_deref())
+        {
+            let still_referenced = ctx.store.list_tasks().unwrap_or_default().iter().any(|t| {
+                t.paused_from_run.as_deref() == Some(parent_id)
+                    || t.continue_from.as_deref() == Some(parent_id)
+            });
+            if !still_referenced {
+                delete_paused_worktree_ref(&ctx.git, parent_id);
+                if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
+                    if parent.paused_stash_sha.take().is_some() {
+                        let _ = ctx.store.write_receipt(&parent);
+                    }
+                }
+            }
+        }
         println!(
             "{}Removed queued task {}",
             color_str(GREEN_TICK_SYMBOL, "green"),

@@ -973,7 +973,9 @@ fn reconcile_released_receipt_branch(
     all_receipts: &[crate::store::RunReceipt],
     receipt: &mut crate::store::RunReceipt,
 ) -> Result<bool> {
-    if receipt.status != RunStatus::Dirty {
+    if matches!(receipt.status, RunStatus::Paused | RunStatus::Cancelled)
+        || receipt.status != RunStatus::Dirty
+    {
         return Ok(false);
     }
 
@@ -1956,5 +1958,91 @@ mod tests {
             "untracked\n"
         );
         assert!(store.list_tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_reconcile_released_receipt_branch_does_not_overwrite_paused_or_cancelled_receipt() {
+        let tmp = TestDir::new();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "v1\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "v1"]).unwrap();
+        let start_sha = git.git(&["rev-parse", "HEAD"]).unwrap();
+
+        git.git(&["checkout", "-b", "feat/paused-branch"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "v2\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "v2"]).unwrap();
+        let advanced_sha = git.git(&["rev-parse", "HEAD"]).unwrap();
+        git.git(&["checkout", "main"]).unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut paused_receipt = make_receipt(
+            &store,
+            "20261201-0001-paused",
+            "syrah",
+            "feat/paused-branch",
+            RunStatus::Paused,
+            "2026-12-01T00:01:00Z",
+        );
+        paused_receipt.start_sha = start_sha.clone();
+        paused_receipt.end_sha = Some(start_sha.clone());
+        store.write_receipt(&paused_receipt).unwrap();
+
+        let mut cancelled_receipt = make_receipt(
+            &store,
+            "20261201-0002-cancelled",
+            "syrah",
+            "feat/paused-branch",
+            RunStatus::Cancelled,
+            "2026-12-01T00:02:00Z",
+        );
+        cancelled_receipt.start_sha = start_sha.clone();
+        cancelled_receipt.end_sha = Some(start_sha.clone());
+        store.write_receipt(&cancelled_receipt).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        let worktrees = list_worktrees(&git).unwrap();
+        let all_receipts = store.list_receipts().unwrap();
+
+        assert!(!reconcile_released_receipt_branch(
+            &ctx,
+            &worktrees,
+            &all_receipts,
+            &mut paused_receipt
+        )
+        .unwrap());
+        assert_eq!(paused_receipt.status, RunStatus::Paused);
+        assert_eq!(paused_receipt.end_sha.as_deref(), Some(start_sha.as_str()));
+
+        assert!(!reconcile_released_receipt_branch(
+            &ctx,
+            &worktrees,
+            &all_receipts,
+            &mut cancelled_receipt
+        )
+        .unwrap());
+        assert_eq!(cancelled_receipt.status, RunStatus::Cancelled);
+        assert_eq!(
+            cancelled_receipt.end_sha.as_deref(),
+            Some(start_sha.as_str())
+        );
+        assert_ne!(start_sha, advanced_sha);
     }
 }
