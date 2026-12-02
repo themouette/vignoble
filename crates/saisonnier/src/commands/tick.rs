@@ -13,12 +13,12 @@ use clap::Args;
 use git_core::{
     worktree::{
         checkout_branch_in_worktree, get_agent_marker, is_main_worktree_pooled, is_worktree_dirty,
-        list_worktrees, lock_worktree, release_worktree_to_pool, unlock_worktree,
-        worktree_head_sha,
+        list_worktrees, lock_worktree, release_worktree_to_pool, restore_paused_worktree_snapshot,
+        unlock_worktree, worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
 };
-use std::{env, fs};
+use std::env;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct TickArgs {
@@ -125,8 +125,18 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
         }
 
         if inline {
+            let mut stopped = false;
             for run_id in claimed_runs {
                 exec::execute_run(ctx, &run_id, true)?;
+                if let Ok(r) = ctx.store.read_receipt(&run_id) {
+                    if matches!(r.status, RunStatus::Paused | RunStatus::Cancelled) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
             }
         } else {
             break;
@@ -207,9 +217,10 @@ pub(crate) fn claim_and_prepare(
         );
     }
 
-    let parent_receipt = task
+    let mut parent_receipt = task
         .continue_from
         .as_deref()
+        .or(task.paused_from_run.as_deref())
         .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok());
     let model = ctx
         .config
@@ -254,20 +265,63 @@ pub(crate) fn claim_and_prepare(
         return Err(err.into());
     }
 
+    if task.paused_stash_sha.is_some()
+        || task.paused_from_run.is_some()
+        || parent_receipt
+            .as_ref()
+            .is_some_and(|p| p.paused_stash_sha.is_some())
+    {
+        if let Some(parent_id) = task
+            .paused_from_run
+            .as_deref()
+            .or(task.continue_from.as_deref())
+            .or_else(|| parent_receipt.as_ref().map(|p| p.run_id.as_str()))
+        {
+            let stash_sha = task.paused_stash_sha.as_deref().or_else(|| {
+                parent_receipt
+                    .as_ref()
+                    .and_then(|p| p.paused_stash_sha.as_deref())
+            });
+            match restore_paused_worktree_snapshot(&ctx.git, &cep.path, parent_id, stash_sha) {
+                Ok(_) => {
+                    if let Some(ref mut parent) = parent_receipt {
+                        if parent.paused_stash_sha.take().is_some() {
+                            let _ = ctx.store.write_receipt(parent);
+                        }
+                    } else if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
+                        if parent.paused_stash_sha.take().is_some() {
+                            let _ = ctx.store.write_receipt(&parent);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to restore paused worktree snapshot for '{}': {}",
+                        parent_id, err
+                    );
+                }
+            }
+        }
+    }
+
     let start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
     let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
     let log_path = ctx.store.log_path(&run_id);
     let session_path = ctx.store.session_path(&run_id);
     if let Some(ref parent) = parent_receipt {
-        if parent.session_path.is_file() {
-            fs::copy(&parent.session_path, &session_path).with_context(|| {
-                format!(
-                    "Failed to copy parent session {} to {}",
-                    parent.session_path.display(),
-                    session_path.display()
-                )
-            })?;
-        }
+        crate::agent::copy_or_migrate_session_for_continuation(
+            &ctx.config,
+            parent,
+            &session_path,
+            &cep.path,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to copy or migrate parent session for '{}' to {}",
+                parent.run_id,
+                session_path.display()
+            )
+        })?;
     }
     let tmux_session = if inline {
         String::new()

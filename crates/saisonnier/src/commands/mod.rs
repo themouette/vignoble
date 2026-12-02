@@ -1920,5 +1920,41 @@ mod tests {
             git_core::worktree::get_agent_marker(&git, "syrah").as_deref(),
             Some(AGENT_WARNING_SYMBOL)
         );
+
+        // Verify cross-cep resume on a Paused receipt falls back to a free cep, restores snapshot,
+        // clears paused_stash_sha, and removes the held QueuedTask.
+        fs::remove_dir_all(wt_git_dir.join("rebase-merge")).unwrap();
+        git_core::worktree::detach_worktree_head(&git, &wt_dir).unwrap();
+        let merlot_dir = tmp.path().join("merlot");
+        git_core::worktree::add_worktree_detached(&git, &merlot_dir, Some("main")).unwrap();
+
+        let (mut paused_for_resume, held_for_resume) =
+            hold::finalize_paused_run(&ctx, run_id).unwrap();
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        assert_eq!(
+            store.list_tasks().unwrap()[0].task_id,
+            held_for_resume.task_id
+        );
+
+        // syrah is still locked by rebase_run_id, so resume must fall back to merlot.
+        let worktrees = list_worktrees(&git).unwrap();
+        let claimed_cep = resume::select_or_claim_cep_for_resume(
+            &ctx,
+            &worktrees,
+            &mut paused_for_resume,
+            &resume::ResumeBranchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(claimed_cep.short_name, "merlot");
+        assert_eq!(paused_for_resume.paused_stash_sha, None);
+        assert_eq!(
+            fs::read_to_string(merlot_dir.join("README.md")).unwrap(),
+            "modified\n"
+        );
+        assert_eq!(
+            fs::read_to_string(merlot_dir.join("untracked.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(store.list_tasks().unwrap().is_empty());
     }
 }
