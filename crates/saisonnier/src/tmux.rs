@@ -4,7 +4,7 @@ pub use cli_core::{tmux_socket_name, tmux_socket_name_from, DEFAULT_TMUX_SOCKET}
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const DETACH_KEYBINDING: &str = r"C-\";
@@ -380,20 +380,11 @@ fn build_exec_shell_command_with_options(
     interactive: bool,
     model: Option<&str>,
 ) -> String {
-    let resolved_exe = resolve_cli_exe_path(exe_path);
+    let resolved_exe =
+        cli_core::version::resolve_suite_subtool_exe(Some(exe_path), None, "saisonnier");
     let exe_str = resolved_exe.to_string_lossy();
-    let is_saisonnier_bin = resolved_exe
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|name| {
-            let no_ext = name.strip_suffix(".exe").unwrap_or(name);
-            let base = no_ext
-                .strip_suffix("-dev")
-                .or_else(|| no_ext.strip_suffix("-debug"))
-                .unwrap_or(no_ext);
-            base == "saisonnier"
-        })
-        .unwrap_or(false);
+    let is_saisonnier_bin =
+        cli_core::version::invoked_tool_name(&resolved_exe) == Some("saisonnier");
 
     let mut cmd = if is_saisonnier_bin {
         format!("{} exec", shell_quote(&exe_str))
@@ -565,32 +556,6 @@ pub fn send_prompt_to_session_with_program(
     }
 
     Ok(())
-}
-
-pub fn resolve_cli_exe_path(exe_path: &Path) -> PathBuf {
-    if let Some(stem) = exe_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.strip_suffix(".exe").unwrap_or(s))
-    {
-        if let Some((base, hash)) = stem.rsplit_once('-') {
-            if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                for ancestor in exe_path.ancestors().skip(1) {
-                    for candidate_base in [base, "saisonnier", "vignoble"] {
-                        let candidate = ancestor.join(format!(
-                            "{}{}",
-                            candidate_base,
-                            std::env::consts::EXE_SUFFIX
-                        ));
-                        if candidate.is_file() {
-                            return candidate;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    exe_path.to_path_buf()
 }
 
 pub fn tmux_spawn_or_reuse_args(

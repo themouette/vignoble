@@ -11,8 +11,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 use cli_core::{
     config::resolve_repo_name,
     ui::{
-        color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL,
-        RUN_UNREAD_SYMBOL,
+        color_str, exit_on_cli_result, format_config_help_section, AGENT_BLOCKED_SYMBOL,
+        AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL,
     },
 };
 use commands::{
@@ -43,34 +43,13 @@ use std::{
 };
 use store::VignobleStore;
 
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
+
 fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
     let active_paths = discover_config_paths(&cwd, main_repo_root.as_deref());
-
-    if active_paths.is_empty() {
-        format!(
-            "Configuration:\n\
-             \x20 No configuration file found (using built-in defaults).\n\
-             \x20 You can configure saisonnier in:\n\
-             \x20   - {} or {} (global)\n\
-             \x20   - {} or {} (local directory or any parent directory)",
-            color_str("~/.config/vignoble/config.toml", "cyan"),
-            color_str("~/.config/vignoble.toml", "cyan"),
-            color_str("./.vignoble", "cyan"),
-            color_str("./.vignoble.toml", "cyan"),
-        )
-    } else {
-        let list = active_paths
-            .iter()
-            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Configuration files in use (lowest to highest precedence):\n{}",
-            list
-        )
-    }
+    format_config_help_section(&active_paths, true)
 }
 
 fn grouped_commands_help() -> String {
@@ -147,7 +126,7 @@ fn status_format_and_symbols_help_section() -> String {
         AGENT_WAITING_SYMBOL,
         RUN_UNREAD_SYMBOL,
         color_str("✔", "green"),
-        color_str("⚠️", "orange"),
+        color_str(AGENT_WARNING_SYMBOL, "orange"),
         color_str("✖", "red"),
     )
 }
@@ -202,7 +181,7 @@ fn top_level_help_template() -> String {
 #[derive(Parser, Debug)]
 #[command(
     name = "saisonnier",
-    version = env!("SAISONNIER_VERSION"),
+    version = VERSION,
     about = "Run autonomous coding-agent tasks across a pool of cep worktrees",
     help_template = top_level_help_template(),
     after_help = colored_after_help()
@@ -509,29 +488,12 @@ where
     let collected: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if let Some((debug, exec_args)) = try_parse_internal_exec(&collected) {
         let res = build_local_context(debug).and_then(|ctx| exec::execute(&ctx, &exec_args));
-        if let Err(err) = res {
-            if debug {
-                eprintln!("{:?}", err);
-            } else {
-                eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
-            }
-            std::process::exit(1);
-        }
-        std::process::exit(0);
+        exit_on_cli_result(res, debug);
     }
 
     let cli = Cli::parse_from(collected);
     let debug = cli.debug;
-
-    if let Err(err) = run(cli) {
-        if debug {
-            eprintln!("{:?}", err);
-        } else {
-            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
-        }
-        std::process::exit(1);
-    }
-    std::process::exit(0);
+    exit_on_cli_result(run(cli), debug)
 }
 
 #[cfg(test)]

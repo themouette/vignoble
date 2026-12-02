@@ -274,7 +274,10 @@ run = "true"
         .clone();
 
     let state_json: Value = serde_json::from_slice(&get_out).unwrap();
-    assert_eq!(state_json["version"], json!(env!("VIGNOBLE_VERSION")));
+    assert_eq!(
+        state_json["version"],
+        json!(cli_core::version::SUITE_VERSION)
+    );
     assert_eq!(
         state_json["api_version"],
         json!(cli_core::version::API_VERSION)
@@ -312,7 +315,10 @@ run = "true"
 
     let post_json: Value = serde_json::from_slice(&post_out).unwrap();
     assert_eq!(post_json["ok"], json!(true));
-    assert_eq!(post_json["version"], json!(env!("VIGNOBLE_VERSION")));
+    assert_eq!(
+        post_json["version"],
+        json!(cli_core::version::SUITE_VERSION)
+    );
     assert_eq!(
         post_json["api_version"],
         json!(cli_core::version::API_VERSION)
@@ -358,7 +364,7 @@ run = "true"
         .clone();
 
     let err_json: Value = serde_json::from_slice(&err_out).unwrap();
-    assert_eq!(err_json["version"], json!(env!("VIGNOBLE_VERSION")));
+    assert_eq!(err_json["version"], json!(cli_core::version::SUITE_VERSION));
     assert_eq!(
         err_json["api_version"],
         json!(cli_core::version::API_VERSION)

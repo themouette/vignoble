@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use clap::Args;
-use cli_core::ui::{color_str, RUN_UNREAD_SYMBOL};
+use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL};
 use git_core::worktree::list_agent_markers;
 use serde::Serialize;
 
@@ -171,7 +171,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         println!("{}", color_str("Active saisonniers:", "bold"));
         for item in &active {
             let r = &item.receipt;
-            let marker = item.marker.as_deref().unwrap_or("🤖");
+            let marker = item.marker.as_deref().unwrap_or(AGENT_WORKING_SYMBOL);
             let elapsed = item
                 .elapsed_secs
                 .map(format_duration)
@@ -332,12 +332,10 @@ fn short_sha(sha: &str) -> &str {
 }
 
 fn marker_attention_priority(marker: Option<&str>) -> u8 {
-    match marker.unwrap_or("🤖") {
-        "❓" => 0,
-        "💬" => 1,
-        "🤖" => 2,
-        _ => 3,
-    }
+    marker
+        .map(AgentMarker::from_raw)
+        .unwrap_or(AgentMarker::Working)
+        .attention_priority()
 }
 
 fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {

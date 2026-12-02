@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
+use cli_core::ui::{AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL};
 use git_core::worktree::{
     clear_agent_marker, detach_worktree_head_with_retry, is_worktree_dirty, list_worktrees,
     set_agent_marker, unlock_worktree, worktree_head_sha,
@@ -126,9 +127,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
     };
 
     let initial_marker = if args.resume || (is_interactive && prompt.is_empty()) {
-        cli_core::ui::AGENT_WAITING_SYMBOL
+        AGENT_WAITING_SYMBOL
     } else {
-        cli_core::ui::AGENT_WORKING_SYMBOL
+        AGENT_WORKING_SYMBOL
     };
     set_agent_marker(&ctx.git, &receipt.cep, initial_marker)?;
 
@@ -402,7 +403,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         ctx.store.write_receipt(&receipt)?;
 
         if matches!(receipt.status, RunStatus::Dirty | RunStatus::Failed) {
-            let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+            let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
         }
     }
 
@@ -428,7 +429,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 );
                 eprint!("{}", msg);
                 append_to_log_file(&receipt.log_path, msg.as_bytes());
-                let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+                let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
             } else {
                 match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
                     Ok(()) => {
@@ -456,7 +457,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                         );
                         eprint!("{}", msg);
                         append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        let _ = set_agent_marker(&ctx.git, &receipt.cep, "⚠️");
+                        let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
                     }
                 }
             }

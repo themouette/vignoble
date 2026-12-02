@@ -1,5 +1,6 @@
 use console::Style;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use termimad::{
     crossterm::style::Attribute, rgb, Alignment, CompoundStyle, LineStyle, MadSkin, StyledChar,
@@ -16,7 +17,52 @@ pub const RED_CROSS_SYMBOL: &str = "✘ ";
 pub const AGENT_WORKING_SYMBOL: &str = "🤖";
 pub const AGENT_BLOCKED_SYMBOL: &str = "❓";
 pub const AGENT_WAITING_SYMBOL: &str = "💬";
+pub const AGENT_WARNING_SYMBOL: &str = "⚠️";
 pub const RUN_UNREAD_SYMBOL: &str = "✨";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMarker {
+    Working,
+    Blocked,
+    Waiting,
+    Warning,
+    Custom(String),
+}
+
+impl AgentMarker {
+    pub fn from_raw(raw: &str) -> Self {
+        match raw.trim() {
+            AGENT_WORKING_SYMBOL => Self::Working,
+            AGENT_BLOCKED_SYMBOL => Self::Blocked,
+            AGENT_WAITING_SYMBOL => Self::Waiting,
+            AGENT_WARNING_SYMBOL => Self::Warning,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Working => AGENT_WORKING_SYMBOL,
+            Self::Blocked => AGENT_BLOCKED_SYMBOL,
+            Self::Waiting => AGENT_WAITING_SYMBOL,
+            Self::Warning => AGENT_WARNING_SYMBOL,
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn attention_priority(&self) -> u8 {
+        match self {
+            Self::Blocked => 0,
+            Self::Waiting => 1,
+            Self::Working => 2,
+            Self::Warning | Self::Custom(_) => 3,
+        }
+    }
+
+    pub fn needs_user_attention(&self) -> bool {
+        matches!(self, Self::Blocked | Self::Waiting)
+    }
+}
 
 pub fn sync_symbols_help_section() -> String {
     format!(
@@ -44,6 +90,62 @@ pub fn agent_symbols_help_section() -> String {
          \x20 * {} : coding agent is idle or waiting for user input",
         AGENT_WORKING_SYMBOL, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL,
     )
+}
+
+pub fn format_config_help_section(
+    active_paths: &[PathBuf],
+    include_parcelles_toml: bool,
+) -> String {
+    if active_paths.is_empty() {
+        let parcelles_line = if include_parcelles_toml {
+            format!(
+                "\n  - {} (dynamic parcelle registry)",
+                color_str("~/.config/vignoble/parcelles.toml", "cyan"),
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "Configuration:\n\
+             \x20 No configuration file found (using built-in defaults).\n\
+             \x20 You can configure vignoble in:\n\
+             \x20   - {} or {} (global){}\n\
+             \x20   - {} (per-repository)\n\
+             \x20   - {} or {} (local directory or any parent directory)",
+            color_str("~/.config/vignoble/config.toml", "cyan"),
+            color_str("~/.config/vignoble.toml", "cyan"),
+            parcelles_line,
+            color_str("~/.config/vignoble/repos/<repo>.toml", "cyan"),
+            color_str("./.vignoble", "cyan"),
+            color_str("./.vignoble.toml", "cyan"),
+        )
+    } else {
+        let list = active_paths
+            .iter()
+            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Configuration files in use (lowest to highest precedence):\n{}",
+            list
+        )
+    }
+}
+
+/// Print `Err` to stderr and terminate the process with exit code 0 on `Ok` or 1 on `Err`.
+pub fn exit_on_cli_result<E: std::fmt::Display + std::fmt::Debug>(
+    result: std::result::Result<(), E>,
+    debug: bool,
+) -> ! {
+    if let Err(err) = result {
+        if debug {
+            eprintln!("{:?}", err);
+        } else {
+            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
+        }
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 pub fn color_str(text: &str, color_name: &str) -> String {
@@ -209,6 +311,72 @@ mod tests {
         assert!(section.contains(AGENT_WORKING_SYMBOL));
         assert!(section.contains(AGENT_BLOCKED_SYMBOL));
         assert!(section.contains(AGENT_WAITING_SYMBOL));
+    }
+
+    #[test]
+    fn test_format_config_help_section_with_and_without_parcelles_toml() {
+        let without_parcelles = format_config_help_section(&[], false);
+        assert!(without_parcelles.contains("No configuration file found"));
+        assert!(without_parcelles.contains("~/.config/vignoble/config.toml"));
+        assert!(without_parcelles.contains("~/.config/vignoble.toml"));
+        assert!(!without_parcelles.contains("~/.config/vignoble/parcelles.toml"));
+        assert!(without_parcelles.contains("~/.config/vignoble/repos/<repo>.toml"));
+        assert!(without_parcelles.contains("./.vignoble"));
+        assert!(without_parcelles.contains("./.vignoble.toml"));
+
+        let with_parcelles = format_config_help_section(&[], true);
+        assert!(with_parcelles.contains("~/.config/vignoble/config.toml"));
+        assert!(with_parcelles.contains("~/.config/vignoble/parcelles.toml"));
+        assert!(with_parcelles.contains("~/.config/vignoble/repos/<repo>.toml"));
+        assert!(with_parcelles.contains("./.vignoble"));
+        assert!(with_parcelles.contains("./.vignoble.toml"));
+
+        let active = vec![
+            PathBuf::from("/Users/dev/.config/vignoble/config.toml"),
+            PathBuf::from("/repo/.vignoble.toml"),
+        ];
+        let active_section = format_config_help_section(&active, true);
+        assert!(active_section
+            .starts_with("Configuration files in use (lowest to highest precedence):"));
+        assert!(active_section.contains("/Users/dev/.config/vignoble/config.toml"));
+        assert!(active_section.contains("/repo/.vignoble.toml"));
+    }
+
+    #[test]
+    fn test_agent_marker_parsing_priority_and_attention() {
+        let working = AgentMarker::from_raw("🤖");
+        assert_eq!(working, AgentMarker::Working);
+        assert_eq!(working.as_str(), AGENT_WORKING_SYMBOL);
+        assert_eq!(working.attention_priority(), 2);
+        assert!(!working.needs_user_attention());
+
+        let blocked = AgentMarker::from_raw(" ❓ ");
+        assert_eq!(blocked, AgentMarker::Blocked);
+        assert_eq!(blocked.as_str(), AGENT_BLOCKED_SYMBOL);
+        assert_eq!(blocked.attention_priority(), 0);
+        assert!(blocked.needs_user_attention());
+
+        let waiting = AgentMarker::from_raw("💬");
+        assert_eq!(waiting, AgentMarker::Waiting);
+        assert_eq!(waiting.as_str(), AGENT_WAITING_SYMBOL);
+        assert_eq!(waiting.attention_priority(), 1);
+        assert!(waiting.needs_user_attention());
+
+        let warning = AgentMarker::from_raw("⚠️");
+        assert_eq!(warning, AgentMarker::Warning);
+        assert_eq!(warning.as_str(), AGENT_WARNING_SYMBOL);
+        assert_eq!(warning.attention_priority(), 3);
+        assert!(!warning.needs_user_attention());
+
+        let custom = AgentMarker::from_raw("🔧");
+        assert_eq!(custom, AgentMarker::Custom("🔧".to_string()));
+        assert_eq!(custom.as_str(), "🔧");
+        assert_eq!(custom.attention_priority(), 3);
+        assert!(!custom.needs_user_attention());
+
+        assert!(blocked.attention_priority() < waiting.attention_priority());
+        assert!(waiting.attention_priority() < working.attention_priority());
+        assert!(working.attention_priority() < warning.attention_priority());
     }
 
     #[test]

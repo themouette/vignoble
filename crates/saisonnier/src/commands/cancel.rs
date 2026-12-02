@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use clap::Args;
-use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use cli_core::ui::{color_str, AGENT_WARNING_SYMBOL, GREEN_TICK_SYMBOL};
 use git_core::worktree::{
     clear_agent_marker, detach_worktree_head, is_worktree_dirty, list_worktrees, set_agent_marker,
     unlock_worktree,
@@ -130,7 +130,7 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
                     clear_agent_marker(&ctx.git, &wt.short_name)?;
                     released_cep = Some(wt.short_name.clone());
                 } else {
-                    set_agent_marker(&ctx.git, &wt.short_name, "⚠️")?;
+                    set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL)?;
                 }
             }
         }
@@ -145,10 +145,11 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
             );
         } else {
             println!(
-                "{}Cancelled run {} (worktree {} preserved with ⚠️)",
+                "{}Cancelled run {} (worktree {} preserved with {})",
                 color_str(GREEN_TICK_SYMBOL, "green"),
                 color_str(&receipt.run_id, "cyan"),
-                color_str(&receipt.cep, "yellow")
+                color_str(&receipt.cep, "yellow"),
+                AGENT_WARNING_SYMBOL
             );
         }
     }

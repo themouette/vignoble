@@ -15,8 +15,8 @@ use cli_core::{
     },
     ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
     ui::{
-        agent_symbols_help_section, color_str, sync_symbols_help_section, GREEN_TICK_SYMBOL,
-        RED_CROSS_SYMBOL,
+        agent_symbols_help_section, color_str, exit_on_cli_result, format_config_help_section,
+        sync_symbols_help_section, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL,
     },
     update::{self, UpdateArgs},
 };
@@ -32,7 +32,7 @@ use postinstall::PostinstallArgs;
 use std::{collections::BTreeMap, env, ffi::OsString, path::Path, process::Command, thread};
 use ui::UiArgs;
 
-pub const VERSION: &str = env!("VIGNOBLE_VERSION");
+pub const VERSION: &str = cli_core::version::SUITE_VERSION;
 pub const RETIRED_PARCELLE_ERROR: &str =
     "'parcelle' has been folded into 'vignoble' and 'cep'. Use 'vignoble list|plant|uproot|visit' and 'cep -P <parcelle>' (or '<parcelle>:<cep>').";
 
@@ -241,29 +241,7 @@ fn config_help_section() -> String {
     let cwd = env::current_dir().unwrap_or_default();
     let main_repo_root = GitRunner::new(&cwd, false).main_repo_root().ok();
     let active_paths = discover_cascading_paths(VIGNOBLE_APP_NAME, &cwd, main_repo_root.as_deref());
-
-    if active_paths.is_empty() {
-        format!(
-            "Configuration:\n\
-             \x20 No configuration file found (using built-in defaults).\n\
-             \x20 You can configure vignoble in:\n\
-             \x20   - {} or {} (global)\n\
-             \x20   - {} (dynamic parcelle registry)",
-            color_str("~/.config/vignoble/config.toml", "cyan"),
-            color_str("~/.config/vignoble.toml", "cyan"),
-            color_str("~/.config/vignoble/parcelles.toml", "cyan"),
-        )
-    } else {
-        let list = active_paths
-            .iter()
-            .map(|p| format!("  * {}", color_str(&p.display().to_string(), "cyan")))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "Configuration files in use (lowest to highest precedence):\n{}",
-            list
-        )
-    }
+    format_config_help_section(&active_paths, true)
 }
 
 fn grouped_commands_help() -> String {
@@ -418,21 +396,7 @@ pub enum Commands {
     External(Vec<OsString>),
 }
 
-/// Extract the invoked binary stem from `argv[0]`, stripping `.exe` and `-dev` / `-debug` suffixes
-/// (for example `"cep"` from `"/usr/local/bin/cep-dev"` or `"sarment"` from `"sarment-debug"`).
-pub fn invoked_tool_name(arg0: &Path) -> Option<&str> {
-    let raw = arg0.to_str()?;
-    let file_name = raw.rsplit(['/', '\\']).next()?;
-    if file_name.is_empty() {
-        return None;
-    }
-    let no_ext = file_name.strip_suffix(".exe").unwrap_or(file_name);
-    let base = no_ext
-        .strip_suffix("-dev")
-        .or_else(|| no_ext.strip_suffix("-debug"))
-        .unwrap_or(no_ext);
-    Some(base)
-}
+pub use cli_core::version::invoked_tool_name;
 
 fn exit_retired_parcelle() -> ! {
     eprintln!(
@@ -466,15 +430,7 @@ fn main() {
 
     let cli = Cli::parse_from(args);
     let debug = cli.debug;
-
-    if let Err(err) = run(cli) {
-        if debug {
-            eprintln!("{:?}", err);
-        } else {
-            eprintln!("{}", color_str(&format!("Error: {}", err), "red"));
-        }
-        std::process::exit(1);
-    }
+    exit_on_cli_result(run(cli), debug);
 }
 
 fn run(cli: Cli) -> Result<()> {
