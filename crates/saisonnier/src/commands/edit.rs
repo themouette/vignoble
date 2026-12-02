@@ -604,25 +604,22 @@ fn edit_prompt_in_editor(task_id: &str, current_prompt: &str) -> Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SCHEMA_VERSION;
 
     fn sample_task() -> QueuedTask {
         let mut labels = Labels::new();
         apply_label_specs(&mut labels, ["env:staging", "feature:auth"]).unwrap();
         QueuedTask {
-            schema_version: SCHEMA_VERSION,
-            task_id: "20261129-0001-abcdef".to_string(),
             created_at: "2026-11-29T00:00:00Z".to_string(),
             title: Some("OAuth Login".to_string()),
-            prompt: "Implement OAuth login\nWith refresh tokens\n".to_string(),
             branch: Some("feat/oauth".to_string()),
             base: Some("origin/main".to_string()),
             profile: Some("pi".to_string()),
             model: Some("opus".to_string()),
-            continue_from: None,
             labels,
-            hold: false,
-            interactive: false,
+            ..QueuedTask::sample_for_test(
+                "20261129-0001-abcdef",
+                "Implement OAuth login\nWith refresh tokens\n",
+            )
         }
     }
 

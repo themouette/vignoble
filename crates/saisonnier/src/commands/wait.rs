@@ -295,39 +295,13 @@ pub fn print_outcome(outcome: &WaitOutcome, json: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SCHEMA_VERSION;
     use cli_core::ui::{AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WORKING_SYMBOL};
-    use std::path::PathBuf;
 
     fn sample_receipt(status: RunStatus) -> RunReceipt {
         RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: "20261130-0001-a1b2c3".to_string(),
-            task_id: "20261130-0001-task".to_string(),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: "feat/wait-test".to_string(),
-            base: Some("origin/main".to_string()),
-            start_sha: "1111111".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
-            prompt_file: PathBuf::from("/tmp/prompt.md"),
-            log_path: PathBuf::from("/tmp/run.log"),
-            session_path: PathBuf::from("/tmp/session.jsonl"),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
             tmux_session: "saisonnier-20261130-0001-a1b2c3".to_string(),
-            pid: None,
-            started_at: "2026-11-30T00:00:00Z".to_string(),
-            finished_at: None,
-            exit_code: None,
-            status,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
             interactive: true,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test("20261130-0001-a1b2c3", "syrah", "feat/wait-test", status)
         }
     }
 

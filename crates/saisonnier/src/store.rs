@@ -147,6 +147,27 @@ pub struct QueuedTask {
     pub interactive: bool,
 }
 
+#[cfg(test)]
+impl QueuedTask {
+    pub fn sample_for_test(task_id: &str, prompt: &str) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            task_id: task_id.to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            title: None,
+            prompt: prompt.to_string(),
+            branch: None,
+            base: None,
+            profile: None,
+            model: None,
+            continue_from: None,
+            labels: Labels::default(),
+            hold: false,
+            interactive: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
@@ -249,6 +270,39 @@ impl RunReceipt {
         self.elapsed_secs(now_unix_secs)
             .map(format_duration)
             .unwrap_or_else(|| "-".to_string())
+    }
+
+    #[cfg(test)]
+    pub fn sample_for_test(run_id: &str, cep: &str, branch: &str, status: RunStatus) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.to_string(),
+            task_id: format!("{}-task", run_id),
+            title: None,
+            cep: cep.to_string(),
+            branch: branch.to_string(),
+            base: Some("origin/main".to_string()),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            profile: "pi".to_string(),
+            model: None,
+            prompt_file: PathBuf::from("/tmp/prompt.md"),
+            log_path: PathBuf::from("/tmp/run.log"),
+            session_path: PathBuf::from("/tmp/session.jsonl"),
+            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+            tmux_session: String::new(),
+            pid: None,
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status,
+            summary: None,
+            seen: false,
+            labels: Labels::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+        }
     }
 }
 
@@ -1429,33 +1483,8 @@ mod tests {
     #[test]
     fn test_select_most_recent_branch_receipt_prioritizes_running_then_latest_run_id() {
         let sample = |run_id: &str, branch: &str, status: RunStatus, started_at: &str| RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: run_id.to_string(),
-            task_id: format!("{}-task", run_id),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: branch.to_string(),
-            base: Some("origin/main".to_string()),
-            start_sha: "1111111".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
-            prompt_file: PathBuf::from("/tmp/prompt.md"),
-            log_path: PathBuf::from("/tmp/run.log"),
-            session_path: PathBuf::from("/tmp/session.jsonl"),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            tmux_session: String::new(),
-            pid: None,
             started_at: started_at.to_string(),
-            finished_at: None,
-            exit_code: None,
-            status,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test(run_id, "syrah", branch, status)
         };
 
         let receipts = vec![
@@ -1494,33 +1523,14 @@ mod tests {
     #[test]
     fn test_run_receipt_elapsed_duration_short_sha_and_first_line_preview() {
         let mut receipt = RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: "20261128-0001-aaa".to_string(),
-            task_id: "20261128-0001-aaa-task".to_string(),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: "feat/target".to_string(),
-            base: Some("origin/main".to_string()),
             start_sha: "1234567890abcdef".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
-            prompt_file: PathBuf::from("/tmp/prompt.md"),
-            log_path: PathBuf::from("/tmp/run.log"),
-            session_path: PathBuf::from("/tmp/session.jsonl"),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            tmux_session: String::new(),
-            pid: None,
             started_at: "2026-11-28T00:00:00Z".to_string(),
-            finished_at: None,
-            exit_code: None,
-            status: RunStatus::Running,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test(
+                "20261128-0001-aaa",
+                "syrah",
+                "feat/target",
+                RunStatus::Running,
+            )
         };
 
         let start = parse_iso8601_utc_secs(&receipt.started_at).unwrap();

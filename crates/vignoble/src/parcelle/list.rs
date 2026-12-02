@@ -582,29 +582,11 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_state::tests::init_repo as init_git_repo;
     use cli_core::parcelle::ParcelleConfig;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::process::Command as StdCommand;
     use tempfile::tempdir;
-
-    fn init_git_repo(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        let run_git = |args: &[&str]| {
-            let out = StdCommand::new("git")
-                .args(args)
-                .current_dir(dir)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-        };
-        run_git(&["init", "-b", "main"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test User"]);
-        run_git(&["commit", "--allow-empty", "-m", "initial"]);
-    }
 
     #[test]
     fn test_discover_target_parcelles_includes_unplanted_current_repo_first() {

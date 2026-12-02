@@ -331,39 +331,18 @@ fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::SCHEMA_VERSION;
-    use std::path::PathBuf;
 
     fn sample_active_view(run_id: &str, cep: &str, marker: Option<&str>) -> ActiveRunView {
         ActiveRunView {
             receipt: RunReceipt {
-                schema_version: SCHEMA_VERSION,
-                run_id: run_id.to_string(),
-                task_id: format!("{}-task", run_id),
-                title: None,
-                cep: cep.to_string(),
-                branch: format!("feat/{}", cep),
-                base: Some("origin/main".to_string()),
-                start_sha: "0000000000000000000000000000000000000000".to_string(),
-                end_sha: None,
-                profile: "pi".to_string(),
-                model: None,
-                prompt_file: PathBuf::from("/tmp/prompt.md"),
-                log_path: PathBuf::from("/tmp/run.log"),
-                session_path: PathBuf::from("/tmp/session.jsonl"),
-                session_id: "00000000-0000-4000-8000-000000000001".to_string(),
                 tmux_session: format!("saisonnier-{}", run_id),
-                pid: None,
-                started_at: "2026-11-30T00:00:00Z".to_string(),
-                finished_at: None,
-                exit_code: None,
-                status: RunStatus::Running,
-                summary: None,
-                seen: false,
-                labels: Default::default(),
                 interactive: true,
-                continue_from: None,
-                pr_urls: Vec::new(),
+                ..RunReceipt::sample_for_test(
+                    run_id,
+                    cep,
+                    &format!("feat/{}", cep),
+                    RunStatus::Running,
+                )
             },
             marker: marker.map(str::to_string),
             elapsed_secs: Some(10),

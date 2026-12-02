@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn test_builtin_profiles_session_file_and_transcript_formatting_parity() {
         use crate::config::BUILTIN_PROFILE_SLUGS;
-        use crate::store::{RunStatus, SCHEMA_VERSION};
+        use crate::store::RunStatus;
 
         struct AgentSessionParityCase<'a> {
             slug: &'a str,
@@ -1594,33 +1594,17 @@ mod tests {
                 .join(format!("{}.session.jsonl", run_id));
 
             let receipt = RunReceipt {
-                schema_version: SCHEMA_VERSION,
-                run_id: run_id.clone(),
-                task_id: format!("{}-task", run_id),
-                title: None,
-                cep: "syrah".to_string(),
-                branch: format!("saisonnier/{}", run_id),
-                base: Some("origin/main".to_string()),
-                start_sha: "1111111".to_string(),
-                end_sha: None,
                 profile: case.slug.to_string(),
-                model: None,
                 prompt_file: tmp.path().join("prompt.md"),
                 log_path: tmp.path().join("output.log"),
                 session_path: session_path.clone(),
                 session_id: session_id.clone(),
-                tmux_session: String::new(),
-                pid: None,
-                started_at: "2026-11-30T00:00:00Z".to_string(),
-                finished_at: None,
-                exit_code: None,
-                status: RunStatus::Running,
-                summary: None,
-                seen: false,
-                labels: Default::default(),
-                interactive: false,
-                continue_from: None,
-                pr_urls: Vec::new(),
+                ..RunReceipt::sample_for_test(
+                    &run_id,
+                    "syrah",
+                    &format!("saisonnier/{}", run_id),
+                    RunStatus::Running,
+                )
             };
 
             assert!(
@@ -1870,7 +1854,7 @@ mod tests {
     fn test_live_reconciliation_and_completion_persist_pr_urls() {
         use crate::commands::{exec, reconcile_running_receipts_with_inline, ExecutionContext};
         use crate::config::CommandSpec;
-        use crate::store::{RunStatus, VignobleStore, SCHEMA_VERSION};
+        use crate::store::{RunStatus, VignobleStore};
         use git_core::GitRunner;
         use std::process::Command;
 
@@ -1879,16 +1863,30 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
 
         let run_git = |args: &[&str]| {
-            let status = Command::new("git")
+            let output = Command::new("git")
+                .arg("-c")
+                .arg("commit.gpgsign=false")
                 .current_dir(&repo_dir)
                 .args(args)
-                .status()
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
                 .unwrap();
-            assert!(status.success(), "git {:?} failed", args);
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         run_git(&["init", "-b", "main"]);
         run_git(&["config", "user.email", "test@example.com"]);
         run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
         run_git(&[
             "remote",
             "add",
@@ -1937,33 +1935,15 @@ mod tests {
         // 1. Live active run reconciliation extracts and persists `pr_urls` while `Running`.
         let live_run_id = "20261201-0001-live";
         let mut live_receipt = RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: live_run_id.to_string(),
             task_id: "20261201-0001-task".to_string(),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: "feat/live".to_string(),
             base: Some("main".to_string()),
-            start_sha: "1111111".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
             prompt_file: store.prompt_path(live_run_id),
             log_path: store.log_path(live_run_id),
             session_path: store.session_path(live_run_id),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            tmux_session: String::new(),
             pid: Some(std::process::id()),
             started_at: "2026-12-01T00:00:00Z".to_string(),
-            finished_at: None,
-            exit_code: None,
-            status: RunStatus::Running,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
             pr_urls: vec!["https://github.com/themouette/vignoble/pull/49".to_string()],
+            ..RunReceipt::sample_for_test(live_run_id, "syrah", "feat/live", RunStatus::Running)
         };
         fs::write(
             &live_receipt.session_path,
@@ -2013,33 +1993,16 @@ mod tests {
         .unwrap();
         let prompt_path = store.write_prompt(exec_run_id, "Create PR").unwrap();
         let exec_receipt = RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: exec_run_id.to_string(),
             task_id: "20261201-0002-task".to_string(),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: "feat/exec".to_string(),
             base: Some("main".to_string()),
             start_sha,
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
             prompt_file: prompt_path,
             log_path: store.log_path(exec_run_id),
             session_path: store.session_path(exec_run_id),
             session_id: "00000000-0000-4000-8000-000000000002".to_string(),
-            tmux_session: String::new(),
             pid: Some(std::process::id()),
             started_at: "2026-12-01T00:01:00Z".to_string(),
-            finished_at: None,
-            exit_code: None,
-            status: RunStatus::Running,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test(exec_run_id, "syrah", "feat/exec", RunStatus::Running)
         };
         store.write_receipt(&exec_receipt).unwrap();
 

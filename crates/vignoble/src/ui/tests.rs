@@ -3,6 +3,7 @@ use super::{
     state::{truncate_diff_utf8, MAX_DIFF_BYTES},
     *,
 };
+use crate::agent_state::tests::{init_repo, run_git};
 use cli_core::{
     config::PathExpandContext,
     parcelle::{
@@ -19,31 +20,10 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
-    process::Command as StdCommand,
     sync::Arc,
     thread,
 };
 use tempfile::tempdir;
-
-fn run_git(cwd: &std::path::Path, args: &[&str]) {
-    let out = StdCommand::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 fn http_call(
     port: u16,
@@ -130,15 +110,7 @@ fn test_ui_server_lifecycle_tasks_review_and_resume() {
     std::env::remove_var("VIGNOBLE_SAISONNIER");
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("my-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    init_repo(&repo_dir);
 
     let resume_marker = tmp.path().join("resumed.txt");
     let cfg = format!(
@@ -657,15 +629,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
 fn test_ui_server_labels_lifecycle() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("labeled-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    init_repo(&repo_dir);
 
     let cfg = r#"
 [saisonnier]
@@ -935,15 +899,7 @@ git commit -m "Labeled worker commit"
 fn test_ui_server_hold_creation_toggling_and_run_task_now() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("hold-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    init_repo(&repo_dir);
 
     let cfg = r#"
 [saisonnier]
@@ -1138,15 +1094,7 @@ git commit -m "Held worker commit"
 fn test_dispatch_api_oneshot_state_and_enqueue_with_version_envelope() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("oneshot-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    init_repo(&repo_dir);
 
     let cfg = r#"
 [saisonnier]
@@ -1200,15 +1148,7 @@ run = "true"
 fn test_dispatch_parcelle_api_local_executes_in_process() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("local-parcelle-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-    run_git(&repo_dir, &["add", "README.md"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    init_repo(&repo_dir);
 
     let cfg = r#"
 [saisonnier]
@@ -1457,15 +1397,7 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     let planted_repo = tmp.path().join("planted-local");
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&non_git_cwd).unwrap();
-    fs::create_dir_all(&planted_repo).unwrap();
-
-    run_git(&planted_repo, &["init", "--initial-branch=main"]);
-    run_git(&planted_repo, &["config", "user.name", "Test User"]);
-    run_git(&planted_repo, &["config", "user.email", "test@example.com"]);
-    run_git(&planted_repo, &["config", "commit.gpgsign", "false"]);
-    fs::write(planted_repo.join("README.md"), "planted\n").unwrap();
-    run_git(&planted_repo, &["add", "README.md"]);
-    run_git(&planted_repo, &["commit", "-m", "Initial commit"]);
+    init_repo(&planted_repo);
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
     let parcelles_path = default_parcelles_toml_path(&expand_ctx);
@@ -1550,17 +1482,8 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     let current_repo = tmp.path().join("unplanted-repo");
     let other_repo = tmp.path().join("other-repo");
     fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&current_repo).unwrap();
-    fs::create_dir_all(&other_repo).unwrap();
-
     for repo in [&current_repo, &other_repo] {
-        run_git(repo, &["init", "--initial-branch=main"]);
-        run_git(repo, &["config", "user.name", "Test User"]);
-        run_git(repo, &["config", "user.email", "test@example.com"]);
-        run_git(repo, &["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("README.md"), "init\n").unwrap();
-        run_git(repo, &["add", "README.md"]);
-        run_git(repo, &["commit", "-m", "Initial commit"]);
+        init_repo(repo);
     }
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
@@ -1653,19 +1576,11 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
     let second_local = tmp.path().join("second-local");
     let control_dir = tmp.path().join("ssh-ctrl");
     fs::create_dir_all(&home_dir).unwrap();
-    fs::create_dir_all(&primary_repo).unwrap();
-    fs::create_dir_all(&second_local).unwrap();
     fs::create_dir_all(&control_dir).unwrap();
     fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     for repo in [&primary_repo, &second_local] {
-        run_git(repo, &["init", "--initial-branch=main"]);
-        run_git(repo, &["config", "user.name", "Test User"]);
-        run_git(repo, &["config", "user.email", "test@example.com"]);
-        run_git(repo, &["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("README.md"), "init\n").unwrap();
-        run_git(repo, &["add", "README.md"]);
-        run_git(repo, &["commit", "-m", "Initial commit"]);
+        init_repo(repo);
     }
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
@@ -1817,12 +1732,7 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
 fn test_ui_server_main_worktree_pool_toggle() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("my-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+    init_repo(&repo_dir);
     let cfg = r#"
 [saisonnier]
 default_profile = "worker"
@@ -1832,8 +1742,8 @@ base = "main"
 run = "true"
 "#;
     fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
-    run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    run_git(&repo_dir, &["add", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "--amend", "-m", "Initial commit"]);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1913,13 +1823,7 @@ run = "true"
 fn test_ui_server_run_detail_with_held_dirty_worktree_preserves_index_lock() {
     let tmp = tempdir().unwrap();
     let repo_dir = tmp.path().join("dirty-lock-repo");
-    fs::create_dir_all(&repo_dir).unwrap();
-
-    run_git(&repo_dir, &["init", "--initial-branch=main"]);
-    run_git(&repo_dir, &["config", "user.name", "Test User"]);
-    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
-    fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+    init_repo(&repo_dir);
 
     let cfg = r#"
 [saisonnier]
@@ -1932,8 +1836,8 @@ echo "uncommitted worker edit" >> README.md
 '''
 "#;
     fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
-    run_git(&repo_dir, &["add", "README.md", ".vignoble.toml"]);
-    run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
+    run_git(&repo_dir, &["add", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "--amend", "-m", "Initial commit"]);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -1,3 +1,5 @@
+mod common;
+
 use assert_cmd::Command;
 use cli_core::{
     config::PathExpandContext,
@@ -7,33 +9,11 @@ use cli_core::{
     },
     version::API_VERSION,
 };
+use common::{init_git_repo, run_git};
 use predicates::prelude::*;
 use serde_json::Value;
-use std::{fs, path::Path, process::Command as StdCommand};
+use std::{fs, path::Path};
 use tempfile::tempdir;
-
-fn init_git_repo(dir: &Path) {
-    fs::create_dir_all(dir).unwrap();
-    let run_git = |args: &[&str]| {
-        let out = StdCommand::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init", "-b", "main"]);
-    run_git(&["config", "user.email", "test@example.com"]);
-    run_git(&["config", "user.name", "Test User"]);
-    run_git(&["commit", "--allow-empty", "-m", "initial"]);
-}
 
 #[test]
 fn test_parcelle_plant_registers_main_repo_root_even_from_linked_worktree() {
@@ -47,20 +27,16 @@ fn test_parcelle_plant_registers_main_repo_root_even_from_linked_worktree() {
 
     let linked_wt = tmp.path().join("worktrees").join("syrah");
     fs::create_dir_all(linked_wt.parent().unwrap()).unwrap();
-    let add_wt = StdCommand::new("git")
-        .args([
+    run_git(
+        &main_repo,
+        &[
             "worktree",
             "add",
             "--detach",
             linked_wt.to_str().unwrap(),
             "HEAD",
-        ])
-        .current_dir(&main_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(add_wt.status.success());
+        ],
+    );
 
     let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
 
@@ -410,45 +386,28 @@ fn test_parcelle_list_inside_unplanted_repo_shows_implicit_current_parcelle() {
 
     let linked_wt = tmp.path().join("worktrees").join("syrah");
     fs::create_dir_all(linked_wt.parent().unwrap()).unwrap();
-    let add_wt = StdCommand::new("git")
-        .args([
+    run_git(
+        &repo_dir,
+        &[
             "worktree",
             "add",
             "-b",
             "feat/implicit",
             linked_wt.to_str().unwrap(),
             "HEAD",
-        ])
-        .current_dir(&repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(add_wt.status.success());
-
-    let lock_wt = StdCommand::new("git")
-        .args([
+        ],
+    );
+    run_git(
+        &repo_dir,
+        &[
             "worktree",
             "lock",
             "--reason",
             "fixing bug",
             linked_wt.to_str().unwrap(),
-        ])
-        .current_dir(&repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(lock_wt.status.success());
-
-    let set_marker = StdCommand::new("git")
-        .args(["config", "cep.state.syrah.marker", "🤖"])
-        .current_dir(&repo_dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(set_marker.status.success());
+        ],
+    );
+    run_git(&repo_dir, &["config", "cep.state.syrah.marker", "🤖"]);
 
     let vignoble_bin = assert_cmd::cargo::cargo_bin!("vignoble");
 
@@ -519,45 +478,28 @@ fn test_parcelle_list_displays_local_and_remote_parcelles_drift_and_ssh_auth_fal
 
     let syrah_wt = tmp.path().join("worktrees").join("syrah");
     fs::create_dir_all(syrah_wt.parent().unwrap()).unwrap();
-    let add_wt = StdCommand::new("git")
-        .args([
+    run_git(
+        &local_repo,
+        &[
             "worktree",
             "add",
             "-b",
             "feat/login",
             syrah_wt.to_str().unwrap(),
             "HEAD",
-        ])
-        .current_dir(&local_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(add_wt.status.success());
-
-    let lock_wt = StdCommand::new("git")
-        .args([
+        ],
+    );
+    run_git(
+        &local_repo,
+        &[
             "worktree",
             "lock",
             "--reason",
             "working on login",
             syrah_wt.to_str().unwrap(),
-        ])
-        .current_dir(&local_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(lock_wt.status.success());
-
-    let set_marker = StdCommand::new("git")
-        .args(["config", "cep.state.syrah.marker", "💬"])
-        .current_dir(&local_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(set_marker.status.success());
+        ],
+    );
+    run_git(&local_repo, &["config", "cep.state.syrah.marker", "💬"]);
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
     let parcelles_path = default_parcelles_toml_path(&expand_ctx);
@@ -824,20 +766,16 @@ fn test_parcelle_plant_remote_resolves_tilde_and_linked_worktree_to_main_repo_ro
 
     let remote_wt = canonical_remote_home.join("worktrees").join("syrah");
     fs::create_dir_all(remote_wt.parent().unwrap()).unwrap();
-    let add_wt = StdCommand::new("git")
-        .args([
+    run_git(
+        &remote_repo,
+        &[
             "worktree",
             "add",
             "--detach",
             remote_wt.to_str().unwrap(),
             "HEAD",
-        ])
-        .current_dir(&remote_repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
-    assert!(add_wt.status.success());
+        ],
+    );
 
     let bin_dir = tmp.path().join("bin");
     write_fake_ssh_script(
@@ -1634,31 +1572,10 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .unwrap();
 
     // Verify the remote worktree is checked out to `feat/remote-auth` and locked.
-    let remote_branch = StdCommand::new("git")
-        .args([
-            "-C",
-            expected_remote_wt.to_str().unwrap(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&remote_branch.stdout).trim(),
-        "feat/remote-auth"
-    );
-    let porcelain = StdCommand::new("git")
-        .args([
-            "-C",
-            canonical_remote_repo.to_str().unwrap(),
-            "worktree",
-            "list",
-            "--porcelain",
-        ])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&porcelain.stdout).contains("locked remote claim test"));
+    let remote_branch = run_git(&expected_remote_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(remote_branch, "feat/remote-auth");
+    let porcelain = run_git(&canonical_remote_repo, &["worktree", "list", "--porcelain"]);
+    assert!(porcelain.contains("locked remote claim test"));
 
     // 2. `vignoble visit --shell-eval api:syrah` emits a single-shot `ssh -t` command without running `BatchMode=yes` pre-flight.
     let visit_eval_out = parcelle_cmd()
@@ -1688,32 +1605,12 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .success()
         .stdout(predicate::str::contains("Detached HEAD in worktree syrah"));
 
-    let remote_head_after_detach = StdCommand::new("git")
-        .args([
-            "-C",
-            expected_remote_wt.to_str().unwrap(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&remote_head_after_detach.stdout).trim(),
-        "HEAD"
-    );
-    let porcelain_after_detach = StdCommand::new("git")
-        .args([
-            "-C",
-            canonical_remote_repo.to_str().unwrap(),
-            "worktree",
-            "list",
-            "--porcelain",
-        ])
-        .output()
-        .unwrap();
-    assert!(String::from_utf8_lossy(&porcelain_after_detach.stdout)
-        .contains("locked remote claim test"));
+    let remote_head_after_detach =
+        run_git(&expected_remote_wt, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(remote_head_after_detach, "HEAD");
+    let porcelain_after_detach =
+        run_git(&canonical_remote_repo, &["worktree", "list", "--porcelain"]);
+    assert!(porcelain_after_detach.contains("locked remote claim test"));
 
     // 4. `cep release --no-tick devbox/api:syrah` unlocks the remote worktree over SSH.
     parcelle_cmd()
@@ -1722,17 +1619,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
         .success()
         .stdout(predicate::str::contains("Released worktree syrah"));
 
-    let porcelain_after_release = StdCommand::new("git")
-        .args([
-            "-C",
-            canonical_remote_repo.to_str().unwrap(),
-            "worktree",
-            "list",
-            "--porcelain",
-        ])
-        .output()
-        .unwrap();
-    assert!(!String::from_utf8_lossy(&porcelain_after_release.stdout).contains("locked"));
+    let porcelain_after_release =
+        run_git(&canonical_remote_repo, &["worktree", "list", "--porcelain"]);
+    assert!(!porcelain_after_release.contains("locked"));
 
     // 5. `vignoble visit --claim --print-path devbox/api:syrah` and `vignoble visit --create --print-path devbox/api:merlot` over SSH.
     parcelle_cmd()

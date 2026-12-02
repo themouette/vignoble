@@ -1,14 +1,16 @@
+mod common;
+
 use assert_cmd::Command;
 use cep::names::CEPAGES;
 use cli_core::{
     config::PathExpandContext,
     parcelle::{default_parcelles_toml_path, upsert_parcelle_in_toml_file, ParcelleConfig},
 };
+use common::{commit_file, git_command, run_git, TestGitRepo};
 use predicates::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
-use tempfile::{tempdir, TempDir};
+use tempfile::TempDir;
 
 struct TestGitEnv {
     _tmp: TempDir,
@@ -16,65 +18,14 @@ struct TestGitEnv {
     cep_bin: PathBuf,
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let output = StdCommand::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("failed to execute git");
-    assert!(
-        output.status.success(),
-        "git {:?} failed in {:?}: {}",
-        args,
-        cwd,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn commit_file(cwd: &Path, filename: &str, content: &str, message: &str) {
-    fs::write(cwd.join(filename), content).unwrap();
-    run_git(cwd, &["add", filename]);
-    run_git(cwd, &["commit", "-m", message]);
-}
-
 impl TestGitEnv {
     fn setup() -> Self {
-        let tmp = tempdir().unwrap();
-        let remote_dir = tmp.path().join("remote.git");
-        let local_dir = tmp.path().join("my-repo");
-        let bin_dir = tmp.path().join("bin");
-
-        fs::create_dir_all(&remote_dir).unwrap();
-        fs::create_dir_all(&local_dir).unwrap();
-        fs::create_dir_all(&bin_dir).unwrap();
-
-        let vignoble_src = assert_cmd::cargo::cargo_bin!("vignoble");
-        let cep_bin = bin_dir.join(format!("cep{}", std::env::consts::EXE_SUFFIX));
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(vignoble_src, &cep_bin).unwrap();
-        #[cfg(windows)]
-        fs::copy(vignoble_src, &cep_bin).unwrap();
-
-        run_git(&remote_dir, &["init", "--bare", "--initial-branch=main"]);
-        run_git(&local_dir, &["init", "--initial-branch=main"]);
-        run_git(
-            &local_dir,
-            &["remote", "add", "origin", remote_dir.to_str().unwrap()],
-        );
-
-        commit_file(&local_dir, "README.md", "initial\n", "Initial commit");
-        run_git(&local_dir, &["push", "-u", "origin", "main"]);
+        let repo = TestGitRepo::new("my-repo");
+        let cep_bin = repo.link_subtool("cep");
 
         Self {
-            _tmp: tmp,
-            local_dir,
+            _tmp: repo.tmp,
+            local_dir: repo.local_dir,
             cep_bin,
         }
     }
@@ -87,6 +38,8 @@ impl TestGitEnv {
         let mut cmd = Command::new(&self.cep_bin);
         cmd.current_dir(dir);
         cmd.env("HOME", self._tmp.path());
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
         cmd.env_remove("XDG_CONFIG_HOME")
             .env_remove("VIGNOBLE_SAISONNIER")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL");
@@ -118,23 +71,22 @@ fn test_create_default_cepage_detached_and_custom_vignoble_config() {
         wt_name
     );
 
-    let symbolic = StdCommand::new("git")
-        .args(["-C", wt_dir.to_str().unwrap(), "symbolic-ref", "-q", "HEAD"])
+    let symbolic = git_command(wt_dir, &["symbolic-ref", "-q", "HEAD"])
         .output()
         .unwrap();
     assert!(!symbolic.status.success(), "expected detached HEAD");
 
-    let branch_check = StdCommand::new("git")
-        .args([
-            "-C",
-            env.local_dir.to_str().unwrap(),
+    let branch_check = git_command(
+        &env.local_dir,
+        &[
             "show-ref",
             "--verify",
             "--quiet",
             &format!("refs/heads/{}", wt_name),
-        ])
-        .output()
-        .unwrap();
+        ],
+    )
+    .output()
+    .unwrap();
     assert!(
         !branch_check.status.success(),
         "expected no branch created for detached cepage worktree"
@@ -420,16 +372,16 @@ fn test_inferred_base_ref_for_create_and_claim_new_branch() {
         .success();
     let claimed_sha = run_git(&syrah_path, &["rev-parse", "HEAD"]);
     assert_eq!(claimed_sha, new_main_sha);
-    let upstream_check = StdCommand::new("git")
-        .args([
-            "-C",
-            syrah_path.to_str().unwrap(),
+    let upstream_check = git_command(
+        &syrah_path,
+        &[
             "rev-parse",
             "--abbrev-ref",
             "feat/from-fresh-main@{upstream}",
-        ])
-        .output()
-        .unwrap();
+        ],
+    )
+    .output()
+    .unwrap();
     assert!(
         !upstream_check.status.success(),
         "expected new branch created from origin/main not to track origin/main"

@@ -1,4 +1,7 @@
+mod common;
+
 use assert_cmd::Command;
+use common::{run_git, TestGitRepo};
 use git_core::{
     worktree::{
         add_worktree_detached, get_agent_marker, list_worktrees, lock_worktree, set_agent_marker,
@@ -13,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tempfile::{tempdir, TempDir};
+use tempfile::TempDir;
 
 static NEXT_TMUX_SOCKET_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -24,73 +27,21 @@ struct TestEnv {
     tmux_socket: String,
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let output = StdCommand::new("git")
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Test User")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test User")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .expect("git execution failed");
-    assert!(
-        output.status.success(),
-        "git {:?} failed in {:?}: {}",
-        args,
-        cwd,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
 impl TestEnv {
     fn setup(ceps: &[&str]) -> Self {
-        let tmp = tempdir().unwrap();
-        let remote_dir = tmp.path().join("remote.git");
-        let repo_dir = tmp.path().join("my-repo");
-        fs::create_dir_all(&remote_dir).unwrap();
-        fs::create_dir_all(&repo_dir).unwrap();
-
-        run_git(&remote_dir, &["init", "--bare", "--initial-branch=main"]);
-        run_git(&repo_dir, &["init", "--initial-branch=main"]);
-        run_git(&repo_dir, &["config", "user.name", "Test User"]);
-        run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
-        run_git(
-            &repo_dir,
-            &["remote", "add", "origin", remote_dir.to_str().unwrap()],
-        );
-
-        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-        run_git(&repo_dir, &["add", "README.md"]);
-        run_git(&repo_dir, &["commit", "-m", "Initial commit"]);
-        run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+        let repo = TestGitRepo::new("my-repo");
+        let repo_dir = repo.local_dir.clone();
 
         let git = GitRunner::new(&repo_dir, false);
-        let pool_dir = tmp.path().join("my-repo-worktrees");
+        let pool_dir = repo.tmp.path().join("my-repo-worktrees");
         fs::create_dir_all(&pool_dir).unwrap();
         for name in ceps {
             let wt_path = pool_dir.join(name);
             add_worktree_detached(&git, &wt_path, Some("origin/main")).unwrap();
         }
 
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let vignoble_src = assert_cmd::cargo::cargo_bin!("vignoble");
-        let saisonnier_bin = bin_dir.join(format!("saisonnier{}", std::env::consts::EXE_SUFFIX));
-        let cep_bin = bin_dir.join(format!("cep{}", std::env::consts::EXE_SUFFIX));
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(vignoble_src, &saisonnier_bin).unwrap();
-            std::os::unix::fs::symlink(vignoble_src, &cep_bin).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            fs::copy(vignoble_src, &saisonnier_bin).unwrap();
-            fs::copy(vignoble_src, &cep_bin).unwrap();
-        }
+        let saisonnier_bin = repo.link_subtool("saisonnier");
+        repo.link_subtool("cep");
 
         let tmux_socket = format!(
             "vignoble-test-{}-{}",
@@ -99,7 +50,7 @@ impl TestEnv {
         );
 
         Self {
-            _tmp: tmp,
+            _tmp: repo.tmp,
             repo_dir,
             saisonnier_bin,
             tmux_socket,

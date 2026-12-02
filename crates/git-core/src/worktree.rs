@@ -717,14 +717,7 @@ detached
     fn test_lock_and_unlock_main_worktree_uses_vignoble_main_locked() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["commit", "--allow-empty", "-m", "initial"])
-            .unwrap();
+        let git = init_test_repo(&repo_dir);
 
         let initial = list_worktrees(&git).unwrap();
         assert_eq!(initial.len(), 1);
@@ -766,14 +759,7 @@ detached
     fn test_unlock_linked_worktree_is_idempotent_and_detach_retries_transient_index_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["commit", "--allow-empty", "-m", "initial"])
-            .unwrap();
+        let git = init_test_repo(&repo_dir);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_branch(&git, &wt_dir, "feat/retry", true, Some("main")).unwrap();
@@ -848,20 +834,25 @@ detached
         }
     }
 
+    fn init_test_repo(repo_dir: &Path) -> GitRunner {
+        use crate::refs::tests::run_git;
+        std::fs::create_dir_all(repo_dir).unwrap();
+        run_git(repo_dir, &["init", "-b", "main"]);
+        run_git(repo_dir, &["config", "user.email", "test@example.com"]);
+        run_git(repo_dir, &["config", "user.name", "Test User"]);
+        run_git(repo_dir, &["config", "commit.gpgsign", "false"]);
+        run_git(repo_dir, &["commit", "--allow-empty", "-m", "initial"]);
+        GitRunner::new(repo_dir, false)
+    }
+
     #[test]
     fn test_is_worktree_dirty_ignores_and_preserves_index_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        let git = init_test_repo(&repo_dir);
         std::fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
-        git.git(&["add", "README.md"]).unwrap();
-        git.git(&["commit", "-m", "initial"]).unwrap();
+        crate::refs::tests::run_git(&repo_dir, &["add", "README.md"]);
+        crate::refs::tests::run_git(&repo_dir, &["commit", "-m", "initial"]);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_detached(&git, &wt_dir, Some("main")).unwrap();
@@ -889,15 +880,7 @@ detached
     fn test_checkout_branch_and_detached_retry_transient_index_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
-        git.git(&["commit", "--allow-empty", "-m", "initial"])
-            .unwrap();
+        let git = init_test_repo(&repo_dir);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_detached(&git, &wt_dir, Some("main")).unwrap();
@@ -962,15 +945,7 @@ detached
     fn test_retry_on_git_lock_exhausts_delays_and_checkout_fails_fast_on_non_lock_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
-        git.git(&["commit", "--allow-empty", "-m", "initial"])
-            .unwrap();
+        let git = init_test_repo(&repo_dir);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_branch(&git, &wt_dir, "feat/held", true, Some("main")).unwrap();
@@ -1011,15 +986,7 @@ detached
     fn test_release_worktree_to_pool_handles_keep_branch_detach_and_unlocked_idempotency() {
         let tmp = tempfile::TempDir::new().unwrap();
         let repo_dir = tmp.path().join("my-repo");
-        std::fs::create_dir_all(&repo_dir).unwrap();
-        let git = GitRunner::new(&repo_dir, false);
-        git.git(&["init", "-b", "main"]).unwrap();
-        git.git(&["config", "user.email", "test@example.com"])
-            .unwrap();
-        git.git(&["config", "user.name", "Test User"]).unwrap();
-        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
-        git.git(&["commit", "--allow-empty", "-m", "initial"])
-            .unwrap();
+        let git = init_test_repo(&repo_dir);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_branch(&git, &wt_dir, "feat/pool-release", true, Some("main")).unwrap();
