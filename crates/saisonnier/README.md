@@ -10,6 +10,17 @@ curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh
 
 This installs `vignoble`, `sarment`, `cep`, and `saisonnier` to `~/.local/bin`.
 
+## Quick Start
+
+Run your first `saisonnier` in a Git repository:
+
+```bash
+vignoble plugin install       # 1. Install agent skill + status hooks and set default_profile
+cep create                    # 2. Add a worktree to the pool
+saisonnier enqueue "say hi"   # 3. Enqueue your first task
+saisonnier resume             # 4. Attach to the session (or run `vignoble ui` to open the web UI)
+```
+
 ## Usage
 
 ```bash
