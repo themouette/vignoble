@@ -169,6 +169,8 @@ pub struct CompleteBuiltInProfile {
     pub interactive: CommandSpec,
     pub resume: CommandSpec,
     pub session_file: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     pub plugin: CompleteBuiltInPluginSpec,
 }
 
@@ -255,6 +257,11 @@ impl CompleteBuiltInConfig {
                     "Built-in profile '{}' has empty session_file",
                     slug
                 ));
+            }
+            for (env_key, env_val) in &profile.env {
+                if env_key.trim().is_empty() || env_val.trim().is_empty() {
+                    return Err(format!("Built-in profile '{}' has empty env entry", slug));
+                }
             }
             if profile.plugin.install_dir.trim().is_empty() {
                 return Err(format!(
@@ -1213,6 +1220,13 @@ content = "// extension"
                 .unwrap_or_else(|| panic!("{} missing plugin", slug));
             assert!(plugin.is_configured(), "{} plugin is not configured", slug);
         }
+        assert_eq!(
+            cfg.profiles["pi"]
+                .env
+                .get("PI_CLIPBOARD_OSC52")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]
@@ -1539,6 +1553,10 @@ WEB_UI_FLAG = "enabled"
         assert!(pi.run.is_some());
         assert!(pi.resume.is_some());
         assert_eq!(
+            pi.env.get("PI_CLIPBOARD_OSC52").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             pi.env.get("PI_AUTOMODE_SETTINGS_JSON").map(String::as_str),
             Some(r#"{"rules":"repo-override"}"#)
         );
@@ -1553,6 +1571,29 @@ WEB_UI_FLAG = "enabled"
         assert_eq!(
             pi.env.get("WEB_UI_FLAG").map(String::as_str),
             Some("enabled")
+        );
+
+        let override_builtin_toml = r#"
+[saisonnier.profiles.pi.env]
+PI_CLIPBOARD_OSC52 = "0"
+"#;
+        let partial_override: PartialConfig = toml::from_str(override_builtin_toml).unwrap();
+        let overridden_cfg = cfg
+            .clone()
+            .apply_partial_for_repo(partial_override, Some("web-ui"));
+        assert_eq!(
+            overridden_cfg.profiles["pi"]
+                .env
+                .get("PI_CLIPBOARD_OSC52")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            overridden_cfg.profiles["pi"]
+                .env
+                .get("SHARED_TOKEN")
+                .map(String::as_str),
+            Some("from-global")
         );
     }
 
