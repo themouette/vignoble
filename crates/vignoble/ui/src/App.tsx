@@ -1386,6 +1386,9 @@ export function App(): React.ReactElement {
     }
   };
 
+  const isCleaning =
+    busyAction === "clean" || Boolean(busyAction?.startsWith("clean-group:"));
+
   const handleCleanCompleted = async (all = false) => {
     setBusyAction("clean");
     try {
@@ -1400,6 +1403,47 @@ export function App(): React.ReactElement {
         setMobilePane("list");
       }
       notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCleanGroup = async (
+    groupKey: string,
+    groupValue: string | null,
+    filterSpec: string,
+    groupLabel: string,
+    cleanableRunIds: string[]
+  ) => {
+    if (cleanableRunIds.length === 0) return;
+    const totalGroupCleanableCount = (state?.recent ?? []).filter((r) => {
+      if (r.status !== "completed" && r.status !== "no_changes") {
+        return false;
+      }
+      const vals = normalizeLabelValues(r.labels?.[groupKey]);
+      return groupValue === null
+        ? vals.length === 0
+        : vals.includes(groupValue);
+    }).length;
+    const includeIds = cleanableRunIds.length !== totalGroupCleanableCount;
+    setBusyAction(`clean-group:${filterSpec}`);
+    try {
+      const res = await cleanRuns(
+        includeIds
+          ? { filter: [filterSpec], ids: cleanableRunIds }
+          : { filter: [filterSpec] }
+      );
+      setState(res.state);
+      if (
+        selection?.kind === "run" &&
+        !res.state.recent.some((r) => r.run_id === selection.id) &&
+        !res.state.active.some((r) => r.run_id === selection.id)
+      ) {
+        setSelection(null);
+      }
+      notify(`Cleaned completed runs in ${groupLabel}`, "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     } finally {
@@ -1819,7 +1863,7 @@ export function App(): React.ReactElement {
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={!state || busyAction === "clean"}
+            disabled={!state || isCleaning}
             onClick={() => void handleCleanCompleted(false)}
             title="Remove completed & no_changes run receipts and release held ceps"
           >
@@ -2212,6 +2256,21 @@ export function App(): React.ReactElement {
                         group.active.length +
                         group.queued.length +
                         group.recent.length;
+                      const cleanableRunIds = group.recent
+                        .filter(
+                          (r) =>
+                            r.status === "completed" ||
+                            r.status === "no_changes"
+                        )
+                        .map((r) => r.run_id);
+                      const filterSpec =
+                        group.value !== null
+                          ? `${effectiveGroupBy}:${group.value}`
+                          : `-${effectiveGroupBy}`;
+                      const groupLabel =
+                        group.value !== null
+                          ? `${effectiveGroupBy}:${group.value}`
+                          : "(unlabeled)";
 
                       return (
                         <div key={groupId} className="label-group">
@@ -2273,6 +2332,39 @@ export function App(): React.ReactElement {
                                     {totalCount}
                                   </span>
                                 )}
+                              {(group.value !== null ||
+                                cleanableRunIds.length > 0) && (
+                                <button
+                                  type="button"
+                                  className="btn-link group-clean-btn"
+                                  disabled={
+                                    cleanableRunIds.length === 0 || isCleaning
+                                  }
+                                  title={
+                                    cleanableRunIds.length > 0
+                                      ? `Clean ${
+                                          cleanableRunIds.length
+                                        } completed/no_changes run${
+                                          cleanableRunIds.length === 1
+                                            ? ""
+                                            : "s"
+                                        } in ${groupLabel}`
+                                      : `No completed or no_changes runs to clean in ${groupLabel}`
+                                  }
+                                  aria-label={`Clean completed runs in ${groupLabel}`}
+                                  onClick={() =>
+                                    void handleCleanGroup(
+                                      effectiveGroupBy,
+                                      group.value,
+                                      filterSpec,
+                                      groupLabel,
+                                      cleanableRunIds
+                                    )
+                                  }
+                                >
+                                  🧹
+                                </button>
+                              )}
                               {group.value !== null && (
                                 <button
                                   type="button"

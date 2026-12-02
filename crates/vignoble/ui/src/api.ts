@@ -284,6 +284,7 @@ export async function cleanRuns(payload: {
   ids?: string[];
   all?: boolean;
   force?: boolean;
+  filter?: string[];
 }): Promise<{ ok: boolean; message: string; state: AppStateResponse }> {
   return request(`/api/clean`, {
     method: "POST",
