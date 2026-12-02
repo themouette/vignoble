@@ -2026,11 +2026,11 @@ fn test_profile_env_passed_to_builtin_pi_profile_without_redefining_run() {
             r#"#!/bin/sh
 set -eu
 if [ "${{1:-}}" = "-p" ]; then
-  printf 'automode=%s\nglobal=%s\ncep=%s\nbase=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > env-report.txt
+  printf 'osc52=%s\nautomode=%s\nglobal=%s\ncep=%s\nbase=%s\n' "$PI_CLIPBOARD_OSC52" "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > env-report.txt
   git add env-report.txt
   git commit -m "Record profile env"
 else
-  printf 'automode=%s|global=%s|cep=%s|base=%s\n' "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > '{}'
+  printf 'osc52=%s|automode=%s|global=%s|cep=%s|base=%s\n' "$PI_CLIPBOARD_OSC52" "$PI_AUTOMODE_SETTINGS_JSON" "$GLOBAL_WORKER_VAR" "$SAISONNIER_CEP" "$SAISONNIER_BASE" > '{}'
 fi
 "#,
             resume_env_out.display()
@@ -2101,7 +2101,7 @@ SAISONNIER_BASE = "spoofed-base"
     let log_content = run_git(&env.repo_dir, &["show", "feat/profile-env:env-report.txt"]);
     assert_eq!(
         log_content,
-        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}\nglobal=from-home-syrah\ncep=syrah\nbase=origin/main"
+        "osc52=1\nautomode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}\nglobal=from-home-syrah\ncep=syrah\nbase=origin/main"
     );
 
     env.cmd()
@@ -2113,7 +2113,7 @@ SAISONNIER_BASE = "spoofed-base"
     let resume_content = fs::read_to_string(&resume_env_out).unwrap();
     assert_eq!(
         resume_content.trim(),
-        "automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}|global=from-home-syrah|cep=syrah|base=origin/main"
+        "osc52=1|automode={\"cep\":\"syrah\",\"branch\":\"feat/profile-env\",\"base\":\"origin/main\"}|global=from-home-syrah|cep=syrah|base=origin/main"
     );
 }
 
@@ -3473,6 +3473,26 @@ exit 0
         ));
 
     let outer_log = fs::read_to_string(&tmux_log).unwrap();
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -g extended-keys on",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -g extended-keys-format csi-u",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -g set-clipboard on",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -g allow-passthrough on",
+        env.tmux_socket
+    )));
+    assert!(outer_log.contains(&format!(
+        "ARGS=-L {} set-option -as terminal-features ,*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys",
+        env.tmux_socket
+    )));
     assert!(outer_log.contains(&format!(
         "ARGS=-L {} set-option -t =saisonnier-20261130-030001-att: status-left 🍇 saisonnier: syrah (feat/attached-branch) │ /detach or Ctrl-\\ to detach (keep running) │ /exit to finish & release cep",
         env.tmux_socket
@@ -7016,6 +7036,13 @@ exit 0
     assert!(logged_calls.contains("set-option -g @continuum-restore off"));
     assert!(logged_calls.contains("set-option -g @workspaces-restore-state ready"));
     assert!(logged_calls.contains("set-option -g @resurrect-dir /dev/null"));
+    assert!(logged_calls.contains("set-option -g extended-keys on"));
+    assert!(logged_calls.contains("set-option -g extended-keys-format csi-u"));
+    assert!(logged_calls.contains("set-option -g set-clipboard on"));
+    assert!(logged_calls.contains("set-option -g allow-passthrough on"));
+    assert!(logged_calls.contains(
+        "set-option -as terminal-features ,*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys"
+    ));
     assert!(logged_calls.contains(&format!(
         "set-option -t =saisonnier-{}: remain-on-exit off",
         receipt.run_id

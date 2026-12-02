@@ -130,4 +130,8 @@ base = "origin/main"
 [saisonnier.hooks]
 on_completed = 'saisonnier unhold --no-tick -f "depends-on:$SAISONNIER_RUN_ID" || true'
 post_run = "echo Finished {run_id} on {branch} (base {base}, status {status})"
+
+[saisonnier.profiles.pi.env]
+# Merges with built-in defaults (such as PI_CLIPBOARD_OSC52 = "1")
+PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}","base":"{base}"}'
 ```

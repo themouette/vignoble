@@ -8,6 +8,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const DETACH_KEYBINDING: &str = r"C-\";
+pub const TERMINAL_FEATURES_APPEND: &str =
+    ",*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys";
 
 pub fn socket_name() -> String {
     cli_core::tmux_socket_name()
@@ -213,6 +215,10 @@ pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str,
         ("@continuum-save-interval", "0"),
         ("@workspaces-restore-state", "ready"),
         ("@resurrect-dir", "/dev/null"),
+        ("extended-keys", "on"),
+        ("extended-keys-format", "csi-u"),
+        ("set-clipboard", "on"),
+        ("allow-passthrough", "on"),
     ] {
         let _ = Command::new(program)
             .env_remove("TMUX")
@@ -222,6 +228,21 @@ pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str,
             .stderr(Stdio::null())
             .status();
     }
+
+    let _ = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            &socket,
+            "set-option",
+            "-as",
+            "terminal-features",
+            TERMINAL_FEATURES_APPEND,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 
     for (opt, val) in [
         ("status", "on"),
@@ -859,5 +880,66 @@ mod tests {
         assert!(is_pane_dead_or_resurrected_output(
             "0\t\"sh -c cat\\ /home/bits/.local/share/tmux/servers/0006/resurrect/restore.VxmcCi/pane_contents/pane-saisonnier-20261201:1.0\\ \\&\\&\\ printf\\ done; exec /usr/bin/zsh\"\n"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_configure_session_with_program_sets_clipboard_and_extended_keys_options() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("tmux-config.log");
+        let fake_tmux = tmp.path().join("fake-tmux.sh");
+        std::fs::write(
+            &fake_tmux,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_tmux).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).unwrap();
+
+        configure_session_with_program(
+            fake_tmux.as_os_str(),
+            "saisonnier-run1",
+            "syrah",
+            "feat/clip",
+        );
+
+        let socket = socket_name();
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        for expected in [
+            format!("-L {} set-option -g @continuum-restore off", socket),
+            format!("-L {} set-option -g @continuum-save-interval 0", socket),
+            format!("-L {} set-option -g @workspaces-restore-state ready", socket),
+            format!("-L {} set-option -g @resurrect-dir /dev/null", socket),
+            format!("-L {} set-option -g extended-keys on", socket),
+            format!("-L {} set-option -g extended-keys-format csi-u", socket),
+            format!("-L {} set-option -g set-clipboard on", socket),
+            format!("-L {} set-option -g allow-passthrough on", socket),
+            format!(
+                "-L {} set-option -as terminal-features ,*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys",
+                socket
+            ),
+            format!(
+                "-L {} set-option -t =saisonnier-run1: alternate-screen off",
+                socket
+            ),
+            format!(
+                "-L {} set-option -t =saisonnier-run1: remain-on-exit off",
+                socket
+            ),
+            format!("-L {} bind-key -n C-\\ detach-client", socket),
+        ] {
+            assert!(
+                logged.contains(&expected),
+                "expected '{}' in:\n{}",
+                expected,
+                logged
+            );
+        }
     }
 }

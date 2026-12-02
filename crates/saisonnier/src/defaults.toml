@@ -5,6 +5,9 @@ interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$S
 resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
 session_file = "{session_path}"
 
+[saisonnier.profiles.pi.env]
+PI_CLIPBOARD_OSC52 = "1"
+
 [saisonnier.profiles.pi.plugin]
 install_dir = "${PI_CODING_AGENT_DIR:-~/.pi/agent}"
 skill_path = "${PI_CODING_AGENT_DIR:-~/.pi/agent}/skills/vignoble/SKILL.md"
