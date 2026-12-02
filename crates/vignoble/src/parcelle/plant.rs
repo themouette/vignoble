@@ -4,10 +4,10 @@ use cli_core::{
     config::PathExpandContext,
     error::CliError,
     parcelle::{
-        default_parcelles_toml_path, derive_local_parcelle_name, derive_remote_parcelle_name,
-        discover_parcelles_toml_paths, has_explicit_local_prefix, load_registered_parcelles,
-        upsert_parcelle_in_toml_file, validate_parcelle_name, validate_parcelle_token,
-        validate_ssh_host, ParcelleConfig, VIGNOBLE_APP_NAME,
+        derive_local_parcelle_name, derive_remote_parcelle_name, has_explicit_local_prefix,
+        load_registered_parcelles, normalize_registered_local_paths, upsert_parcelle_in_toml_file,
+        validate_parcelle_name, validate_parcelle_token, validate_ssh_host,
+        writable_parcelles_toml_path, ParcelleConfig, VIGNOBLE_APP_NAME,
     },
     ssh::{quote_remote_target_dir, run_ssh_background, shell_quote, SshError},
     ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
@@ -17,7 +17,6 @@ use git_core::{
     GitRunner,
 };
 use std::{
-    collections::BTreeMap,
     env, fs,
     io::IsTerminal,
     path::{Path, PathBuf},
@@ -109,30 +108,6 @@ pub fn parse_plant_target(
         host: host_part.to_string(),
         path: remote_trimmed.to_string(),
     })
-}
-
-fn target_parcelles_toml_path(expand_ctx: &PathExpandContext) -> PathBuf {
-    discover_parcelles_toml_paths(expand_ctx)
-        .into_iter()
-        .last()
-        .unwrap_or_else(|| default_parcelles_toml_path(expand_ctx))
-}
-
-fn normalize_registered_local_paths(
-    parcelles: BTreeMap<String, ParcelleConfig>,
-) -> BTreeMap<String, ParcelleConfig> {
-    parcelles
-        .into_iter()
-        .map(|(name, mut cfg)| {
-            if cfg.is_local() {
-                let p = Path::new(&cfg.path);
-                if let Ok(canonical) = p.canonicalize() {
-                    cfg.path = canonical.to_string_lossy().into_owned();
-                }
-            }
-            (name, cfg)
-        })
-        .collect()
 }
 
 /// Build the remote `/bin/sh` script that resolves the main Git repository root and checks remote tools.
@@ -607,7 +582,7 @@ fn execute_local(
     let repo_root = main_root.canonicalize().unwrap_or(main_root);
 
     let registered = load_registered_parcelles(expand_ctx)?;
-    let normalized_registered = normalize_registered_local_paths(registered);
+    let normalized_registered = normalize_registered_local_paths(&registered, expand_ctx);
 
     let name = match &args.name {
         Some(raw_name) => {
@@ -624,7 +599,7 @@ fn execute_local(
         set_use_main_worktree_config(&git, enabled)?;
     }
 
-    let parcelles_path = target_parcelles_toml_path(expand_ctx);
+    let parcelles_path = writable_parcelles_toml_path(expand_ctx);
     let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
@@ -713,7 +688,7 @@ fn execute_remote(
         }
     }
 
-    let parcelles_path = target_parcelles_toml_path(expand_ctx);
+    let parcelles_path = writable_parcelles_toml_path(expand_ctx);
     let cfg = ParcelleConfig::remote(host.to_string(), canonical_remote_root.clone());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 

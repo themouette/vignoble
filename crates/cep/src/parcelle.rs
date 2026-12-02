@@ -18,8 +18,9 @@ use cli_core::{
     config::PathExpandContext,
     error::CliError,
     parcelle::{
-        derive_local_parcelle_name, load_registered_parcelles, parse_parcelle_cep_target,
-        resolve_parcelle, resolve_parcelle_with_context, validate_parcelle_token, ParcelleConfig,
+        derive_local_parcelle_name, find_local_parcelle_name, load_registered_parcelles,
+        normalize_registered_local_paths, parse_parcelle_cep_target, resolve_parcelle,
+        resolve_parcelle_with_context, validate_parcelle_token, ParcelleConfig,
     },
     ssh::{
         build_remote_tmux_attach_script, quote_remote_target_dir, run_ssh_background,
@@ -206,24 +207,6 @@ fn canonicalize_or_keep(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn normalize_registered_local_paths(
-    parcelles: &BTreeMap<String, ParcelleConfig>,
-    expand_ctx: &PathExpandContext,
-) -> BTreeMap<String, ParcelleConfig> {
-    parcelles
-        .iter()
-        .map(|(name, cfg)| {
-            let mut normalized = cfg.clone();
-            if normalized.is_local() {
-                let expanded = expand_ctx.expand_path(normalized.path.trim());
-                let canonical = canonicalize_or_keep(&expanded);
-                normalized.path = canonical.to_string_lossy().into_owned();
-            }
-            (name.clone(), normalized)
-        })
-        .collect()
-}
-
 fn derive_implicit_current_name(
     canonical_root: &Path,
     normalized_registered: &BTreeMap<String, ParcelleConfig>,
@@ -252,12 +235,9 @@ pub fn discover_target_parcelles(
         .ok()
         .map(|p| canonicalize_or_keep(&p));
 
-    let planted_current_name = cwd_main_root.as_ref().and_then(|cur_root| {
-        normalized_registered
-            .iter()
-            .find(|(_, cfg)| cfg.is_local() && Path::new(&cfg.path) == cur_root)
-            .map(|(name, _)| name.clone())
-    });
+    let planted_current_name = cwd_main_root
+        .as_ref()
+        .and_then(|cur_root| find_local_parcelle_name(&normalized_registered, cur_root));
 
     let implicit_current = match (&cwd_main_root, &planted_current_name) {
         (Some(cur_root), None) => Some(ResolvedParcelle {

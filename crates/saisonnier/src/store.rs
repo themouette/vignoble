@@ -938,13 +938,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), seq));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)?;
+    cli_core::config::atomic_write_file(path, bytes)?;
     Ok(())
 }
 

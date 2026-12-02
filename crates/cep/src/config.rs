@@ -3,6 +3,7 @@ use cli_core::{
         discover_cascading_paths_with_context, discover_cascading_paths_with_parcelle,
         load_toml_file, resolve_repo_name, PathExpandContext,
     },
+    parcelle::infer_local_parcelle_name,
     Result as CliResult,
 };
 use git_core::GitRunner;
@@ -16,7 +17,9 @@ pub const DEFAULT_TEMPLATE: &str = "{repo}-worktrees/{name}";
 /// Discover unified `vignoble` configuration files in precedence order.
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     let expand_ctx = PathExpandContext::from_env().ok();
-    let inferred = infer_local_parcelle_name(cwd, main_repo_root, expand_ctx.as_ref());
+    let inferred = expand_ctx
+        .as_ref()
+        .and_then(|ctx| infer_local_parcelle_name(main_repo_root.unwrap_or(cwd), ctx));
     discover_config_paths_with_parcelle(cwd, main_repo_root, inferred.as_deref())
 }
 
@@ -27,28 +30,6 @@ pub fn discover_config_paths_with_parcelle(
     parcelle_name: Option<&str>,
 ) -> Vec<PathBuf> {
     discover_cascading_paths_with_parcelle(APP_NAME, cwd, main_repo_root, parcelle_name)
-}
-
-fn infer_local_parcelle_name(
-    cwd: &Path,
-    main_repo_root: Option<&Path>,
-    expand_ctx: Option<&PathExpandContext>,
-) -> Option<String> {
-    let target_root = main_repo_root.unwrap_or(cwd);
-    let target_canon = target_root.canonicalize().ok();
-    expand_ctx
-        .and_then(|ctx| cli_core::parcelle::load_registered_parcelles(ctx).ok())
-        .and_then(|parcelles| {
-            parcelles.into_iter().find_map(|(name, cfg)| {
-                if !cfg.is_local() {
-                    return None;
-                }
-                let cfg_path = Path::new(&cfg.path);
-                let matches = cfg_path == target_root
-                    || (target_canon.is_some() && cfg_path.canonicalize().ok() == target_canon);
-                matches.then_some(name)
-            })
-        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,7 +172,7 @@ impl EffectiveConfig {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
         let inferred_parcelle = if parcelle_name.is_none() {
-            infer_local_parcelle_name(cwd, main_repo_root, expand_ctx)
+            expand_ctx.and_then(|ctx| infer_local_parcelle_name(main_repo_root.unwrap_or(cwd), ctx))
         } else {
             None
         };
@@ -216,6 +197,8 @@ impl EffectiveConfig {
 
     /// Resolve the target filesystem path for a new worktree named `name`.
     pub fn resolve_worktree_path(&self, main_repo_root: &Path, name: &str) -> PathBuf {
+        let expand_ctx =
+            PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("~"));
         let repo = main_repo_root
             .file_name()
             .and_then(|s| s.to_str())
@@ -225,7 +208,7 @@ impl EffectiveConfig {
 
         let expanded_template_str =
             expand_placeholders(&self.template, repo, name, parent_str.as_ref());
-        let expanded_template = expand_tilde(&expanded_template_str);
+        let expanded_template = expand_ctx.expand_path(&expanded_template_str);
 
         if expanded_template.is_absolute() {
             return expanded_template;
@@ -234,7 +217,7 @@ impl EffectiveConfig {
         let base_dir = match &self.location {
             Some(loc) => {
                 let expanded_loc_str = expand_placeholders(loc, repo, name, parent_str.as_ref());
-                let expanded_loc = expand_tilde(&expanded_loc_str);
+                let expanded_loc = expand_ctx.expand_path(&expanded_loc_str);
                 if expanded_loc.is_absolute() {
                     expanded_loc
                 } else {
@@ -267,23 +250,6 @@ fn expand_placeholders(input: &str, repo: &str, name: &str, parent: &str) -> Str
         .replace("{repo}", repo)
         .replace("{name}", name)
         .replace("{parent}", parent)
-}
-
-fn expand_tilde(path_str: &str) -> PathBuf {
-    let home_dir = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-
-    if path_str == "~" {
-        return home_dir.unwrap_or_else(|| PathBuf::from("~"));
-    }
-    if let Some(rest) = path_str.strip_prefix("~/") {
-        if let Some(home) = home_dir {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(path_str)
 }
 
 #[cfg(test)]
@@ -319,6 +285,32 @@ remote = "origin"
         let main_repo = Path::new("/Users/dev/projects/my-app");
         let resolved = cfg.resolve_worktree_path(main_repo, "merlot");
         assert_eq!(resolved, PathBuf::from("/tmp/wt-pool/my-app/merlot"));
+    }
+
+    #[test]
+    fn test_resolve_worktree_path_expands_tilde_in_location_and_template() {
+        let home = PathExpandContext::from_env().unwrap().home_dir;
+        let main_repo = Path::new("/Users/dev/projects/my-app");
+
+        let loc_cfg = EffectiveConfig {
+            location: Some("~/wt-pool".to_string()),
+            template: "{repo}/{name}".to_string(),
+            base_ref: None,
+        };
+        assert_eq!(
+            loc_cfg.resolve_worktree_path(main_repo, "syrah"),
+            home.join("wt-pool/my-app/syrah")
+        );
+
+        let tmpl_cfg = EffectiveConfig {
+            location: None,
+            template: "~/direct-wt/{repo}/{name}".to_string(),
+            base_ref: None,
+        };
+        assert_eq!(
+            tmpl_cfg.resolve_worktree_path(main_repo, "grenache"),
+            home.join("direct-wt/my-app/grenache")
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use cli_core::{
         discover_cascading_paths_with_parcelle, discover_global_config_paths, load_toml_file,
         resolve_repo_name, PathExpandContext,
     },
-    parcelle::{apply_partial_parcelles, discover_parcelles_toml_paths},
+    parcelle::{apply_partial_parcelles, discover_parcelles_toml_paths, infer_local_parcelle_name},
     ui::{color_str, GREEN_TICK_SYMBOL},
     Result as CliResult,
 };
@@ -27,7 +27,9 @@ pub const NO_DEFAULT_PROFILE_ERR: &str = "No default agent profile configured. P
 
 pub fn discover_config_paths(cwd: &Path, main_repo_root: Option<&Path>) -> Vec<PathBuf> {
     let expand_ctx = PathExpandContext::from_env().ok();
-    let inferred = infer_local_parcelle_name(cwd, main_repo_root, expand_ctx.as_ref());
+    let inferred = expand_ctx
+        .as_ref()
+        .and_then(|ctx| infer_local_parcelle_name(main_repo_root.unwrap_or(cwd), ctx));
     discover_config_paths_with_parcelle(cwd, main_repo_root, inferred.as_deref())
 }
 
@@ -37,28 +39,6 @@ pub fn discover_config_paths_with_parcelle(
     parcelle_name: Option<&str>,
 ) -> Vec<PathBuf> {
     discover_cascading_paths_with_parcelle(APP_NAME, cwd, main_repo_root, parcelle_name)
-}
-
-fn infer_local_parcelle_name(
-    cwd: &Path,
-    main_repo_root: Option<&Path>,
-    expand_ctx: Option<&PathExpandContext>,
-) -> Option<String> {
-    let target_root = main_repo_root.unwrap_or(cwd);
-    let target_canon = target_root.canonicalize().ok();
-    expand_ctx
-        .and_then(|ctx| cli_core::parcelle::load_registered_parcelles(ctx).ok())
-        .and_then(|parcelles| {
-            parcelles.into_iter().find_map(|(name, cfg)| {
-                if !cfg.is_local() {
-                    return None;
-                }
-                let cfg_path = Path::new(&cfg.path);
-                let matches = cfg_path == target_root
-                    || (target_canon.is_some() && cfg_path.canonicalize().ok() == target_canon);
-                matches.then_some(name)
-            })
-        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -765,7 +745,7 @@ impl EffectiveConfig {
         let mut config = EffectiveConfig::default();
         let repo_name = resolve_repo_name(cwd, main_repo_root);
         let inferred_parcelle = if parcelle_name.is_none() {
-            infer_local_parcelle_name(cwd, main_repo_root, expand_ctx)
+            expand_ctx.and_then(|ctx| infer_local_parcelle_name(main_repo_root.unwrap_or(cwd), ctx))
         } else {
             None
         };

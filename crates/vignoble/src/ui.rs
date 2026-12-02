@@ -3,9 +3,10 @@ use clap::Args;
 use cli_core::{
     config::{resolve_repo_name, PathExpandContext},
     parcelle::{
-        default_parcelles_toml_path, derive_local_parcelle_name, discover_parcelles_toml_paths,
-        load_registered_parcelles, resolve_parcelle, upsert_parcelle_in_toml_file,
-        validate_parcelle_name, ParcelleConfig,
+        derive_local_parcelle_name, find_local_parcelle_name, infer_local_parcelle_name,
+        load_registered_parcelles, normalize_registered_local_paths, resolve_parcelle,
+        upsert_parcelle_in_toml_file, validate_parcelle_name, writable_parcelles_toml_path,
+        ParcelleConfig,
     },
     ssh::{
         format_ssh_auth_required, quote_remote_target_dir, run_ssh_background,
@@ -45,7 +46,7 @@ use saisonnier::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     env,
     ffi::OsStr,
     fs,
@@ -1330,16 +1331,8 @@ fn resolve_request_parcelle(
         let canon_root = main_root.canonicalize().unwrap_or(main_root);
         let mut local_state = state.clone();
         if let Ok(expand_ctx) = state.path_expand_context() {
-            if let Ok(registered) = load_registered_parcelles(&expand_ctx) {
-                if let Some((planted_name, _)) = registered.into_iter().find(|(_, cfg)| {
-                    if !cfg.is_local() {
-                        return false;
-                    }
-                    let expanded = expand_ctx.expand_path(cfg.path.trim());
-                    expanded.canonicalize().unwrap_or(expanded) == canon_root
-                }) {
-                    local_state.parcelle_name = Some(planted_name);
-                }
+            if let Some(planted_name) = infer_local_parcelle_name(&canon_root, &expand_ctx) {
+                local_state.parcelle_name = Some(planted_name);
             }
         }
         return Ok(ResolvedParcelleTarget::Local(local_state));
@@ -1496,17 +1489,7 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
 
     let expand_ctx = state.path_expand_context()?;
     let registered = load_registered_parcelles(&expand_ctx)?;
-    let normalized_registered: BTreeMap<String, ParcelleConfig> = registered
-        .into_iter()
-        .map(|(k, mut cfg)| {
-            if cfg.is_local() {
-                let expanded = expand_ctx.expand_path(cfg.path.trim());
-                let canon = expanded.canonicalize().unwrap_or(expanded);
-                cfg.path = canon.to_string_lossy().into_owned();
-            }
-            (k, cfg)
-        })
-        .collect();
+    let normalized_registered = normalize_registered_local_paths(&registered, &expand_ctx);
 
     let name = match clean_opt(body.name) {
         Some(custom_name) => {
@@ -1514,21 +1497,17 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
             custom_name
         }
         None => {
-            if let Some((existing_name, _)) = normalized_registered
-                .iter()
-                .find(|(_, cfg)| cfg.is_local() && Path::new(&cfg.path) == repo_root)
+            if let Some(existing_name) =
+                find_local_parcelle_name(&normalized_registered, &repo_root)
             {
-                existing_name.clone()
+                existing_name
             } else {
                 derive_local_parcelle_name(&repo_root, &normalized_registered)?
             }
         }
     };
 
-    let parcelles_path = discover_parcelles_toml_paths(&expand_ctx)
-        .into_iter()
-        .last()
-        .unwrap_or_else(|| default_parcelles_toml_path(&expand_ctx));
+    let parcelles_path = writable_parcelles_toml_path(&expand_ctx);
     let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
@@ -2787,6 +2766,7 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cli_core::parcelle::default_parcelles_toml_path;
     use std::process::Command as StdCommand;
     use tempfile::tempdir;
 

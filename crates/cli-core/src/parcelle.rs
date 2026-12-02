@@ -632,6 +632,65 @@ pub fn discover_parcelles_toml_paths(expand_ctx: &PathExpandContext) -> Vec<Path
     existing
 }
 
+/// Return the highest-precedence existing `parcelles.toml` path, or `default_parcelles_toml_path`.
+pub fn writable_parcelles_toml_path(expand_ctx: &PathExpandContext) -> PathBuf {
+    discover_parcelles_toml_paths(expand_ctx)
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| default_parcelles_toml_path(expand_ctx))
+}
+
+fn canonicalize_or_keep(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Expand and canonicalize local parcelle paths in `registered`.
+pub fn normalize_registered_local_paths(
+    registered: &BTreeMap<String, ParcelleConfig>,
+    expand_ctx: &PathExpandContext,
+) -> BTreeMap<String, ParcelleConfig> {
+    registered
+        .iter()
+        .map(|(name, cfg)| {
+            let mut normalized = cfg.clone();
+            if normalized.is_local() {
+                let expanded = expand_ctx.expand_path(normalized.path.trim());
+                let canonical = canonicalize_or_keep(&expanded);
+                normalized.path = canonical.to_string_lossy().into_owned();
+            }
+            (name.clone(), normalized)
+        })
+        .collect()
+}
+
+/// Find the local parcelle name that matches `main_repo_root` in `normalized_registered`.
+pub fn find_local_parcelle_name(
+    normalized_registered: &BTreeMap<String, ParcelleConfig>,
+    main_repo_root: &Path,
+) -> Option<String> {
+    let target_canon = canonicalize_or_keep(main_repo_root);
+    normalized_registered.iter().find_map(|(name, cfg)| {
+        if !cfg.is_local() {
+            return None;
+        }
+        let cfg_path = Path::new(&cfg.path);
+        let matches = cfg_path == main_repo_root
+            || cfg_path == target_canon
+            || canonicalize_or_keep(cfg_path) == target_canon;
+        matches.then_some(name.clone())
+    })
+}
+
+/// Load registered parcelles and return the local parcelle name that matches `main_repo_root`.
+pub fn infer_local_parcelle_name(
+    main_repo_root: &Path,
+    expand_ctx: &PathExpandContext,
+) -> Option<String> {
+    let registered = load_registered_parcelles(expand_ctx).ok()?;
+    let normalized = normalize_registered_local_paths(&registered, expand_ctx);
+    find_local_parcelle_name(&normalized, main_repo_root)
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ParcelleFileSection {
@@ -1435,5 +1494,132 @@ path = "/srv/old-path"
             ))
         );
         assert!(!parcelles.contains_key("incomplete"));
+    }
+
+    #[test]
+    fn test_normalize_registered_local_paths_expands_tilde_before_canonicalizing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let existing_repo = home.join("work/web-ui");
+        fs::create_dir_all(&existing_repo).unwrap();
+        let canonical_existing = existing_repo.canonicalize().unwrap();
+
+        let ctx = PathExpandContext::for_home(&home);
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "work/web-ui".to_string(),
+            ParcelleConfig::local("~/work/web-ui"),
+        );
+        registered.insert(
+            "missing/repo".to_string(),
+            ParcelleConfig::local("~/missing/repo"),
+        );
+        registered.insert(
+            "devbox/remote".to_string(),
+            ParcelleConfig::remote("user@devbox", "~/remote/repo"),
+        );
+
+        let normalized = normalize_registered_local_paths(&registered, &ctx);
+        assert_eq!(
+            normalized.get("work/web-ui"),
+            Some(&ParcelleConfig::local(
+                canonical_existing.to_string_lossy().into_owned()
+            ))
+        );
+        assert_eq!(
+            normalized.get("missing/repo"),
+            Some(&ParcelleConfig::local(
+                home.join("missing/repo").to_string_lossy().into_owned()
+            ))
+        );
+        assert_eq!(
+            normalized.get("devbox/remote"),
+            Some(&ParcelleConfig::remote("user@devbox", "~/remote/repo"))
+        );
+    }
+
+    #[test]
+    fn test_infer_and_find_local_parcelle_name_match_tilde_canonical_and_synthetic_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let existing_repo = home.join("work/web-ui");
+        fs::create_dir_all(&existing_repo).unwrap();
+        let canonical_existing = existing_repo.canonicalize().unwrap();
+        let synthetic_repo = home.join("synthetic/repo");
+
+        let ctx = PathExpandContext::for_home(&home);
+        let parcelles_path = default_parcelles_toml_path(&ctx);
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "work/web-ui",
+            &ParcelleConfig::local("~/work/web-ui"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "synthetic/repo",
+            &ParcelleConfig::local("~/synthetic/repo"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "devbox/api",
+            &ParcelleConfig::remote("user@devbox", "/srv/api"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            infer_local_parcelle_name(&existing_repo, &ctx).as_deref(),
+            Some("work/web-ui")
+        );
+        assert_eq!(
+            infer_local_parcelle_name(&canonical_existing, &ctx).as_deref(),
+            Some("work/web-ui")
+        );
+        assert_eq!(
+            infer_local_parcelle_name(&synthetic_repo, &ctx).as_deref(),
+            Some("synthetic/repo")
+        );
+        assert_eq!(
+            infer_local_parcelle_name(&home.join("unregistered"), &ctx),
+            None
+        );
+
+        let registered = load_registered_parcelles(&ctx).unwrap();
+        let normalized = normalize_registered_local_paths(&registered, &ctx);
+        assert_eq!(
+            find_local_parcelle_name(&normalized, &existing_repo).as_deref(),
+            Some("work/web-ui")
+        );
+        assert_eq!(
+            find_local_parcelle_name(&normalized, &canonical_existing).as_deref(),
+            Some("work/web-ui")
+        );
+        assert_eq!(
+            find_local_parcelle_name(&normalized, &synthetic_repo).as_deref(),
+            Some("synthetic/repo")
+        );
+    }
+
+    #[test]
+    fn test_writable_parcelles_toml_path_returns_highest_precedence_existing_or_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ctx = PathExpandContext::for_home(&home);
+        let home_parcelles = home.join(".config/vignoble/parcelles.toml");
+
+        assert_eq!(writable_parcelles_toml_path(&ctx), home_parcelles);
+
+        let xdg_ctx = ctx.with_env("XDG_CONFIG_HOME", "~/custom-xdg");
+        let xdg_parcelles = home.join("custom-xdg/vignoble/parcelles.toml");
+        assert_eq!(writable_parcelles_toml_path(&xdg_ctx), xdg_parcelles);
+
+        fs::create_dir_all(home_parcelles.parent().unwrap()).unwrap();
+        fs::write(&home_parcelles, "").unwrap();
+        assert_eq!(writable_parcelles_toml_path(&xdg_ctx), home_parcelles);
+
+        fs::create_dir_all(xdg_parcelles.parent().unwrap()).unwrap();
+        fs::write(&xdg_parcelles, "").unwrap();
+        assert_eq!(writable_parcelles_toml_path(&xdg_ctx), xdg_parcelles);
     }
 }
