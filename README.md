@@ -81,6 +81,8 @@ saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and dra
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
 saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth,sso')
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
+saisonnier hold [<cep|branch|id>...] [--now]  # Put queued tasks on hold or pause running workers and release their ceps (alias: pause)
+saisonnier unhold [<branch|id>...]            # Release hold on queued or paused tasks and trigger tick
 saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
 saisonnier cancel [<cep|branch|id>...] [-f <filter>] # Remove queued tasks or stop active workers

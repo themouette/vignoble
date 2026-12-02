@@ -42,10 +42,11 @@ saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth 
 # Enqueue a task on hold (skipped by tick until unheld)
 saisonnier enqueue --hold -b feat/staged-work "Prepare migration plan"
 
-# Put queued tasks on hold or release hold by task ID, branch, or label filter
-saisonnier hold <task-id-or-branch>
+# Put queued tasks on hold, pause active workers (releasing their cep), or unhold to resume
+saisonnier hold <cep|branch|task-or-run-id>
+saisonnier pause --now <cep|branch|run-id>
 saisonnier hold -f feature:auth
-saisonnier unhold <task-id-or-branch>
+saisonnier unhold <branch|task-or-run-id>
 saisonnier unhold -f feature:auth
 
 # Send a follow-up prompt to a running session and wait for its turn to finish
