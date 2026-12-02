@@ -24,9 +24,9 @@ use commands::{
     remove::{self, RemoveArgs},
     ExecutionContext,
 };
-use config::{discover_config_paths, EffectiveConfig};
+use config::discover_config_paths;
 use git_core::GitRunner;
-use std::{env, ffi::OsString, path::Path};
+use std::{env, ffi::OsString};
 
 pub const VERSION: &str = cli_core::version::SUITE_VERSION;
 
@@ -148,17 +148,6 @@ pub fn build_cli() -> clap::Command {
     Cli::command()
 }
 
-fn build_current_repo_context(cwd: &Path, debug: bool) -> Result<ExecutionContext> {
-    let git = GitRunner::new(cwd, debug);
-    let main_repo_root = git.main_repo_root()?;
-    let config = EffectiveConfig::load_with_parcelle(cwd, Some(&main_repo_root), None)?;
-    Ok(ExecutionContext {
-        git,
-        main_repo_root,
-        config,
-    })
-}
-
 pub fn run(cli: Cli) -> Result<()> {
     let cwd = env::current_dir()?;
     let expand_ctx = PathExpandContext::from_env().ok();
@@ -177,7 +166,8 @@ pub fn run(cli: Cli) -> Result<()> {
             {
                 return parcelle::execute_parcelle_list(&args, &cwd, cli.debug);
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             list::execute(&ctx)
         }
         Commands::Create(mut args) => {
@@ -193,7 +183,8 @@ pub fn run(cli: Cli) -> Result<()> {
             if let Some(p_query) = p_opt {
                 return parcelle::execute_parcelle_create(&p_query, &args, &cwd, cli.debug);
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             create::execute(&ctx, &args)
         }
         Commands::Cd(args) => {
@@ -214,7 +205,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     cli.debug,
                 );
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             cd::execute(&ctx, &args)
         }
         Commands::Detach(args) => {
@@ -231,7 +223,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 let cep = cep_opt.expect("require_cep_when_parcelle guarantees cep");
                 return parcelle::execute_parcelle_detach(&p_query, &cep, &cwd, cli.debug);
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             detach::execute(&ctx, &args)
         }
         Commands::Claim(args) => {
@@ -253,7 +246,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     cli.debug,
                 );
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             claim::execute(&ctx, &args)
         }
         Commands::Release(args) => {
@@ -270,7 +264,8 @@ pub fn run(cli: Cli) -> Result<()> {
                 let cep = cep_opt.expect("require_cep_when_parcelle guarantees cep");
                 return parcelle::execute_parcelle_release(&p_query, &cep, &args, &cwd, cli.debug);
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             release::execute(&ctx, &args)
         }
         Commands::Main(args) => {
@@ -284,7 +279,8 @@ pub fn run(cli: Cli) -> Result<()> {
             {
                 return parcelle::execute_parcelle_main(&args, &cwd, cli.debug);
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, expand_ctx.as_ref(), cli.debug)?;
             main_wt::execute(&ctx, &args)
         }
         Commands::Remove(args) => {
@@ -308,7 +304,8 @@ pub fn run(cli: Cli) -> Result<()> {
                     cli.debug,
                 );
             }
-            let ctx = build_current_repo_context(&cwd, cli.debug)?;
+            let ctx =
+                ExecutionContext::load_with_context(&cwd, None, Some(&expand_ctx), cli.debug)?;
             remove::execute(&ctx, &args)
         }
     }

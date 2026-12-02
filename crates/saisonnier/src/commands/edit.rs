@@ -1,6 +1,6 @@
 use crate::{
     commands::{
-        resolve_filtered_targets,
+        read_prompt_from_path_or_stdin, resolve_filtered_targets,
         tick::{self, TickArgs},
         ExecutionContext, TargetScope,
     },
@@ -16,7 +16,6 @@ use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use std::env;
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -97,16 +96,7 @@ pub struct EditArgs {
 }
 
 fn read_prompt_file(path: &Path) -> Result<String> {
-    let content = if path.as_os_str() == "-" {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("Failed to read prompt from stdin")?;
-        buf
-    } else {
-        fs::read_to_string(path)
-            .with_context(|| format!("Failed to read prompt file {}", path.display()))?
-    };
+    let content = read_prompt_from_path_or_stdin(path)?;
     if content.trim().is_empty() {
         bail!("Task prompt cannot be empty");
     }

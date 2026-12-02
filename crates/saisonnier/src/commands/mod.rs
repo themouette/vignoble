@@ -23,7 +23,7 @@ use crate::{
     },
     tmux,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use cli_core::ui::{AgentMarker, AGENT_WARNING_SYMBOL};
 pub use git_core::worktree::extract_saisonnier_run_id;
 use git_core::{
@@ -34,7 +34,9 @@ use git_core::{
     GitRunner,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedTarget {
@@ -66,6 +68,39 @@ pub struct ExecutionContext {
 }
 
 impl ExecutionContext {
+    pub fn load(target_dir: &Path, parcelle_name: Option<&str>, debug: bool) -> Result<Self> {
+        let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
+        Self::load_with_context(target_dir, parcelle_name, expand_ctx.as_ref(), debug)
+    }
+
+    pub fn load_with_context(
+        target_dir: &Path,
+        parcelle_name: Option<&str>,
+        expand_ctx: Option<&cli_core::config::PathExpandContext>,
+        debug: bool,
+    ) -> Result<Self> {
+        let git = GitRunner::new(target_dir, debug);
+        let main_repo_root = git.main_repo_root()?;
+        let main_repo_root = main_repo_root.canonicalize().unwrap_or(main_repo_root);
+        let common_dir = git.git_common_dir()?;
+        let config = EffectiveConfig::load_with_context(
+            target_dir,
+            Some(&main_repo_root),
+            parcelle_name,
+            expand_ctx,
+        )?;
+        let repo_name = cli_core::config::resolve_repo_name(target_dir, Some(&main_repo_root))
+            .unwrap_or_else(|| "repo".to_string());
+        let store = VignobleStore::from_git_common_dir(&common_dir);
+        Ok(Self {
+            git,
+            main_repo_root,
+            repo_name,
+            store,
+            config,
+        })
+    }
+
     pub fn should_run_inline(cli_inline: bool) -> bool {
         if cli_inline {
             return true;
@@ -74,6 +109,62 @@ impl ExecutionContext {
             .map(|v| v.eq_ignore_ascii_case("inline"))
             .unwrap_or(false)
     }
+}
+
+pub fn read_prompt_from_path_or_stdin(path: &Path) -> Result<String> {
+    if path.as_os_str() == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .context("Failed to read prompt from stdin")?;
+        Ok(buf)
+    } else {
+        fs::read_to_string(path)
+            .with_context(|| format!("Failed to read prompt file {}", path.display()))
+    }
+}
+
+pub fn resolve_prompt_input(
+    prompt_flag: Option<&str>,
+    file: Option<&Path>,
+    prompt_arg: Option<&str>,
+    required: bool,
+) -> Result<Option<String>> {
+    if let Some(text) = prompt_flag {
+        if !text.trim().is_empty() {
+            return Ok(Some(text.to_string()));
+        }
+    }
+
+    if let Some(path) = file {
+        let content = read_prompt_from_path_or_stdin(path)?;
+        if content.trim().is_empty() {
+            bail!("Prompt file is empty");
+        }
+        return Ok(Some(content));
+    }
+
+    if let Some(text) = prompt_arg {
+        if !text.trim().is_empty() {
+            return Ok(Some(text.to_string()));
+        }
+    }
+
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .context("Failed to read prompt from stdin")?;
+        if !buf.trim().is_empty() {
+            return Ok(Some(buf));
+        }
+    }
+
+    if required {
+        bail!("No prompt provided. Pass a prompt argument, --prompt, --file, or pipe via stdin.");
+    }
+
+    Ok(None)
 }
 
 /// Reconciles `running` receipts after process exit, releases clean worktrees held by finished runs, and updates `dirty` receipts when their branch advances.
@@ -1456,5 +1547,47 @@ mod tests {
 
         let released_again = try_release_run_worktree(&ctx, &receipt, false).unwrap();
         assert_eq!(released_again, None);
+    }
+
+    #[test]
+    fn test_resolve_prompt_input_precedence_file_and_required() {
+        let tmp = TestDir::new();
+        let file_path = tmp.path().join("prompt.md");
+        fs::write(&file_path, "Prompt from file\n").unwrap();
+
+        // --prompt beats --file and positional arg.
+        let resolved = resolve_prompt_input(
+            Some("Prompt from flag"),
+            Some(&file_path),
+            Some("Prompt from arg"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(resolved.as_deref(), Some("Prompt from flag"));
+
+        // Whitespace-only --prompt falls through to --file, which beats positional arg.
+        let resolved =
+            resolve_prompt_input(Some("   "), Some(&file_path), Some("Prompt from arg"), true)
+                .unwrap();
+        assert_eq!(resolved.as_deref(), Some("Prompt from file\n"));
+
+        // Positional arg is used when --prompt and --file are omitted.
+        let resolved = resolve_prompt_input(None, None, Some("Prompt from arg"), true).unwrap();
+        assert_eq!(resolved.as_deref(), Some("Prompt from arg"));
+
+        // Empty or whitespace-only --file errors even when positional arg is present or required is false.
+        let empty_path = tmp.path().join("empty.md");
+        fs::write(&empty_path, "   \n").unwrap();
+        let err =
+            resolve_prompt_input(None, Some(&empty_path), Some("Fallback"), false).unwrap_err();
+        assert_eq!(err.to_string(), "Prompt file is empty");
+
+        // Missing prompt with required: false returns Ok(None).
+        let optional = resolve_prompt_input(Some("  "), None, Some(""), false).unwrap();
+        assert_eq!(optional, None);
+
+        // Missing prompt with required: true returns an error.
+        let err = resolve_prompt_input(None, None, None, true).unwrap_err();
+        assert!(err.to_string().contains("No prompt provided."));
     }
 }

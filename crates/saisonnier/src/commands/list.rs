@@ -4,8 +4,8 @@ use crate::{
     },
     parcelle,
     store::{
-        format_duration, format_labels_display, now_unix_secs, parse_iso8601_utc_secs,
-        parse_label_filters, Labels, QueuedTask, RunReceipt, RunStatus,
+        first_line_preview, format_duration, format_labels_display, now_unix_secs,
+        parse_label_filters, short_sha, Labels, QueuedTask, RunReceipt, RunStatus,
     },
     tmux,
 };
@@ -126,8 +126,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     for receipt in receipts {
         if receipt.status == RunStatus::Running {
             let marker = markers.get(&receipt.cep).cloned();
-            let elapsed_secs =
-                parse_iso8601_utc_secs(&receipt.started_at).map(|start| now.saturating_sub(start));
+            let elapsed_secs = receipt.elapsed_secs(now);
             let attached = !receipt.tmux_session.is_empty()
                 && session_attachments
                     .get(&receipt.tmux_session)
@@ -243,7 +242,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .unwrap_or(&task.prompt);
-            let preview = prompt_preview(preview_source, 60);
+            let preview = first_line_preview(preview_source, 60);
             println!(
                 "  {} {}  {}  [{}]{}{}  {}",
                 badge,
@@ -273,7 +272,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             let status_label = color_str(&format!("{:<10}", r.status.as_str()), r.status.color());
             let commit_state = format_commit_state(r);
             let labels_suffix = format_labels_suffix(&r.labels);
-            let duration = format_run_duration(r);
+            let duration = r.duration_label(now);
             println!(
                 "  {}{} {}  {}  {}  {}  ({}){}  {}",
                 unread,
@@ -303,19 +302,6 @@ fn format_labels_suffix(labels: &Labels) -> String {
     }
 }
 
-fn prompt_preview(prompt: &str, max_chars: usize) -> String {
-    let first_line = prompt
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut out: String = first_line.chars().take(max_chars).collect();
-    if first_line.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
-}
-
 fn format_commit_state(receipt: &RunReceipt) -> String {
     let start_short = short_sha(&receipt.start_sha);
     match receipt.end_sha.as_deref() {
@@ -325,10 +311,6 @@ fn format_commit_state(receipt: &RunReceipt) -> String {
         Some(_) => "no commits".to_string(),
         None => "no end sha".to_string(),
     }
-}
-
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(7)]
 }
 
 fn marker_attention_priority(marker: Option<&str>) -> u8 {
@@ -344,18 +326,6 @@ fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {
             .cmp(&marker_attention_priority(b.marker.as_deref()))
             .then_with(|| b.receipt.run_id.cmp(&a.receipt.run_id))
     });
-}
-
-fn format_run_duration(receipt: &RunReceipt) -> String {
-    let start = parse_iso8601_utc_secs(&receipt.started_at);
-    let end = receipt
-        .finished_at
-        .as_deref()
-        .and_then(parse_iso8601_utc_secs);
-    match (start, end) {
-        (Some(s), Some(e)) => format_duration(e.saturating_sub(s)),
-        _ => "-".to_string(),
-    }
 }
 
 #[cfg(test)]

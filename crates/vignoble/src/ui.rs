@@ -35,11 +35,10 @@ use saisonnier::{
         tick::{self, TickArgs},
         try_release_run_worktree, ExecutionContext as SaisonnierContext,
     },
-    config::EffectiveConfig as SaisonnierConfig,
     store::{
-        format_duration, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
+        first_line_preview, format_unix_millis_iso8601_utc, generate_uuid_v4, now_unix_secs,
         parse_iso8601_utc_secs, parse_label_spec, validate_label_map, Labels, QueuedTask,
-        RunReceipt, RunStatus, VignobleStore,
+        RunReceipt, RunStatus,
     },
     tmux,
 };
@@ -130,43 +129,23 @@ impl ServerState {
     }
 
     fn build_saisonnier_context(&self) -> Result<SaisonnierContext> {
-        let git = GitRunner::new(&self.cwd, self.debug);
-        let main_repo_root = git.main_repo_root()?;
-        let common_dir = git.git_common_dir()?;
         let expand_ctx = self.path_expand_context().ok();
-        let config = SaisonnierConfig::load_with_context(
+        SaisonnierContext::load_with_context(
             &self.cwd,
-            Some(&main_repo_root),
             self.parcelle_name.as_deref(),
             expand_ctx.as_ref(),
-        )?;
-        let repo_name = resolve_repo_name(&self.cwd, Some(&main_repo_root))
-            .unwrap_or_else(|| "repo".to_string());
-        let store = VignobleStore::from_git_common_dir(&common_dir);
-        Ok(SaisonnierContext {
-            git,
-            main_repo_root,
-            repo_name,
-            store,
-            config,
-        })
+            self.debug,
+        )
     }
 
     fn build_cep_context(&self) -> Result<cep::commands::ExecutionContext> {
-        let git = GitRunner::new(&self.cwd, self.debug);
-        let main_repo_root = git.main_repo_root()?;
         let expand_ctx = self.path_expand_context().ok();
-        let config = cep::config::EffectiveConfig::load_with_context(
+        cep::commands::ExecutionContext::load_with_context(
             &self.cwd,
-            Some(&main_repo_root),
             self.parcelle_name.as_deref(),
             expand_ctx.as_ref(),
-        )?;
-        Ok(cep::commands::ExecutionContext {
-            git,
-            main_repo_root,
-            config,
-        })
+            self.debug,
+        )
     }
 }
 
@@ -1954,19 +1933,8 @@ pub(crate) fn collect_app_state_with_current_root(
 
     for receipt in receipts {
         let marker = markers.get(&receipt.cep).cloned();
-        let start_secs = parse_iso8601_utc_secs(&receipt.started_at);
-        let end_secs = receipt
-            .finished_at
-            .as_deref()
-            .and_then(parse_iso8601_utc_secs);
-        let elapsed_secs = match (start_secs, end_secs) {
-            (Some(s), Some(e)) => Some(e.saturating_sub(s)),
-            (Some(s), None) if receipt.status == RunStatus::Running => Some(now.saturating_sub(s)),
-            _ => None,
-        };
-        let duration_label = elapsed_secs
-            .map(format_duration)
-            .unwrap_or_else(|| "-".to_string());
+        let elapsed_secs = receipt.elapsed_secs(now);
+        let duration_label = receipt.duration_label(now);
 
         let prompt_preview = fs::read_to_string(&receipt.prompt_file)
             .ok()
@@ -2083,19 +2051,8 @@ fn collect_run_detail(
     let marker = markers.get(&receipt.cep).cloned();
 
     let now = now_unix_secs();
-    let start_secs = parse_iso8601_utc_secs(&receipt.started_at);
-    let end_secs = receipt
-        .finished_at
-        .as_deref()
-        .and_then(parse_iso8601_utc_secs);
-    let elapsed_secs = match (start_secs, end_secs) {
-        (Some(s), Some(e)) => Some(e.saturating_sub(s)),
-        (Some(s), None) if receipt.status == RunStatus::Running => Some(now.saturating_sub(s)),
-        _ => None,
-    };
-    let duration_label = elapsed_secs
-        .map(format_duration)
-        .unwrap_or_else(|| "-".to_string());
+    let elapsed_secs = receipt.elapsed_secs(now);
+    let duration_label = receipt.duration_label(now);
 
     let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
     let log = logs::read_effective_log_content(&ctx.config, &receipt).unwrap_or_default();
@@ -2735,19 +2692,6 @@ fn validate_edit_token_opt(field: &str, opt: Option<String>) -> Result<Option<St
 
 fn clean_opt(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-fn first_line_preview(text: &str, max_chars: usize) -> String {
-    let first_line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut out: String = first_line.chars().take(max_chars).collect();
-    if first_line.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
 }
 
 #[cfg(test)]

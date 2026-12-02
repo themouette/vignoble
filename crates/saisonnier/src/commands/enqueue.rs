@@ -1,5 +1,6 @@
 use crate::{
     commands::{
+        resolve_prompt_input,
         tick::{self, TickArgs},
         ExecutionContext,
     },
@@ -9,11 +10,9 @@ use crate::{
         validate_label_map, Labels, QueuedTask, SCHEMA_VERSION,
     },
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
-use std::fs;
-use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
 #[derive(Args, Debug, Clone, Default)]
@@ -83,51 +82,14 @@ pub struct EnqueueArgs {
     pub inline: bool,
 }
 
-fn resolve_prompt(args: &EnqueueArgs) -> Result<String> {
-    if let Some(ref text) = args.prompt {
-        if !text.trim().is_empty() {
-            return Ok(text.clone());
-        }
-    }
-
-    if let Some(ref path) = args.file {
-        let content = if path.as_os_str() == "-" {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("Failed to read prompt from stdin")?;
-            buf
-        } else {
-            fs::read_to_string(path)
-                .with_context(|| format!("Failed to read prompt file {}", path.display()))?
-        };
-        if content.trim().is_empty() {
-            bail!("Prompt file is empty");
-        }
-        return Ok(content);
-    }
-
-    if let Some(ref text) = args.prompt_arg {
-        if !text.trim().is_empty() {
-            return Ok(text.clone());
-        }
-    }
-
-    if !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .context("Failed to read prompt from stdin")?;
-        if !buf.trim().is_empty() {
-            return Ok(buf);
-        }
-    }
-
-    bail!("No prompt provided. Pass a prompt argument, --prompt, --file, or pipe via stdin.")
-}
-
 pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
-    let prompt = resolve_prompt(args)?;
+    let prompt = resolve_prompt_input(
+        args.prompt.as_deref(),
+        args.file.as_deref(),
+        args.prompt_arg.as_deref(),
+        true,
+    )?
+    .unwrap_or_default();
     let validated_replace = args
         .replace_labels
         .as_ref()

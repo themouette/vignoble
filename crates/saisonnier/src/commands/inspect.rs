@@ -3,7 +3,7 @@ use crate::{
         logs, reconcile_running_receipts, resolve_target, ExecutionContext, ResolvedTarget,
     },
     parcelle,
-    store::{format_labels_display, QueuedTask, RunReceipt},
+    store::{format_labels_display, short_sha_len, QueuedTask, RunReceipt},
 };
 use anyhow::{bail, Result};
 use clap::Args;
@@ -106,8 +106,12 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 println!("  Base:        {}", base);
             }
             let commit_range = match receipt.end_sha.as_deref() {
-                Some(end) => format!("{}..{}", short_sha(&receipt.start_sha), short_sha(end)),
-                None => format!("{}..(in progress)", short_sha(&receipt.start_sha)),
+                Some(end) => format!(
+                    "{}..{}",
+                    short_sha_len(&receipt.start_sha, 12),
+                    short_sha_len(end, 12)
+                ),
+                None => format!("{}..(in progress)", short_sha_len(&receipt.start_sha, 12)),
             };
             println!("  Commits:     {}", commit_range);
             println!("  Profile:     {}", receipt.profile);
@@ -226,10 +230,6 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
     }
 
     bail!("No run or queued task found matching '{}'", args.id)
-}
-
-fn short_sha(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
 }
 
 fn format_inspect_summary(summary: &str) -> String {
