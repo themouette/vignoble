@@ -547,7 +547,7 @@ fn tail_lines_with_newline(content: &str, max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{generate_sortable_id, SCHEMA_VERSION};
+    use crate::store::generate_sortable_id;
     use std::path::PathBuf;
 
     struct TestDir(PathBuf);
@@ -573,33 +573,16 @@ mod tests {
 
     fn sample_receipt(store: &VignobleStore, run_id: &str, status: RunStatus) -> RunReceipt {
         RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: run_id.to_string(),
-            task_id: format!("{}-task", run_id),
-            title: None,
-            cep: "syrah".to_string(),
-            branch: format!("saisonnier/{}", run_id),
-            base: Some("origin/main".to_string()),
-            start_sha: "0000000000000000000000000000000000000000".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
             prompt_file: store.prompt_path(run_id),
             log_path: store.log_path(run_id),
             session_path: store.session_path(run_id),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            tmux_session: String::new(),
             pid: Some(std::process::id()),
-            started_at: "2026-11-29T00:00:00Z".to_string(),
-            finished_at: None,
-            exit_code: None,
-            status,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test(
+                run_id,
+                "syrah",
+                &format!("saisonnier/{}", run_id),
+                status,
+            )
         }
     }
 

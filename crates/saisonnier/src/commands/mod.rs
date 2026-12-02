@@ -933,7 +933,7 @@ fn reconcile_released_receipt_branch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{generate_sortable_id, SCHEMA_VERSION};
+    use crate::store::generate_sortable_id;
     use git_core::{WorktreeHead, WorktreeInfo};
     use std::fs;
     use std::path::Path;
@@ -968,33 +968,11 @@ mod tests {
         started_at: &str,
     ) -> RunReceipt {
         RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: run_id.to_string(),
-            task_id: format!("{}-task", run_id),
-            title: None,
-            cep: cep.to_string(),
-            branch: branch.to_string(),
-            base: Some("origin/main".to_string()),
-            start_sha: "1111111111111111111111111111111111111111".to_string(),
-            end_sha: None,
-            profile: "pi".to_string(),
-            model: None,
             prompt_file: store.prompt_path(run_id),
             log_path: store.log_path(run_id),
             session_path: store.session_path(run_id),
-            session_id: "00000000-0000-4000-8000-000000000001".to_string(),
-            tmux_session: String::new(),
-            pid: None,
             started_at: started_at.to_string(),
-            finished_at: None,
-            exit_code: None,
-            status,
-            summary: None,
-            seen: false,
-            labels: Default::default(),
-            interactive: false,
-            continue_from: None,
-            pr_urls: Vec::new(),
+            ..RunReceipt::sample_for_test(run_id, cep, branch, status)
         }
     }
 
@@ -1067,19 +1045,9 @@ mod tests {
         store.write_receipt(&r3).unwrap();
 
         let task = QueuedTask {
-            schema_version: SCHEMA_VERSION,
-            task_id: "20261128-0004-queued".to_string(),
             created_at: "2026-11-28T00:04:00Z".to_string(),
-            title: None,
-            prompt: "Queued task".to_string(),
             branch: Some("feat/queued".to_string()),
-            base: None,
-            profile: None,
-            model: None,
-            continue_from: None,
-            labels: Default::default(),
-            hold: false,
-            interactive: false,
+            ..QueuedTask::sample_for_test("20261128-0004-queued", "Queued task")
         };
         store.write_task(&task).unwrap();
 
@@ -1256,34 +1224,17 @@ mod tests {
         };
 
         let t1 = QueuedTask {
-            schema_version: SCHEMA_VERSION,
-            task_id: "20261128-0001-t1".to_string(),
             created_at: "2026-11-28T00:01:00Z".to_string(),
-            title: None,
-            prompt: "Task 1".to_string(),
             branch: Some("feat/q-auth".to_string()),
-            base: None,
-            profile: None,
-            model: None,
-            continue_from: None,
             labels: make_labels(&[("feature", "auth"), ("env", "staging")]),
             hold: true,
-            interactive: false,
+            ..QueuedTask::sample_for_test("20261128-0001-t1", "Task 1")
         };
         let t2 = QueuedTask {
-            schema_version: SCHEMA_VERSION,
-            task_id: "20261128-0002-t2".to_string(),
             created_at: "2026-11-28T00:02:00Z".to_string(),
-            title: None,
-            prompt: "Task 2".to_string(),
             branch: Some("feat/q-billing".to_string()),
-            base: None,
-            profile: None,
-            model: None,
-            continue_from: None,
             labels: make_labels(&[("feature", "billing"), ("env", "prod")]),
-            hold: false,
-            interactive: false,
+            ..QueuedTask::sample_for_test("20261128-0002-t2", "Task 2")
         };
         store.write_task(&t1).unwrap();
         store.write_task(&t2).unwrap();
