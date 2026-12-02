@@ -32,11 +32,13 @@ pub fn resolve_session_jsonl_path(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
 ) -> Option<PathBuf> {
-    if receipt.session_path.is_file() {
-        return Some(receipt.session_path.clone());
+    if let Ok(expand_ctx) = PathExpandContext::from_env() {
+        return resolve_session_jsonl_path_with_context(config, receipt, &expand_ctx);
     }
-    let expand_ctx = PathExpandContext::from_env().ok()?;
-    resolve_session_jsonl_path_with_context(config, receipt, &expand_ctx)
+    receipt
+        .session_path
+        .is_file()
+        .then(|| receipt.session_path.clone())
 }
 
 pub fn resolve_session_jsonl_path_with_context(
@@ -44,14 +46,141 @@ pub fn resolve_session_jsonl_path_with_context(
     receipt: &RunReceipt,
     expand_ctx: &PathExpandContext,
 ) -> Option<PathBuf> {
-    if receipt.session_path.is_file() {
-        return Some(receipt.session_path.clone());
-    }
+    let local_meta = fs::metadata(&receipt.session_path)
+        .ok()
+        .filter(|m| m.is_file());
     let pattern = config
         .profiles
         .get(&receipt.profile)
-        .and_then(|p| p.session_file.as_deref())?;
-    resolve_session_pattern(pattern, receipt, expand_ctx)
+        .and_then(|p| p.session_file.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(pat) = pattern {
+        if pat != "{session_path}" {
+            if let Some(external_path) = resolve_session_pattern(pat, receipt, expand_ctx) {
+                let Some(ref local) = local_meta else {
+                    return Some(external_path);
+                };
+                if let Ok(ext) = fs::metadata(&external_path) {
+                    let ext_len = ext.len();
+                    let local_len = local.len();
+                    if ext_len != local_len {
+                        return if ext_len > local_len {
+                            Some(external_path)
+                        } else {
+                            Some(receipt.session_path.clone())
+                        };
+                    }
+                    let ext_mtime = ext.modified().ok();
+                    let local_mtime = local.modified().ok();
+                    if local_mtime > ext_mtime
+                        || (local_mtime == ext_mtime && receipt.continue_from.is_none())
+                    {
+                        return Some(receipt.session_path.clone());
+                    }
+                }
+                return Some(external_path);
+            }
+        }
+    }
+
+    if local_meta.is_some() {
+        return Some(receipt.session_path.clone());
+    }
+    let pat = pattern?;
+    resolve_session_pattern(pat, receipt, expand_ctx)
+}
+
+pub fn encode_claude_project_slug(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+pub fn copy_or_migrate_session_for_continuation(
+    config: &EffectiveConfig,
+    parent: &RunReceipt,
+    new_session_path: &Path,
+    new_worktree_path: &Path,
+) -> anyhow::Result<()> {
+    let expand_ctx = PathExpandContext::from_env()?;
+    copy_or_migrate_session_for_continuation_with_context(
+        config,
+        parent,
+        new_session_path,
+        new_worktree_path,
+        &expand_ctx,
+    )
+}
+
+pub fn copy_or_migrate_session_for_continuation_with_context(
+    config: &EffectiveConfig,
+    parent: &RunReceipt,
+    new_session_path: &Path,
+    new_worktree_path: &Path,
+    expand_ctx: &PathExpandContext,
+) -> anyhow::Result<()> {
+    let Some(source_path) = resolve_session_jsonl_path_with_context(config, parent, expand_ctx)
+    else {
+        return Ok(());
+    };
+    if !source_path.is_file() {
+        return Ok(());
+    }
+
+    if source_path != new_session_path {
+        if let Some(parent_dir) = new_session_path.parent() {
+            fs::create_dir_all(parent_dir)?;
+        }
+        fs::copy(&source_path, new_session_path)?;
+    }
+
+    let session_file_pattern = config
+        .profiles
+        .get(&parent.profile)
+        .and_then(|p| p.session_file.as_deref())
+        .map(str::trim)
+        .unwrap_or_default();
+
+    let is_claude_projects =
+        parent.profile == "claude" || session_file_pattern.contains("/projects/*/");
+    if !is_claude_projects || !is_safe_session_id(&parent.session_id) {
+        return Ok(());
+    }
+
+    let projects_base = if let Some((prefix, _)) = session_file_pattern.split_once("/*/") {
+        expand_ctx.expand_path(prefix)
+    } else {
+        expand_ctx.expand_path("${CLAUDE_CONFIG_DIR:-~/.claude}/projects")
+    };
+
+    let session_filename = format!("{}.jsonl", parent.session_id.trim());
+    let mut slugs = Vec::new();
+    if let Ok(canon_path) = new_worktree_path.canonicalize() {
+        if canon_path != new_worktree_path {
+            let canon_slug = encode_claude_project_slug(&canon_path);
+            if !canon_slug.is_empty() {
+                slugs.push(canon_slug);
+            }
+        }
+    }
+    let raw_slug = encode_claude_project_slug(new_worktree_path);
+    if !raw_slug.is_empty() && !slugs.contains(&raw_slug) {
+        slugs.push(raw_slug);
+    }
+
+    for slug in slugs {
+        let target_dir = projects_base.join(&slug);
+        let target_path = target_dir.join(&session_filename);
+        if source_path != target_path {
+            fs::create_dir_all(&target_dir)?;
+            fs::copy(&source_path, &target_path)?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn resolve_session_pattern(
@@ -84,10 +213,14 @@ pub fn resolve_session_pattern(
         return candidate.is_file().then_some(candidate);
     }
 
-    resolve_single_segment_glob(Path::new(&expanded))
+    let preferred_cep = receipt.cep.trim();
+    resolve_single_segment_glob(
+        Path::new(&expanded),
+        (!preferred_cep.is_empty()).then_some(preferred_cep),
+    )
 }
 
-fn resolve_single_segment_glob(path: &Path) -> Option<PathBuf> {
+fn resolve_single_segment_glob(path: &Path, preferred_cep: Option<&str>) -> Option<PathBuf> {
     let components: Vec<Component<'_>> = path.components().collect();
     let mut wildcard_idx = None;
     let mut wildcard_pattern = String::new();
@@ -121,8 +254,16 @@ fn resolve_single_segment_glob(path: &Path) -> Option<PathBuf> {
         suffix_rel.push(comp.as_os_str());
     }
 
+    let preferred_cep_slug = preferred_cep
+        .map(|cep| encode_claude_project_slug(Path::new(cep)))
+        .map(|slug| slug.trim_matches('-').to_string())
+        .filter(|slug| !slug.is_empty());
+
     let mut entries: Vec<_> = fs::read_dir(&parent_dir).ok()?.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
+
+    type SessionGlobRank = (u64, bool, bool, Option<std::time::SystemTime>);
+    let mut best_match: Option<(SessionGlobRank, PathBuf)> = None;
 
     for entry in entries {
         let file_name = entry.file_name();
@@ -133,19 +274,40 @@ fn resolve_single_segment_glob(path: &Path) -> Option<PathBuf> {
             continue;
         }
         let entry_path = entry.path();
-        if suffix_rel.as_os_str().is_empty() {
-            if entry_path.is_file() {
-                return Some(entry_path);
+        let candidate = if suffix_rel.as_os_str().is_empty() {
+            if !entry_path.is_file() {
+                continue;
             }
+            entry_path
         } else if entry_path.is_dir() {
-            let candidate = entry_path.join(&suffix_rel);
-            if candidate.is_file() {
-                return Some(candidate);
+            let joined = entry_path.join(&suffix_rel);
+            if !joined.is_file() {
+                continue;
             }
+            joined
+        } else {
+            continue;
+        };
+
+        let meta = fs::metadata(&candidate).ok();
+        let byte_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let cep_matches = preferred_cep_slug.as_deref().is_some_and(|cep_slug| {
+            let trimmed_dir = name_str.trim_matches('-');
+            trimmed_dir == cep_slug || trimmed_dir.ends_with(&format!("-{}", cep_slug))
+        });
+        let not_private_alias = !name_str.starts_with("-private-");
+        let rank = (byte_len, cep_matches, not_private_alias, mtime);
+
+        if best_match
+            .as_ref()
+            .is_none_or(|(best_rank, _)| rank > *best_rank)
+        {
+            best_match = Some((rank, candidate));
         }
     }
 
-    None
+    best_match.map(|(_, path)| path)
 }
 
 fn wildcard_segment_matches(pattern: &str, text: &str) -> bool {
@@ -2177,5 +2339,218 @@ mod tests {
             dirty_after.pr_urls,
             vec!["https://github.com/themouette/vignoble/pull/404".to_string()]
         );
+    }
+
+    #[test]
+    fn test_copy_or_migrate_session_for_continuation_copies_local_session_file() {
+        use crate::store::RunStatus;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let config = EffectiveConfig::default();
+
+        let runs_dir = tmp.path().join(".git/vignoble/runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let parent_session_path = runs_dir.join("20261201-0001-parent.session.jsonl");
+        let new_session_path = runs_dir.join("20261201-0002-child.session.jsonl");
+        let new_wt_path = tmp.path().join("merlot");
+
+        let parent = RunReceipt {
+            profile: "pi".to_string(),
+            session_path: parent_session_path.clone(),
+            session_id: "00000000-0000-4000-8000-000000000010".to_string(),
+            ..RunReceipt::sample_for_test(
+                "20261201-0001-parent",
+                "syrah",
+                "feat/pause",
+                RunStatus::Paused,
+            )
+        };
+
+        // Missing parent session is a clean no-op.
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &new_session_path,
+            &new_wt_path,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert!(!new_session_path.exists());
+
+        // Existing local session file is copied to new_session_path without creating .claude/projects.
+        let transcript = "{\"type\":\"session\",\"id\":\"00000000-0000-4000-8000-000000000010\"}\n";
+        fs::write(&parent_session_path, transcript).unwrap();
+
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &new_session_path,
+            &new_wt_path,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&new_session_path).unwrap(), transcript);
+        assert!(!tmp.path().join(".claude/projects").exists());
+
+        // Same source and destination path is a safe no-op.
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &parent_session_path,
+            &new_wt_path,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&parent_session_path).unwrap(),
+            transcript
+        );
+    }
+
+    #[test]
+    fn test_copy_or_migrate_session_for_continuation_migrates_claude_project_slug_across_ceps() {
+        use crate::store::RunStatus;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let config = EffectiveConfig::default();
+
+        let runs_dir = tmp.path().join(".git/vignoble/runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let chardonnay_wt = tmp.path().join("worktrees/chardonnay");
+        let syrah_wt = tmp.path().join("worktrees/syrah");
+        fs::create_dir_all(&chardonnay_wt).unwrap();
+        fs::create_dir_all(&syrah_wt).unwrap();
+
+        let chardonnay_slug = encode_claude_project_slug(&chardonnay_wt);
+        let syrah_slug = encode_claude_project_slug(&syrah_wt);
+        assert!(chardonnay_slug.ends_with("-worktrees-chardonnay"));
+        assert!(syrah_slug.ends_with("-worktrees-syrah"));
+
+        let session_id = "00000000-0000-4000-8000-000000000111";
+        let projects_dir = tmp.path().join(".claude/projects");
+        let chardonnay_session = projects_dir
+            .join(&chardonnay_slug)
+            .join(format!("{}.jsonl", session_id));
+        let syrah_session = projects_dir
+            .join(&syrah_slug)
+            .join(format!("{}.jsonl", session_id));
+
+        // 1. Run 1 starts on `chardonnay` and writes Turn 1 to Claude's project slug directory.
+        let turn1 = concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Turn 1 on chardonnay"}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Completed Turn 1."}]}}"#,
+            "\n",
+        );
+        fs::create_dir_all(chardonnay_session.parent().unwrap()).unwrap();
+        fs::write(&chardonnay_session, turn1).unwrap();
+
+        let run1 = RunReceipt {
+            profile: "claude".to_string(),
+            session_path: runs_dir.join("20261201-0001-run1.session.jsonl"),
+            session_id: session_id.to_string(),
+            ..RunReceipt::sample_for_test(
+                "20261201-0001-run1",
+                "chardonnay",
+                "feat/claude-migrate",
+                RunStatus::Paused,
+            )
+        };
+        assert_eq!(
+            resolve_session_jsonl_path_with_context(&config, &run1, &expand_ctx),
+            Some(chardonnay_session.clone())
+        );
+
+        // 2. Hop 1 (`chardonnay -> syrah`): migrate session to `syrah` and `run2.session_path`.
+        let run2 = RunReceipt {
+            profile: "claude".to_string(),
+            session_path: runs_dir.join("20261201-0002-run2.session.jsonl"),
+            session_id: session_id.to_string(),
+            continue_from: Some(run1.run_id.clone()),
+            ..RunReceipt::sample_for_test(
+                "20261201-0002-run2",
+                "syrah",
+                "feat/claude-migrate",
+                RunStatus::Running,
+            )
+        };
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &run1,
+            &run2.session_path,
+            &syrah_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&run2.session_path).unwrap(), turn1);
+        assert_eq!(fs::read_to_string(&syrah_session).unwrap(), turn1);
+        assert_eq!(
+            resolve_session_jsonl_path_with_context(&config, &run2, &expand_ctx),
+            Some(syrah_session.clone())
+        );
+
+        // Append Turn 2 in `syrah` and verify `resolve_session_jsonl_path_with_context`
+        // resolves `syrah_session` rather than `run2.session_path` or `chardonnay_session`.
+        let turn1_and_2 = format!(
+            "{}{}\n{}\n",
+            turn1,
+            r#"{"type":"user","message":{"role":"user","content":"Turn 2 on syrah"}}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Completed Turn 2."}]}}"#,
+        );
+        fs::write(&syrah_session, &turn1_and_2).unwrap();
+        assert_eq!(
+            resolve_session_jsonl_path_with_context(&config, &run2, &expand_ctx),
+            Some(syrah_session.clone())
+        );
+
+        // 3. Hop 2 (`syrah -> chardonnay`): migrate back to `chardonnay` and verify stale
+        // `chardonnay_session` is overwritten with Turn 1 + Turn 2.
+        let run3 = RunReceipt {
+            profile: "claude".to_string(),
+            session_path: runs_dir.join("20261201-0003-run3.session.jsonl"),
+            session_id: session_id.to_string(),
+            continue_from: Some(run2.run_id.clone()),
+            ..RunReceipt::sample_for_test(
+                "20261201-0003-run3",
+                "chardonnay",
+                "feat/claude-migrate",
+                RunStatus::Running,
+            )
+        };
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &run2,
+            &run3.session_path,
+            &chardonnay_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&chardonnay_session).unwrap(),
+            turn1_and_2
+        );
+        assert_eq!(fs::read_to_string(&run3.session_path).unwrap(), turn1_and_2);
+        assert_eq!(
+            resolve_session_jsonl_path_with_context(&config, &run3, &expand_ctx),
+            Some(chardonnay_session.clone())
+        );
+
+        // 4. Unsafe session_id is rejected before constructing `<slug>/<session_id>.jsonl`.
+        let mut unsafe_parent = run3.clone();
+        unsafe_parent.session_id = "../escaped".to_string();
+        let unsafe_new_session = runs_dir.join("20261201-0004-unsafe.session.jsonl");
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &unsafe_parent,
+            &unsafe_new_session,
+            &syrah_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert!(!projects_dir.join("escaped.jsonl").exists());
     }
 }
