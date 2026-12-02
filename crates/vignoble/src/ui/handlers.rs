@@ -314,8 +314,7 @@ fn dispatch_local_api(
                 &ctx,
                 &HoldArgs {
                     targets: vec![(*task_id).to_string()],
-                    filter: Vec::new(),
-                    parcelle: None,
+                    ..Default::default()
                 },
             )?;
             Ok(json!({

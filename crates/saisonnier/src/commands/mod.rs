@@ -237,6 +237,17 @@ pub fn reconcile_running_receipts_with_inline(
                 if latest.status != RunStatus::Running {
                     continue;
                 }
+                if latest.pause_requested {
+                    if hold::finalize_paused_run(ctx, &receipt.run_id).is_ok() {
+                        reconciled += 1;
+                    }
+                    continue;
+                }
+            } else if receipt.pause_requested {
+                if hold::finalize_paused_run(ctx, &receipt.run_id).is_ok() {
+                    reconciled += 1;
+                }
+                continue;
             }
             if receipt.end_sha.is_none() {
                 receipt.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &receipt);
@@ -441,6 +452,12 @@ pub fn resolve_target_in(
     }
 
     if let Some(task) = store.find_task(target)? {
+        if task.task_id.starts_with(target) {
+            return Ok(Some(ResolvedTarget::Queued(Box::new(task))));
+        }
+        if let Some(receipt) = store.find_receipt(target)? {
+            return Ok(Some(ResolvedTarget::Run(Box::new(receipt))));
+        }
         return Ok(Some(ResolvedTarget::Queued(Box::new(task))));
     }
 
@@ -467,8 +484,24 @@ pub(crate) fn match_queued_tasks_by_target(
     all_tasks: &[QueuedTask],
     target: &str,
 ) -> Result<Vec<QueuedTask>> {
+    if target.is_empty() {
+        return Ok(Vec::new());
+    }
+
     if let Some(exact) = all_tasks.iter().find(|t| t.task_id == target) {
         return Ok(vec![exact.clone()]);
+    }
+
+    let exact_parent_matches: Vec<QueuedTask> = all_tasks
+        .iter()
+        .filter(|t| {
+            t.paused_from_run.as_deref() == Some(target)
+                || t.continue_from.as_deref() == Some(target)
+        })
+        .cloned()
+        .collect();
+    if !exact_parent_matches.is_empty() {
+        return Ok(exact_parent_matches);
     }
 
     let branch_matches: Vec<QueuedTask> = all_tasks
@@ -485,6 +518,23 @@ pub(crate) fn match_queued_tasks_by_target(
         .filter(|t| t.task_id.starts_with(target))
         .collect();
     match prefix_matches.as_slice() {
+        [only] => return Ok(vec![(*only).clone()]),
+        [] => {}
+        _ => bail!("Task ID prefix '{}' is ambiguous", target),
+    }
+
+    let parent_prefix_matches: Vec<&QueuedTask> = all_tasks
+        .iter()
+        .filter(|t| {
+            t.paused_from_run
+                .as_deref()
+                .is_some_and(|p| p.starts_with(target))
+                || t.continue_from
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(target))
+        })
+        .collect();
+    match parent_prefix_matches.as_slice() {
         [only] => Ok(vec![(*only).clone()]),
         [] => Ok(Vec::new()),
         _ => bail!("Task ID prefix '{}' is ambiguous", target),
@@ -649,11 +699,15 @@ pub fn resolve_filtered_targets_in(
             TargetScope::QueuedAndRunning
             | TargetScope::QueuedAndAllRuns
             | TargetScope::List { .. } => {
+                let mut parent_matched_task: Option<QueuedTask> = None;
                 if let Some(task) = store.find_task(target)? {
-                    if scope.accepts_task(&task) && matches_filters(&task.labels) {
-                        push_unique_task(&mut tasks, task);
+                    if task.task_id.starts_with(target) {
+                        if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                            push_unique_task(&mut tasks, task);
+                        }
+                        continue;
                     }
-                    continue;
+                    parent_matched_task = Some(task);
                 }
 
                 let branch_tasks: Vec<&QueuedTask> = all_tasks
@@ -670,12 +724,23 @@ pub fn resolve_filtered_targets_in(
 
                 match resolve_run_target_in(store, worktrees, target) {
                     Ok(Some(receipt)) if scope.accepts_run(&receipt, true) => {
+                        if scope != TargetScope::QueuedAndRunning {
+                            if let Some(ref task) = parent_matched_task {
+                                if scope.accepts_task(task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, task.clone());
+                                }
+                            }
+                        }
                         if matches_filters(&receipt.labels) {
                             push_unique_run(&mut runs, receipt);
                         }
                     }
                     Ok(Some(receipt)) => {
-                        if !branch_tasks.is_empty() {
+                        if let Some(task) = parent_matched_task {
+                            if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                                push_unique_task(&mut tasks, task);
+                            }
+                        } else if !branch_tasks.is_empty() {
                             push_branch_tasks();
                         } else {
                             bail!(
@@ -683,6 +748,13 @@ pub fn resolve_filtered_targets_in(
                                 receipt.run_id,
                                 receipt.status.as_str()
                             );
+                        }
+                    }
+                    Ok(None) | Err(_) if parent_matched_task.is_some() => {
+                        if let Some(task) = parent_matched_task {
+                            if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                                push_unique_task(&mut tasks, task);
+                            }
                         }
                     }
                     Ok(None) if !branch_tasks.is_empty() => push_branch_tasks(),
@@ -1562,5 +1634,291 @@ mod tests {
         // Missing prompt with required: true returns an error.
         let err = resolve_prompt_input(None, None, None, true).unwrap_err();
         assert!(err.to_string().contains("No prompt provided."));
+    }
+
+    #[test]
+    fn test_find_queued_tasks_by_target_matches_continue_from_and_paused_from_run_id() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let paused_task = QueuedTask {
+            branch: Some("feat/paused-branch".to_string()),
+            continue_from: Some("20261201-010000-paused1".to_string()),
+            paused_from_run: Some("20261201-010000-paused1".to_string()),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-020000-task1", "Paused task prompt")
+        };
+        let followup_task = QueuedTask {
+            branch: Some("feat/followup-branch".to_string()),
+            continue_from: Some("20261201-015000-parent2".to_string()),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-025000-task2", "Followup task prompt")
+        };
+        store.write_task(&paused_task).unwrap();
+        store.write_task(&followup_task).unwrap();
+        let all_tasks = store.list_tasks().unwrap();
+
+        // Exact paused_from_run match
+        let matched = find_queued_tasks_by_target(&all_tasks, "20261201-010000-paused1").unwrap();
+        assert_eq!(matched, vec![paused_task.clone()]);
+        assert_eq!(
+            store.find_task("20261201-010000-paused1").unwrap(),
+            Some(paused_task.clone())
+        );
+
+        // Prefix paused_from_run match
+        let matched_prefix = find_queued_tasks_by_target(&all_tasks, "20261201-0100").unwrap();
+        assert_eq!(matched_prefix, vec![paused_task.clone()]);
+        assert_eq!(
+            store.find_task("20261201-0100").unwrap(),
+            Some(paused_task.clone())
+        );
+
+        // Exact continue_from match
+        let matched_cont =
+            find_queued_tasks_by_target(&all_tasks, "20261201-015000-parent2").unwrap();
+        assert_eq!(matched_cont, vec![followup_task.clone()]);
+        assert_eq!(
+            store.find_task("20261201-015000-parent2").unwrap(),
+            Some(followup_task.clone())
+        );
+
+        // Prefix continue_from match
+        let matched_cont_prefix = find_queued_tasks_by_target(&all_tasks, "20261201-0150").unwrap();
+        assert_eq!(matched_cont_prefix, vec![followup_task.clone()]);
+        assert_eq!(
+            store.find_task("20261201-0150").unwrap(),
+            Some(followup_task)
+        );
+
+        // Ambiguous parent prefix errors
+        let ambig = find_queued_tasks_by_target(&all_tasks, "20261201-01").unwrap_err();
+        assert!(ambig.to_string().contains("ambiguous"));
+        let store_ambig = store.find_task("20261201-01").unwrap_err();
+        assert!(store_ambig.to_string().contains("ambiguous"));
+
+        // Precedence when parent RunReceipt exists in store:
+        // 1. resolve_target_in(<paused_run_id>) resolves to ResolvedTarget::Run(paused_receipt),
+        //    while resolve_target_in(<task_id>) resolves to ResolvedTarget::Queued(paused_task).
+        let paused_receipt = make_receipt(
+            &store,
+            "20261201-010000-paused1",
+            "syrah",
+            "feat/paused-one",
+            RunStatus::Paused,
+            "2026-12-01T01:00:00Z",
+        );
+        let running_parent = make_receipt(
+            &store,
+            "20261201-015000-parent2",
+            "merlot",
+            "feat/running-two",
+            RunStatus::Running,
+            "2026-12-01T01:50:00Z",
+        );
+        store.write_receipt(&paused_receipt).unwrap();
+        store.write_receipt(&running_parent).unwrap();
+
+        match resolve_target_in(&store, &[], "20261201-010000-paused1").unwrap() {
+            Some(ResolvedTarget::Run(r)) => assert_eq!(r.run_id, "20261201-010000-paused1"),
+            other => panic!("expected ResolvedTarget::Run, got {:?}", other),
+        }
+        match resolve_target_in(&store, &[], "20261201-020000-task1").unwrap() {
+            Some(ResolvedTarget::Queued(t)) => assert_eq!(t.task_id, "20261201-020000-task1"),
+            other => panic!("expected ResolvedTarget::Queued, got {:?}", other),
+        }
+
+        // 2. In TargetScope::QueuedAndRunning:
+        //    - targeting a Paused run_id resolves to its held continuation QueuedTask
+        //    - targeting a Running run_id (that has a queued continue_from child) resolves to the Running RunReceipt
+        let resolved_paused = resolve_filtered_targets_in(
+            &store,
+            &[],
+            TargetScope::QueuedAndRunning,
+            &["20261201-010000-paused1".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved_paused.tasks.len(), 1);
+        assert_eq!(resolved_paused.tasks[0].task_id, "20261201-020000-task1");
+        assert!(resolved_paused.runs.is_empty());
+
+        let resolved_running = resolve_filtered_targets_in(
+            &store,
+            &[],
+            TargetScope::QueuedAndRunning,
+            &["20261201-015000-parent2".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert!(resolved_running.tasks.is_empty());
+        assert_eq!(resolved_running.runs.len(), 1);
+        assert_eq!(resolved_running.runs[0].run_id, "20261201-015000-parent2");
+    }
+
+    #[test]
+    fn test_finalize_paused_run_is_idempotent_and_snapshots_worktree() {
+        let tmp = TestDir::new();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let wt_dir = tmp.path().join("syrah");
+        git_core::worktree::add_worktree_branch(
+            &git,
+            &wt_dir,
+            "feat/pause-idem",
+            true,
+            Some("main"),
+        )
+        .unwrap();
+        let run_id = "20261201-0001-pause1";
+        git_core::worktree::lock_worktree(
+            &git,
+            &wt_dir,
+            Some(&format!("saisonnier:{} (feat/pause-idem)", run_id)),
+        )
+        .unwrap();
+        git_core::worktree::set_agent_marker(&git, "syrah", "🤖").unwrap();
+        git_core::worktree::set_pause_request(&git, "syrah", run_id).unwrap();
+
+        fs::write(wt_dir.join("README.md"), "modified\n").unwrap();
+        fs::write(wt_dir.join("untracked.txt"), "untracked\n").unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+        store.write_prompt(run_id, "Original task prompt").unwrap();
+        let mut receipt = make_receipt(
+            &store,
+            run_id,
+            "syrah",
+            "feat/pause-idem",
+            RunStatus::Running,
+            "2026-12-01T00:01:00Z",
+        );
+        receipt.pause_requested = true;
+        receipt.pid = Some(999999);
+        store.write_receipt(&receipt).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        let _lock = store.acquire_tick_lock().unwrap();
+        let (paused1, task1) = hold::finalize_paused_run(&ctx, run_id).unwrap();
+        let (paused2, task2) = hold::finalize_paused_run(&ctx, run_id).unwrap();
+
+        assert_eq!(paused1.status, RunStatus::Paused);
+        assert!(!paused1.pause_requested);
+        assert_eq!(paused1.pid, None);
+        assert!(paused1.paused_stash_sha.is_some());
+        assert_eq!(paused1, paused2);
+        assert_eq!(task1, task2);
+        assert!(task1.hold);
+        assert_eq!(task1.continue_from.as_deref(), Some(run_id));
+        assert_eq!(task1.paused_from_run.as_deref(), Some(run_id));
+        assert_eq!(task1.paused_stash_sha, paused1.paused_stash_sha);
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert_eq!(git_core::worktree::get_agent_marker(&git, "syrah"), None);
+        assert_eq!(git_core::worktree::get_pause_request(&git, "syrah"), None);
+
+        // Verify 💬 and ❓ markers are treated as immediate cooperative checkpoints even while pid is alive.
+        let mut live_receipt = make_receipt(
+            &store,
+            "20261201-0002-live",
+            "syrah",
+            "feat/live",
+            RunStatus::Running,
+            "2026-12-01T00:02:00Z",
+        );
+        live_receipt.pid = Some(std::process::id());
+        store.write_receipt(&live_receipt).unwrap();
+        git_core::worktree::set_agent_marker(&git, "syrah", "🤖").unwrap();
+        assert!(!hold::has_reached_cooperative_checkpoint(
+            &ctx,
+            &live_receipt
+        ));
+
+        git_core::worktree::set_agent_marker(&git, "syrah", cli_core::ui::AGENT_WAITING_SYMBOL)
+            .unwrap();
+        assert!(hold::has_reached_cooperative_checkpoint(
+            &ctx,
+            &live_receipt
+        ));
+
+        git_core::worktree::set_agent_marker(&git, "syrah", cli_core::ui::AGENT_BLOCKED_SYMBOL)
+            .unwrap();
+        assert!(hold::has_reached_cooperative_checkpoint(
+            &ctx,
+            &live_receipt
+        ));
+
+        // Verify snapshot failure (e.g. active rebase) clears pause_requested, sets ⚠️, and transitions out of Running.
+        let rebase_run_id = "20261201-0003-rebase";
+        git_core::worktree::checkout_branch_in_worktree(
+            &git,
+            &wt_dir,
+            "feat/pause-idem",
+            false,
+            None,
+        )
+        .unwrap();
+        git_core::worktree::lock_worktree(
+            &git,
+            &wt_dir,
+            Some(&format!("saisonnier:{} (feat/pause-idem)", rebase_run_id)),
+        )
+        .unwrap();
+        git_core::worktree::set_pause_request(&git, "syrah", rebase_run_id).unwrap();
+        let wt_git_dir_raw = git
+            .git(&["-C", wt_dir.to_str().unwrap(), "rev-parse", "--git-dir"])
+            .unwrap();
+        let wt_git_dir = {
+            let p = PathBuf::from(wt_git_dir_raw.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                wt_dir.join(p)
+            }
+        };
+        fs::create_dir_all(wt_git_dir.join("rebase-merge")).unwrap();
+
+        let mut rebase_receipt = make_receipt(
+            &store,
+            rebase_run_id,
+            "syrah",
+            "feat/pause-idem",
+            RunStatus::Running,
+            "2026-12-01T00:03:00Z",
+        );
+        rebase_receipt.pause_requested = true;
+        rebase_receipt.pid = Some(999999);
+        store.write_receipt(&rebase_receipt).unwrap();
+
+        let err = hold::finalize_paused_run(&ctx, rebase_run_id).unwrap_err();
+        assert!(err.to_string().contains("interactive rebase"));
+        let updated_rebase = store.read_receipt(rebase_run_id).unwrap();
+        assert_eq!(updated_rebase.status, RunStatus::Dirty);
+        assert!(!updated_rebase.pause_requested);
+        assert_eq!(updated_rebase.pid, None);
+        assert_eq!(git_core::worktree::get_pause_request(&git, "syrah"), None);
+        assert_eq!(
+            git_core::worktree::get_agent_marker(&git, "syrah").as_deref(),
+            Some(AGENT_WARNING_SYMBOL)
+        );
     }
 }

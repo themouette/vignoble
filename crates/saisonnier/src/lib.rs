@@ -231,7 +231,8 @@ pub enum Commands {
     /// Edit a queued task's prompt or options ($EDITOR or flags)
     Edit(EditArgs),
 
-    /// Put one or more queued tasks on hold so workers skip them
+    /// Put queued tasks on hold or pause running workers and release their ceps
+    #[command(visible_alias = "pause")]
     Hold(HoldArgs),
 
     /// Release hold on queued tasks and trigger the worker queue
@@ -993,6 +994,30 @@ mod tests {
             }
             other => panic!("expected Label, got {:?}", other),
         }
+
+        let pause_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "pause",
+            "syrah",
+            "--immediate",
+            "--timeout",
+            "10",
+            "--no-tick",
+            "-f",
+            "feature:auth",
+        ])
+        .unwrap();
+        match pause_cmd.command {
+            Some(Commands::Hold(args)) => {
+                assert_eq!(args.targets, vec!["syrah"]);
+                assert!(args.now);
+                assert_eq!(args.timeout, 10);
+                assert!(args.no_tick);
+                assert_eq!(args.filter, vec!["feature:auth"]);
+            }
+            other => panic!("expected Hold via pause alias, got {:?}", other),
+        }
+        assert_eq!(HoldArgs::default().timeout, 30);
     }
 
     #[test]
