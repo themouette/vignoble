@@ -182,12 +182,16 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("Optional short title (defaults to first line of prompt)"));
     assert!(js_bundle.contains("Open PR #"));
     assert!(js_bundle.contains("inline-link"));
+    assert!(js_bundle.contains("mobile-back-btn"));
+    assert!(js_bundle.contains("mobile-pane-"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
     assert!(css_bundle.contains(".detail-title-edit-form"));
     assert!(css_bundle.contains("white-space: pre-wrap"));
     assert!(css_bundle.contains(".inline-link"));
+    assert!(css_bundle.contains(".mobile-back-bar"));
+    assert!(css_bundle.contains("@media (max-width: 900px)"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
