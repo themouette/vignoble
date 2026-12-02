@@ -2016,5 +2016,166 @@ mod tests {
                 "https://github.com/themouette/vignoble/pull/202".to_string(),
             ]
         );
+
+        // 3. Reconciliation skips transcript and log rescans for terminal receipts.
+        fs::write(
+            &completed.session_path,
+            concat!(
+                r#"{"type":"thread.started","thread_id":"019c9999-0000-7000-8000-000000000999"}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"id":"item_9","type":"agent_message","text":"Late https://github.com/themouette/vignoble/pull/999"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &completed.log_path,
+            "Late log https://github.com/themouette/vignoble/pull/998\n",
+        )
+        .unwrap();
+
+        for (idx, status) in [
+            RunStatus::NoChanges,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+            RunStatus::Crashed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let term_id = format!("20261201-0003-term{}", idx);
+            let term_receipt = RunReceipt {
+                task_id: format!("{}-task", term_id),
+                base: Some("main".to_string()),
+                prompt_file: store.prompt_path(&term_id),
+                log_path: store.log_path(&term_id),
+                session_path: store.session_path(&term_id),
+                session_id: format!("initial-session-{}", idx),
+                started_at: "2026-12-01T00:02:00Z".to_string(),
+                finished_at: Some("2026-12-01T00:02:05Z".to_string()),
+                ..RunReceipt::sample_for_test(&term_id, "syrah", "feat/term", status)
+            };
+            fs::write(
+                &term_receipt.session_path,
+                concat!(
+                    r#"{"type":"thread.started","thread_id":"019c8888-0000-7000-8000-000000000888"}"#,
+                    "\n",
+                    r#"{"type":"item.completed","item":{"id":"item_8","type":"agent_message","text":"Opened https://github.com/themouette/vignoble/pull/888"}}"#,
+                    "\n",
+                ),
+            )
+            .unwrap();
+            store.write_receipt(&term_receipt).unwrap();
+        }
+
+        let reconciled_terminal = reconcile_running_receipts_with_inline(&ctx, true).unwrap();
+        assert_eq!(reconciled_terminal, 0);
+        let completed_after = store.read_receipt(exec_run_id).unwrap();
+        assert_eq!(
+            completed_after.session_id,
+            "00000000-0000-4000-8000-000000000002"
+        );
+        assert_eq!(
+            completed_after.pr_urls,
+            vec![
+                "https://github.com/themouette/vignoble/pull/201".to_string(),
+                "https://github.com/themouette/vignoble/pull/202".to_string(),
+            ]
+        );
+        for idx in 0..4 {
+            let term_id = format!("20261201-0003-term{}", idx);
+            let reloaded_term = store.read_receipt(&term_id).unwrap();
+            assert_eq!(reloaded_term.session_id, format!("initial-session-{}", idx));
+            assert!(reloaded_term.pr_urls.is_empty());
+        }
+
+        // 4. A running receipt that crashes between polls still extracts session_id and pr_urls.
+        let crash_run_id = "20261201-0004-crash";
+        let crash_receipt = RunReceipt {
+            task_id: "20261201-0004-task".to_string(),
+            base: Some("main".to_string()),
+            prompt_file: store.prompt_path(crash_run_id),
+            log_path: store.log_path(crash_run_id),
+            session_path: store.session_path(crash_run_id),
+            session_id: "pre-crash-id".to_string(),
+            pid: None,
+            started_at: "2026-12-01T00:03:00Z".to_string(),
+            ..RunReceipt::sample_for_test(crash_run_id, "syrah", "feat/crash", RunStatus::Running)
+        };
+        fs::write(
+            &crash_receipt.session_path,
+            concat!(
+                r#"{"type":"thread.started","thread_id":"019c7777-0000-7000-8000-000000000777"}"#,
+                "\n",
+                r#"{"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"Opened https://github.com/themouette/vignoble/pulls/303"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&crash_receipt).unwrap();
+
+        let reconciled_crash = reconcile_running_receipts_with_inline(&ctx, true).unwrap();
+        assert_eq!(reconciled_crash, 1);
+        let crashed_after = store.read_receipt(crash_run_id).unwrap();
+        assert_eq!(crashed_after.status, RunStatus::Crashed);
+        assert_eq!(
+            crashed_after.session_id,
+            "019c7777-0000-7000-8000-000000000777"
+        );
+        assert_eq!(
+            crashed_after.pr_urls,
+            vec!["https://github.com/themouette/vignoble/pull/303".to_string()]
+        );
+
+        // 5. A dirty receipt that transitions to completed without an on_completed hook syncs pr_urls once.
+        let mut ctx_no_hook = ExecutionContext {
+            git: ctx.git.clone(),
+            main_repo_root: ctx.main_repo_root.clone(),
+            repo_name: ctx.repo_name.clone(),
+            store: store.clone(),
+            config: ctx.config.clone(),
+        };
+        ctx_no_hook.config.hooks.on_completed = None;
+
+        let main_sha = ctx_no_hook.git.git(&["rev-parse", "main"]).unwrap();
+        let exec_sha = ctx_no_hook.git.git(&["rev-parse", "feat/exec"]).unwrap();
+        assert_ne!(main_sha, exec_sha);
+        run_git(&["branch", "feat/dirty-reconcile", "feat/exec"]);
+
+        let dirty_run_id = "20261201-0005-dirty";
+        let dirty_receipt = RunReceipt {
+            task_id: "20261201-0005-task".to_string(),
+            base: Some("main".to_string()),
+            start_sha: main_sha,
+            end_sha: None,
+            prompt_file: store.prompt_path(dirty_run_id),
+            log_path: store.log_path(dirty_run_id),
+            session_path: store.session_path(dirty_run_id),
+            session_id: "dirty-session-id".to_string(),
+            started_at: "2026-12-01T00:04:00Z".to_string(),
+            finished_at: Some("2026-12-01T00:04:05Z".to_string()),
+            ..RunReceipt::sample_for_test(
+                dirty_run_id,
+                "syrah",
+                "feat/dirty-reconcile",
+                RunStatus::Dirty,
+            )
+        };
+        fs::write(
+            &dirty_receipt.log_path,
+            "Manual PR https://github.com/themouette/vignoble/pulls/404\n",
+        )
+        .unwrap();
+        store.write_receipt(&dirty_receipt).unwrap();
+
+        let reconciled_dirty = reconcile_running_receipts_with_inline(&ctx_no_hook, true).unwrap();
+        assert_eq!(reconciled_dirty, 1);
+        let dirty_after = store.read_receipt(dirty_run_id).unwrap();
+        assert_eq!(dirty_after.status, RunStatus::Completed);
+        assert_eq!(dirty_after.end_sha.as_deref(), Some(exec_sha.as_str()));
+        assert_eq!(
+            dirty_after.pr_urls,
+            vec!["https://github.com/themouette/vignoble/pull/404".to_string()]
+        );
     }
 }

@@ -1394,17 +1394,18 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     let tmp = tempdir().unwrap();
     let home_dir = tmp.path().join("home");
     let non_git_cwd = tmp.path().join("not-a-git-repo");
-    let planted_repo = tmp.path().join("planted-local");
+    let planted_repo = home_dir.join("planted-local");
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&non_git_cwd).unwrap();
     init_repo(&planted_repo);
+    let canonical_planted_repo = planted_repo.canonicalize().unwrap();
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
     let parcelles_path = default_parcelles_toml_path(&expand_ctx);
     upsert_parcelle_in_toml_file(
         &parcelles_path,
         "planted-local",
-        &ParcelleConfig::local(planted_repo.display().to_string()),
+        &ParcelleConfig::local("~/planted-local"),
     )
     .unwrap();
     upsert_parcelle_in_toml_file(
@@ -1445,6 +1446,10 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     assert_eq!(parcelles[0]["host"], json!("user@devbox"));
 
     assert_eq!(parcelles[1]["id"], json!("planted-local"));
+    assert_eq!(
+        parcelles[1]["path"],
+        json!(canonical_planted_repo.display().to_string())
+    );
     assert_eq!(parcelles[1]["is_current"], json!(false));
     assert_eq!(parcelles[1]["planted"], json!(true));
     assert_eq!(parcelles[1]["is_remote"], json!(false));

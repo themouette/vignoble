@@ -7122,6 +7122,7 @@ exit 0
     let zombie_calls = fs::read_to_string(&tmux_log).unwrap();
     assert!(zombie_calls.contains(&format!("list-panes -t ={}:", zombie_session)));
     assert!(zombie_calls.contains(&format!("kill-session -t ={}", zombie_session)));
+    assert!(!zombie_calls.contains(&format!("has-session -t =saisonnier-{}", receipt.run_id)));
 
     // Scenario 3: A worktree locked by a finished receipt has a resurrected tmux session.
     // Releasing the worktree without --force succeeds and kills the leftover tmux session.
