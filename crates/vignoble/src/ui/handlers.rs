@@ -908,6 +908,7 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
         // Set `created_at` 1 second before the current queue head so `list_tasks` orders this task first.
         task.created_at = format_unix_millis_iso8601_utc(earliest_secs.saturating_sub(1), 0);
         task.hold = false;
+        task.last_error = None;
         ctx.store.write_task(&task)?;
         task.task_id
     };
