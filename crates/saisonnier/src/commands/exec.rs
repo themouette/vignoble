@@ -305,7 +305,8 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         } else {
             cmd.env_remove("SAISONNIER_MODEL");
         }
-        if let Some(ref parent_id) = receipt.continue_from {
+        if let Some(parent_id) = resolve_continue_from_env(&receipt, pre_run_session_raw.is_some())
+        {
             cmd.env("SAISONNIER_CONTINUE_FROM", parent_id);
         } else {
             cmd.env_remove("SAISONNIER_CONTINUE_FROM");
@@ -323,19 +324,13 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 Err(_) => 127,
             };
             if !receipt.tmux_session.is_empty() {
-                let has_non_empty_print_log = !is_interactive
-                    && fs::read_to_string(&receipt.log_path)
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false);
-                if !has_non_empty_print_log {
-                    if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
-                        if !captured.trim().is_empty() {
-                            if let Some(parent) = receipt.log_path.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            let _ = fs::write(&receipt.log_path, captured);
-                        }
-                    }
+                if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+                    persist_captured_session_log(
+                        &receipt.log_path,
+                        &captured,
+                        args.resume,
+                        is_interactive,
+                    );
                 }
             }
             code
@@ -456,6 +451,8 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         receipt.end_sha = end_sha.clone();
         receipt.summary = summary;
         receipt.seen = receipt.seen || args.resume;
+        // Exit code 0 with no dirty files and no commits since start_sha maps to NoChanges.
+        // Non-zero exit codes map to Failed even when 0 session turns occurred.
         receipt.status = if exit_code == 0 && !dirty {
             let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
             if head_unchanged {
@@ -480,89 +477,12 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         inline,
     );
 
-    let worktree_released = {
-        let _lock = ctx.store.acquire_tick_lock()?;
-        let pid_cleared = receipt.pid.take().is_some();
-        let receipt_exists = ctx.store.read_receipt(&receipt.run_id).is_ok();
-        if receipt_exists {
-            refresh_receipt_metadata(ctx, &mut receipt);
-        }
-
-        let still_dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
-        let can_release = if !still_dirty {
-            true
-        } else {
-            match snapshot_and_clean_worktree(&ctx.git, &cep.path, &receipt.run_id) {
-                Ok(stash_sha) => {
-                    if let Some(sha) = stash_sha {
-                        receipt.paused_stash_sha = Some(sha);
-                    }
-                    true
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "Warning: failed to snapshot worktree '{}' for run '{}': {}; keeping worktree locked\n",
-                        receipt.cep, receipt.run_id, err
-                    );
-                    eprint!("{}", msg);
-                    append_to_log_file(&receipt.log_path, msg.as_bytes());
-                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-                    false
-                }
-            }
-        };
-
-        if receipt_exists && (pid_cleared || receipt.paused_stash_sha.is_some()) {
-            let _ = ctx.store.write_receipt(&receipt);
-        }
-
-        if can_release {
-            match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
-                Ok(()) => {
-                    if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
-                        let msg = format!(
-                            "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
-                            receipt.cep, receipt.run_id, err
-                        );
-                        eprint!("{}", msg);
-                        append_to_log_file(&receipt.log_path, msg.as_bytes());
-                    }
-                    if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
-                        let msg = format!(
-                            "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
-                            receipt.cep, receipt.run_id, err
-                        );
-                        eprint!("{}", msg);
-                        append_to_log_file(&receipt.log_path, msg.as_bytes());
-                    }
-                    true
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "Warning: failed to detach worktree '{}' for run '{}': {}\n",
-                        receipt.cep, receipt.run_id, err
-                    );
-                    eprint!("{}", msg);
-                    append_to_log_file(&receipt.log_path, msg.as_bytes());
-                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-                    false
-                }
-            }
-        } else {
-            false
-        }
-    };
-
-    if worktree_released && !args.inline {
-        tick::execute(
-            ctx,
-            &TickArgs {
-                model: None,
-                parcelle: None,
-                inline,
-            },
-        )?;
+    let worktree_released = finalize_post_hook_worktree_release(ctx, &mut receipt)?;
+    if receipt.status == RunStatus::Cancelled {
+        return Ok(());
     }
+
+    run_post_release_tick_if_needed(ctx, inline, args.inline, worktree_released)?;
 
     if exit_code == 0 || (inline && !args.resume) {
         Ok(())
@@ -572,6 +492,218 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             receipt.run_id,
             exit_code
         );
+    }
+}
+
+thread_local! {
+    static INLINE_POST_RELEASE_TICK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct InlinePostReleaseTickGuard {
+    prev_depth: usize,
+}
+
+impl Drop for InlinePostReleaseTickGuard {
+    fn drop(&mut self) {
+        INLINE_POST_RELEASE_TICK_DEPTH.with(|cell| cell.set(self.prev_depth));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn inline_post_release_tick_depth() -> usize {
+    INLINE_POST_RELEASE_TICK_DEPTH.with(|cell| cell.get())
+}
+
+pub(crate) fn try_enter_inline_post_release_tick() -> Option<InlinePostReleaseTickGuard> {
+    INLINE_POST_RELEASE_TICK_DEPTH.with(|cell| {
+        let depth = cell.get();
+        if depth >= 1 {
+            None
+        } else {
+            cell.set(depth + 1);
+            Some(InlinePostReleaseTickGuard { prev_depth: depth })
+        }
+    })
+}
+
+pub(crate) fn run_post_release_tick_if_needed(
+    ctx: &ExecutionContext,
+    inline: bool,
+    args_inline: bool,
+    worktree_released: bool,
+) -> Result<bool> {
+    if !worktree_released {
+        return Ok(false);
+    }
+    if !inline && !args_inline {
+        tick::execute(
+            ctx,
+            &TickArgs {
+                model: None,
+                parcelle: None,
+                inline: false,
+            },
+        )?;
+        return Ok(true);
+    }
+
+    let has_ready_tasks = ctx
+        .store
+        .list_tasks()
+        .map(|tasks| tasks.iter().any(|t| !t.hold))
+        .unwrap_or(false);
+    if !has_ready_tasks {
+        return Ok(false);
+    }
+
+    let Some(_guard) = try_enter_inline_post_release_tick() else {
+        return Ok(false);
+    };
+
+    tick::execute(
+        ctx,
+        &TickArgs {
+            model: None,
+            parcelle: None,
+            inline: true,
+        },
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn finalize_post_hook_worktree_release(
+    ctx: &ExecutionContext,
+    receipt: &mut RunReceipt,
+) -> Result<bool> {
+    let _lock = ctx.store.acquire_tick_lock()?;
+    let pid_cleared = receipt.pid.take().is_some();
+    let latest = ctx.store.read_receipt(&receipt.run_id).ok();
+    let receipt_exists = latest.is_some();
+    if let Some(mut latest_receipt) = latest {
+        if latest_receipt.status == RunStatus::Cancelled {
+            if latest_receipt.pid.take().is_some() || pid_cleared {
+                let _ = ctx.store.write_receipt(&latest_receipt);
+            }
+            receipt.status = RunStatus::Cancelled;
+            return Ok(false);
+        }
+        refresh_receipt_metadata(ctx, receipt);
+    }
+
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let Some(owned_wt) = crate::commands::find_worktree_owned_by_run(&worktrees, receipt)
+        .filter(|wt| !crate::commands::is_saisonnier_keep_lock(wt.locked.as_deref()))
+    else {
+        if receipt_exists && pid_cleared {
+            let _ = ctx.store.write_receipt(receipt);
+        }
+        return Ok(false);
+    };
+
+    let still_dirty = is_worktree_dirty(&ctx.git, &owned_wt.path).unwrap_or(true);
+    let can_release = if !still_dirty {
+        true
+    } else {
+        match snapshot_and_clean_worktree(&ctx.git, &owned_wt.path, &receipt.run_id) {
+            Ok(stash_sha) => {
+                if let Some(sha) = stash_sha {
+                    receipt.paused_stash_sha = Some(sha);
+                }
+                true
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Warning: failed to snapshot worktree '{}' for run '{}': {}; keeping worktree locked\n",
+                    owned_wt.short_name, receipt.run_id, err
+                );
+                eprint!("{}", msg);
+                append_to_log_file(&receipt.log_path, msg.as_bytes());
+                let _ = set_agent_marker(&ctx.git, &owned_wt.short_name, AGENT_WARNING_SYMBOL);
+                false
+            }
+        }
+    };
+
+    if receipt_exists && (pid_cleared || receipt.paused_stash_sha.is_some()) {
+        let _ = ctx.store.write_receipt(receipt);
+    }
+
+    if can_release {
+        match detach_worktree_head_with_retry(&ctx.git, &owned_wt.path) {
+            Ok(()) => {
+                if let Err(err) = unlock_worktree(&ctx.git, &owned_wt.path) {
+                    let msg = format!(
+                        "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
+                        owned_wt.short_name, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                }
+                if let Err(err) = clear_agent_marker(&ctx.git, &owned_wt.short_name) {
+                    let msg = format!(
+                        "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
+                        owned_wt.short_name, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                    owned_wt.short_name, receipt.run_id, err
+                );
+                eprint!("{}", msg);
+                append_to_log_file(&receipt.log_path, msg.as_bytes());
+                let _ = set_agent_marker(&ctx.git, &owned_wt.short_name, AGENT_WARNING_SYMBOL);
+                Ok(false)
+            }
+        }
+    } else {
+        Ok(false)
+    }
+}
+
+/// Only export `SAISONNIER_CONTINUE_FROM` when a prior session file exists on disk.
+pub(crate) fn resolve_continue_from_env(
+    receipt: &RunReceipt,
+    has_prior_session: bool,
+) -> Option<&str> {
+    if has_prior_session {
+        receipt.continue_from.as_deref()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn persist_captured_session_log(
+    log_path: &Path,
+    captured: &str,
+    is_resume: bool,
+    is_interactive: bool,
+) {
+    if captured.trim().is_empty() {
+        return;
+    }
+    let existing = fs::read_to_string(log_path).ok().unwrap_or_default();
+    let has_existing = !existing.trim().is_empty();
+    if !is_resume && !is_interactive && has_existing {
+        return;
+    }
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if is_resume && has_existing {
+        let mut combined = existing;
+        if !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str("\n--- Resumed session ---\n");
+        combined.push_str(captured);
+        let _ = fs::write(log_path, combined);
+    } else {
+        let _ = fs::write(log_path, captured);
     }
 }
 
@@ -1220,5 +1352,202 @@ mod tests {
                 "[Note: This session was paused in worktree 'syrah' and resumed in worktree 'merlot' (/tmp/wt/merlot) on branch 'feat/paused-work'. Use relative paths or '/tmp/wt/merlot' for file operations.]"
             )
         );
+    }
+
+    #[test]
+    fn test_continue_from_omitted_and_prompt_preserved_when_prior_session_missing() {
+        let parent = RunReceipt::sample_for_test(
+            "20261201-0001-parent",
+            "syrah",
+            "feat/startup-failure",
+            RunStatus::Paused,
+        );
+        let mut child = RunReceipt::sample_for_test(
+            "20261201-0002-child",
+            "syrah",
+            "feat/startup-failure",
+            RunStatus::Running,
+        );
+        child.continue_from = Some(parent.run_id.clone());
+
+        // When a prior run failed at startup before creating a session file,
+        // SAISONNIER_CONTINUE_FROM is omitted and the original prompt stays intact.
+        assert_eq!(resolve_continue_from_env(&child, false), None);
+        assert_eq!(
+            resolve_continue_from_env(&child, true),
+            Some(parent.run_id.as_str())
+        );
+
+        let preserved = build_execution_prompt(
+            "Original task specification",
+            false,
+            false,
+            &child,
+            Some((&parent, "Original task specification")),
+            Path::new("/tmp/wt/syrah"),
+        );
+        assert_eq!(preserved, "Original task specification");
+    }
+
+    #[test]
+    fn test_persist_captured_session_log_appends_separator_on_resume_without_truncating() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let log_path = tmp.path().join("20261202-0001-run.log");
+
+        fs::write(&log_path, "Initial print output line 1\n").unwrap();
+
+        // A non-resume, non-interactive run does not overwrite an existing print log.
+        persist_captured_session_log(&log_path, "Ignored capture\n", false, false);
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "Initial print output line 1\n"
+        );
+
+        // Resuming the run appends a separator header and the captured tmux scrollback.
+        persist_captured_session_log(&log_path, "Resumed session output line 2\n", true, false);
+        let combined = fs::read_to_string(&log_path).unwrap();
+        assert!(combined.starts_with("Initial print output line 1\n"));
+        assert!(combined.contains("\n--- Resumed session ---\n"));
+        assert!(combined.ends_with("Resumed session output line 2\n"));
+    }
+
+    #[test]
+    fn test_inline_post_release_tick_guard_prevents_recursive_reentry() {
+        assert_eq!(inline_post_release_tick_depth(), 0);
+        let guard = try_enter_inline_post_release_tick().expect("first entry must succeed");
+        assert_eq!(inline_post_release_tick_depth(), 1);
+        assert!(
+            try_enter_inline_post_release_tick().is_none(),
+            "nested entry while guard is held must return None"
+        );
+        drop(guard);
+        assert_eq!(inline_post_release_tick_depth(), 0);
+        assert!(
+            try_enter_inline_post_release_tick().is_some(),
+            "entry after guard drop must succeed"
+        );
+    }
+
+    #[test]
+    fn test_finalize_post_hook_worktree_release_skips_when_cancelled_or_ownership_changed() {
+        use crate::{
+            config::EffectiveConfig,
+            store::{QueuedTask, VignobleStore},
+        };
+        use git_core::{
+            worktree::{add_worktree_branch, lock_worktree},
+            GitRunner, WorktreeHead,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &syrah_dir, "feat/hook-race", true, Some("main")).unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir.clone(),
+            repo_name: "repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::load_with_context(&repo_dir, Some(&repo_dir), None, None)
+                .unwrap(),
+        };
+
+        let run_id = "20261202-010000-hookrace";
+        lock_worktree(
+            &git,
+            &syrah_dir,
+            Some(&format!("saisonnier:{} (feat/hook-race)", run_id)),
+        )
+        .unwrap();
+
+        // 1. Receipt became Cancelled during terminal hooks -> post-hook release skips cep release.
+        let mut stored_cancelled =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/hook-race", RunStatus::Cancelled);
+        stored_cancelled.pid = Some(999_999);
+        store.write_receipt(&stored_cancelled).unwrap();
+
+        let mut in_memory =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/hook-race", RunStatus::Completed);
+        in_memory.pid = Some(999_999);
+        let released = finalize_post_hook_worktree_release(&ctx, &mut in_memory).unwrap();
+        assert!(!released);
+        assert_eq!(in_memory.status, RunStatus::Cancelled);
+        let wt = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert!(wt.locked.is_some());
+        assert_eq!(wt.branch_name(), Some("feat/hook-race"));
+
+        // 2. Worktree lock ownership changed to another run during hooks -> post-hook release skips cep release.
+        let completed =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/hook-race", RunStatus::Completed);
+        store.write_receipt(&completed).unwrap();
+        unlock_worktree(&git, &syrah_dir).unwrap();
+        lock_worktree(
+            &git,
+            &syrah_dir,
+            Some("saisonnier:20261202-020000-other (feat/hook-race)"),
+        )
+        .unwrap();
+
+        let mut in_memory_other = completed.clone();
+        let released_other =
+            finalize_post_hook_worktree_release(&ctx, &mut in_memory_other).unwrap();
+        assert!(!released_other);
+        let wt_other = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(
+            wt_other.locked.as_deref(),
+            Some("saisonnier:20261202-020000-other (feat/hook-race)")
+        );
+        assert_eq!(wt_other.branch_name(), Some("feat/hook-race"));
+
+        // 3. Inline post-release tick respects recursion guard when ready tasks exist.
+        store
+            .write_task(&QueuedTask::sample_for_test(
+                "20261202-030000-followup",
+                "Follow up",
+            ))
+            .unwrap();
+        let _guard = try_enter_inline_post_release_tick().unwrap();
+        assert!(!run_post_release_tick_if_needed(&ctx, true, true, true).unwrap());
+        drop(_guard);
+
+        // 4. When still owned by run_id and not Cancelled, post-hook release detaches and unlocks syrah.
+        unlock_worktree(&git, &syrah_dir).unwrap();
+        lock_worktree(
+            &git,
+            &syrah_dir,
+            Some(&format!("saisonnier:{} (feat/hook-race)", run_id)),
+        )
+        .unwrap();
+        let mut in_memory_ok = completed;
+        assert!(finalize_post_hook_worktree_release(&ctx, &mut in_memory_ok).unwrap());
+        let wt_released = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert!(wt_released.locked.is_none());
+        assert_eq!(wt_released.head, WorktreeHead::Detached);
     }
 }

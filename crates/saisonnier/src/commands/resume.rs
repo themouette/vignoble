@@ -199,6 +199,8 @@ pub fn execute_with_options_and_program(
             let claimed =
                 select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
 
+            // Resume mutates the receipt in place and retains start_sha from the initial run.
+            // Post-resume status classification compares final end_sha against that original start_sha.
             receipt.cep = claimed.cep.short_name.clone();
             receipt.seen = true;
             receipt.status = RunStatus::Running;
