@@ -7920,3 +7920,216 @@ resume = "echo resumed"
     let multi_wait_json: Value = serde_json::from_slice(&multi_wait_out).unwrap();
     assert_eq!(multi_wait_json["task_id"], json!(multi_2_id));
 }
+
+#[test]
+fn test_complete_labels_discovers_task_and_receipt_labels_and_handles_parcelles_and_non_repo() {
+    let env = TestEnv::setup(&["syrah"]);
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--profile",
+            "pi",
+            "-l",
+            "feature:auth,billing",
+            "-l",
+            "area:cli",
+            "Task with labels",
+        ])
+        .assert()
+        .success();
+
+    let mut receipt_labels = saisonnier::store::Labels::new();
+    saisonnier::store::apply_label_specs(
+        &mut receipt_labels,
+        ["feature:autocomplete", "env:staging,prod"],
+    )
+    .unwrap();
+    let run_id = "20261202-0100-run1".to_string();
+    let receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: run_id.clone(),
+        task_id: format!("{}-task", run_id),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/done".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap(),
+        end_sha: None,
+        profile: "pi".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&run_id),
+        log_path: env.store().log_path(&run_id),
+        session_path: env.store().session_path(&run_id),
+        session_id: "00000000-0000-4000-8000-000000000301".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-02T01:00:00Z".to_string(),
+        finished_at: Some("2026-12-02T01:01:00Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Completed,
+        summary: None,
+        seen: true,
+        labels: receipt_labels,
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+    };
+    env.store().write_receipt(&receipt).unwrap();
+
+    // Top-level -f / --filter without an explicit 'list' subcommand filters the default list view.
+    env.cmd()
+        .args(["-f", "area:cli"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Task with labels"))
+        .stdout(predicate::str::contains(&run_id).not());
+
+    env.cmd()
+        .args(["--filter", "env:prod"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&run_id))
+        .stdout(predicate::str::contains("Task with labels").not());
+
+    // 1. Stage 1 key completion orders "feature:" first, then alphabetical keys.
+    env.cmd()
+        .args(["complete-labels", "--", ""])
+        .assert()
+        .success()
+        .stdout("feature:\narea:\nenv:\n")
+        .stderr("");
+
+    env.cmd()
+        .args(["complete-labels", "--", "-e"])
+        .assert()
+        .success()
+        .stdout("-env:\n")
+        .stderr("");
+
+    // 2. Stage 2 value completion merges values across queued tasks and run receipts,
+    //    and supports comma-separated multi-value continuations.
+    env.cmd()
+        .args(["complete-labels", "--", "feature:"])
+        .assert()
+        .success()
+        .stdout("feature:auth\nfeature:autocomplete\nfeature:billing\n")
+        .stderr("");
+
+    env.cmd()
+        .args(["complete-labels", "--", "feature:au"])
+        .assert()
+        .success()
+        .stdout("feature:auth\nfeature:autocomplete\n")
+        .stderr("");
+
+    env.cmd()
+        .args(["complete-labels", "--", "+feature=auth,"])
+        .assert()
+        .success()
+        .stdout("+feature=auth,autocomplete\n+feature=auth,billing\n")
+        .stderr("");
+
+    // 3. Configure a local parcelle and a remote SSH parcelle in ~/.config/vignoble/parcelles.toml.
+    let global_cfg_dir = env._tmp.path().join(".config").join("vignoble");
+    fs::create_dir_all(&global_cfg_dir).unwrap();
+    let parcelles_toml = format!(
+        r#"[parcelle.local-repo]
+path = '{}'
+
+[parcelle.remote-box]
+host = "user@unreachable-host.invalid"
+path = "/srv/repo"
+"#,
+        env.repo_dir.display()
+    );
+    fs::write(global_cfg_dir.join("parcelles.toml"), parcelles_toml).unwrap();
+
+    // Outside a git repository without -P: exits 0 silently with empty stdout and stderr.
+    let outside_dir = env._tmp.path().join("outside-non-repo");
+    fs::create_dir_all(&outside_dir).unwrap();
+    env.cmd_in(&outside_dir)
+        .args(["complete-labels", "--", "feature:"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    // Outside a git repository with -P <local-parcelle> (and Bash-split --parcelle = <local-parcelle>):
+    // resolves the local parcelle store and completes labels.
+    env.cmd_in(&outside_dir)
+        .args([
+            "complete-labels",
+            "--",
+            "env:",
+            "saisonnier",
+            "-P",
+            "local-repo",
+            "list",
+            "-f",
+            "env:",
+        ])
+        .assert()
+        .success()
+        .stdout("env:prod\nenv:staging\n")
+        .stderr("");
+
+    env.cmd_in(&outside_dir)
+        .args([
+            "complete-labels",
+            "--",
+            "area:",
+            "saisonnier",
+            "list",
+            "--parcelle",
+            "=",
+            "local-repo",
+            "-f",
+            "area:",
+        ])
+        .assert()
+        .success()
+        .stdout("area:cli\n")
+        .stderr("");
+
+    // With -P <remote-parcelle>: exits 0 silently with empty stdout and stderr without attempting SSH.
+    env.cmd_in(&outside_dir)
+        .args([
+            "complete-labels",
+            "--",
+            "feature:",
+            "saisonnier",
+            "-P",
+            "remote-box",
+            "list",
+            "-f",
+            "feature:",
+        ])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+
+    // 4. Parcelle name completion (complete-parcelles) lists registered parcelles and local '<parcelle>:<cep>' worktrees.
+    env.cmd_in(&outside_dir)
+        .args(["complete-parcelles", "--", ""])
+        .assert()
+        .success()
+        .stdout("local-repo\nremote-box\n")
+        .stderr("");
+
+    env.cmd_in(&outside_dir)
+        .args(["complete-parcelles", "--", "local-repo:s"])
+        .assert()
+        .success()
+        .stdout("local-repo:syrah\n")
+        .stderr("");
+
+    env.cmd_in(&outside_dir)
+        .args(["complete-parcelles", "--", "remote-box:"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+}

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `vignoble` / `cep` / `saisonnier`: add two-stage shell tab completion (`key:`, then `key:value`) for existing queued-task and run-receipt labels across all `saisonnier` `-f` / `--filter` and `-l` / `--label` flags (including top-level `saisonnier -f` / `--filter`) and `saisonnier label` positional arguments, add registered parcelle completion across `-P` / `--parcelle` and `vignoble list|uproot|visit` (including `<local-parcelle>:<cep>`), and bind completions to `-dev` and `-debug` suite binaries in Bash, Zsh, and Fish (`vignoble shell-init --with-completion`).
+
 ### Changed
 - `vignoble`: make the run ID in `vignoble ui` Cep Worktree Pool lock reasons (`saisonnier:<run_id>` and `saisonnier:resume:<run_id>`) clickable to open that run in the main inspector.
 

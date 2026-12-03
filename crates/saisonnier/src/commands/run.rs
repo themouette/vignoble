@@ -58,7 +58,12 @@ pub struct RunArgs {
     pub model: Option<String>,
 
     /// Add or remove key:value (or key=value) labels (repeatable or comma-separated values: -l key:v1,v2 -l -old)
-    #[arg(short = 'l', long = "label", allow_hyphen_values = true)]
+    #[arg(
+        short = 'l',
+        long = "label",
+        value_name = "SPEC",
+        allow_hyphen_values = true
+    )]
     pub label: Vec<String>,
 
     /// Put the queued task on hold until unheld

@@ -1,4 +1,5 @@
 pub mod agent_state;
+pub mod completion;
 pub mod parcelle;
 pub mod plugin;
 pub mod postinstall;
@@ -6,8 +7,7 @@ pub mod ui;
 
 use agent_state::AgentStateCommand;
 use anyhow::Result;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::generate;
+use clap::{Parser, Subcommand, ValueEnum};
 use cli_core::{
     config::{discover_cascading_paths, PathExpandContext},
     parcelle::{
@@ -218,23 +218,7 @@ pub fn render_shell_init(shell: Shell, with_completion: bool) -> String {
         return wrapper;
     }
 
-    let mut buf = Vec::new();
-    let clap_shell = shell.to_clap_shell();
-
-    let mut vignoble_cmd = Cli::command();
-    generate(clap_shell, &mut vignoble_cmd, "vignoble", &mut buf);
-
-    let mut sarment_cmd = sarment::build_cli();
-    generate(clap_shell, &mut sarment_cmd, "sarment", &mut buf);
-
-    let mut cep_cmd = cep::build_cli();
-    generate(clap_shell, &mut cep_cmd, "cep", &mut buf);
-
-    let mut saisonnier_cmd = saisonnier::build_cli();
-    generate(clap_shell, &mut saisonnier_cmd, "saisonnier", &mut buf);
-
-    let completions = String::from_utf8_lossy(&buf);
-    format!("{}\n\n{}", wrapper, completions.trim_end())
+    format!("{}\n\n{}", wrapper, completion::render_completions(shell))
 }
 
 fn config_help_section() -> String {
@@ -436,6 +420,10 @@ fn exit_retired_parcelle() -> ! {
 
 fn main() {
     let args: Vec<OsString> = env::args_os().collect();
+    if let Some(raw_input) = cli_core::parcelle::try_parse_internal_complete_parcelles(&args) {
+        cli_core::parcelle::execute_complete_parcelles(&raw_input);
+        std::process::exit(0);
+    }
     if let Some(first) = args.first() {
         match invoked_tool_name(Path::new(first)) {
             Some("sarment") => sarment::main_from_args(args),
@@ -737,6 +725,7 @@ fn spawn_postinstall_from_new_binary(yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn test_cli_debug_assert_and_subcommands() {
@@ -954,7 +943,8 @@ mod tests {
             assert!(out.contains("visit"));
             assert!(out.contains("uproot"));
             assert!(out.contains("filter"));
-            assert!(!out.contains("_parcelle"));
+            assert!(!out.contains("_parcelle()"));
+            assert!(!out.contains("compdef _parcelle"));
             assert!(!out.contains("-c parcelle "));
         }
     }

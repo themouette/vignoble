@@ -45,7 +45,7 @@ Because `~/.local/bin/vignoble-dev` and `~/.local/bin/vignoble-debug` are symlin
 ### How `argv[0]` Dispatch & Shell Integration Work With Suffixes
 
 - **`argv[0]` Dispatch:** `invoked_tool_name()` strips `-dev` and `-debug` suffixes from `argv[0]`, so invoking `cep-dev` or `cep-debug` dispatches to `cep`, `sarment-dev` or `sarment-debug` dispatches to `sarment`, and `saisonnier-dev` or `saisonnier-debug` dispatches to `saisonnier`.
-- **Shell Integration (`cep cd` / `cep claim` & `vignoble visit`):** `eval "$(vignoble shell-init --with-completion)"` defines wrapper functions for `cep`, `cep-dev`, `cep-debug`, `vignoble`, `vignoble-dev`, and `vignoble-debug` so `cep-dev cd <target>` and `vignoble-dev visit <target>` change directories or open remote SSH + `tmux` sessions in your active shell.
+- **Shell Integration (`cep cd` / `cep claim` & `vignoble visit`):** `eval "$(vignoble shell-init --with-completion)"` defines wrapper functions for `cep`, `cep-dev`, `cep-debug`, `vignoble`, `vignoble-dev`, and `vignoble-debug` so `cep-dev cd <target>` and `vignoble-dev visit <target>` change directories or open remote SSH + `tmux` sessions in your active shell, and registers tab completions for the release, `-dev`, and `-debug` binaries across `vignoble`, `sarment`, `cep`, and `saisonnier`.
 
 ---
 

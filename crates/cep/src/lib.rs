@@ -316,7 +316,12 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = Cli::parse_from(args);
+    let collected: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(raw_input) = cli_core::parcelle::try_parse_internal_complete_parcelles(&collected) {
+        cli_core::parcelle::execute_complete_parcelles(&raw_input);
+        std::process::exit(0);
+    }
+    let cli = Cli::parse_from(collected);
     let debug = cli.debug;
     exit_on_cli_result(run(cli), debug)
 }

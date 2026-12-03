@@ -197,6 +197,15 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
+
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
@@ -310,6 +319,41 @@ impl Commands {
         }
     }
 
+    fn apply_top_level_filter(&mut self, mut top_filter: Vec<String>) -> Result<()> {
+        if top_filter.is_empty() {
+            return Ok(());
+        }
+        let target = match self {
+            Commands::List(a) => &mut a.filter,
+            Commands::Edit(a) => &mut a.filter,
+            Commands::Hold(a) => &mut a.filter,
+            Commands::Unhold(a) => &mut a.filter,
+            Commands::Label(a) => &mut a.filter,
+            Commands::Cancel(a) => &mut a.filter,
+            Commands::Clean(a) => &mut a.filter,
+            Commands::Wait(a) => &mut a.filter,
+            Commands::Run(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier run'"),
+            Commands::Enqueue(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier enqueue'")
+            }
+            Commands::Logs(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier logs'"),
+            Commands::Inspect(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier inspect'")
+            }
+            Commands::Resume(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier resume'")
+            }
+            Commands::Detach(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier detach'")
+            }
+            Commands::Send(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier send'"),
+            Commands::Tick(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier tick'"),
+        };
+        top_filter.append(target);
+        *target = top_filter;
+        Ok(())
+    }
+
     fn clear_parcelle(&mut self) {
         match self {
             Commands::List(a) => a.parcelle = None,
@@ -397,9 +441,145 @@ fn try_parse_internal_exec(args: &[OsString]) -> Option<(bool, ExecArgs)> {
     ))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompleteLabelsArgs {
+    pub raw_input: String,
+    pub parcelle: Option<String>,
+}
+
+fn reassemble_colon_split_parcelle(words: &[&str], idx: &mut usize, mut base: String) -> String {
+    while words.get(*idx) == Some(&":") {
+        let Some(next) = words.get(*idx + 1).map(|s| s.trim()) else {
+            *idx += 1;
+            break;
+        };
+        if next.is_empty() || next.starts_with('-') {
+            *idx += 1;
+            break;
+        }
+        base.push(':');
+        base.push_str(next);
+        *idx += 2;
+    }
+    base
+}
+
+fn consume_context_parcelle_value(words: &[&str], idx: &mut usize) -> Option<String> {
+    if words.get(*idx) == Some(&"=") {
+        *idx += 1;
+    }
+    let val = words.get(*idx)?.trim();
+    if val.is_empty() || val.starts_with('-') {
+        return None;
+    }
+    *idx += 1;
+    Some(reassemble_colon_split_parcelle(words, idx, val.to_string()))
+}
+
+pub fn try_parse_internal_complete_labels(args: &[OsString]) -> Option<CompleteLabelsArgs> {
+    let (raw_input, mut parcelle, idx) =
+        cli_core::parcelle::parse_internal_complete_subcommand(args, "complete-labels")?;
+
+    let context_words: Vec<&str> = args[idx..].iter().filter_map(|a| a.to_str()).collect();
+    let mut cw_idx = 0;
+    while cw_idx < context_words.len() {
+        let tok = context_words[cw_idx];
+        if tok == "-P" || tok == "--parcelle" {
+            cw_idx += 1;
+            if let Some(val) = consume_context_parcelle_value(&context_words, &mut cw_idx) {
+                parcelle = Some(val);
+            }
+        } else if let Some(rest) = tok
+            .strip_prefix("--parcelle=")
+            .or_else(|| tok.strip_prefix("-P="))
+        {
+            cw_idx += 1;
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parcelle = Some(reassemble_colon_split_parcelle(
+                    &context_words,
+                    &mut cw_idx,
+                    trimmed.to_string(),
+                ));
+            } else if let Some(val) = consume_context_parcelle_value(&context_words, &mut cw_idx) {
+                parcelle = Some(val);
+            }
+        } else {
+            cw_idx += 1;
+        }
+    }
+
+    Some(CompleteLabelsArgs {
+        raw_input,
+        parcelle,
+    })
+}
+
 fn build_local_context(debug: bool) -> Result<ExecutionContext> {
     let cwd = env::current_dir()?;
     ExecutionContext::load(&cwd, None, debug)
+}
+
+enum ResolvedParcelleContext {
+    Local(ExecutionContext),
+    Remote(ExecutionContext),
+}
+
+fn resolve_parcelle_context(parcelle_query: &str, debug: bool) -> Result<ResolvedParcelleContext> {
+    let cwd = env::current_dir()?;
+    let git = GitRunner::new(&cwd, debug);
+    let main_root = git.main_repo_root().ok();
+    let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
+    let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
+    let (resolved_name, parcelle_cfg) = cli_core::parcelle::resolve_parcelle_with_context(
+        &config.parcelles,
+        parcelle_query,
+        Some(&cwd),
+        expand_ctx.as_ref(),
+    )?;
+    if parcelle_cfg.is_local() {
+        let target_path = PathBuf::from(&parcelle_cfg.path);
+        let local_ctx = ExecutionContext::load_with_context(
+            &target_path,
+            Some(resolved_name),
+            expand_ctx.as_ref(),
+            debug,
+        )?;
+        Ok(ResolvedParcelleContext::Local(local_ctx))
+    } else {
+        let repo_name =
+            resolve_repo_name(&cwd, main_root.as_deref()).unwrap_or_else(|| "repo".to_string());
+        let store = VignobleStore::from_git_common_dir(&PathBuf::new());
+        Ok(ResolvedParcelleContext::Remote(ExecutionContext {
+            git,
+            main_repo_root: main_root.unwrap_or(cwd),
+            repo_name,
+            store,
+            config,
+        }))
+    }
+}
+
+fn resolve_local_completion_store(parcelle_query: Option<&str>) -> Result<Option<VignobleStore>> {
+    if let Some(query) = parcelle_query.map(str::trim).filter(|s| !s.is_empty()) {
+        match resolve_parcelle_context(query, false)? {
+            ResolvedParcelleContext::Local(ctx) => Ok(Some(ctx.store)),
+            ResolvedParcelleContext::Remote(_) => Ok(None),
+        }
+    } else {
+        Ok(Some(build_local_context(false)?.store))
+    }
+}
+
+pub fn execute_complete_labels(args: &CompleteLabelsArgs) -> Result<()> {
+    let Ok(Some(store)) = resolve_local_completion_store(args.parcelle.as_deref()) else {
+        return Ok(());
+    };
+    let catalog = store.collect_labels()?;
+    for candidate in store::complete_label_input(&catalog, &args.raw_input) {
+        println!("{candidate}");
+    }
+    Ok(())
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -407,44 +587,19 @@ pub fn run(cli: Cli) -> Result<()> {
         .command
         .unwrap_or_else(|| Commands::List(ListArgs::default()));
     command.apply_top_level_parcelle(cli.parcelle);
+    command.apply_top_level_filter(cli.filter)?;
 
     if let Commands::Detach(args) = &command {
         return detach::execute(args);
     }
 
     let mut ctx = if let Some(parcelle_query) = command.parcelle_query()? {
-        let cwd = env::current_dir()?;
-        let git = GitRunner::new(&cwd, cli.debug);
-        let main_root = git.main_repo_root().ok();
-        let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
-        let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
-        let (resolved_name, parcelle_cfg) = cli_core::parcelle::resolve_parcelle_with_context(
-            &config.parcelles,
-            &parcelle_query,
-            Some(&cwd),
-            expand_ctx.as_ref(),
-        )?;
-        if parcelle_cfg.is_local() {
-            let target_path = PathBuf::from(&parcelle_cfg.path);
-            let local_ctx = ExecutionContext::load_with_context(
-                &target_path,
-                Some(resolved_name),
-                expand_ctx.as_ref(),
-                cli.debug,
-            )?;
-            command.clear_parcelle();
-            local_ctx
-        } else {
-            let repo_name =
-                resolve_repo_name(&cwd, main_root.as_deref()).unwrap_or_else(|| "repo".to_string());
-            let store = VignobleStore::from_git_common_dir(&PathBuf::new());
-            ExecutionContext {
-                git,
-                main_repo_root: main_root.unwrap_or_else(|| cwd.clone()),
-                repo_name,
-                store,
-                config,
+        match resolve_parcelle_context(&parcelle_query, cli.debug)? {
+            ResolvedParcelleContext::Local(local_ctx) => {
+                command.clear_parcelle();
+                local_ctx
             }
+            ResolvedParcelleContext::Remote(remote_ctx) => remote_ctx,
         }
     } else {
         build_local_context(cli.debug)?
@@ -479,6 +634,14 @@ where
     if let Some((debug, exec_args)) = try_parse_internal_exec(&collected) {
         let res = build_local_context(debug).and_then(|ctx| exec::execute(&ctx, &exec_args));
         exit_on_cli_result(res, debug);
+    }
+    if let Some(complete_args) = try_parse_internal_complete_labels(&collected) {
+        let _ = execute_complete_labels(&complete_args);
+        std::process::exit(0);
+    }
+    if let Some(raw_input) = cli_core::parcelle::try_parse_internal_complete_parcelles(&collected) {
+        cli_core::parcelle::execute_complete_parcelles(&raw_input);
+        std::process::exit(0);
     }
 
     let cli = Cli::parse_from(collected);
@@ -872,5 +1035,135 @@ mod tests {
                 argv
             );
         }
+    }
+
+    #[test]
+    fn test_try_parse_internal_complete_labels() {
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&["saisonnier", "complete-labels"])),
+            Some(CompleteLabelsArgs {
+                raw_input: String::new(),
+                parcelle: None,
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                ""
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: String::new(),
+                parcelle: None,
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                "-fea"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "-fea".to_string(),
+                parcelle: None,
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                "--",
+                "saisonnier",
+                "list",
+                "-P",
+                "web-ui"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "--".to_string(),
+                parcelle: Some("web-ui".to_string()),
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "-P",
+                "top-parcelle",
+                "complete-labels",
+                "feature:a"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "feature:a".to_string(),
+                parcelle: Some("top-parcelle".to_string()),
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                "feature:",
+                "saisonnier",
+                "list",
+                "--parcelle",
+                "=",
+                "web-ui",
+                "-f",
+                "feature:"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "feature:".to_string(),
+                parcelle: Some("web-ui".to_string()),
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                "+fea",
+                "saisonnier",
+                "-P",
+                "=",
+                "user@devbox",
+                ":",
+                "repos/web-ui",
+                "label",
+                "+fea"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "+fea".to_string(),
+                parcelle: Some("user@devbox:repos/web-ui".to_string()),
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "saisonnier",
+                "complete-labels",
+                "--",
+                "fea",
+                "saisonnier",
+                "wait",
+                "--parcelle=devbox/api",
+                "-l",
+                "fea"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "fea".to_string(),
+                parcelle: Some("devbox/api".to_string()),
+            })
+        );
+
+        assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier", "list"])).is_none());
+        assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier"])).is_none());
     }
 }

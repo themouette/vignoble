@@ -28,6 +28,20 @@ impl Labels {
     pub fn values_of(&self, key: &str) -> Option<&[String]> {
         self.0.get(key).map(Vec::as_slice)
     }
+
+    pub fn merge_from(&mut self, other: &Labels) {
+        for (k, vals) in &other.0 {
+            if vals.is_empty() {
+                continue;
+            }
+            let entry = self.0.entry(k.clone()).or_default();
+            for v in vals {
+                if !v.is_empty() && !entry.iter().any(|existing| existing == v) {
+                    entry.push(v.clone());
+                }
+            }
+        }
+    }
 }
 
 impl Deref for Labels {
@@ -653,6 +667,84 @@ pub fn format_labels_env(labels: &Labels) -> String {
         .join(",")
 }
 
+pub fn compare_label_keys(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a == "feature", b == "feature") {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    }
+}
+
+pub fn complete_label_input(catalog: &Labels, raw_input: &str) -> Vec<String> {
+    if raw_input
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Vec::new();
+    }
+
+    let (sign, rest) = if let Some(after_plus) = raw_input.strip_prefix('+') {
+        ("+", after_plus)
+    } else if let Some(after_minus) = raw_input.strip_prefix('-') {
+        ("-", after_minus)
+    } else {
+        ("", raw_input)
+    };
+
+    if let Some(sep_idx) = rest.find([':', '=']) {
+        let key = &rest[..sep_idx];
+        let sep = &rest[sep_idx..=sep_idx];
+        let after_sep = &rest[sep_idx + 1..];
+        let Some(values) = catalog.values_of(key) else {
+            return Vec::new();
+        };
+
+        if let Some(last_comma) = after_sep.rfind(',') {
+            let before_comma = &after_sep[..last_comma];
+            let val_query = &after_sep[last_comma + 1..];
+            let prior_values: Vec<&str> = before_comma.split(',').collect();
+            if prior_values.iter().any(|p| p.is_empty()) {
+                return Vec::new();
+            }
+            let mut matched: Vec<&str> = values
+                .iter()
+                .map(String::as_str)
+                .filter(|v| !prior_values.contains(v) && v.starts_with(val_query))
+                .collect();
+            matched.sort_unstable();
+            matched.dedup();
+            matched
+                .into_iter()
+                .map(|v| format!("{sign}{key}{sep}{before_comma},{v}"))
+                .collect()
+        } else {
+            let mut matched: Vec<&str> = values
+                .iter()
+                .map(String::as_str)
+                .filter(|v| v.starts_with(after_sep))
+                .collect();
+            matched.sort_unstable();
+            matched.dedup();
+            matched
+                .into_iter()
+                .map(|v| format!("{sign}{key}{sep}{v}"))
+                .collect()
+        }
+    } else {
+        if rest.contains(',') || rest.starts_with('+') || rest.starts_with('-') {
+            return Vec::new();
+        }
+        let mut keys: Vec<&str> = catalog
+            .0
+            .iter()
+            .filter(|(k, vals)| !vals.is_empty() && k.starts_with(rest))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        keys.sort_by(|a, b| compare_label_keys(a, b));
+        keys.into_iter().map(|k| format!("{sign}{k}:")).collect()
+    }
+}
+
 #[derive(Debug, Default)]
 struct TickLockState {
     file: Option<File>,
@@ -962,6 +1054,21 @@ impl VignobleStore {
                 .then_with(|| b.run_id.cmp(&a.run_id))
         });
         Ok(receipts)
+    }
+
+    pub fn collect_labels(&self) -> Result<Labels> {
+        let mut catalog = Labels::new();
+        for task in self.list_tasks()? {
+            catalog.merge_from(&task.labels);
+        }
+        for receipt in self.list_receipts()? {
+            catalog.merge_from(&receipt.labels);
+        }
+        for vals in catalog.0.values_mut() {
+            vals.sort();
+            vals.dedup();
+        }
+        Ok(catalog)
     }
 
     pub fn find_task(&self, id: &str) -> Result<Option<QueuedTask>> {
@@ -1648,6 +1755,145 @@ mod tests {
             store.find_receipt("20261201-0100").unwrap().unwrap().run_id,
             r1.run_id
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_collect_labels_and_complete_label_input_two_stage() {
+        let dir = std::env::temp_dir().join(format!(
+            "saisonnier-store-complete-labels-test-{}",
+            generate_sortable_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = VignobleStore::from_git_common_dir(&dir);
+        store.ensure_dirs().unwrap();
+
+        let mut task = QueuedTask::sample_for_test("20261202-0001-t1", "Task 1");
+        apply_label_specs(&mut task.labels, ["feature:billing,auth", "area:cli"]).unwrap();
+        store.write_task(&task).unwrap();
+
+        let mut receipt = RunReceipt::sample_for_test(
+            "20261202-0002-r1",
+            "syrah",
+            "feat/one",
+            RunStatus::Completed,
+        );
+        apply_label_specs(
+            &mut receipt.labels,
+            ["feature:auth,autocomplete", "env:staging,prod"],
+        )
+        .unwrap();
+        store.write_receipt(&receipt).unwrap();
+
+        let catalog = store.collect_labels().unwrap();
+        assert_eq!(
+            catalog.values_of("feature"),
+            Some(
+                &[
+                    "auth".to_string(),
+                    "autocomplete".to_string(),
+                    "billing".to_string()
+                ][..]
+            )
+        );
+        assert_eq!(catalog.values_of("area"), Some(&["cli".to_string()][..]));
+        assert_eq!(
+            catalog.values_of("env"),
+            Some(&["prod".to_string(), "staging".to_string()][..])
+        );
+
+        // Stage 1: empty input orders "feature:" first, then alphabetical keys.
+        assert_eq!(
+            complete_label_input(&catalog, ""),
+            vec![
+                "feature:".to_string(),
+                "area:".to_string(),
+                "env:".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "f"),
+            vec!["feature:".to_string()]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "FE"),
+            Vec::<String>::new(),
+            "stage 1 key matching is exact-case"
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "+"),
+            vec![
+                "+feature:".to_string(),
+                "+area:".to_string(),
+                "+env:".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "-e"),
+            vec!["-env:".to_string()]
+        );
+
+        // Stage 2: value completion with ':' and '=' separators and sign prefixes.
+        assert_eq!(
+            complete_label_input(&catalog, "feature:"),
+            vec![
+                "feature:auth".to_string(),
+                "feature:autocomplete".to_string(),
+                "feature:billing".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "feature:au"),
+            vec![
+                "feature:auth".to_string(),
+                "feature:autocomplete".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "feature:AU"),
+            Vec::<String>::new(),
+            "stage 2 value matching is exact-case"
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "FEATURE:au"),
+            Vec::<String>::new(),
+            "stage 2 key lookup is exact-case"
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "+feature=b"),
+            vec!["+feature=billing".to_string()]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "-env:s"),
+            vec!["-env:staging".to_string()]
+        );
+
+        // Comma-separated multi-value continuations suppress already-selected values.
+        assert_eq!(
+            complete_label_input(&catalog, "feature:auth,"),
+            vec![
+                "feature:auth,autocomplete".to_string(),
+                "feature:auth,billing".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "-feature=auth,b"),
+            vec!["-feature=auth,billing".to_string()]
+        );
+        assert_eq!(
+            complete_label_input(&catalog, "feature:auth,autocomplete,billing,"),
+            Vec::<String>::new()
+        );
+
+        // Invalid inputs return empty vec.
+        assert!(complete_label_input(&catalog, "bad key").is_empty());
+        assert!(complete_label_input(&catalog, "++feature").is_empty());
+        assert!(complete_label_input(&catalog, "--feature").is_empty());
+        assert!(complete_label_input(&catalog, "fe,a").is_empty());
+        assert!(complete_label_input(&catalog, "feature:,a").is_empty());
+        assert!(complete_label_input(&catalog, "feature:auth,,a").is_empty());
+        assert!(complete_label_input(&catalog, "unknown:a").is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

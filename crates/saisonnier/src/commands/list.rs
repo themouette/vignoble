@@ -15,7 +15,7 @@ use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMB
 use git_core::worktree::list_agent_markers;
 use serde::Serialize;
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 pub struct ListArgs {
     /// Output machine-readable JSON
     #[arg(long = "json")]
@@ -49,6 +49,20 @@ pub struct ListArgs {
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
+}
+
+impl Default for ListArgs {
+    fn default() -> Self {
+        Self {
+            json: false,
+            limit: 20,
+            all: false,
+            filter: Vec::new(),
+            held: false,
+            ready: false,
+            parcelle: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
