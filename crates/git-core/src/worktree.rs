@@ -1600,25 +1600,44 @@ detached
         let git = init_test_repo(&repo_dir);
         std::fs::write(repo_dir.join("staged.txt"), "base staged\n").unwrap();
         std::fs::write(repo_dir.join("unstaged.txt"), "base unstaged\n").unwrap();
-        crate::refs::tests::run_git(&repo_dir, &["add", "staged.txt", "unstaged.txt"]);
+        std::fs::write(repo_dir.join("deleted.txt"), "base deleted\n").unwrap();
+        crate::refs::tests::run_git(
+            &repo_dir,
+            &["add", "staged.txt", "unstaged.txt", "deleted.txt"],
+        );
         crate::refs::tests::run_git(&repo_dir, &["commit", "-m", "base files"]);
 
         let wt_dir = tmp.path().join("syrah");
         add_worktree_branch(&git, &wt_dir, "feat/dirty-all", true, Some("main")).unwrap();
+        let head_sha = worktree_head_sha(&git, &wt_dir).unwrap();
 
         std::fs::write(wt_dir.join("staged.txt"), "staged modification\n").unwrap();
         crate::refs::tests::run_git(&wt_dir, &["add", "staged.txt"]);
         std::fs::write(wt_dir.join("unstaged.txt"), "unstaged modification\n").unwrap();
+        std::fs::remove_file(wt_dir.join("deleted.txt")).unwrap();
         std::fs::create_dir_all(wt_dir.join("nested")).unwrap();
         std::fs::write(wt_dir.join("untracked.txt"), "top untracked\n").unwrap();
         std::fs::write(wt_dir.join("nested/new.txt"), "nested untracked\n").unwrap();
+
+        let stash_lock_path = git.git_common_dir().unwrap().join("vignoble/stash.lock");
+        assert!(!stash_lock_path.exists());
 
         let run_id = "20261201-0002-dirty";
         let stash_sha = snapshot_and_clean_worktree(&git, &wt_dir, run_id)
             .unwrap()
             .expect("expected stash sha for dirty worktree");
 
+        assert!(!stash_lock_path.exists());
+        let wt_git_dir = worktree_git_dir(&git, &wt_dir).unwrap();
+        assert!(!wt_git_dir
+            .join(format!(
+                "vignoble-snapshot-index.{}.{}",
+                std::process::id(),
+                run_id
+            ))
+            .exists());
         assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert!(wt_dir.join("deleted.txt").exists());
         assert!(!wt_dir.join("untracked.txt").exists());
         assert!(!wt_dir.join("nested/new.txt").exists());
         assert_eq!(
@@ -1629,6 +1648,23 @@ detached
             ])
             .unwrap(),
             stash_sha
+        );
+        assert_eq!(
+            git.git(&["rev-parse", "--verify", &format!("{}^1", stash_sha)])
+                .unwrap(),
+            head_sha
+        );
+        assert!(git
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}^2", stash_sha)
+            ])
+            .is_err());
+        assert_eq!(
+            git.git(&["log", "-1", "--format=%s", &stash_sha]).unwrap(),
+            format!("saisonnier-pause:{}", run_id)
         );
         assert!(git
             .git(&["rev-parse", "--verify", "--quiet", "refs/stash@{0}"])
@@ -1647,14 +1683,13 @@ detached
             .is_err());
 
         let wt_str = wt_dir.to_string_lossy();
-        let staged_names = git
-            .git(&["-C", wt_str.as_ref(), "diff", "--cached", "--name-only"])
-            .unwrap();
-        assert_eq!(staged_names.trim(), "staged.txt");
         let unstaged_names = git
             .git(&["-C", wt_str.as_ref(), "diff", "--name-only"])
             .unwrap();
-        assert_eq!(unstaged_names.trim(), "unstaged.txt");
+        assert!(unstaged_names.lines().any(|l| l.trim() == "staged.txt"));
+        assert!(unstaged_names.lines().any(|l| l.trim() == "unstaged.txt"));
+        assert!(unstaged_names.lines().any(|l| l.trim() == "deleted.txt"));
+        assert!(!wt_dir.join("deleted.txt").exists());
         assert_eq!(
             std::fs::read_to_string(wt_dir.join("staged.txt")).unwrap(),
             "staged modification\n"
@@ -1953,6 +1988,126 @@ detached
                 &format!("refs/vignoble/paused/{}", run_id),
             ])
             .is_err());
+
+        // Verify that a conflicting advance on `HEAD` fails cleanly without leaving unmerged entries
+        // and preserves `refs/vignoble/paused/<run_id>`.
+        crate::refs::tests::run_git(&wt_dir, &["reset", "--hard", "HEAD"]);
+        std::fs::write(
+            wt_dir.join("file.txt"),
+            "updated line 1\nline 2\nsnapshotted line 3\n",
+        )
+        .unwrap();
+        std::fs::write(wt_dir.join("snap_untracked.txt"), "untracked in snapshot\n").unwrap();
+        let conflict_run_id = "20261201-0008-head-conflict";
+        let conflict_sha = snapshot_and_clean_worktree(&git, &wt_dir, conflict_run_id)
+            .unwrap()
+            .expect("expected snapshot sha");
+
+        std::fs::write(
+            wt_dir.join("file.txt"),
+            "updated line 1\nline 2\ncommitted conflicting line 3\n",
+        )
+        .unwrap();
+        crate::refs::tests::run_git(&wt_dir, &["add", "file.txt"]);
+        crate::refs::tests::run_git(&wt_dir, &["commit", "-m", "conflict line 3"]);
+
+        assert!(restore_paused_worktree_snapshot(
+            &git,
+            &wt_dir,
+            conflict_run_id,
+            Some(&conflict_sha)
+        )
+        .is_err());
+        assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+        assert!(!wt_dir.join("snap_untracked.txt").exists());
+        assert_eq!(
+            git.git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/vignoble/paused/{}", conflict_run_id),
+            ])
+            .unwrap(),
+            conflict_sha
+        );
+        delete_paused_worktree_ref(&git, conflict_run_id);
+
+        // Verify legacy multi-parent `git stash` commits (where `<sha>^2` exists) still restore
+        // via `git stash apply --index` and fall back to `git stash apply` when `HEAD` advances.
+        std::fs::write(
+            wt_dir.join("file.txt"),
+            "updated line 1\nline 2\nstaged legacy line 3\n",
+        )
+        .unwrap();
+        crate::refs::tests::run_git(&wt_dir, &["add", "file.txt"]);
+        std::fs::write(
+            wt_dir.join("file.txt"),
+            "updated line 1\nline 2\nstaged legacy line 3\nunstaged legacy line 4\n",
+        )
+        .unwrap();
+        std::fs::write(wt_dir.join("legacy_note.txt"), "legacy untracked\n").unwrap();
+        crate::refs::tests::run_git(
+            &wt_dir,
+            &["stash", "push", "--include-untracked", "-m", "legacy-stash"],
+        );
+        let legacy_sha = git
+            .git(&["rev-parse", "--verify", "refs/stash@{0}"])
+            .unwrap();
+        let legacy_run_id = "20261201-0008-legacy-stash";
+        git.git(&[
+            "update-ref",
+            &format!("refs/vignoble/paused/{}", legacy_run_id),
+            &legacy_sha,
+        ])
+        .unwrap();
+        crate::refs::tests::run_git(&wt_dir, &["stash", "drop", "refs/stash@{0}"]);
+        assert!(git
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}^2", legacy_sha)
+            ])
+            .is_ok());
+
+        // 1) Legacy stash restore at matching HEAD preserves `--index`.
+        assert!(
+            apply_paused_worktree_snapshot(&git, &wt_dir, legacy_run_id, Some(&legacy_sha))
+                .unwrap()
+        );
+        let wt_str = wt_dir.to_string_lossy();
+        assert_eq!(
+            git.git(&["-C", wt_str.as_ref(), "diff", "--cached", "--name-only"])
+                .unwrap()
+                .trim(),
+            "file.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("legacy_note.txt")).unwrap(),
+            "legacy untracked\n"
+        );
+
+        // 2) Legacy stash restore after advancing HEAD falls back to non-`--index` `git stash apply`.
+        crate::refs::tests::run_git(&wt_dir, &["reset", "--hard", "HEAD"]);
+        crate::refs::tests::run_git(&wt_dir, &["clean", "-fdq"]);
+        std::fs::write(
+            wt_dir.join("file.txt"),
+            "advanced line 1\nline 2\ncommitted conflicting line 3\n",
+        )
+        .unwrap();
+        crate::refs::tests::run_git(&wt_dir, &["add", "file.txt"]);
+        crate::refs::tests::run_git(&wt_dir, &["commit", "-m", "advance legacy line 1"]);
+
+        assert!(
+            restore_paused_worktree_snapshot(&git, &wt_dir, legacy_run_id, Some(&legacy_sha))
+                .unwrap()
+        );
+        let legacy_merged = std::fs::read_to_string(wt_dir.join("file.txt")).unwrap();
+        assert!(legacy_merged.contains("advanced line 1"));
+        assert!(legacy_merged.contains("unstaged legacy line 4"));
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("legacy_note.txt")).unwrap(),
+            "legacy untracked\n"
+        );
     }
 
     #[test]
