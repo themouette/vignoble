@@ -2,6 +2,7 @@ use crate::{
     commands::{
         logs, reconcile_running_receipts, resolve_target, ExecutionContext, ResolvedTarget,
     },
+    config::EffectiveConfig,
     parcelle,
     store::{format_labels_display, short_sha_len, QueuedTask, RunReceipt},
 };
@@ -169,67 +170,90 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 return Ok(());
             }
 
-            let badge = if task.hold {
-                color_str("⏸", "yellow")
-            } else {
-                "•".to_string()
-            };
-            let status_label = if task.hold {
-                "queued (on hold)"
-            } else {
-                "queued"
-            };
-            println!(
-                "{} {} ({})",
-                badge,
-                color_str(&task.task_id, "bold"),
-                color_str(status_label, "yellow")
-            );
-            println!("  Status:      {}", status_label);
-            if let Some(ref title) = task.title {
-                println!("  Title:       {}", title);
-            }
-            println!("  Hold:        {}", task.hold);
-            println!("  Created:     {}", task.created_at);
-            if let Some(ref parent_id) = task.continue_from {
-                println!("  Continued:   {}", parent_id);
-            }
-            println!(
-                "  Branch:      {}",
-                task.branch.as_deref().unwrap_or("(auto)")
-            );
-            if let Some(ref base) = task.base {
-                println!("  Base:        {}", base);
-            }
-            let effective_profile = task
-                .profile
-                .as_deref()
-                .or(ctx.config.default_profile.as_deref());
-            let profile_name = effective_profile.unwrap_or("(unset)");
-            println!("  Profile:     {}", profile_name);
-            let resolved_model = effective_profile
-                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
-                .or_else(|| {
-                    task.model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                });
-            if let Some(model) = resolved_model {
-                println!("  Model:       {}", model);
-            }
-            if !task.labels.is_empty() {
-                println!("  Labels:      {}", format_labels_display(&task.labels));
-            }
-            println!("\n{}", color_str("Prompt:", "bold"));
-            println!("{}", render_markdown(task.prompt.trim_end()));
+            println!("{}", format_queued_task_inspect(&task, &ctx.config));
             return Ok(());
         }
         None => {}
     }
 
     bail!("No run or queued task found matching '{}'", args.id)
+}
+
+fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> String {
+    let mut lines = Vec::new();
+    let last_error = task
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let badge = if last_error.is_some() {
+        color_str("⚠ [needs fix]", "orange")
+    } else if task.hold {
+        color_str("⏸", "yellow")
+    } else {
+        "•".to_string()
+    };
+    let status_label = if task.hold {
+        "queued (on hold)"
+    } else {
+        "queued"
+    };
+    lines.push(format!(
+        "{} {} ({})",
+        badge,
+        color_str(&task.task_id, "bold"),
+        color_str(status_label, "yellow")
+    ));
+    let status_value = match last_error {
+        Some(_) => format!("{}  {}", status_label, color_str("⚠ [needs fix]", "orange")),
+        None => status_label.to_string(),
+    };
+    lines.push(format!("  Status:      {}", status_value));
+    if let Some(ref title) = task.title {
+        lines.push(format!("  Title:       {}", title));
+    }
+    lines.push(format!("  Hold:        {}", task.hold));
+    if let Some(err) = last_error {
+        lines.push(format!("  Last error:  {}", color_str(err, "red")));
+    }
+    lines.push(format!("  Created:     {}", task.created_at));
+    if let Some(ref parent_id) = task.continue_from {
+        lines.push(format!("  Continued:   {}", parent_id));
+    }
+    lines.push(format!(
+        "  Branch:      {}",
+        task.branch.as_deref().unwrap_or("(auto)")
+    ));
+    if let Some(ref base) = task.base {
+        lines.push(format!("  Base:        {}", base));
+    }
+    let effective_profile = task
+        .profile
+        .as_deref()
+        .or(config.default_profile.as_deref());
+    let profile_name = effective_profile.unwrap_or("(unset)");
+    lines.push(format!("  Profile:     {}", profile_name));
+    let resolved_model = effective_profile
+        .and_then(|p| config.resolve_model(p, task.model.as_deref(), None))
+        .or_else(|| {
+            task.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    if let Some(model) = resolved_model {
+        lines.push(format!("  Model:       {}", model));
+    }
+    if !task.labels.is_empty() {
+        lines.push(format!(
+            "  Labels:      {}",
+            format_labels_display(&task.labels)
+        ));
+    }
+    lines.push(format!("\n{}", color_str("Prompt:", "bold")));
+    lines.push(render_markdown(task.prompt.trim_end()));
+    lines.join("\n")
 }
 
 fn format_inspect_summary(summary: &str) -> String {
@@ -263,6 +287,48 @@ mod tests {
         assert_eq!(
             format_inspect_summary("Header:\n- Point 1\n\n- Point 2"),
             "  Summary:     Header:\n               - Point 1\n\n               - Point 2"
+        );
+    }
+
+    #[test]
+    fn test_format_queued_task_inspect_includes_needs_fix_and_last_error_only_when_present() {
+        let config = EffectiveConfig::default();
+
+        let mut held_task = QueuedTask::sample_for_test("20261202-0001-held", "Fix bug");
+        held_task.hold = true;
+        let held_rendered = format_queued_task_inspect(&held_task, &config);
+        assert!(held_rendered.contains("Status:      queued (on hold)"));
+        assert!(held_rendered.contains("Hold:        true"));
+        assert!(!held_rendered.contains("⚠ [needs fix]"));
+        assert!(!held_rendered.contains("Last error:"));
+        let held_json = serde_json::to_value(InspectOutput::Queued {
+            task: Box::new(held_task.clone()),
+        })
+        .unwrap();
+        assert!(held_json["task"].get("last_error").is_none());
+
+        let mut whitespace_task = held_task.clone();
+        whitespace_task.last_error = Some("   ".to_string());
+        let whitespace_rendered = format_queued_task_inspect(&whitespace_task, &config);
+        assert!(!whitespace_rendered.contains("⚠ [needs fix]"));
+        assert!(!whitespace_rendered.contains("Last error:"));
+
+        let mut error_task = held_task;
+        error_task.last_error =
+            Some("Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus].".to_string());
+        let error_rendered = format_queued_task_inspect(&error_task, &config);
+        assert!(error_rendered.contains("Status:      queued (on hold)"));
+        assert!(error_rendered.contains("⚠ [needs fix]"));
+        assert!(error_rendered.contains("Last error:"));
+        assert!(error_rendered
+            .contains("Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."));
+        let error_json = serde_json::to_value(InspectOutput::Queued {
+            task: Box::new(error_task),
+        })
+        .unwrap();
+        assert_eq!(
+            error_json["task"]["last_error"],
+            "Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."
         );
     }
 }

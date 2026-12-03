@@ -2,6 +2,7 @@ use crate::{
     commands::{
         reconcile_running_receipts, resolve_filtered_targets, ExecutionContext, TargetScope,
     },
+    config::EffectiveConfig,
     parcelle,
     store::{
         first_line_preview, format_duration, format_labels_display, now_unix_secs,
@@ -220,53 +221,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         }
         println!("{}", color_str("Queued tasks:", "bold"));
         for task in &queued {
-            let branch = task.branch.as_deref().unwrap_or("(auto)");
-            let effective_profile = task
-                .profile
-                .as_deref()
-                .or(ctx.config.default_profile.as_deref());
-            let profile = effective_profile.unwrap_or("(unset)");
-            let resolved_model = effective_profile
-                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
-                .or_else(|| {
-                    task.model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                });
-            let profile_label = match resolved_model.as_deref() {
-                Some(model) => format!("{}:{}", profile, model),
-                None => profile.to_string(),
-            };
-            let badge = if task.hold {
-                color_str("⏸", "yellow")
-            } else {
-                "•".to_string()
-            };
-            let hold_suffix = if task.hold {
-                format!("  {}", color_str("(on hold)", "yellow"))
-            } else {
-                String::new()
-            };
-            let labels_suffix = format_labels_suffix(&task.labels);
-            let preview_source = task
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&task.prompt);
-            let preview = first_line_preview(preview_source, 60);
-            println!(
-                "  {} {}  {}  [{}]{}{}  {}",
-                badge,
-                color_str(&task.task_id, "cyan"),
-                color_str(branch, "yellow"),
-                profile_label,
-                hold_suffix,
-                labels_suffix,
-                color_str(&preview, "grey"),
-            );
+            println!("{}", format_queued_task_line(task, &ctx.config));
         }
         printed_section = true;
     }
@@ -303,6 +258,70 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn format_queued_task_line(task: &QueuedTask, config: &EffectiveConfig) -> String {
+    let branch = task.branch.as_deref().unwrap_or("(auto)");
+    let effective_profile = task
+        .profile
+        .as_deref()
+        .or(config.default_profile.as_deref());
+    let profile = effective_profile.unwrap_or("(unset)");
+    let resolved_model = effective_profile
+        .and_then(|p| config.resolve_model(p, task.model.as_deref(), None))
+        .or_else(|| {
+            task.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    let profile_label = match resolved_model.as_deref() {
+        Some(model) => format!("{}:{}", profile, model),
+        None => profile.to_string(),
+    };
+    let last_error = task
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let badge = if last_error.is_some() {
+        color_str("⚠ [needs fix]", "orange")
+    } else if task.hold {
+        color_str("⏸", "yellow")
+    } else {
+        "•".to_string()
+    };
+    let hold_suffix = if task.hold {
+        format!("  {}", color_str("(on hold)", "yellow"))
+    } else {
+        String::new()
+    };
+    let labels_suffix = format_labels_suffix(&task.labels);
+    let preview_source = task
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&task.prompt);
+    let preview = first_line_preview(preview_source, 60);
+    let mut out = format!(
+        "  {} {}  {}  [{}]{}{}  {}",
+        badge,
+        color_str(&task.task_id, "cyan"),
+        color_str(branch, "yellow"),
+        profile_label,
+        hold_suffix,
+        labels_suffix,
+        color_str(&preview, "grey"),
+    );
+    if let Some(err) = last_error {
+        out.push_str(&format!(
+            "\n    {}",
+            color_str(&format!("↳ {}", err), "red")
+        ));
+    }
+    out
 }
 
 fn format_labels_suffix(labels: &Labels) -> String {
@@ -387,5 +406,38 @@ mod tests {
                 "20261130-010000-work1",
             ]
         );
+    }
+
+    #[test]
+    fn test_format_queued_task_line_renders_needs_fix_and_last_error_only_when_present() {
+        let config = EffectiveConfig::default();
+
+        let mut ready_task = QueuedTask::sample_for_test("20261202-0001-ready", "Ready prompt");
+        ready_task.branch = Some("feat/ready".to_string());
+        let ready_rendered = format_queued_task_line(&ready_task, &config);
+        assert!(ready_rendered.contains("20261202-0001-ready"));
+        assert!(!ready_rendered.contains("⚠ [needs fix]"));
+        assert!(!ready_rendered.contains("(on hold)"));
+        assert!(!ready_rendered.contains("↳"));
+
+        let mut held_task = QueuedTask::sample_for_test("20261202-0002-held", "Held prompt");
+        held_task.branch = Some("feat/held".to_string());
+        held_task.hold = true;
+        held_task.last_error = Some("   ".to_string());
+        let held_rendered = format_queued_task_line(&held_task, &config);
+        assert!(held_rendered.contains("(on hold)"));
+        assert!(!held_rendered.contains("⚠ [needs fix]"));
+        assert!(!held_rendered.contains("↳"));
+
+        let mut error_task = QueuedTask::sample_for_test("20261202-0003-err", "Broken prompt");
+        error_task.branch = Some("feat/broken".to_string());
+        error_task.hold = true;
+        error_task.last_error =
+            Some("Base ref 'nonexistent-base-ref' does not resolve to a valid commit.".to_string());
+        let error_rendered = format_queued_task_line(&error_task, &config);
+        assert!(error_rendered.contains("⚠ [needs fix]"));
+        assert!(error_rendered.contains("(on hold)"));
+        assert!(error_rendered
+            .contains("Base ref 'nonexistent-base-ref' does not resolve to a valid commit."));
     }
 }
