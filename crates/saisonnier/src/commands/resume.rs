@@ -13,9 +13,9 @@ use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use dialoguer::{console::Term, theme::ColorfulTheme, Input, Select};
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, checkout_detached_in_worktree, detach_worktree_head,
-        is_worktree_dirty, list_worktrees, lock_worktree, release_worktree_to_pool,
-        restore_paused_worktree_snapshot, unlock_worktree,
+        apply_paused_worktree_snapshot, checkout_branch_in_worktree, checkout_detached_in_worktree,
+        delete_paused_worktree_ref, detach_worktree_head, is_worktree_dirty, list_worktrees,
+        lock_worktree, release_worktree_to_pool, unlock_worktree,
     },
     GitRunner, WorktreeInfo,
 };
@@ -146,7 +146,7 @@ pub fn execute_with_options_and_program(
 
     let force_inline = args.inline || (!args.tmux && ExecutionContext::should_run_inline(false));
     let use_tmux = !force_inline && tmux::is_tmux_program_available(tmux_bin);
-    let (receipt, prev_receipt, cep, attach_session, was_already_owned, follow_oneshot_logs) = {
+    let (mut receipt, prev_receipt, claimed, attach_session, follow_oneshot_logs) = {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
 
@@ -160,7 +160,7 @@ pub fn execute_with_options_and_program(
                     receipt.seen = true;
                     ctx.store.write_receipt(&receipt)?;
                 }
-                (receipt, None, None, None, false, true)
+                (receipt, None, None, None, true)
             } else if !args.no_attach
                 && !receipt.tmux_session.is_empty()
                 && tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session)
@@ -170,7 +170,7 @@ pub fn execute_with_options_and_program(
                     ctx.store.write_receipt(&receipt)?;
                 }
                 let session = receipt.tmux_session.clone();
-                (receipt, None, None, Some(session), false, false)
+                (receipt, None, None, Some(session), false)
             } else {
                 bail!(
                     "Run '{}' is still running. Follow logs with 'saisonnier logs -f {}' or stop it with 'saisonnier cancel {}'.",
@@ -195,13 +195,11 @@ pub fn execute_with_options_and_program(
             }
 
             let worktrees = list_worktrees(&ctx.git)?;
-            let was_already_owned = worktrees
-                .iter()
-                .any(|wt| is_worktree_owned_by_run(wt, &receipt.run_id));
             let prev_receipt = receipt.clone();
-            let cep = select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
+            let claimed =
+                select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
 
-            receipt.cep = cep.short_name.clone();
+            receipt.cep = claimed.cep.short_name.clone();
             receipt.seen = true;
             receipt.status = RunStatus::Running;
             receipt.finished_at = None;
@@ -213,15 +211,11 @@ pub fn execute_with_options_and_program(
                 receipt.tmux_session = String::new();
                 receipt.pid = Some(std::process::id());
             }
-            ctx.store.write_receipt(&receipt)?;
-            (
-                receipt,
-                Some(prev_receipt),
-                Some(cep),
-                None,
-                was_already_owned,
-                false,
-            )
+            if let Err(err) = ctx.store.write_receipt(&receipt) {
+                rollback_failed_resume_spawn(ctx, &prev_receipt, &claimed);
+                return Err(err);
+            }
+            (receipt, Some(prev_receipt), Some(claimed), None, false)
         }
     };
 
@@ -256,13 +250,13 @@ pub fn execute_with_options_and_program(
         return tmux::attach_and_print_detach_notice(&session, &receipt.cep);
     }
 
-    let cep = cep.expect("cep must be selected when resuming a finished run");
+    let claimed = claimed.expect("cep must be selected when resuming a finished run");
 
     eprintln!(
         "{}Resuming run {} in worktree {} (branch {})",
         color_str(GREEN_TICK_SYMBOL, "green"),
         color_str(&receipt.run_id, "cyan"),
-        color_str(&cep.short_name, "green"),
+        color_str(&claimed.cep.short_name, "green"),
         receipt.branch
     );
 
@@ -276,18 +270,28 @@ pub fn execute_with_options_and_program(
         if let Err(err) = tmux::spawn_or_reuse_detached_session_with_program(
             tmux_bin,
             &receipt.tmux_session,
-            &cep.path,
+            &claimed.cep.path,
             &shell_cmd,
         ) {
             if let Some(ref prev) = prev_receipt {
-                rollback_failed_resume_spawn(ctx, prev, &cep, was_already_owned);
+                let _lock = ctx.store.acquire_tick_lock().ok();
+                rollback_failed_resume_spawn(ctx, prev, &claimed);
             }
             return Err(err);
+        }
+        {
+            let _lock = ctx.store.acquire_tick_lock()?;
+            commit_resume_claim(ctx, &mut receipt, &claimed)?;
         }
         if !args.no_attach {
             tmux::attach_and_print_detach_notice(&receipt.tmux_session, &receipt.cep)?;
         }
         return Ok(());
+    }
+
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        commit_resume_claim(ctx, &mut receipt, &claimed)?;
     }
 
     exec::execute(
@@ -302,22 +306,60 @@ pub fn execute_with_options_and_program(
     )
 }
 
+#[derive(Debug, Clone)]
+pub struct ClaimedResumeWorktree {
+    pub cep: WorktreeInfo,
+    pub applied_stash: bool,
+    pub clear_paused_stash: bool,
+    pub claimed_new_lock: bool,
+    pub previous_lock: Option<String>,
+}
+
+pub fn commit_resume_claim(
+    ctx: &ExecutionContext,
+    receipt: &mut RunReceipt,
+    claimed: &ClaimedResumeWorktree,
+) -> Result<()> {
+    if claimed.clear_paused_stash {
+        delete_paused_worktree_ref(&ctx.git, &receipt.run_id);
+        receipt.paused_stash_sha = None;
+        if let Ok(mut latest) = ctx.store.read_receipt(&receipt.run_id) {
+            if latest.paused_stash_sha.take().is_some() {
+                ctx.store.write_receipt(&latest)?;
+            }
+        }
+    }
+    if let Ok(tasks) = ctx.store.list_tasks() {
+        for task in tasks {
+            if task.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
+                || (task.hold && task.continue_from.as_deref() == Some(receipt.run_id.as_str()))
+            {
+                let _ = ctx.store.remove_task(&task.task_id);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn rollback_failed_resume_spawn(
     ctx: &ExecutionContext,
     prev_receipt: &RunReceipt,
-    cep: &WorktreeInfo,
-    was_already_owned: bool,
+    claimed: &ClaimedResumeWorktree,
 ) {
-    if let Ok(latest) = ctx.store.read_receipt(&prev_receipt.run_id) {
-        if latest.status == RunStatus::Running {
-            let _ = ctx.store.write_receipt(prev_receipt);
-        }
+    let _ = ctx.store.write_receipt(prev_receipt);
+    if claimed.applied_stash {
+        let wt_str = claimed.cep.path.to_string_lossy();
+        let _ = ctx
+            .git
+            .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+        let _ = ctx.git.git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
     }
-    if !was_already_owned {
-        let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
-    } else if let Some(ref prev_lock) = cep.locked {
-        let _ = unlock_worktree(&ctx.git, &cep.path);
-        let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));
+    if claimed.claimed_new_lock {
+        let _ =
+            release_worktree_to_pool(&ctx.git, &claimed.cep.path, &claimed.cep.short_name, false);
+    } else if let Some(ref prev_lock) = claimed.previous_lock {
+        let _ = unlock_worktree(&ctx.git, &claimed.cep.path);
+        let _ = lock_worktree(&ctx.git, &claimed.cep.path, Some(prev_lock));
     }
 }
 
@@ -436,7 +478,7 @@ pub fn select_or_claim_cep_for_resume(
     worktrees: &[WorktreeInfo],
     receipt: &mut RunReceipt,
     opts: &ResumeBranchOptions,
-) -> Result<WorktreeInfo> {
+) -> Result<ClaimedResumeWorktree> {
     let orig_candidate = worktrees
         .iter()
         .find(|wt| wt.short_name == receipt.cep || (wt.is_main && receipt.cep == "main"));
@@ -664,6 +706,21 @@ pub fn select_or_claim_cep_for_resume(
         )
     };
 
+    let relocated_cep = orig.short_name != receipt.cep && !(orig.is_main && receipt.cep == "main");
+    if relocated_cep || receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
+        if let Err(err) = crate::agent::copy_or_migrate_session_for_continuation(
+            &ctx.config,
+            receipt,
+            &receipt.session_path,
+            &orig.path,
+        ) {
+            eprintln!(
+                "Warning: failed to migrate session for '{}': {}",
+                receipt.run_id, err
+            );
+        }
+    }
+
     let prior_lock_reason = orig.locked.clone();
     let reason = format!(
         "saisonnier:resume:{} ({})",
@@ -713,25 +770,18 @@ pub fn select_or_claim_cep_for_resume(
         return Err(err);
     }
 
-    let relocated_cep = orig.short_name != receipt.cep && !(orig.is_main && receipt.cep == "main");
-    if relocated_cep || receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
-        let _ = crate::agent::copy_or_migrate_session_for_continuation(
-            &ctx.config,
-            receipt,
-            &receipt.session_path,
-            &orig.path,
-        );
-    }
-
+    let mut applied_stash = false;
+    let mut clear_paused_stash = false;
     if receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
-        match restore_paused_worktree_snapshot(
+        match apply_paused_worktree_snapshot(
             &ctx.git,
             &orig.path,
             &receipt.run_id,
             receipt.paused_stash_sha.as_deref(),
         ) {
-            Ok(_) => {
-                receipt.paused_stash_sha = None;
+            Ok(applied) => {
+                applied_stash = applied;
+                clear_paused_stash = true;
             }
             Err(err) => {
                 eprintln!(
@@ -740,17 +790,14 @@ pub fn select_or_claim_cep_for_resume(
                 );
             }
         }
-        if let Ok(tasks) = ctx.store.list_tasks() {
-            for task in tasks {
-                if task.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
-                    || (task.hold && task.continue_from.as_deref() == Some(receipt.run_id.as_str()))
-                {
-                    let _ = ctx.store.remove_task(&task.task_id);
-                }
-            }
-        }
     }
 
     receipt.branch = effective_branch;
-    Ok(orig_owned)
+    Ok(ClaimedResumeWorktree {
+        cep: orig_owned,
+        applied_stash,
+        clear_paused_stash,
+        claimed_new_lock: !was_already_owned,
+        previous_lock: prior_lock_reason,
+    })
 }

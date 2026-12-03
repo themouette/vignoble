@@ -2075,14 +2075,18 @@ mod tests {
 
         // syrah is still locked by rebase_run_id, so resume must fall back to merlot.
         let worktrees = list_worktrees(&git).unwrap();
-        let claimed_cep = resume::select_or_claim_cep_for_resume(
+        let claimed = resume::select_or_claim_cep_for_resume(
             &ctx,
             &worktrees,
             &mut paused_for_resume,
             &resume::ResumeBranchOptions::default(),
         )
         .unwrap();
-        assert_eq!(claimed_cep.short_name, "merlot");
+        assert_eq!(claimed.cep.short_name, "merlot");
+        assert!(claimed.applied_stash);
+        assert!(paused_for_resume.paused_stash_sha.is_some());
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        resume::commit_resume_claim(&ctx, &mut paused_for_resume, &claimed).unwrap();
         assert_eq!(paused_for_resume.paused_stash_sha, None);
         assert_eq!(
             fs::read_to_string(merlot_dir.join("README.md")).unwrap(),
