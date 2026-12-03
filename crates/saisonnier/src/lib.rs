@@ -954,9 +954,32 @@ mod tests {
                 assert_eq!(args.targets, vec!["syrah", "merlot"]);
                 assert_eq!(args.filter, vec!["feature:auth", "-env:prod"]);
                 assert!(args.release);
+                assert!(!args.no_release);
+                assert!(!args.no_tick);
             }
             other => panic!("expected Cancel via stop alias, got {:?}", other),
         }
+
+        let cancel_keep_cmd =
+            Cli::try_parse_from(["saisonnier", "cancel", "syrah", "--keep-cep", "--no-tick"])
+                .unwrap();
+        match cancel_keep_cmd.command {
+            Some(Commands::Cancel(args)) => {
+                assert_eq!(args.targets, vec!["syrah"]);
+                assert!(args.no_release);
+                assert!(args.no_tick);
+            }
+            other => panic!("expected Cancel, got {:?}", other),
+        }
+
+        assert!(Cli::try_parse_from([
+            "saisonnier",
+            "cancel",
+            "syrah",
+            "--no-release",
+            "--release"
+        ])
+        .is_err());
 
         let edit_filter_cmd = Cli::try_parse_from([
             "saisonnier",
