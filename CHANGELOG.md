@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `vignoble` / `saisonnier`: set `FD_CLOEXEC` on the saved stdout descriptor in `vignoble api` so detached `tmux` servers and background git hook processes do not hold remote SSH RPC pipes open, return `200 OK` with updated state when `POST /api/tasks` enqueues a task even if the post-enqueue tick warns, and close the `vignoble ui` Enqueue modal reliably on completion.
+
 ## [0.5.4] - 2026-12-03
 
 ### Added
