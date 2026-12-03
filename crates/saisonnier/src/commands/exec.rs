@@ -12,8 +12,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
 use cli_core::ui::{AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL};
 use git_core::worktree::{
-    clear_agent_marker, detach_worktree_head_with_retry, is_worktree_dirty, list_worktrees,
-    set_agent_marker, unlock_worktree, worktree_head_sha,
+    clear_agent_marker, detach_worktree_head_with_retry, get_pause_request, is_worktree_dirty,
+    list_worktrees, set_agent_marker, snapshot_and_clean_worktree, unlock_worktree,
+    worktree_head_sha,
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -87,6 +88,18 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 receipt.profile
             )
         })?
+    } else if is_interactive && receipt.continue_from.is_some() {
+        profile
+            .resume
+            .as_ref()
+            .or(profile.interactive.as_ref())
+            .or(profile.run.as_ref())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Profile '{}' has no 'resume', 'interactive', or 'run' command configured",
+                    receipt.profile
+                )
+            })?
     } else if is_interactive {
         profile
             .interactive
@@ -120,11 +133,29 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             )
         })?
     };
-    let prompt = if (args.resume || is_interactive) && raw_prompt.trim().is_empty() {
-        String::new()
-    } else {
-        raw_prompt
-    };
+
+    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        .and_then(|p| fs::read_to_string(p).ok());
+
+    let parent_receipt_and_prompt = receipt
+        .continue_from
+        .as_deref()
+        .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok())
+        .map(|parent| {
+            let parent_prompt = fs::read_to_string(&parent.prompt_file).unwrap_or_default();
+            (parent, parent_prompt)
+        });
+
+    let prompt = build_execution_prompt(
+        &raw_prompt,
+        args.resume || is_interactive,
+        pre_run_session_raw.is_some(),
+        &receipt,
+        parent_receipt_and_prompt
+            .as_ref()
+            .map(|(p, text)| (p, text.as_str())),
+        &cep.path,
+    );
 
     let initial_marker = if args.resume || (is_interactive && prompt.is_empty()) {
         AGENT_WAITING_SYMBOL
@@ -144,9 +175,6 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         args.model.as_deref(),
     );
 
-    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
-        .and_then(|p| fs::read_to_string(p).ok());
-
     let pre_run_failed_code = if let Some(ref spec) = ctx.config.hooks.pre_run {
         match execute_hook(
             ctx,
@@ -165,14 +193,37 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                         }
                         return Ok(());
                     }
+                    if latest.status == RunStatus::Paused
+                        || latest.pause_requested
+                        || get_pause_request(&ctx.git, &receipt.cep).as_deref()
+                            == Some(run_id.as_str())
+                    {
+                        let _lock = ctx.store.acquire_tick_lock()?;
+                        let _ = crate::commands::hold::finalize_paused_run(ctx, run_id);
+                        return Ok(());
+                    }
                     receipt.title = latest.title;
                     receipt.labels = latest.labels;
                     receipt.seen = receipt.seen || latest.seen;
                     receipt.pr_urls = latest.pr_urls;
+                    if latest.paused_stash_sha.is_some() {
+                        receipt.paused_stash_sha = latest.paused_stash_sha;
+                    }
                 }
                 None
             }
             Ok(code) => {
+                if let Ok(latest) = ctx.store.read_receipt(run_id) {
+                    if latest.status == RunStatus::Paused
+                        || latest.pause_requested
+                        || get_pause_request(&ctx.git, &receipt.cep).as_deref()
+                            == Some(run_id.as_str())
+                    {
+                        let _lock = ctx.store.acquire_tick_lock()?;
+                        let _ = crate::commands::hold::finalize_paused_run(ctx, run_id);
+                        return Ok(());
+                    }
+                }
                 let msg = format!(
                     "Error: lifecycle hook 'pre_run' for run '{}' exited with code {}\n",
                     receipt.run_id, code
@@ -222,6 +273,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         };
 
         let mut cmd = build_command(cmd_spec, &vars)?;
+        if let Some(updated_path) = prepend_suite_bin_dirs_to_path() {
+            cmd.env("PATH", updated_path);
+        }
         for (key, val) in &profile.env {
             if !is_valid_env_var_name(key) {
                 bail!("Invalid environment variable name '{}' in profile env", key);
@@ -250,6 +304,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             cmd.env("SAISONNIER_MODEL", model);
         } else {
             cmd.env_remove("SAISONNIER_MODEL");
+        }
+        if let Some(ref parent_id) = receipt.continue_from {
+            cmd.env("SAISONNIER_CONTINUE_FROM", parent_id);
+        } else {
+            cmd.env_remove("SAISONNIER_CONTINUE_FROM");
         }
 
         if args.resume || is_interactive {
@@ -376,10 +435,20 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 }
                 return Ok(());
             }
+            if latest.status == RunStatus::Paused
+                || latest.pause_requested
+                || get_pause_request(&ctx.git, &receipt.cep).as_deref() == Some(run_id.as_str())
+            {
+                let _ = crate::commands::hold::finalize_paused_run(ctx, run_id);
+                return Ok(());
+            }
             receipt.title = latest.title;
             receipt.labels = latest.labels;
             receipt.seen = receipt.seen || latest.seen;
             receipt.pr_urls = latest.pr_urls;
+            if latest.paused_stash_sha.is_some() {
+                receipt.paused_stash_sha = latest.paused_stash_sha;
+            }
         }
 
         receipt.finished_at = Some(now_iso8601_utc());
@@ -401,10 +470,6 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         };
         crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
         ctx.store.write_receipt(&receipt)?;
-
-        if matches!(receipt.status, RunStatus::Dirty | RunStatus::Failed) {
-            let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-        }
     }
 
     run_terminal_hooks(
@@ -415,56 +480,80 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         inline,
     );
 
-    {
+    let worktree_released = {
         let _lock = ctx.store.acquire_tick_lock()?;
-        if receipt.pid.take().is_some() && ctx.store.read_receipt(&receipt.run_id).is_ok() {
+        let pid_cleared = receipt.pid.take().is_some();
+        let receipt_exists = ctx.store.read_receipt(&receipt.run_id).is_ok();
+        if receipt_exists {
             refresh_receipt_metadata(ctx, &mut receipt);
+        }
+
+        let still_dirty = is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true);
+        let can_release = if !still_dirty {
+            true
+        } else {
+            match snapshot_and_clean_worktree(&ctx.git, &cep.path, &receipt.run_id) {
+                Ok(stash_sha) => {
+                    if let Some(sha) = stash_sha {
+                        receipt.paused_stash_sha = Some(sha);
+                    }
+                    true
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Warning: failed to snapshot worktree '{}' for run '{}': {}; keeping worktree locked\n",
+                        receipt.cep, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
+                    false
+                }
+            }
+        };
+
+        if receipt_exists && (pid_cleared || receipt.paused_stash_sha.is_some()) {
             let _ = ctx.store.write_receipt(&receipt);
         }
-        if exit_code == 0 && !dirty {
-            if is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(true) {
-                let msg = format!(
-                    "Warning: worktree '{}' for run '{}' has uncommitted changes after lifecycle hooks; keeping worktree locked\n",
-                    receipt.cep, receipt.run_id
-                );
-                eprint!("{}", msg);
-                append_to_log_file(&receipt.log_path, msg.as_bytes());
-                let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
-            } else {
-                match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
-                    Ok(()) => {
-                        if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
-                            let msg = format!(
-                                "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
-                                receipt.cep, receipt.run_id, err
-                            );
-                            eprint!("{}", msg);
-                            append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        }
-                        if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
-                            let msg = format!(
-                                "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
-                                receipt.cep, receipt.run_id, err
-                            );
-                            eprint!("{}", msg);
-                            append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        }
-                    }
-                    Err(err) => {
+
+        if can_release {
+            match detach_worktree_head_with_retry(&ctx.git, &cep.path) {
+                Ok(()) => {
+                    if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
                         let msg = format!(
-                            "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                            "Warning: failed to unlock worktree '{}' for run '{}': {}\n",
                             receipt.cep, receipt.run_id, err
                         );
                         eprint!("{}", msg);
                         append_to_log_file(&receipt.log_path, msg.as_bytes());
-                        let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
                     }
+                    if let Err(err) = clear_agent_marker(&ctx.git, &receipt.cep) {
+                        let msg = format!(
+                            "Warning: failed to clear agent marker on '{}' for run '{}': {}\n",
+                            receipt.cep, receipt.run_id, err
+                        );
+                        eprint!("{}", msg);
+                        append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    }
+                    true
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Warning: failed to detach worktree '{}' for run '{}': {}\n",
+                        receipt.cep, receipt.run_id, err
+                    );
+                    eprint!("{}", msg);
+                    append_to_log_file(&receipt.log_path, msg.as_bytes());
+                    let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WARNING_SYMBOL);
+                    false
                 }
             }
+        } else {
+            false
         }
-    }
+    };
 
-    if exit_code == 0 && !dirty {
+    if worktree_released && !args.inline {
         tick::execute(
             ctx,
             &TickArgs {
@@ -473,8 +562,9 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 inline,
             },
         )?;
-        Ok(())
-    } else if exit_code == 0 || (inline && !args.resume) {
+    }
+
+    if exit_code == 0 || (inline && !args.resume) {
         Ok(())
     } else {
         bail!(
@@ -483,6 +573,50 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             exit_code
         );
     }
+}
+
+pub(crate) fn build_execution_prompt(
+    raw_prompt: &str,
+    is_resume_or_interactive: bool,
+    has_prior_session: bool,
+    receipt: &RunReceipt,
+    parent: Option<(&RunReceipt, &str)>,
+    worktree_path: &Path,
+) -> String {
+    let mut prompt = if is_resume_or_interactive && raw_prompt.trim().is_empty() {
+        String::new()
+    } else {
+        raw_prompt.to_string()
+    };
+
+    if has_prior_session {
+        if let Some((parent_receipt, parent_prompt)) = parent {
+            if parent_receipt.status == RunStatus::Paused
+                && !raw_prompt.trim().is_empty()
+                && raw_prompt.trim() == parent_prompt.trim()
+            {
+                prompt =
+                    "Continue working on the task from where this session was paused.".to_string();
+            }
+            if parent_receipt.cep != receipt.cep {
+                let relocation_note = format!(
+                    "[Note: This session was paused in worktree '{}' and resumed in worktree '{}' ({}) on branch '{}'. Use relative paths or '{}' for file operations.]",
+                    parent_receipt.cep,
+                    receipt.cep,
+                    worktree_path.display(),
+                    receipt.branch,
+                    worktree_path.display()
+                );
+                if prompt.trim().is_empty() {
+                    prompt = relocation_note;
+                } else {
+                    prompt = format!("{}\n\n{}", prompt.trim_end(), relocation_note);
+                }
+            }
+        }
+    }
+
+    prompt
 }
 
 fn append_to_log_file(log_path: &Path, bytes: &[u8]) {
@@ -504,6 +638,9 @@ pub(crate) fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut Run
         receipt.labels = latest.labels;
         receipt.seen = receipt.seen || latest.seen;
         receipt.pr_urls = latest.pr_urls;
+        if latest.paused_stash_sha.is_some() {
+            receipt.paused_stash_sha = latest.paused_stash_sha;
+        }
     }
 }
 
@@ -527,6 +664,11 @@ fn prepend_suite_bin_dirs_to_path() -> Option<std::ffi::OsString> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidate_dirs.push(parent.to_path_buf());
+        }
+        if let Ok(canon) = exe.canonicalize() {
+            if let Some(parent) = canon.parent() {
+                candidate_dirs.push(parent.to_path_buf());
+            }
         }
     }
     for dir in candidate_dirs.into_iter().rev() {
@@ -638,6 +780,11 @@ pub fn execute_hook_with_options(
         cmd.env("SAISONNIER_MODEL", model_str);
     } else {
         cmd.env_remove("SAISONNIER_MODEL");
+    }
+    if let Some(ref parent_id) = receipt.continue_from {
+        cmd.env("SAISONNIER_CONTINUE_FROM", parent_id);
+    } else {
+        cmd.env_remove("SAISONNIER_CONTINUE_FROM");
     }
 
     if inline {
@@ -1012,5 +1159,66 @@ mod tests {
         assert!(tail_summary.chars().count() <= MAX_SUMMARY_CHARS);
         assert!(tail_summary.ends_with("error: build failed on final step"));
         assert!(!tail_summary.contains("Compiling dependency_000"));
+    }
+
+    #[test]
+    fn test_build_execution_prompt_handles_unmodified_modified_and_relocated_paused_runs() {
+        let parent = RunReceipt::sample_for_test(
+            "20261201-0001-parent",
+            "syrah",
+            "feat/paused-work",
+            RunStatus::Paused,
+        );
+        let mut child_same_cep = RunReceipt::sample_for_test(
+            "20261201-0002-child",
+            "syrah",
+            "feat/paused-work",
+            RunStatus::Running,
+        );
+        child_same_cep.continue_from = Some(parent.run_id.clone());
+
+        // 1. Unmodified prompt on same cep substitutes focused continuation prompt.
+        let unmodified = build_execution_prompt(
+            "Original long task specification",
+            false,
+            true,
+            &child_same_cep,
+            Some((&parent, "Original long task specification\n")),
+            Path::new("/tmp/wt/syrah"),
+        );
+        assert_eq!(
+            unmodified,
+            "Continue working on the task from where this session was paused."
+        );
+
+        // 2. Modified prompt on same cep preserves edited prompt.
+        let modified = build_execution_prompt(
+            "Updated instructions while held",
+            false,
+            true,
+            &child_same_cep,
+            Some((&parent, "Original long task specification")),
+            Path::new("/tmp/wt/syrah"),
+        );
+        assert_eq!(modified, "Updated instructions while held");
+
+        // 3. Relocated cep appends worktree change notice.
+        let mut child_relocated = child_same_cep.clone();
+        child_relocated.cep = "merlot".to_string();
+        let relocated = build_execution_prompt(
+            "Original long task specification",
+            false,
+            true,
+            &child_relocated,
+            Some((&parent, "Original long task specification")),
+            Path::new("/tmp/wt/merlot"),
+        );
+        assert_eq!(
+            relocated,
+            concat!(
+                "Continue working on the task from where this session was paused.\n\n",
+                "[Note: This session was paused in worktree 'syrah' and resumed in worktree 'merlot' (/tmp/wt/merlot) on branch 'feat/paused-work'. Use relative paths or '/tmp/wt/merlot' for file operations.]"
+            )
+        );
     }
 }

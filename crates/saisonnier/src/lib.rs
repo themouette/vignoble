@@ -114,7 +114,7 @@ fn status_format_and_symbols_help_section() -> String {
          \x20 * {} : worker is waiting for user input, or finished with no commits (`no_changes`)\n\
          \x20 * 👀 : terminal client is currently attached to the worker's tmux session\n\
          \x20 * •  : task is queued waiting for a free cep\n\
-         \x20 * ⏸  : task is queued on hold (skipped by tick until unheld)\n\
+         \x20 * ⏸  : task is queued on hold (skipped by tick until unheld) or run was paused (`paused`)\n\
          \x20 * {} : finished run is unread (clears after `inspect`, `logs`, or `resume`)\n\
          \x20 * {} : run completed cleanly with new commits (`completed`)\n\
          \x20 * {} : run left uncommitted changes (`dirty`) or terminated unexpectedly (`crashed`)\n\
@@ -156,6 +156,9 @@ fn colored_after_help() -> String {
          \x20 {bin_name} wait [<cep|branch|task-or-run-id>...] [-f <filter>] [--first]\n\n\
          \x20 # Edit a queued task in $EDITOR or via flags\n\
          \x20 {bin_name} edit <task-id> -b feat/new-branch\n\n\
+         \x20 # Hold queued tasks or pause running workers, then unhold to resume\n\
+         \x20 {bin_name} hold [<cep|branch|task-or-run-id>...] [-f <filter>] [--now]\n\
+         \x20 {bin_name} unhold [<branch|task-or-run-id>...] [-f <filter>]\n\n\
          \x20 # Follow live logs or inspect a run by cep, branch, or run ID\n\
          \x20 {bin_name} logs -f <cep|branch|run-id>\n\
          \x20 {bin_name} inspect <cep|branch|run-id>\n\n\
@@ -231,7 +234,8 @@ pub enum Commands {
     /// Edit a queued task's prompt or options ($EDITOR or flags)
     Edit(EditArgs),
 
-    /// Put one or more queued tasks on hold so workers skip them
+    /// Put queued tasks on hold or pause running workers and release their ceps
+    #[command(visible_alias = "pause")]
     Hold(HoldArgs),
 
     /// Release hold on queued tasks and trigger the worker queue
@@ -261,7 +265,7 @@ pub enum Commands {
     /// Detach from the current interactive saisonnier tmux session (leaves the worker running)
     Detach(DetachArgs),
 
-    /// Send a prompt to a running interactive saisonnier session
+    /// Send a prompt to a running session or continue a finished, failed, or paused run
     #[command(visible_alias = "prompt")]
     Send(SendArgs),
 
@@ -619,7 +623,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Inspect(args) => inspect::execute(&ctx, &args),
         Commands::Resume(args) => resume::execute(&ctx, &args),
         Commands::Detach(args) => detach::execute(&args),
-        Commands::Send(args) => send::execute(&ctx, &args),
+        Commands::Send(args) => send::execute(&mut ctx, &args),
         Commands::Wait(args) => wait::execute(&ctx, &args),
         Commands::Tick(args) => tick::execute(&ctx, &args),
     }
@@ -993,6 +997,30 @@ mod tests {
             }
             other => panic!("expected Label, got {:?}", other),
         }
+
+        let pause_cmd = Cli::try_parse_from([
+            "saisonnier",
+            "pause",
+            "syrah",
+            "--immediate",
+            "--timeout",
+            "10",
+            "--no-tick",
+            "-f",
+            "feature:auth",
+        ])
+        .unwrap();
+        match pause_cmd.command {
+            Some(Commands::Hold(args)) => {
+                assert_eq!(args.targets, vec!["syrah"]);
+                assert!(args.now);
+                assert_eq!(args.timeout, 10);
+                assert!(args.no_tick);
+                assert_eq!(args.filter, vec!["feature:auth"]);
+            }
+            other => panic!("expected Hold via pause alias, got {:?}", other),
+        }
+        assert_eq!(HoldArgs::default().timeout, 30);
     }
 
     #[test]

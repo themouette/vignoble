@@ -618,9 +618,76 @@ fn collect_git_review_info(
                 .unwrap_or_default();
             truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
+    } else if let Some(stash_sha) = resolve_paused_stash_commit(ctx, receipt) {
+        let stash_stat = ctx
+            .git
+            .git_no_optional_locks(&["stash", "show", "--include-untracked", "--stat", &stash_sha])
+            .unwrap_or_default();
+        let stash_diff = ctx
+            .git
+            .git_no_optional_locks(&["stash", "show", "--include-untracked", "-p", &stash_sha])
+            .unwrap_or_default();
+        if worktree_status.is_empty() && !stash_stat.is_empty() {
+            worktree_status = stash_stat.clone();
+        }
+        if diff.is_empty() {
+            if !stash_stat.is_empty() {
+                diff_stat = stash_stat;
+            }
+            if !stash_diff.is_empty() {
+                diff = stash_diff;
+            }
+        } else {
+            if !stash_stat.is_empty() {
+                if !diff_stat.is_empty() {
+                    diff_stat.push_str("\n\n");
+                }
+                diff_stat.push_str(&stash_stat);
+            }
+            if !stash_diff.is_empty() {
+                diff.push_str("\n\n");
+                diff.push_str(&stash_diff);
+            }
+        }
+        truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
     }
 
     (commits, diff_stat, diff, worktree_status)
+}
+
+fn is_safe_hex_sha(sha: &str) -> bool {
+    !sha.is_empty() && !sha.starts_with('-') && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_paused_stash_commit(ctx: &SaisonnierContext, receipt: &RunReceipt) -> Option<String> {
+    let raw_sha = receipt
+        .paused_stash_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if raw_sha.is_none() && receipt.status != RunStatus::Paused {
+        return None;
+    }
+
+    let is_safe_run_id = !receipt.run_id.is_empty()
+        && receipt
+            .run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_safe_run_id {
+        let ref_spec = format!("refs/vignoble/paused/{}^{{commit}}", receipt.run_id);
+        if let Ok(resolved) = ctx
+            .git
+            .git(&["rev-parse", "--verify", "--quiet", &ref_spec])
+        {
+            let trimmed = resolved.trim();
+            if is_safe_hex_sha(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    raw_sha.filter(|sha| is_safe_hex_sha(sha)).map(String::from)
 }
 
 pub(super) fn truncate_diff_utf8(diff: &mut String, max_bytes: usize) {

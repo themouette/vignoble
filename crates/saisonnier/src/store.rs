@@ -1087,13 +1087,37 @@ impl VignobleStore {
     }
 
     pub fn find_task(&self, id: &str) -> Result<Option<QueuedTask>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
         let tasks = self.list_tasks()?;
         if let Some(exact) = tasks.iter().find(|t| t.task_id == id) {
             return Ok(Some(exact.clone()));
         }
+        if let Some(exact_parent) = tasks.iter().find(|t| {
+            t.paused_from_run.as_deref() == Some(id) || t.continue_from.as_deref() == Some(id)
+        }) {
+            return Ok(Some(exact_parent.clone()));
+        }
         let matches: Vec<&QueuedTask> =
             tasks.iter().filter(|t| t.task_id.starts_with(id)).collect();
         match matches.as_slice() {
+            [only] => return Ok(Some((*only).clone())),
+            [] => {}
+            _ => bail!("Task ID prefix '{}' is ambiguous", id),
+        }
+        let parent_matches: Vec<&QueuedTask> = tasks
+            .iter()
+            .filter(|t| {
+                t.paused_from_run
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(id))
+                    || t.continue_from
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with(id))
+            })
+            .collect();
+        match parent_matches.as_slice() {
             [only] => Ok(Some((*only).clone())),
             [] => Ok(None),
             _ => bail!("Task ID prefix '{}' is ambiguous", id),

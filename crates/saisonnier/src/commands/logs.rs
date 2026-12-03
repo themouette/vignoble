@@ -90,9 +90,6 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
                     if needs_hooks {
                         updated.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &updated);
                         let _ = ctx.store.write_receipt(&updated);
-                    }
-                    reconcile_crashed_worktree(ctx, &worktrees, &updated);
-                    if needs_hooks {
                         let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &updated);
                         let resolved_model = ctx.config.resolve_model(
                             &updated.profile,
@@ -108,6 +105,8 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
                             false,
                         );
                     }
+                    let current_worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                    reconcile_crashed_worktree(ctx, &current_worktrees, &mut updated);
                 }
             }
         }

@@ -15,7 +15,7 @@ use git_core::{
     worktree::{
         checkout_branch_in_worktree, checkout_detached_in_worktree, detach_worktree_head,
         is_worktree_dirty, list_worktrees, lock_worktree, release_worktree_to_pool,
-        unlock_worktree,
+        restore_paused_worktree_snapshot, unlock_worktree,
     },
     GitRunner, WorktreeInfo,
 };
@@ -437,29 +437,46 @@ pub fn select_or_claim_cep_for_resume(
     receipt: &mut RunReceipt,
     opts: &ResumeBranchOptions,
 ) -> Result<WorktreeInfo> {
-    let orig = worktrees
+    let orig_candidate = worktrees
         .iter()
-        .find(|wt| wt.short_name == receipt.cep || (wt.is_main && receipt.cep == "main"))
-        .ok_or_else(|| {
-            anyhow!(
+        .find(|wt| wt.short_name == receipt.cep || (wt.is_main && receipt.cep == "main"));
+
+    let orig_owned = match orig_candidate {
+        Some(wt) if is_worktree_owned_by_run(wt, &receipt.run_id) || wt.locked.is_none() => {
+            wt.clone()
+        }
+        None if receipt.status != RunStatus::Paused && receipt.paused_stash_sha.is_none() => {
+            bail!(
                 "Cannot resume '{}': worktree '{}' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create {}'.",
                 receipt.run_id,
                 receipt.cep,
                 receipt.cep
-            )
-        })?;
+            );
+        }
+        _ => {
+            let mut free_ceps = crate::commands::tick::find_free_ceps(ctx)?;
+            if free_ceps.is_empty() {
+                if let Some(wt) = orig_candidate {
+                    let lock_reason = wt.locked.as_deref().unwrap_or("locked");
+                    bail!(
+                        "Cannot resume '{}': worktree '{}' is currently claimed ({}) and no other free cep worktrees are available.",
+                        receipt.run_id,
+                        receipt.cep,
+                        lock_reason
+                    );
+                }
+                bail!(
+                    "Cannot resume '{}': worktree '{}' no longer exists and no free cep worktrees are available.",
+                    receipt.run_id,
+                    receipt.cep
+                );
+            }
+            free_ceps.remove(0)
+        }
+    };
+    let orig = &orig_owned;
 
     let was_already_owned = is_worktree_owned_by_run(orig, &receipt.run_id);
-    if !was_already_owned && orig.locked.is_some() {
-        let lock_reason = orig.locked.as_deref().unwrap_or("locked");
-        bail!(
-            "Cannot resume '{}': worktree '{}' is required for this session's history, but it is currently claimed ({}). Wait for it to finish or release it with 'cep release {}'.",
-            receipt.run_id,
-            receipt.cep,
-            lock_reason,
-            receipt.cep
-        );
-    }
 
     let branch_exists_locally = ctx.git.branch_exists(&receipt.branch, None);
     let default_start_ref = if branch_exists_locally {
@@ -696,6 +713,44 @@ pub fn select_or_claim_cep_for_resume(
         return Err(err);
     }
 
+    let relocated_cep = orig.short_name != receipt.cep && !(orig.is_main && receipt.cep == "main");
+    if relocated_cep || receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
+        let _ = crate::agent::copy_or_migrate_session_for_continuation(
+            &ctx.config,
+            receipt,
+            &receipt.session_path,
+            &orig.path,
+        );
+    }
+
+    if receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
+        match restore_paused_worktree_snapshot(
+            &ctx.git,
+            &orig.path,
+            &receipt.run_id,
+            receipt.paused_stash_sha.as_deref(),
+        ) {
+            Ok(_) => {
+                receipt.paused_stash_sha = None;
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: failed to restore paused worktree snapshot for '{}': {}",
+                    receipt.run_id, err
+                );
+            }
+        }
+        if let Ok(tasks) = ctx.store.list_tasks() {
+            for task in tasks {
+                if task.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
+                    || (task.hold && task.continue_from.as_deref() == Some(receipt.run_id.as_str()))
+                {
+                    let _ = ctx.store.remove_task(&task.task_id);
+                }
+            }
+        }
+    }
+
     receipt.branch = effective_branch;
-    Ok(orig.clone())
+    Ok(orig_owned)
 }
