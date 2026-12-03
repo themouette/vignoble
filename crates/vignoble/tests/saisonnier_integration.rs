@@ -11347,3 +11347,858 @@ fi
         ])
         .is_err());
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixWorktreeState {
+    Clean,
+    DirtyTracked,
+    DirtyUntracked,
+    StashedAndReleased,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixAction {
+    Tick,
+    Resume,
+    Send,
+    Cancel,
+    Clean,
+    CleanForce,
+    Hold,
+    Unhold,
+}
+
+struct MatrixCase {
+    name: &'static str,
+    initial_status: RunStatus,
+    worktree_state: MatrixWorktreeState,
+    action: MatrixAction,
+}
+
+fn stash_commit_contains_file_payload(
+    git: &GitRunner,
+    stash_sha: &str,
+    filename: &str,
+    expected_payload: &str,
+) -> bool {
+    for rev in [
+        format!("{}:{}", stash_sha, filename),
+        format!("{}^3:{}", stash_sha, filename),
+    ] {
+        if let Ok(content) = git.git(&["show", &rev]) {
+            if content.contains(expected_payload) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_all_five_global_invariants(
+    env: &TestEnv,
+    fake_tmux: &FakeTmux,
+    case: &MatrixCase,
+    original_branch: &str,
+    initial_end_sha: &str,
+    tracked_or_untracked_file: &str,
+    expected_payload: Option<&str>,
+    progress_branch: Option<&str>,
+) {
+    let git = env.git();
+    let store = env.store();
+    let worktrees = list_worktrees(&git).unwrap();
+    let receipts = store.list_receipts().unwrap();
+    let tasks = store.list_tasks().unwrap();
+
+    // Global Invariant 1: No leaked `cep` locks.
+    // Every `saisonnier`-locked worktree must be owned by a live `Running` receipt,
+    // explicitly locked with `saisonnier:keep:<run_id>`, or marked `⚠`.
+    for wt in &worktrees {
+        let Some(ref lock_reason) = wt.locked else {
+            continue;
+        };
+        let Some(locked_run_id) = git_core::worktree::extract_saisonnier_run_id(lock_reason) else {
+            // Non-saisonnier manual lock is allowed.
+            continue;
+        };
+        if git_core::worktree::is_saisonnier_keep_lock(Some(lock_reason.as_str())) {
+            continue;
+        }
+        if get_agent_marker(&git, &wt.short_name).as_deref()
+            == Some(cli_core::ui::AGENT_WARNING_SYMBOL)
+        {
+            continue;
+        }
+        let owner = receipts.iter().find(|r| r.run_id == locked_run_id);
+        let is_live_running = owner.is_some_and(|r| {
+            r.status == RunStatus::Running
+                && (!r.tmux_session.is_empty() && fake_tmux.is_session_registered(&r.tmux_session))
+        });
+        assert!(
+            is_live_running,
+            "[{}] Invariant 1 violated: worktree '{}' has leaked lock '{}' (owner: {:?})",
+            case.name, wt.short_name, lock_reason, owner
+        );
+    }
+
+    // Global Invariant 2: No lost uncommitted work.
+    if let Some(payload) = expected_payload {
+        if case.action != MatrixAction::CleanForce {
+            let in_worktree = worktrees.iter().any(|wt| {
+                fs::read_to_string(wt.path.join(tracked_or_untracked_file))
+                    .map(|c| c.contains(payload))
+                    .unwrap_or(false)
+            });
+            let on_branch = git
+                .git(&[
+                    "show",
+                    &format!("{}:{}", original_branch, tracked_or_untracked_file),
+                ])
+                .map(|c| c.contains(payload))
+                .unwrap_or(false);
+            let in_valid_stash = receipts.iter().any(|r| {
+                r.paused_stash_sha.as_deref().is_some_and(|sha| {
+                    git.git(&[
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/vignoble/paused/{}", r.run_id),
+                    ])
+                    .ok()
+                    .as_deref()
+                        == Some(sha)
+                        && stash_commit_contains_file_payload(
+                            &git,
+                            sha,
+                            tracked_or_untracked_file,
+                            payload,
+                        )
+                })
+            });
+            assert!(
+                in_worktree || on_branch || in_valid_stash,
+                "[{}] Invariant 2 violated: uncommitted payload '{}' in '{}' was lost (in_worktree={}, on_branch={}, in_valid_stash={})",
+                case.name,
+                payload,
+                tracked_or_untracked_file,
+                in_worktree,
+                on_branch,
+                in_valid_stash
+            );
+        }
+    }
+
+    // Global Invariant 3: No dangling stash refs.
+    let raw_refs = git
+        .git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/vignoble/paused",
+        ])
+        .unwrap_or_default();
+    for line in raw_refs.lines() {
+        let refname = line.trim();
+        let Some(stash_run_id) = refname.strip_prefix("refs/vignoble/paused/") else {
+            continue;
+        };
+        let referenced_by_receipt = receipts
+            .iter()
+            .any(|r| r.run_id == stash_run_id && r.paused_stash_sha.is_some());
+        let referenced_by_task = tasks.iter().any(|t| {
+            t.paused_from_run.as_deref() == Some(stash_run_id)
+                || t.continue_from.as_deref() == Some(stash_run_id)
+        });
+        assert!(
+            referenced_by_receipt || referenced_by_task,
+            "[{}] Invariant 3 violated: dangling stash ref '{}' is not referenced by any receipt or queued task",
+            case.name,
+            refname
+        );
+    }
+
+    // Global Invariant 4: Forward progress of `tick`.
+    if let Some(target_branch) = progress_branch {
+        let progress_receipt = store.find_receipt_by_branch(target_branch).unwrap();
+        assert!(
+            progress_receipt.is_some_and(|r| r.status == RunStatus::Completed),
+            "[{}] Invariant 4 violated: expected ready task on '{}' to be claimed and completed during tick",
+            case.name,
+            target_branch
+        );
+    }
+
+    // Global Invariant 5: Branch preservation on resume & continuation.
+    if matches!(
+        case.action,
+        MatrixAction::Resume | MatrixAction::Send | MatrixAction::Unhold
+    ) {
+        assert!(
+            git.branch_exists(original_branch, None),
+            "[{}] Invariant 5 violated: original branch '{}' does not exist after {:?}",
+            case.name,
+            original_branch,
+            case.action
+        );
+        let ancestor_ok = git
+            .git(&[
+                "merge-base",
+                "--is-ancestor",
+                initial_end_sha,
+                original_branch,
+            ])
+            .is_ok();
+        assert!(
+            ancestor_ok,
+            "[{}] Invariant 5 violated: initial end_sha '{}' is no longer an ancestor of '{}' after {:?}",
+            case.name,
+            initial_end_sha,
+            original_branch,
+            case.action
+        );
+        let latest_for_branch = store
+            .find_receipt_by_branch(original_branch)
+            .unwrap()
+            .expect("expected receipt on original branch");
+        assert_eq!(
+            latest_for_branch.branch, original_branch,
+            "[{}] Invariant 5 violated: receipt branch changed from '{}' to '{}'",
+            case.name, original_branch, latest_for_branch.branch
+        );
+        let current_branch_sha = git.git(&["rev-parse", original_branch]).unwrap();
+        assert_ne!(
+            current_branch_sha, initial_end_sha,
+            "[{}] Invariant 5 violated: original branch '{}' did not advance past initial_end_sha '{}' after {:?}",
+            case.name, original_branch, initial_end_sha, case.action
+        );
+        assert_eq!(
+            latest_for_branch.end_sha.as_deref(),
+            Some(current_branch_sha.as_str()),
+            "[{}] Invariant 5 violated: receipt end_sha {:?} does not match refs/heads/{} '{}'",
+            case.name,
+            latest_for_branch.end_sha,
+            original_branch,
+            current_branch_sha
+        );
+    }
+}
+
+#[test]
+fn test_curated_global_invariant_state_transition_matrix() {
+    let cases = [
+        // Paused (6 cases)
+        MatrixCase {
+            name: "01_paused_stashed_unhold",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Unhold,
+        },
+        MatrixCase {
+            name: "02_paused_stashed_resume",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "03_paused_stashed_send",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "04_paused_stashed_cancel_task",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Cancel,
+        },
+        MatrixCase {
+            name: "05_paused_stashed_clean_force",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        MatrixCase {
+            name: "06_paused_clean_unhold",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Unhold,
+        },
+        // Completed (5 cases)
+        MatrixCase {
+            name: "07_completed_clean_resume",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "08_completed_clean_send_deleted_branch",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "09_completed_clean_clean",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "10_completed_clean_tick_forward_progress",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "11_completed_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        // NoChanges (4 cases)
+        MatrixCase {
+            name: "12_no_changes_clean_resume",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "13_no_changes_clean_send",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "14_no_changes_clean_clean",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "15_no_changes_dirty_untracked_tick_reconcile",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Tick,
+        },
+        // Dirty (5 cases)
+        MatrixCase {
+            name: "16_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "17_dirty_untracked_send_in_place",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "18_dirty_stashed_resume",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "19_dirty_stashed_clean_protected",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "20_dirty_stashed_clean_force",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        // Failed (4 cases)
+        MatrixCase {
+            name: "21_failed_clean_resume",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "22_failed_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "23_failed_stashed_send",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "24_failed_stashed_clean_protected",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        // Crashed (3 cases)
+        MatrixCase {
+            name: "25_crashed_dirty_untracked_tick_reconcile",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "26_crashed_stashed_resume",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "27_crashed_stashed_clean_force",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        // Cancelled (3 cases)
+        MatrixCase {
+            name: "28_cancelled_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "29_cancelled_stashed_send",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "30_cancelled_stashed_clean_protected",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        // Running -> Hold & Cancel transitions (2 cases)
+        MatrixCase {
+            name: "31_running_dirty_tracked_hold",
+            initial_status: RunStatus::Running,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Hold,
+        },
+        MatrixCase {
+            name: "32_running_dirty_untracked_cancel",
+            initial_status: RunStatus::Running,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Cancel,
+        },
+    ];
+
+    assert!(
+        (25..=35).contains(&cases.len()),
+        "expected curated matrix to have 25..=35 cases, got {}",
+        cases.len()
+    );
+
+    let indexed_cases: Vec<(usize, &MatrixCase)> = cases.iter().enumerate().collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in indexed_cases.chunks(8) {
+            handles.push(scope.spawn(move || {
+                run_matrix_case_chunk(chunk);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("matrix chunk thread panicked");
+        }
+    });
+}
+
+fn run_matrix_case_chunk(chunk: &[(usize, &MatrixCase)]) {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let fake_tmux = env.fake_tmux();
+    fake_tmux.set_exec_on_spawn(true);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"matrix turn"}]}}' >> "$SAISONNIER_SESSION_PATH"
+printf "run-%s\n" "$SAISONNIER_RUN_ID" >> matrix-turns.txt
+git add -A
+git commit -q -m "Matrix run commit for $SAISONNIER_BRANCH"
+'''
+resume = '''
+set -eu
+echo '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"matrix resume"}]}}' >> "$SAISONNIER_SESSION_PATH"
+printf "resume-%s\n" "$SAISONNIER_RUN_ID" >> matrix-turns.txt
+git add -A
+git commit -q -m "Matrix resume commit for $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+    let base_sha = env.git().git(&["rev-parse", "origin/main"]).unwrap();
+
+    for &(idx, case) in chunk {
+        // Reset worktrees, store, and stash refs cleanly before each case.
+        for wt_path in [&syrah_path, &merlot_path] {
+            let _ = git_core::worktree::unlock_worktree(&env.git(), wt_path);
+            let wt_str = wt_path.to_string_lossy();
+            let _ = env
+                .git()
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = env
+                .git()
+                .git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
+            let _ = git_core::worktree::detach_worktree_head(&env.git(), wt_path);
+        }
+        let _ = git_core::worktree::clear_agent_marker(&env.git(), "syrah");
+        let _ = git_core::worktree::clear_agent_marker(&env.git(), "merlot");
+        for r in env.store().list_receipts().unwrap() {
+            git_core::worktree::delete_paused_worktree_ref(&env.git(), &r.run_id);
+            let _ = env.store().remove_receipt(&r.run_id);
+        }
+        for t in env.store().list_tasks().unwrap() {
+            let _ = env.store().remove_task(&t.task_id);
+        }
+        let leftover_refs = env
+            .git()
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/vignoble/paused",
+            ])
+            .unwrap_or_default();
+        for line in leftover_refs.lines() {
+            if !line.trim().is_empty() {
+                let _ = env.git().git(&["update-ref", "-d", line.trim()]);
+            }
+        }
+
+        let run_id = format!("20261203-09{:04}-matrix", idx + 1);
+        let branch = format!("feat/matrix-case-{}", idx + 1);
+        run_git(&syrah_path, &["checkout", "-B", &branch, "origin/main"]);
+        let tracked_file = format!("tracked-{}.txt", idx + 1);
+        fs::write(
+            syrah_path.join(&tracked_file),
+            format!("base tracked content {}\n", idx + 1),
+        )
+        .unwrap();
+        run_git(&syrah_path, &["add", &tracked_file]);
+        run_git(
+            &syrah_path,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("Initial commit for {}", case.name),
+            ],
+        );
+        let initial_end_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+        let (target_file, expected_payload, paused_stash_sha) = match case.worktree_state {
+            MatrixWorktreeState::Clean => {
+                if case.action == MatrixAction::Tick {
+                    lock_worktree(
+                        &env.git(),
+                        &syrah_path,
+                        Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                    )
+                    .unwrap();
+                } else {
+                    git_core::worktree::release_worktree_to_pool(
+                        &env.git(),
+                        &syrah_path,
+                        "syrah",
+                        false,
+                    )
+                    .unwrap();
+                }
+                (tracked_file.clone(), None, None)
+            }
+            MatrixWorktreeState::DirtyTracked => {
+                let payload = format!("dirty-tracked-payload-{}", idx + 1);
+                fs::write(
+                    syrah_path.join(&tracked_file),
+                    format!("base tracked content {}\n{}\n", idx + 1, payload),
+                )
+                .unwrap();
+                lock_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                )
+                .unwrap();
+                (tracked_file.clone(), Some(payload), None)
+            }
+            MatrixWorktreeState::DirtyUntracked => {
+                let untracked_file = format!("untracked-{}.txt", idx + 1);
+                let payload = format!("dirty-untracked-payload-{}", idx + 1);
+                fs::write(syrah_path.join(&untracked_file), format!("{}\n", payload)).unwrap();
+                lock_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                )
+                .unwrap();
+                (untracked_file, Some(payload), None)
+            }
+            MatrixWorktreeState::StashedAndReleased => {
+                let untracked_file = format!("stashed-{}.txt", idx + 1);
+                let payload = format!("stashed-payload-{}", idx + 1);
+                fs::write(syrah_path.join(&untracked_file), format!("{}\n", payload)).unwrap();
+                let sha = git_core::worktree::snapshot_and_clean_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    &run_id,
+                )
+                .unwrap()
+                .expect("expected stash sha");
+                git_core::worktree::release_worktree_to_pool(
+                    &env.git(),
+                    &syrah_path,
+                    "syrah",
+                    false,
+                )
+                .unwrap();
+                (untracked_file, Some(payload), Some(sha))
+            }
+        };
+
+        let tmux_session = if case.initial_status == RunStatus::Running {
+            let sess = format!("saisonnier-{}", run_id);
+            fake_tmux.register_session(&sess, &syrah_path, "saisonnier exec");
+            sess
+        } else {
+            String::new()
+        };
+
+        env.store()
+            .write_prompt(&run_id, &format!("Prompt for {}", case.name))
+            .unwrap();
+        let session_path = env.store().session_path(&run_id);
+        if let Some(parent_dir) = session_path.parent() {
+            fs::create_dir_all(parent_dir).unwrap();
+        }
+        fs::write(
+            &session_path,
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"prior turn\"}]}}\n",
+        )
+        .unwrap();
+
+        let receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.clone(),
+            task_id: format!("20261203-09{:04}-task", idx + 1),
+            title: Some(case.name.to_string()),
+            cep: "syrah".to_string(),
+            branch: branch.clone(),
+            base: Some("origin/main".to_string()),
+            start_sha: if case.initial_status == RunStatus::NoChanges {
+                initial_end_sha.clone()
+            } else {
+                base_sha.clone()
+            },
+            end_sha: Some(initial_end_sha.clone()),
+            profile: "worker".to_string(),
+            model: None,
+            prompt_file: env.store().prompt_path(&run_id),
+            log_path: env.store().log_path(&run_id),
+            session_path,
+            session_id: format!("00000000-0000-4000-8000-00000000{:04}", idx + 1),
+            tmux_session,
+            pid: None,
+            started_at: "2026-12-03T09:00:00Z".to_string(),
+            finished_at: (case.initial_status != RunStatus::Running)
+                .then(|| "2026-12-03T09:01:00Z".to_string()),
+            exit_code: match case.initial_status {
+                RunStatus::Running
+                | RunStatus::Paused
+                | RunStatus::Cancelled
+                | RunStatus::Crashed => None,
+                RunStatus::Failed => Some(1),
+                RunStatus::Completed | RunStatus::NoChanges | RunStatus::Dirty => Some(0),
+            },
+            status: case.initial_status,
+            summary: Some(format!("Initial {}", case.name)),
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: paused_stash_sha.clone(),
+        };
+        env.store().write_receipt(&receipt).unwrap();
+
+        let held_task_id = format!("20261203-09{:04}-held", idx + 1);
+        if case.initial_status == RunStatus::Paused && case.action != MatrixAction::CleanForce {
+            env.store()
+                .write_task(&saisonnier::store::QueuedTask {
+                    schema_version: SCHEMA_VERSION,
+                    task_id: held_task_id.clone(),
+                    created_at: "2026-12-03T09:01:01Z".to_string(),
+                    title: Some(format!("Held {}", case.name)),
+                    prompt: format!("Prompt for {}", case.name),
+                    branch: Some(branch.clone()),
+                    base: Some("origin/main".to_string()),
+                    profile: Some("worker".to_string()),
+                    model: None,
+                    continue_from: Some(run_id.clone()),
+                    labels: Default::default(),
+                    hold: true,
+                    interactive: false,
+                    paused_stash_sha: paused_stash_sha.clone(),
+                    paused_from_run: Some(run_id.clone()),
+                    last_error: None,
+                })
+                .unwrap();
+        }
+
+        let mut progress_branch = None;
+
+        match case.action {
+            MatrixAction::Tick => {
+                // Seed a colliding task on locked `merlot`, a needs-fixing held task, and a ready task
+                // to verify Global Invariant 4 (forward progress of `tick`).
+                let occupied_branch = format!("feat/occupied-{}", idx + 1);
+                run_git(
+                    &merlot_path,
+                    &["checkout", "-B", &occupied_branch, "origin/main"],
+                );
+                lock_worktree(&env.git(), &merlot_path, Some("manual-lock")).unwrap();
+
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-colliding", idx + 1),
+                        created_at: "2026-12-03T09:01:30Z".to_string(),
+                        title: None,
+                        prompt: "Colliding task ahead in queue".to_string(),
+                        branch: Some(occupied_branch),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: false,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: None,
+                    })
+                    .unwrap();
+
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-needsfix", idx + 1),
+                        created_at: "2026-12-03T09:02:00Z".to_string(),
+                        title: None,
+                        prompt: "Needs fixing task".to_string(),
+                        branch: Some(format!("feat/needs-fix-{}", idx + 1)),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: true,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: Some("previous error".to_string()),
+                    })
+                    .unwrap();
+
+                let ready_branch = format!("feat/progress-{}", idx + 1);
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-ready", idx + 1),
+                        created_at: "2026-12-03T09:02:30Z".to_string(),
+                        title: None,
+                        prompt: "Ready task that must make forward progress".to_string(),
+                        branch: Some(ready_branch.clone()),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: false,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: None,
+                    })
+                    .unwrap();
+                progress_branch = Some(ready_branch);
+
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["tick", "--inline"])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Resume => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["resume", "--inline", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Send => {
+                if case.name == "08_completed_clean_send_deleted_branch" {
+                    run_git(&env.repo_dir, &["branch", "-D", &branch]);
+                }
+                env.cmd_with_tmux(&fake_tmux)
+                    .env("SAISONNIER_RUNNER", "inline")
+                    .args(["send", &run_id, &format!("Follow up for {}", case.name)])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Unhold => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["unhold", "--inline", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Hold => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["hold", "--now", "--no-tick", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Cancel => {
+                let target = if case.initial_status == RunStatus::Paused {
+                    held_task_id.as_str()
+                } else {
+                    run_id.as_str()
+                };
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["cancel", "--no-tick", target])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Clean => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["clean", "--all"])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::CleanForce => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["clean", "--all", "--force"])
+                    .assert()
+                    .success();
+            }
+        }
+
+        assert_all_five_global_invariants(
+            &env,
+            &fake_tmux,
+            case,
+            &branch,
+            &initial_end_sha,
+            &target_file,
+            expected_payload.as_deref(),
+            progress_branch.as_deref(),
+        );
+    }
+}
