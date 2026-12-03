@@ -81,6 +81,8 @@ saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and dra
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
 saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth,sso')
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
+saisonnier hold [<cep|branch|id>...] [--now]  # Put queued tasks on hold or pause running workers and release their ceps (alias: pause)
+saisonnier unhold [<branch|id>...]            # Release hold on queued or paused tasks and trigger tick
 saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
 saisonnier cancel [<cep|branch|id>...] [-f <filter>] # Remove queued tasks or stop active workers
@@ -89,7 +91,7 @@ saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run recei
 # Worker & Run Execution
 saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)
 saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
-saisonnier send <target> "Update tests too"   # Send a prompt to a live interactive worker (pass -w to wait for turn)
+saisonnier send <target> "Update tests too"   # Send a prompt to a live worker or continue a finished/failed/paused run (pass -w to wait)
 saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active tasks need input (❓/💬) or finish (--first for first finished)
 saisonnier logs -f <cep|branch|run-id>        # View or follow (-f) output logs (pass --raw to disable Markdown)
 saisonnier inspect <cep|branch|id>            # Inspect a queued task or run receipt, prompt, and log tail

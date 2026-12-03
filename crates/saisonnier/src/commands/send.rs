@@ -1,7 +1,8 @@
 use crate::{
     commands::{
-        is_worktree_owned_by_run, reconcile_running_receipts, resolve_prompt_input,
-        resolve_run_target,
+        enqueue::{self, EnqueueArgs},
+        is_receipt_process_alive, is_worktree_owned_by_run, reconcile_running_receipts,
+        resolve_prompt_input, resolve_run_target,
         wait::{self, WaitArgs, WaitUntil},
         ExecutionContext,
     },
@@ -22,10 +23,10 @@ pub struct SendArgs {
     /// Target cep, branch, or run ID to send the prompt to
     pub target: String,
 
-    /// Prompt text to send to the running session
+    /// Prompt text to send to the running session or enqueue as a continuation
     pub prompt_arg: Option<String>,
 
-    /// Prompt text to send to the running session
+    /// Prompt text to send to the running session or enqueue as a continuation
     #[arg(short = 'p', long = "prompt")]
     pub prompt: Option<String>,
 
@@ -54,7 +55,7 @@ pub struct SendArgs {
     pub parcelle: Option<String>,
 }
 
-pub fn execute(ctx: &ExecutionContext, args: &SendArgs) -> Result<()> {
+pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
     let prompt = resolve_prompt_input(
         args.prompt.as_deref(),
         args.file.as_deref(),
@@ -114,14 +115,49 @@ pub fn execute(ctx: &ExecutionContext, args: &SendArgs) -> Result<()> {
         (receipt, target_cep, marker)
     };
 
-    if receipt.status != RunStatus::Running {
-        bail!(
-            "Run '{}' is not running (status: {}). Resume it first with 'saisonnier resume {}'.",
-            receipt.run_id,
-            receipt.status.as_str(),
-            receipt.run_id
+    if receipt.status != RunStatus::Running || !is_receipt_process_alive(&receipt) {
+        let quiet = args.wait && args.json;
+        let task_id = enqueue::execute_with_options(
+            ctx,
+            &EnqueueArgs {
+                prompt_arg: None,
+                prompt: Some(prompt),
+                file: None,
+                title: receipt.title.clone(),
+                branch: Some(receipt.branch.clone()),
+                base: receipt.base.clone(),
+                profile: Some(receipt.profile.clone()),
+                model: receipt.model.clone(),
+                continue_from: Some(receipt.run_id.clone()),
+                replace_labels: Some(receipt.labels.clone()),
+                label: Vec::new(),
+                hold: false,
+                parcelle: None,
+                no_tick: false,
+                inline: ExecutionContext::should_run_inline(false),
+            },
+            quiet,
+        )?;
+
+        if !args.wait {
+            return Ok(());
+        }
+
+        let wait_target = task_id.unwrap_or(receipt.branch);
+        return wait::execute(
+            ctx,
+            &WaitArgs {
+                targets: vec![wait_target],
+                filter: Vec::new(),
+                until: args.until.clone(),
+                first: false,
+                timeout: args.timeout,
+                json: args.json,
+                parcelle: None,
+            },
         );
     }
+
     if receipt.tmux_session.is_empty() || !tmux::is_session_alive(&receipt.tmux_session) {
         bail!(
             "Run '{}' does not have a live tmux session.",

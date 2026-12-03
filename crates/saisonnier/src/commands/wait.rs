@@ -285,7 +285,18 @@ fn resolve_wait_targets_from_snapshot(
             continue;
         }
 
-        if pool_wt.is_some() {
+        if let Some(wt) = pool_wt {
+            if wt.locked.is_none() {
+                if let Some(receipt) = all_receipts
+                    .iter()
+                    .find(|r| r.cep == wt.short_name || (wt.is_main && r.cep == "main"))
+                {
+                    if matches_filters(&receipt.labels) {
+                        push_unique_run(&mut runs, receipt.clone());
+                    }
+                    continue;
+                }
+            }
             bail!(
                 "Worktree '{}' is not currently claimed by any saisonnier run.",
                 target
@@ -848,7 +859,21 @@ mod tests {
             &[WaitUntil::Finished],
         )
         .unwrap();
-        assert_eq!(fallback_finished.runs, vec![r_old]);
+        assert_eq!(fallback_finished.runs, vec![r_old.clone()]);
+
+        // 7. Unlocked pool worktree with a historical receipt resolves to the latest receipt on that worktree.
+        let mut unlocked_worktrees = worktrees.clone();
+        unlocked_worktrees[0].locked = None;
+        let by_unlocked_cep = resolve_wait_targets_in(
+            &store,
+            &unlocked_worktrees,
+            &["syrah".to_string()],
+            &[],
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert!(by_unlocked_cep.tasks.is_empty());
+        assert_eq!(by_unlocked_cep.runs, vec![r_old]);
 
         // If until does not accept Finished, bail with the filter error.
         let waiting_only_err = resolve_wait_targets_in(

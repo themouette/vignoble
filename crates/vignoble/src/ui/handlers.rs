@@ -29,7 +29,7 @@ use saisonnier::{
         reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
-        try_release_run_worktree, ExecutionContext as SaisonnierContext,
+        ExecutionContext as SaisonnierContext,
     },
     store::{
         format_unix_millis_iso8601_utc, now_unix_secs, parse_iso8601_utc_secs, parse_label_spec,
@@ -98,6 +98,17 @@ struct UpdateRunRequest {
 
 #[derive(Debug, Deserialize, Default)]
 struct HoldTaskRequest {
+    #[serde(default)]
+    no_tick: bool,
+    #[serde(default)]
+    inline: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct HoldRunRequest {
+    #[serde(default)]
+    now: bool,
+    timeout: Option<u64>,
     #[serde(default)]
     no_tick: bool,
     #[serde(default)]
@@ -314,8 +325,7 @@ fn dispatch_local_api(
                 &ctx,
                 &HoldArgs {
                     targets: vec![(*task_id).to_string()],
-                    filter: Vec::new(),
-                    parcelle: None,
+                    ..Default::default()
                 },
             )?;
             Ok(json!({
@@ -414,6 +424,39 @@ fn dispatch_local_api(
                 serde_json::from_slice(&req.body).context("Invalid JSON body for run labels")?;
             let ctx = state.build_saisonnier_context()?;
             handle_update_run_labels(&ctx, run_id, body, tmux_bin)
+        }
+        ("POST", ["runs", run_id, "hold"]) | ("POST", ["runs", run_id, "pause"]) => {
+            let body: HoldRunRequest = if req.body.is_empty() {
+                HoldRunRequest::default()
+            } else {
+                serde_json::from_slice(&req.body).context("Invalid JSON body for run hold")?
+            };
+            let ctx = state.build_saisonnier_context()?;
+            let mut hold_args = HoldArgs {
+                targets: vec![(*run_id).to_string()],
+                now: body.now,
+                no_tick: true,
+                ..Default::default()
+            };
+            if let Some(timeout) = body.timeout {
+                hold_args.timeout = timeout;
+            }
+            hold::execute_hold(&ctx, &hold_args)?;
+            if !body.no_tick {
+                tick::execute(
+                    &ctx,
+                    &TickArgs {
+                        model: None,
+                        parcelle: None,
+                        inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    },
+                )?;
+            }
+            Ok(json!({
+                "ok": true,
+                "message": format!("Paused run {}", run_id),
+                "state": collect_app_state(&ctx, tmux_bin)?,
+            }))
         }
         ("POST", ["runs", run_id, "cancel"]) => {
             let body: CancelRequest = if req.body.is_empty() {
@@ -924,9 +967,6 @@ fn handle_resume_run(
                 anyhow::anyhow!("Provide a follow-up prompt to continue the run autonomously")
             })?
             .to_string();
-
-        // Release a clean worktree held by this finished run so the follow-up task can claim it.
-        let _ = try_release_run_worktree(ctx, &receipt, false);
 
         let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
         enqueue::execute(

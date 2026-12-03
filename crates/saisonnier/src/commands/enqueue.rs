@@ -83,6 +83,14 @@ pub struct EnqueueArgs {
 }
 
 pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
+    execute_with_options(ctx, args, false).map(|_| ())
+}
+
+pub fn execute_with_options(
+    ctx: &mut ExecutionContext,
+    args: &EnqueueArgs,
+    quiet: bool,
+) -> Result<Option<String>> {
     let prompt = resolve_prompt_input(
         args.prompt.as_deref(),
         args.file.as_deref(),
@@ -145,27 +153,14 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         if args.inline {
             forwarded.push("--inline".to_string());
         }
-        return parcelle::relay_command(
-            &ctx.config,
-            parcelle_name,
-            &forwarded,
-            Some(&prompt),
-            false,
-        );
+        parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, Some(&prompt), false)?;
+        return Ok(None);
     }
 
     let parent_receipt = match args.continue_from.as_deref() {
         Some(target) => Some(crate::commands::resolve_run_receipt(ctx, target.trim())?),
         None => None,
     };
-
-    if let Some(ref parent) = parent_receipt {
-        if parent.status != crate::store::RunStatus::Running
-            && !crate::commands::is_receipt_process_alive(parent)
-        {
-            let _ = crate::commands::try_release_run_worktree(ctx, parent, false);
-        }
-    }
 
     let mut labels = match validated_replace {
         Some(map) => map,
@@ -241,9 +236,14 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
             .and_then(|p| normalize_title(p.title.as_deref())),
     };
 
-    let task = QueuedTask {
+    let paused_stash_sha = parent_receipt
+        .as_ref()
+        .and_then(|p| p.paused_stash_sha.clone());
+    let task_id = generate_sortable_id();
+
+    let mut task = QueuedTask {
         schema_version: SCHEMA_VERSION,
-        task_id: generate_sortable_id(),
+        task_id: task_id.clone(),
         created_at: now_iso8601_utc(),
         title,
         prompt,
@@ -255,23 +255,85 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         labels,
         hold: args.hold,
         interactive: false,
+        paused_stash_sha,
+        paused_from_run: None,
     };
 
-    ctx.store.write_task(&task)?;
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        if let Some(mut parent) = parent_receipt {
+            if let Ok(latest) = ctx.store.read_receipt(&parent.run_id) {
+                parent = latest;
+                if task.paused_stash_sha.is_none() {
+                    task.paused_stash_sha = parent.paused_stash_sha.clone();
+                }
+            }
+            if (args.no_tick || args.hold)
+                && parent.status != crate::store::RunStatus::Running
+                && !crate::commands::is_receipt_process_alive(&parent)
+            {
+                let worktrees = git_core::worktree::list_worktrees(&ctx.git).unwrap_or_default();
+                if let Some(wt) = crate::commands::find_worktree_owned_by_run(&worktrees, &parent) {
+                    if let Ok(stash_sha) = git_core::worktree::snapshot_and_clean_worktree(
+                        &ctx.git,
+                        &wt.path,
+                        &parent.run_id,
+                    ) {
+                        if let Some(sha) = stash_sha {
+                            parent.paused_stash_sha = Some(sha.clone());
+                            let _ = ctx.store.write_receipt(&parent);
+                            task.paused_stash_sha = Some(sha);
+                        }
+                        let _ = git_core::worktree::release_worktree_to_pool(
+                            &ctx.git,
+                            &wt.path,
+                            &wt.short_name,
+                            false,
+                        );
+                    }
+                }
+            }
+            if task.paused_stash_sha.is_none() {
+                if let Some(sha) =
+                    git_core::worktree::resolve_paused_stash_commit(&ctx.git, &parent.run_id)
+                {
+                    task.paused_stash_sha = Some(sha);
+                }
+            }
 
-    if task.hold {
-        println!(
-            "{} Enqueued task {} {}",
-            color_str("⏸", "yellow"),
-            color_str(&task.task_id, "cyan"),
-            color_str("(on hold)", "yellow")
-        );
-    } else {
-        println!(
-            "{}Enqueued task {}",
-            color_str(GREEN_TICK_SYMBOL, "green"),
-            color_str(&task.task_id, "cyan")
-        );
+            ctx.store.write_task(&task)?;
+
+            if let Ok(tasks) = ctx.store.list_tasks() {
+                for existing in tasks {
+                    if existing.task_id != task.task_id
+                        && existing.hold
+                        && (existing.paused_from_run.as_deref() == Some(parent.run_id.as_str())
+                            || existing.continue_from.as_deref() == Some(parent.run_id.as_str()))
+                    {
+                        let _ = ctx.store.remove_task(&existing.task_id);
+                    }
+                }
+            }
+        } else {
+            ctx.store.write_task(&task)?;
+        }
+    }
+
+    if !quiet {
+        if task.hold {
+            println!(
+                "{} Enqueued task {} {}",
+                color_str("⏸", "yellow"),
+                color_str(&task.task_id, "cyan"),
+                color_str("(on hold)", "yellow")
+            );
+        } else {
+            println!(
+                "{}Enqueued task {}",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                color_str(&task.task_id, "cyan")
+            );
+        }
     }
 
     if !args.no_tick && !args.hold {
@@ -285,5 +347,5 @@ pub fn execute(ctx: &mut ExecutionContext, args: &EnqueueArgs) -> Result<()> {
         )?;
     }
 
-    Ok(())
+    Ok(Some(task_id))
 }

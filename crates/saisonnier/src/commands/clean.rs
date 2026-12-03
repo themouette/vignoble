@@ -10,6 +10,7 @@ use crate::{
 use anyhow::Result;
 use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use git_core::worktree::delete_paused_worktree_ref;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct CleanArgs {
@@ -116,8 +117,22 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
         return Ok(());
     }
 
+    let queued_tasks = ctx.store.list_tasks()?;
     let mut released_any_cep = false;
     for receipt in targets {
+        if !args.force {
+            if let Some(referencing_task) = queued_tasks.iter().find(|t| {
+                t.continue_from.as_deref() == Some(receipt.run_id.as_str())
+                    || t.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
+            }) {
+                println!(
+                    "Skipped run {} (referenced by queued task {}; pass '--force' to remove)",
+                    color_str(&receipt.run_id, "cyan"),
+                    color_str(&referencing_task.task_id, "cyan")
+                );
+                continue;
+            }
+        }
         if let Some(short_name) = try_release_run_worktree(ctx, &receipt, args.force)? {
             println!(
                 "{}Released worktree {}",
@@ -126,6 +141,7 @@ pub fn execute(ctx: &ExecutionContext, args: &CleanArgs) -> Result<()> {
             );
             released_any_cep = true;
         }
+        delete_paused_worktree_ref(&ctx.git, &receipt.run_id);
         ctx.store.remove_receipt(&receipt.run_id)?;
         println!(
             "{}Removed run {} ({})",

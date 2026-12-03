@@ -450,8 +450,9 @@ mod tests {
 
         let claude_inter_script = render_shell_command_string(claude_interactive, &vars_with_model)
             .unwrap()
-            .replacen("claude ", "printf '%s\\n' ", 1);
+            .replace("claude ", "printf '%s\\n' ");
         let claude_inter_with_prompt = Command::new("/bin/sh")
+            .env_remove("SAISONNIER_CONTINUE_FROM")
             .env("SAISONNIER_MODEL", "opus")
             .env(
                 "SAISONNIER_SESSION_ID",
@@ -472,6 +473,33 @@ mod tests {
                 "--model",
                 "opus",
                 "--session-id",
+                "00000000-0000-4000-8000-000000000001",
+                "Review PR"
+            ]
+        );
+
+        let claude_inter_continued = Command::new("/bin/sh")
+            .env("SAISONNIER_CONTINUE_FROM", "parent-run-1")
+            .env("SAISONNIER_MODEL", "opus")
+            .env(
+                "SAISONNIER_SESSION_ID",
+                "00000000-0000-4000-8000-000000000001",
+            )
+            .env("SAISONNIER_PROMPT", "Review PR")
+            .args(["-c", &claude_inter_script])
+            .output()
+            .unwrap();
+        let claude_inter_continued_args: Vec<String> =
+            String::from_utf8_lossy(&claude_inter_continued.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+        assert_eq!(
+            claude_inter_continued_args,
+            vec![
+                "--model",
+                "opus",
+                "--resume",
                 "00000000-0000-4000-8000-000000000001",
                 "Review PR"
             ]
@@ -724,6 +752,40 @@ mod tests {
                 "{} run must pass session arg or redirect stdout to SAISONNIER_SESSION_PATH (args={:?})",
                 slug,
                 args
+            );
+
+            // 1b. `run` with SAISONNIER_CONTINUE_FROM passes session continuation arg and appends to SAISONNIER_SESSION_PATH
+            fs::write(&session_path, "{\"parent\":true}\n").unwrap();
+            let _ = fs::remove_file(&capture_file);
+            let out_cont = Command::new("/bin/sh")
+                .env("PATH", &test_path)
+                .env("CAPTURE_ARGS_FILE", &capture_file)
+                .env("SAISONNIER_CONTINUE_FROM", "parent-run-1")
+                .env("SAISONNIER_PROMPT", "Continue feature parity")
+                .args(["-c", &run_cmd])
+                .output()
+                .unwrap();
+            assert!(
+                out_cont.status.success(),
+                "{} run with SAISONNIER_CONTINUE_FROM failed: {}",
+                slug,
+                String::from_utf8_lossy(&out_cont.stderr)
+            );
+            let cont_args = read_captured_args(&capture_file);
+            assert!(
+                cont_args
+                    .iter()
+                    .any(|a| a == &session_path.to_string_lossy() || a == &session_id),
+                "{} continued run must pass session_path or session_id in argv: {:?}",
+                slug,
+                cont_args
+            );
+            let cont_session_raw = fs::read_to_string(&session_path).unwrap_or_default();
+            assert!(
+                cont_session_raw.contains("{\"parent\":true}"),
+                "{} continued run truncated existing session_path instead of preserving/appending: {}",
+                slug,
+                cont_session_raw
             );
 
             // 2. `run` without model unsets stale SAISONNIER_MODEL

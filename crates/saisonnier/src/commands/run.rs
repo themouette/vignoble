@@ -226,6 +226,8 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
         labels,
         hold: args.hold,
         interactive: true,
+        paused_stash_sha: None,
+        paused_from_run: None,
     };
 
     let claimed = {
