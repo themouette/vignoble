@@ -401,6 +401,115 @@ run = "true"
         err_json["error"],
         json!("No run receipt found matching 'nonexistent'")
     );
+
+    // 5. Enqueue without `no_tick` when `tmux new-session` spawns a background daemon that inherits
+    //    open file descriptors: `StdoutToStderrGuard` sets FD_CLOEXEC so `vignoble api` does not hang.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let create_wt_body = serde_json::to_vec(&json!({ "name": "syrah" })).unwrap();
+        Command::new(vignoble_bin)
+            .current_dir(tmp.path())
+            .args([
+                "api",
+                "--cwd",
+                repo_dir.to_str().unwrap(),
+                "POST",
+                "/api/worktrees",
+            ])
+            .write_stdin(create_wt_body)
+            .assert()
+            .success();
+
+        let fake_bin = tmp.path().join("fake-tmux-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let pid_file = tmp.path().join("bg-daemon.pid");
+        let fake_tmux = fake_bin.join("tmux");
+        let tmux_script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *-V*)
+    echo "tmux 3.4"
+    exit 0
+    ;;
+  *new-session*)
+    sleep 30 >/dev/null 2>&1 </dev/null &
+    echo $! > "{}"
+    exit 0
+    ;;
+  *has-session*)
+    exit 0
+    ;;
+  *list-panes*)
+    printf "0\tvignoble\n"
+    exit 0
+    ;;
+  *list-sessions*)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            pid_file.display()
+        );
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o755)
+            .open(&fake_tmux)
+            .unwrap();
+        std::io::Write::write_all(&mut f, tmux_script.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let tick_enq_body = serde_json::to_vec(&json!({
+            "title": "Auto-tick RPC Task",
+            "prompt": "Enqueue and drain via vignoble api",
+            "branch": "feat/cli-api-autotick"
+        }))
+        .unwrap();
+
+        let tick_enq_out = Command::new(vignoble_bin)
+            .current_dir(tmp.path())
+            .env("PATH", &path_env)
+            .timeout(Duration::from_secs(5))
+            .args([
+                "api",
+                "--cwd",
+                repo_dir.to_str().unwrap(),
+                "POST",
+                "/api/tasks",
+            ])
+            .write_stdin(tick_enq_body)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file) {
+            if let Ok(pid) = raw_pid.trim().parse::<u32>() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+            }
+        }
+
+        let tick_enq_json: Value = serde_json::from_slice(&tick_enq_out).unwrap();
+        assert_eq!(tick_enq_json["ok"], json!(true));
+        let active = tick_enq_json["state"]["active"].as_array().unwrap();
+        assert!(!active.is_empty());
+    }
 }
 
 #[cfg(unix)]

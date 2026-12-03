@@ -642,6 +642,7 @@ fn handle_enqueue(
         label_specs.push(spec.clone());
     }
 
+    let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
     enqueue::execute(
         ctx,
         &EnqueueArgs {
@@ -658,14 +659,30 @@ fn handle_enqueue(
             label: label_specs,
             hold: body.hold,
             parcelle: None,
-            no_tick: body.no_tick,
-            inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+            no_tick: true,
+            inline,
         },
     )?;
 
+    let message = if !body.no_tick && !body.hold {
+        match tick::execute(
+            ctx,
+            &TickArgs {
+                parcelle: None,
+                inline,
+                model: None,
+            },
+        ) {
+            Ok(()) => "Enqueued task".to_string(),
+            Err(err) => format!("Enqueued task (tick warning: {})", err),
+        }
+    } else {
+        "Enqueued task".to_string()
+    };
+
     Ok(json!({
         "ok": true,
-        "message": "Enqueued task",
+        "message": message,
         "state": collect_app_state(ctx, tmux_bin)?,
     }))
 }
@@ -951,6 +968,7 @@ fn handle_resume_run(
             })?
             .to_string();
 
+        let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
         enqueue::execute(
             ctx,
             &EnqueueArgs {
@@ -967,15 +985,34 @@ fn handle_resume_run(
                 label: Vec::new(),
                 hold: false,
                 parcelle: None,
-                no_tick: body.no_tick,
-                inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                no_tick: true,
+                inline,
             },
         )?;
+
+        let message = if !body.no_tick {
+            match tick::execute(
+                ctx,
+                &TickArgs {
+                    parcelle: None,
+                    inline,
+                    model: None,
+                },
+            ) {
+                Ok(()) => format!("Enqueued follow-up task on branch '{}'", receipt.branch),
+                Err(err) => format!(
+                    "Enqueued follow-up task on branch '{}' (tick warning: {})",
+                    receipt.branch, err
+                ),
+            }
+        } else {
+            format!("Enqueued follow-up task on branch '{}'", receipt.branch)
+        };
 
         return Ok(json!({
             "ok": true,
             "mode": "followup",
-            "message": format!("Enqueued follow-up task on branch '{}'", receipt.branch),
+            "message": message,
             "state": collect_app_state(ctx, tmux_bin)?,
         }));
     }

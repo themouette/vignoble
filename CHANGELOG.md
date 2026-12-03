@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `cep` / `saisonnier` / `vignoble`: synchronize worktree stash operations via `<git-common-dir>/vignoble/stash.lock`, snapshot dirty `saisonnier` worktrees to `refs/vignoble/paused/<run_id>` and stash dirty manual worktrees to `refs/stash` on `cep release -f` (without `--keep-branch`), backfill `paused_stash_sha` and preserve `dirty` status when a paused stash exists, filter dirty unlocked worktrees in `find_free_ceps`, reserve `parent.cep` for ready continuation tasks ahead of FIFO backlog tasks, and perform continuation enqueue mutations atomically under `tick.lock`.
+- `vignoble` / `saisonnier`: set `FD_CLOEXEC` on the saved stdout descriptor in `vignoble api` so detached `tmux` servers and background git hook processes do not hold remote SSH RPC pipes open, return `200 OK` with updated state when `POST /api/tasks` enqueues a task even if the post-enqueue tick warns, and close the `vignoble ui` Enqueue modal reliably on completion.
 
 ## [0.5.4] - 2026-12-03
 

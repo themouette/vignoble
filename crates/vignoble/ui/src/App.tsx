@@ -2598,17 +2598,20 @@ export function App(): React.ReactElement {
           existingLabels={existingLabels}
           initialLabels={enqueueInitialLabels}
           onClose={() => setShowEnqueueModal(false)}
-          onCreated={(nextState) => {
-            const prevActiveIds = new Set(state.active.map((r) => r.run_id));
-            const prevRecentIds = new Set(state.recent.map((r) => r.run_id));
-            const prevQueuedIds = new Set(state.queued.map((t) => t.task_id));
-            setState(nextState);
+          onCreated={(nextState, prevIds) => {
             setShowEnqueueModal(false);
+            if (!nextState) {
+              void loadState({ force: true });
+              return;
+            }
+            loadStateSeqRef.current += 1;
+            loadStateInFlightParcelleRef.current = null;
+            setState(nextState);
             const newRun =
-              nextState.active.find((r) => !prevActiveIds.has(r.run_id)) ??
-              nextState.recent.find((r) => !prevRecentIds.has(r.run_id));
+              nextState.active.find((r) => !prevIds.active.has(r.run_id)) ??
+              nextState.recent.find((r) => !prevIds.recent.has(r.run_id));
             const newTask = nextState.queued.find(
-              (t) => !prevQueuedIds.has(t.task_id)
+              (t) => !prevIds.queued.has(t.task_id)
             );
             if (newRun) {
               setSelection({ kind: "run", id: newRun.run_id });
@@ -4957,12 +4960,21 @@ function DiffViewer({ diff }: { diff: string }): React.ReactElement {
  * Enqueue Task Modal
  * ========================================================================== */
 
+interface EnqueueModalPrevIds {
+  active: Set<string>;
+  recent: Set<string>;
+  queued: Set<string>;
+}
+
 interface EnqueueModalProps {
   state: AppStateResponse;
   existingLabels: Record<string, string[]>;
   initialLabels?: Record<string, string[]>;
   onClose: () => void;
-  onCreated: (nextState: AppStateResponse) => void;
+  onCreated: (
+    nextState: AppStateResponse | undefined,
+    prevIds: EnqueueModalPrevIds
+  ) => void;
   notify: (msg: string, tone?: "success" | "error" | "info") => void;
 }
 
@@ -5021,6 +5033,12 @@ function EnqueueModal({
       setPendingLabelInput("");
     }
 
+    const prevIds: EnqueueModalPrevIds = {
+      active: new Set(state.active.map((r) => r.run_id)),
+      recent: new Set(state.recent.map((r) => r.run_id)),
+      queued: new Set(state.queued.map((t) => t.task_id)),
+    };
+
     setSubmitting(true);
     try {
       const res = await enqueueTask({
@@ -5038,7 +5056,7 @@ function EnqueueModal({
         no_tick: noTick,
       });
       notify(res.message, "success");
-      onCreated(res.state);
+      onCreated(res.state, prevIds);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), "error");
     } finally {

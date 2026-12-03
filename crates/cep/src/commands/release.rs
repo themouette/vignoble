@@ -313,6 +313,7 @@ fn trigger_saisonnier_tick(git: &GitRunner, main_repo_root: &Path) {
     let _ = Command::new(program)
         .args(args)
         .current_dir(main_repo_root)
+        .stdin(Stdio::null())
         .status();
 }
 
