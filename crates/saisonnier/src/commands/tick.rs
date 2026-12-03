@@ -1,7 +1,7 @@
 use crate::{
     commands::{
         exec, find_worktree_owned_by_run, is_receipt_process_alive,
-        reconcile_running_receipts_with_inline, ExecutionContext,
+        reconcile_running_receipts_with_inline, resume, ExecutionContext,
     },
     parcelle,
     store::{
@@ -17,13 +17,13 @@ use cli_core::ui::AGENT_WARNING_SYMBOL;
 use git_core::{
     worktree::{
         apply_paused_worktree_snapshot, checkout_branch_in_worktree, clear_agent_marker,
-        delete_paused_worktree_ref, get_agent_marker, is_main_worktree_pooled, is_worktree_dirty,
-        list_worktrees, lock_worktree, release_worktree_to_pool, set_agent_marker, unlock_worktree,
-        worktree_head_sha,
+        delete_paused_worktree_ref, detach_worktree_head, get_agent_marker,
+        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree,
+        release_worktree_to_pool, set_agent_marker, unlock_worktree, worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 
 #[derive(Args, Debug, Clone, Default)]
@@ -71,10 +71,11 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 break;
             }
 
-            let all_worktrees = list_worktrees(&ctx.git)?;
+            let mut all_worktrees = list_worktrees(&ctx.git)?;
             let mut free_ceps = find_free_ceps(ctx)?;
             let mut claimed_in_place: HashSet<String> = HashSet::new();
-            let mut reserved_branches: HashSet<String> = HashSet::new();
+            let mut reserved_affinity_branches: HashSet<String> = HashSet::new();
+            let mut active_branches: HashSet<String> = HashSet::new();
 
             let parent_receipts: Vec<Option<RunReceipt>> = tasks
                 .iter()
@@ -101,25 +102,29 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                                 .map(|p| p.branch.trim().to_string())
                                 .filter(|b| !b.is_empty())
                         })
+                        .or_else(|| {
+                            if !ctx.config.branch_template.contains("{run_id}") {
+                                let slug_source = task
+                                    .title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or(&task.prompt);
+                                let rendered = render_branch_template(
+                                    &ctx.config.branch_template,
+                                    "",
+                                    slug_source,
+                                    &current_user(),
+                                );
+                                Some(avoid_git_ref_prefix_collision(&ctx.git, &rendered))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .collect();
 
-            let has_branch_collision = |branch: Option<&str>,
-                                        candidate_cep: &WorktreeInfo,
-                                        reserved: &HashSet<String>|
-             -> bool {
-                let Some(b) = branch else {
-                    return false;
-                };
-                if reserved.contains(b) {
-                    return true;
-                }
-                all_worktrees.iter().any(|wt| {
-                    wt.short_name != candidate_cep.short_name && wt.branch_name() == Some(b)
-                })
-            };
-
-            let mut assigned_ceps: Vec<Option<WorktreeInfo>> = vec![None; tasks.len()];
+            let mut affinity_ceps: Vec<Option<(WorktreeInfo, bool)>> = vec![None; tasks.len()];
 
             for idx in 0..tasks.len() {
                 if tasks[idx].continue_from.is_none() && tasks[idx].paused_from_run.is_none() {
@@ -134,12 +139,18 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                     if let Some(wt) = find_worktree_owned_by_run(&all_worktrees, parent)
                         .filter(|wt| !claimed_in_place.contains(&wt.short_name))
                     {
-                        if !has_branch_collision(branch, wt, &reserved_branches) {
+                        if !has_blocking_branch_collision(
+                            &ctx.git,
+                            &all_worktrees,
+                            branch,
+                            wt,
+                            &reserved_affinity_branches,
+                        ) {
                             claimed_in_place.insert(wt.short_name.clone());
                             if let Some(b) = branch {
-                                reserved_branches.insert(b.to_string());
+                                reserved_affinity_branches.insert(b.to_string());
                             }
-                            assigned_ceps[idx] = Some(wt.clone());
+                            affinity_ceps[idx] = Some((wt.clone(), false));
                             continue;
                         }
                     }
@@ -148,53 +159,107 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 if let Some(pos) = free_ceps.iter().position(|wt| {
                     wt.short_name == parent.cep || (wt.is_main && parent.cep == "main")
                 }) {
-                    if !has_branch_collision(branch, &free_ceps[pos], &reserved_branches) {
+                    if !has_blocking_branch_collision(
+                        &ctx.git,
+                        &all_worktrees,
+                        branch,
+                        &free_ceps[pos],
+                        &reserved_affinity_branches,
+                    ) {
                         let wt = free_ceps.remove(pos);
                         if let Some(b) = branch {
-                            reserved_branches.insert(b.to_string());
+                            reserved_affinity_branches.insert(b.to_string());
                         }
-                        assigned_ceps[idx] = Some(wt);
+                        affinity_ceps[idx] = Some((wt, true));
                     }
-                }
-            }
-
-            for idx in 0..tasks.len() {
-                if assigned_ceps[idx].is_some() {
-                    continue;
-                }
-                if free_ceps.is_empty() {
-                    break;
-                }
-                let branch = known_branches[idx].as_deref();
-                let preferred_pos = branch
-                    .and_then(|b| {
-                        free_ceps.iter().position(|wt| {
-                            wt.branch_name() == Some(b)
-                                && !has_branch_collision(branch, wt, &reserved_branches)
-                        })
-                    })
-                    .or_else(|| {
-                        free_ceps
-                            .iter()
-                            .position(|wt| !has_branch_collision(branch, wt, &reserved_branches))
-                    });
-                if let Some(pos) = preferred_pos {
-                    let wt = free_ceps.remove(pos);
-                    if let Some(b) = branch {
-                        reserved_branches.insert(b.to_string());
-                    }
-                    assigned_ceps[idx] = Some(wt);
                 }
             }
 
             let mut started = Vec::new();
-            for (task, cep_opt) in tasks.into_iter().zip(assigned_ceps) {
-                let Some(cep) = cep_opt else {
-                    continue;
+            let mut indices_to_visit: VecDeque<usize> = (0..tasks.len()).collect();
+            let mut skipped_for_no_free_cep: Vec<usize> = Vec::new();
+
+            while let Some(idx) = indices_to_visit.pop_front() {
+                let task = &tasks[idx];
+                let branch = known_branches[idx].as_deref();
+
+                let (cep, from_free_pool) = if let Some((wt, from_pool)) = affinity_ceps[idx].take()
+                {
+                    if has_blocking_branch_collision(
+                        &ctx.git,
+                        &all_worktrees,
+                        branch,
+                        &wt,
+                        &active_branches,
+                    ) {
+                        if from_pool {
+                            return_cep_to_free_pool(&ctx.git, &mut free_ceps, wt);
+                            for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                indices_to_visit.push_front(skipped);
+                            }
+                        }
+                        continue;
+                    }
+                    (wt, from_pool)
+                } else {
+                    if free_ceps.is_empty() {
+                        skipped_for_no_free_cep.push(idx);
+                        continue;
+                    }
+                    let mut remaining_affinity_branches: HashSet<String> = active_branches.clone();
+                    for other_idx in &indices_to_visit {
+                        if affinity_ceps[*other_idx].is_some() {
+                            if let Some(ref b) = known_branches[*other_idx] {
+                                remaining_affinity_branches.insert(b.clone());
+                            }
+                        }
+                    }
+                    let preferred_pos = branch
+                        .and_then(|b| {
+                            free_ceps.iter().position(|wt| {
+                                wt.branch_name() == Some(b)
+                                    && !has_blocking_branch_collision(
+                                        &ctx.git,
+                                        &all_worktrees,
+                                        branch,
+                                        wt,
+                                        &remaining_affinity_branches,
+                                    )
+                            })
+                        })
+                        .or_else(|| {
+                            free_ceps.iter().position(|wt| {
+                                !has_blocking_branch_collision(
+                                    &ctx.git,
+                                    &all_worktrees,
+                                    branch,
+                                    wt,
+                                    &remaining_affinity_branches,
+                                )
+                            })
+                        });
+                    let Some(pos) = preferred_pos else {
+                        continue;
+                    };
+                    (free_ceps.remove(pos), true)
                 };
 
                 let claimed =
-                    claim_and_prepare_task(ctx, &task, &cep, inline, args.model.as_deref())?;
+                    match claim_and_prepare_task(ctx, task, &cep, inline, args.model.as_deref()) {
+                        Ok(claimed) => claimed,
+                        Err(err) => {
+                            hold_task_with_error(ctx, task, &err);
+                            all_worktrees = list_worktrees(&ctx.git)?;
+                            if from_free_pool {
+                                return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                                for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                    indices_to_visit.push_front(skipped);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+
                 if !inline {
                     let exe_path = env::current_exe()?;
                     let spawn_res = if claimed.receipt.interactive {
@@ -221,9 +286,18 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                             claimed.prior_lock.as_deref(),
                             claimed.applied_stash,
                         );
-                        return Err(err);
+                        hold_task_with_error(ctx, task, &err);
+                        all_worktrees = list_worktrees(&ctx.git)?;
+                        if from_free_pool {
+                            return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                            for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                indices_to_visit.push_front(skipped);
+                            }
+                        }
+                        continue;
                     }
                 }
+
                 if let Err(err) = commit_claimed_task(ctx, &claimed) {
                     rollback_claimed_worktree(
                         ctx,
@@ -232,8 +306,20 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                         claimed.prior_lock.as_deref(),
                         claimed.applied_stash,
                     );
-                    return Err(err);
+                    hold_task_with_error(ctx, task, &err);
+                    all_worktrees = list_worktrees(&ctx.git)?;
+                    if from_free_pool {
+                        return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                        for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                            indices_to_visit.push_front(skipped);
+                        }
+                    }
+                    continue;
                 }
+
+                active_branches.insert(claimed.receipt.branch.clone());
+                all_worktrees = list_worktrees(&ctx.git)?;
+                sync_free_ceps_with_worktrees(&mut free_ceps, &all_worktrees);
                 started.push(claimed.receipt.run_id);
                 if inline {
                     break;
@@ -304,6 +390,78 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
     Ok(detached)
 }
 
+pub(crate) fn has_blocking_branch_collision(
+    git: &git_core::GitRunner,
+    worktrees: &[WorktreeInfo],
+    branch: Option<&str>,
+    candidate_cep: &WorktreeInfo,
+    reserved: &HashSet<String>,
+) -> bool {
+    let Some(b) = branch else {
+        return false;
+    };
+    if reserved.contains(b) {
+        return true;
+    }
+    for wt in worktrees {
+        if wt.path == candidate_cep.path || wt.short_name == candidate_cep.short_name {
+            continue;
+        }
+        if wt.branch_name() != Some(b) {
+            continue;
+        }
+        let can_auto_detach =
+            !wt.is_main && wt.locked.is_none() && !is_worktree_dirty(git, &wt.path).unwrap_or(true);
+        if !can_auto_detach {
+            return true;
+        }
+    }
+    false
+}
+
+fn hold_task_with_error(ctx: &ExecutionContext, task: &QueuedTask, err: &anyhow::Error) {
+    let mut held_task = task.clone();
+    held_task.hold = true;
+    held_task.last_error = Some(err.to_string());
+    if let Err(write_err) = ctx.store.write_task(&held_task) {
+        eprintln!(
+            "Warning: failed to persist error hold state for task '{}': {}",
+            task.task_id, write_err
+        );
+    }
+    eprintln!(
+        "Warning: task '{}' placed on hold due to error: {}",
+        task.task_id, err
+    );
+}
+
+fn return_cep_to_free_pool(
+    git: &git_core::GitRunner,
+    free_ceps: &mut Vec<WorktreeInfo>,
+    mut cep: WorktreeInfo,
+) {
+    if cep.locked.is_none() && !is_worktree_dirty(git, &cep.path).unwrap_or(true) {
+        if let Ok(worktrees) = list_worktrees(git) {
+            if let Some(updated) = worktrees.into_iter().find(|wt| wt.path == cep.path) {
+                if updated.locked.is_none() {
+                    free_ceps.insert(0, updated);
+                    return;
+                }
+            }
+        }
+        cep.head = WorktreeHead::Detached;
+        free_ceps.insert(0, cep);
+    }
+}
+
+fn sync_free_ceps_with_worktrees(free_ceps: &mut [WorktreeInfo], worktrees: &[WorktreeInfo]) {
+    for cep in free_ceps.iter_mut() {
+        if let Some(updated) = worktrees.iter().find(|wt| wt.path == cep.path) {
+            *cep = updated.clone();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ClaimedTask {
     pub receipt: RunReceipt,
@@ -340,7 +498,9 @@ pub(crate) fn rollback_claimed_worktree(
     let wt_str = cep.path.to_string_lossy();
     if let Some(prev_lock) = prior_lock {
         if applied_stash {
-            let _ = ctx.git.git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = ctx
+                .git
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
             let _ = ctx.git.git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
         }
         if let Some(prev_branch) = cep.branch_name() {
@@ -353,7 +513,9 @@ pub(crate) fn rollback_claimed_worktree(
         }
     } else {
         if applied_stash || is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(false) {
-            let _ = ctx.git.git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = ctx
+                .git
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
             let _ = ctx.git.git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
         }
         let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
@@ -457,7 +619,12 @@ pub(crate) fn claim_and_prepare_task(
     let prior_lock = cep.locked.clone();
     let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
     let branch_exists = ctx.git.branch_exists(&branch, None);
-    let start_point = base.clone();
+    let start_point = match parent_receipt.as_ref() {
+        Some(parent) if task.base.is_none() || task.base == parent.base => {
+            Some(resume::resolve_resume_commit_ref(&ctx.git, parent))
+        }
+        _ => base.clone(),
+    };
 
     if !already_on_branch && !branch_exists {
         if let Some(ref start_ref) = start_point {
@@ -467,7 +634,10 @@ pub(crate) fn claim_and_prepare_task(
                 .git(&["rev-parse", "--verify", "--quiet", &commit_spec])
                 .is_err()
             {
-                bail!("Base ref '{}' does not resolve to a valid commit.", start_ref);
+                bail!(
+                    "Base ref '{}' does not resolve to a valid commit.",
+                    start_ref
+                );
             }
         }
     }
@@ -520,6 +690,21 @@ pub(crate) fn claim_and_prepare_task(
 
     let prep_result: Result<RunReceipt> = (|| {
         if !already_on_branch {
+            if branch_exists {
+                if let Ok(worktrees) = list_worktrees(&ctx.git) {
+                    for holder in worktrees {
+                        if holder.path != cep.path
+                            && holder.short_name != cep.short_name
+                            && holder.branch_name() == Some(branch.as_str())
+                            && !holder.is_main
+                            && holder.locked.is_none()
+                            && !is_worktree_dirty(&ctx.git, &holder.path).unwrap_or(true)
+                        {
+                            detach_worktree_head(&ctx.git, &holder.path)?;
+                        }
+                    }
+                }
+            }
             checkout_branch_in_worktree(
                 &ctx.git,
                 &cep.path,
