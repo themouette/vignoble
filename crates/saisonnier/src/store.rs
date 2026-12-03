@@ -163,6 +163,8 @@ pub struct QueuedTask {
     pub paused_stash_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_from_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -184,6 +186,7 @@ impl QueuedTask {
             interactive: false,
             paused_stash_sha: None,
             paused_from_run: None,
+            last_error: None,
         }
     }
 }

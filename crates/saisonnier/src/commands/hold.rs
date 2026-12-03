@@ -185,6 +185,7 @@ pub fn finalize_paused_run(
             interactive: receipt.interactive,
             paused_stash_sha: receipt.paused_stash_sha.clone(),
             paused_from_run: Some(receipt.run_id.clone()),
+            last_error: None,
         };
         return Ok((receipt, fallback_task));
     }
@@ -292,6 +293,7 @@ pub fn finalize_paused_run(
                 interactive: receipt.interactive,
                 paused_stash_sha: paused_stash_sha.clone(),
                 paused_from_run: Some(receipt.run_id.clone()),
+                last_error: None,
             };
             ctx.store.write_task(&task)?;
             task
@@ -487,6 +489,7 @@ pub fn execute_unhold(ctx: &ExecutionContext, args: &UnholdArgs) -> Result<()> {
 
         for mut task in matched.tasks {
             task.hold = false;
+            task.last_error = None;
             ctx.store.write_task(&task)?;
             let branch = task.branch.as_deref().unwrap_or("(auto)");
             println!(

@@ -9043,6 +9043,7 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
         interactive: false,
         paused_stash_sha: None,
         paused_from_run: Some(first_run.run_id.clone()),
+        last_error: None,
     };
     env.store().write_task(&held_pause_task).unwrap();
     assert_eq!(env.store().list_tasks().unwrap().len(), 1);
@@ -9476,6 +9477,7 @@ git commit -q -m "Finish in-place handoff on syrah"
         interactive: false,
         paused_stash_sha: None,
         paused_from_run: None,
+        last_error: None,
     };
     env.store().write_task(&bad_task).unwrap();
 

@@ -302,6 +302,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
                 } else if args.unhold {
                     task.hold = false;
                 }
+                task.last_error = None;
 
                 ctx.store.write_task(&task)?;
                 println!(
@@ -549,6 +550,7 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
     }
 
     task.prompt = prompt_body.to_string();
+    task.last_error = None;
     Ok(())
 }
 
