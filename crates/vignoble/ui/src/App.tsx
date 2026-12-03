@@ -71,6 +71,22 @@ function shortSha(sha: string | null | undefined): string {
   return sha.slice(0, 7);
 }
 
+function parseWorktreeLockRunId(locked: string): {
+  prefix: string;
+  runId: string;
+  suffix: string;
+} | null {
+  const match = locked.match(
+    /^(saisonnier:(?:resume:)?)([A-Za-z0-9_-]+)(\s.*)?$/
+  );
+  if (!match) return null;
+  return {
+    prefix: match[1],
+    runId: match[2],
+    suffix: match[3] ?? "",
+  };
+}
+
 function parsePrEntries(
   prUrls: string[] | undefined | null
 ): { url: string; number: string }[] {
@@ -1928,76 +1944,105 @@ export function App(): React.ReactElement {
             </div>
           ) : (
             <div className="worktree-grid">
-              {poolWorktrees.map((wt: WorktreeView) => (
-                <div
-                  key={wt.short_name}
-                  className={`worktree-card ${
-                    wt.locked ? "wt-locked" : "wt-free"
-                  }`}
-                >
-                  <div className="wt-card-top">
-                    <span className="wt-name">
-                      {wt.marker ? `${wt.marker} ` : ""}
-                      {wt.short_name}
-                    </span>
-                    <div className="wt-badges">
-                      {wt.is_main && (
-                        <span className="badge badge-grey">
-                          {state.config.use_main_worktree
-                            ? "(main, pooled)"
-                            : "(main)"}
+              {poolWorktrees.map((wt: WorktreeView) => {
+                const parsedLock = wt.locked
+                  ? parseWorktreeLockRunId(wt.locked)
+                  : null;
+                return (
+                  <div
+                    key={wt.short_name}
+                    className={`worktree-card ${
+                      wt.locked ? "wt-locked" : "wt-free"
+                    }`}
+                  >
+                    <div className="wt-card-top">
+                      <span className="wt-name">
+                        {wt.marker ? `${wt.marker} ` : ""}
+                        {wt.short_name}
+                      </span>
+                      <div className="wt-badges">
+                        {wt.is_main && (
+                          <span className="badge badge-grey">
+                            {state.config.use_main_worktree
+                              ? "(main, pooled)"
+                              : "(main)"}
+                          </span>
+                        )}
+                        {wt.attached && (
+                          <span className="badge badge-cyan">👀 attached</span>
+                        )}
+                        <span
+                          className={`badge ${
+                            wt.locked ? "badge-orange" : "badge-green"
+                          }`}
+                        >
+                          {wt.locked ? "🔒 claimed" : "available"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="wt-branch">
+                      {wt.branch ? (
+                        <>
+                          <code>{wt.branch}</code>
+                          {wt.dirty && (
+                            <span className="badge badge-red">dirty</span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="muted-text">
+                          (detached @ {shortSha(wt.head_sha)})
                         </span>
                       )}
-                      {wt.attached && (
-                        <span className="badge badge-cyan">👀 attached</span>
-                      )}
-                      <span
-                        className={`badge ${
-                          wt.locked ? "badge-orange" : "badge-green"
-                        }`}
-                      >
-                        {wt.locked ? "🔒 claimed" : "available"}
-                      </span>
                     </div>
-                  </div>
-                  <div className="wt-branch">
-                    {wt.branch ? (
-                      <>
-                        <code>{wt.branch}</code>
-                        {wt.dirty && (
-                          <span className="badge badge-red">dirty</span>
+                    {wt.locked && (
+                      <div className="wt-lock-reason" title={wt.locked}>
+                        {parsedLock ? (
+                          <>
+                            <span>{parsedLock.prefix}</span>
+                            <button
+                              type="button"
+                              className="btn-link wt-run-link"
+                              title={`Inspect run ${parsedLock.runId}`}
+                              onClick={() => {
+                                setSelection({
+                                  kind: "run",
+                                  id: parsedLock.runId,
+                                });
+                                setMobilePane("detail");
+                              }}
+                            >
+                              {parsedLock.runId}
+                            </button>
+                            {parsedLock.suffix && (
+                              <span>{parsedLock.suffix}</span>
+                            )}
+                          </>
+                        ) : (
+                          wt.locked
                         )}
-                      </>
-                    ) : (
-                      <span className="muted-text">
-                        (detached @ {shortSha(wt.head_sha)})
+                      </div>
+                    )}
+                    <div className="wt-card-footer">
+                      <span className="wt-path" title={wt.path}>
+                        {wt.path}
                       </span>
-                    )}
-                  </div>
-                  {wt.locked && (
-                    <div className="wt-lock-reason" title={wt.locked}>
-                      {wt.locked}
+                      {(Boolean(wt.locked) ||
+                        (!wt.is_main && !wt.is_detached)) && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          disabled={busyAction === `release-${wt.short_name}`}
+                          onClick={() =>
+                            void handleReleaseCep(wt.short_name, wt.dirty)
+                          }
+                        >
+                          Release
+                        </button>
+                      )}
                     </div>
-                  )}
-                  <div className="wt-card-footer">
-                    <span className="wt-path" title={wt.path}>
-                      {wt.path}
-                    </span>
-                    {(Boolean(wt.locked) || (!wt.is_main && !wt.is_detached)) && (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs"
-                        disabled={busyAction === `release-${wt.short_name}`}
-                        onClick={() =>
-                          void handleReleaseCep(wt.short_name, wt.dirty)
-                        }
-                      >
-                        Release
-                      </button>
-                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

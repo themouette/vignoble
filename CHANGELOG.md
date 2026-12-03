@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `vignoble`: make the run ID in `vignoble ui` Cep Worktree Pool lock reasons (`saisonnier:<run_id>` and `saisonnier:resume:<run_id>`) clickable to open that run in the main inspector.
+
 ## [0.5.3] - 2026-12-02
 
 ### Added

@@ -441,6 +441,13 @@ pre {
   text-overflow: ellipsis;
 }
 
+.wt-run-link {
+  padding: 0;
+  font-size: inherit;
+  font-family: var(--font-mono);
+  vertical-align: baseline;
+}
+
 .wt-card-footer {
   display: flex;
   align-items: center;
