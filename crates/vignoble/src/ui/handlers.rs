@@ -984,7 +984,7 @@ fn handle_resume_run(
                 branch: Some(receipt.branch.clone()),
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
-                model: model_override.or_else(|| receipt.model.clone()),
+                model: model_override,
                 continue_from: Some(receipt.run_id.clone()),
                 replace_labels: None,
                 label: Vec::new(),

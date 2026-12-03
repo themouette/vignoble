@@ -227,7 +227,11 @@ pub fn execute_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
-        .or_else(|| parent_receipt.as_ref().and_then(|p| p.model.clone()));
+        .or_else(|| {
+            parent_receipt
+                .as_ref()
+                .and_then(|p| crate::agent::resolve_effective_receipt_model(&ctx.config, p))
+        });
     let continue_from = parent_receipt.as_ref().map(|p| p.run_id.clone());
     let title = match args.title.as_deref() {
         Some(explicit) => normalize_title(Some(explicit)),
@@ -267,6 +271,19 @@ pub fn execute_with_options(
                 parent = latest;
                 if task.paused_stash_sha.is_none() {
                     task.paused_stash_sha = parent.paused_stash_sha.clone();
+                }
+                if args
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    if let Some(effective_model) =
+                        crate::agent::resolve_effective_receipt_model(&ctx.config, &parent)
+                    {
+                        task.model = Some(effective_model);
+                    }
                 }
             }
             if (args.no_tick || args.hold)

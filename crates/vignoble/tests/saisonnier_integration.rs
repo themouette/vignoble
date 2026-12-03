@@ -4078,7 +4078,7 @@ git commit -m "Resume print run"
         env.tmux_socket, inter_receipt.tmux_session
     )));
 
-    // 2. Resuming a `-p` run that already has a non-empty `.log` file does NOT overwrite `.log` with `capture-pane`.
+    // 2. Resuming a `-p` run that already has a non-empty `.log` file preserves prior output and appends `capture-pane` with a separator.
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args(["enqueue", "-b", "feat/print-preserve", "Leave dirty print"])
@@ -4102,7 +4102,7 @@ git commit -m "Resume print run"
         .success();
     assert_eq!(
         fs::read_to_string(&print_run.log_path).unwrap().trim(),
-        "from print run"
+        "from print run\n\n--- Resumed session ---\nInteractive agent line 1\nUnwrapped long line 2 from capture-pane"
     );
 
     // 3. While an interactive run is `Running` with no `.log` file and no `.session.jsonl` events,

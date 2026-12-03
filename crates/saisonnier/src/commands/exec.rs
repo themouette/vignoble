@@ -121,7 +121,18 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         })?
     };
 
-    let raw_prompt = if args.resume || is_interactive {
+    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
+        .and_then(|p| fs::read_to_string(p).ok());
+
+    let raw_prompt = if args.resume {
+        if pre_run_session_raw.is_some() {
+            String::new()
+        } else {
+            fs::read_to_string(&receipt.prompt_file)
+                .ok()
+                .unwrap_or_default()
+        }
+    } else if is_interactive {
         fs::read_to_string(&receipt.prompt_file)
             .ok()
             .unwrap_or_default()
@@ -133,9 +144,6 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             )
         })?
     };
-
-    let pre_run_session_raw = crate::agent::resolve_session_jsonl_path(&ctx.config, &receipt)
-        .and_then(|p| fs::read_to_string(p).ok());
 
     let parent_receipt_and_prompt = receipt
         .continue_from

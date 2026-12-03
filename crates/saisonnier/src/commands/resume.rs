@@ -203,11 +203,25 @@ pub fn execute_with_options_and_program(
 
             let worktrees = list_worktrees(&ctx.git)?;
             let prev_receipt = receipt.clone();
+            let effective_resume_model = if args
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                crate::agent::resolve_effective_receipt_model(&ctx.config, &receipt)
+            } else {
+                None
+            };
             let claimed =
                 select_or_claim_cep_for_resume(ctx, &worktrees, &mut receipt, branch_opts)?;
 
             // Resume mutates the receipt in place and retains start_sha from the initial run.
             // Post-resume status classification compares final end_sha against that original start_sha.
+            if let Some(effective_model) = effective_resume_model {
+                receipt.model = Some(effective_model);
+            }
             receipt.cep = claimed.cep.short_name.clone();
             receipt.seen = true;
             receipt.status = RunStatus::Running;

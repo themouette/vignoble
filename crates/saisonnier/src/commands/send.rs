@@ -127,7 +127,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
                 branch: Some(receipt.branch.clone()),
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
-                model: receipt.model.clone(),
+                model: None,
                 continue_from: Some(receipt.run_id.clone()),
                 replace_labels: Some(receipt.labels.clone()),
                 label: Vec::new(),
