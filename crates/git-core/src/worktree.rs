@@ -272,6 +272,11 @@ pub fn unlock_worktree(git: &GitRunner, path: &Path) -> Result<()> {
     }
 }
 
+pub fn update_worktree_lock_reason(git: &GitRunner, path: &Path, reason: &str) -> Result<()> {
+    unlock_worktree(git, path)?;
+    lock_worktree(git, path, Some(reason))
+}
+
 pub fn remove_worktree(git: &GitRunner, path: &Path, force: bool) -> Result<()> {
     let path_str = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
@@ -928,6 +933,7 @@ pub fn release_worktree_to_pool(
 pub fn extract_saisonnier_run_id(lock_reason: &str) -> Option<&str> {
     let rest = lock_reason
         .strip_prefix("saisonnier:resume:")
+        .or_else(|| lock_reason.strip_prefix("saisonnier:keep:"))
         .or_else(|| lock_reason.strip_prefix("saisonnier:"))?;
     let run_id = match rest.split_once(' ') {
         Some((id, _)) => id,
@@ -937,6 +943,16 @@ pub fn extract_saisonnier_run_id(lock_reason: &str) -> Option<&str> {
         return None;
     }
     Some(run_id)
+}
+
+pub fn is_saisonnier_keep_lock(lock_reason: Option<&str>) -> bool {
+    let Some(reason) = lock_reason else {
+        return false;
+    };
+    if !reason.starts_with("saisonnier:keep:") {
+        return false;
+    }
+    extract_saisonnier_run_id(reason).is_some()
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -1901,5 +1917,82 @@ detached
         assert!(git
             .git(&["rev-parse", "--verify", "--quiet", &ref_name])
             .is_err());
+    }
+
+    #[test]
+    fn test_extract_saisonnier_run_id_keep_lock_and_update_lock_reason() {
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:20261128-0001-a1b2c3 (feat/x)"),
+            Some("20261128-0001-a1b2c3")
+        );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:resume:20261128-0002-d4e5f6 (feat/y)"),
+            Some("20261128-0002-d4e5f6")
+        );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:keep:20261128-0003-f7a8b9 (feat/z)"),
+            Some("20261128-0003-f7a8b9")
+        );
+        assert_eq!(extract_saisonnier_run_id("saisonnier:run-1"), Some("run-1"));
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:resume:run-2"),
+            Some("run-2")
+        );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:keep:run-3"),
+            Some("run-3")
+        );
+        assert_eq!(extract_saisonnier_run_id("saisonnier:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:resume:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:keep:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:keep:../evil"), None);
+        assert_eq!(extract_saisonnier_run_id("manual-lock"), None);
+
+        assert!(is_saisonnier_keep_lock(Some(
+            "saisonnier:keep:20261128-0003-f7a8b9 (feat/z)"
+        )));
+        assert!(is_saisonnier_keep_lock(Some("saisonnier:keep:run-3")));
+        assert!(!is_saisonnier_keep_lock(Some("saisonnier:keep:")));
+        assert!(!is_saisonnier_keep_lock(Some("saisonnier:keep:../evil")));
+        assert!(!is_saisonnier_keep_lock(Some(
+            "saisonnier:20261128-0001-a1b2c3 (feat/x)"
+        )));
+        assert!(!is_saisonnier_keep_lock(Some(
+            "saisonnier:resume:20261128-0002-d4e5f6 (feat/y)"
+        )));
+        assert!(!is_saisonnier_keep_lock(Some("manual-lock")));
+        assert!(!is_saisonnier_keep_lock(None));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        let git = init_test_repo(&repo_dir);
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/keep-lock", true, Some("main")).unwrap();
+
+        lock_worktree(&git, &wt_dir, Some("saisonnier:run-1 (feat/keep-lock)")).unwrap();
+        update_worktree_lock_reason(&git, &wt_dir, "saisonnier:keep:run-1 (feat/keep-lock)")
+            .unwrap();
+        let syrah = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.short_name == "syrah")
+            .unwrap();
+        assert_eq!(
+            syrah.locked.as_deref(),
+            Some("saisonnier:keep:run-1 (feat/keep-lock)")
+        );
+        assert!(is_saisonnier_keep_lock(syrah.locked.as_deref()));
+
+        lock_worktree(&git, &repo_dir, Some("saisonnier:run-main (main)")).unwrap();
+        update_worktree_lock_reason(&git, &repo_dir, "saisonnier:keep:run-main (main)").unwrap();
+        let main_wt = list_worktrees(&git)
+            .unwrap()
+            .into_iter()
+            .find(|w| w.is_main)
+            .unwrap();
+        assert_eq!(
+            main_wt.locked.as_deref(),
+            Some("saisonnier:keep:run-main (main)")
+        );
     }
 }
