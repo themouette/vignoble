@@ -78,17 +78,18 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
             .as_deref()
             .or(task.continue_from.as_deref())
         {
-            let still_referenced = ctx.store.list_tasks().unwrap_or_default().iter().any(|t| {
-                t.paused_from_run.as_deref() == Some(parent_id)
-                    || t.continue_from.as_deref() == Some(parent_id)
-            });
-            if !still_referenced {
+            let still_referenced_by_task =
+                ctx.store.list_tasks().unwrap_or_default().iter().any(|t| {
+                    t.paused_from_run.as_deref() == Some(parent_id)
+                        || t.continue_from.as_deref() == Some(parent_id)
+                });
+            let owned_by_parent_receipt = ctx
+                .store
+                .read_receipt(parent_id)
+                .map(|parent| parent.paused_stash_sha.is_some())
+                .unwrap_or(false);
+            if !still_referenced_by_task && !owned_by_parent_receipt {
                 delete_paused_worktree_ref(&ctx.git, parent_id);
-                if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
-                    if parent.paused_stash_sha.take().is_some() {
-                        let _ = ctx.store.write_receipt(&parent);
-                    }
-                }
             }
         }
         println!(
@@ -164,4 +165,117 @@ pub fn execute(ctx: &ExecutionContext, args: &CancelArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::EffectiveConfig,
+        store::{QueuedTask, RunReceipt, VignobleStore},
+    };
+    use git_core::{
+        worktree::{add_worktree_branch, snapshot_and_clean_worktree},
+        GitRunner,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    fn init_test_repo(repo_dir: &Path) -> GitRunner {
+        fs::create_dir_all(repo_dir).unwrap();
+        let git = GitRunner::new(repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+        git
+    }
+
+    #[test]
+    fn test_cancel_queued_followup_task_preserves_parent_receipt_stash() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        let git = init_test_repo(&repo_dir);
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/dirty-parent", true, Some("main")).unwrap();
+
+        fs::write(wt_dir.join("README.md"), "dirty parent work\n").unwrap();
+        let parent_id = "20261202-010000-parent";
+        let stash_sha = snapshot_and_clean_worktree(&git, &wt_dir, parent_id)
+            .unwrap()
+            .expect("expected parent stash sha");
+        let paused_ref = format!("refs/vignoble/paused/{}", parent_id);
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut parent_receipt =
+            RunReceipt::sample_for_test(parent_id, "syrah", "feat/dirty-parent", RunStatus::Dirty);
+        parent_receipt.paused_stash_sha = Some(stash_sha.clone());
+        store.write_receipt(&parent_receipt).unwrap();
+
+        let mut followup_task =
+            QueuedTask::sample_for_test("20261202-020000-followup", "Continue dirty parent");
+        followup_task.branch = Some("feat/dirty-parent".to_string());
+        followup_task.continue_from = Some(parent_id.to_string());
+        followup_task.paused_stash_sha = Some(stash_sha.clone());
+        store.write_task(&followup_task).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        // 1. Cancelling the follow-up task while parent receipt still owns paused_stash_sha
+        //    preserves both refs/vignoble/paused/<parent_id> and parent.paused_stash_sha.
+        execute(
+            &ctx,
+            &CancelArgs {
+                targets: vec![followup_task.task_id.clone()],
+                ..CancelArgs::default()
+            },
+        )
+        .unwrap();
+
+        assert!(store.list_tasks().unwrap().is_empty());
+        assert_eq!(
+            git.git(&["rev-parse", "--verify", &paused_ref]).unwrap(),
+            stash_sha
+        );
+        assert_eq!(
+            store.read_receipt(parent_id).unwrap().paused_stash_sha,
+            Some(stash_sha.clone())
+        );
+
+        // 2. When parent receipt no longer owns the stash (or is removed), cancelling the last
+        //    referencing queued task cleans up refs/vignoble/paused/<parent_id>.
+        store.remove_receipt(parent_id).unwrap();
+
+        let mut orphan_task =
+            QueuedTask::sample_for_test("20261202-030000-orphan", "Orphan continuation");
+        orphan_task.paused_from_run = Some(parent_id.to_string());
+        orphan_task.paused_stash_sha = Some(stash_sha);
+        store.write_task(&orphan_task).unwrap();
+
+        execute(
+            &ctx,
+            &CancelArgs {
+                targets: vec![orphan_task.task_id.clone()],
+                ..CancelArgs::default()
+            },
+        )
+        .unwrap();
+
+        assert!(store.list_tasks().unwrap().is_empty());
+        assert!(git
+            .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
+            .is_err());
+    }
 }

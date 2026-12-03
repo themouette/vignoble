@@ -8603,7 +8603,7 @@ sleep 60
     assert!(syrah_wt.locked.is_none());
     assert!(!git_core::worktree::is_worktree_dirty(&env.git(), &syrah_wt.path).unwrap());
 
-    // Cancel the held continuation task by the paused `run_id` and verify the stash ref is deleted.
+    // Cancel the held continuation task by the paused `run_id` and verify the paused receipt's stash ref is preserved.
     env.cmd()
         .args(["cancel", &paused.run_id])
         .assert()
@@ -8613,7 +8613,13 @@ sleep 60
     assert!(env
         .git()
         .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
-        .is_err());
+        .is_ok());
+    assert!(env
+        .store()
+        .read_receipt(&paused.run_id)
+        .unwrap()
+        .paused_stash_sha
+        .is_some());
 }
 
 #[test]
