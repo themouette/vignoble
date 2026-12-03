@@ -9110,3 +9110,472 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
             "does not have a live tmux session",
         ));
 }
+
+#[test]
+fn test_reconcile_released_receipt_branch_preserves_dirty_status_when_paused_stash_exists() {
+    let env = TestEnv::setup(&["syrah"]);
+    let syrah_path = env.cep_path("syrah");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // Create a branch with a new commit AND uncommitted changes, locked by a Dirty receipt
+    // where `paused_stash_sha` is initially `None` and `end_sha` is `start_sha`.
+    let run_id = "20261202-100000-dirty-stash".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/dirty-force-release"]);
+    fs::write(syrah_path.join("committed.txt"), "committed work\n").unwrap();
+    run_git(&syrah_path, &["add", "committed.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Commit before dirty stop"]);
+    let commit_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    assert_ne!(commit_sha, start_sha);
+
+    fs::write(
+        syrah_path.join("uncommitted.txt"),
+        "stashed on force release\n",
+    )
+    .unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/dirty-force-release)", run_id)),
+    )
+    .unwrap();
+
+    let receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: run_id.clone(),
+        task_id: "20261202-100000-task".to_string(),
+        title: Some("Dirty force-released run".to_string()),
+        cep: "syrah".to_string(),
+        branch: "feat/dirty-force-release".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha,
+        end_sha: None,
+        profile: "pi".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&run_id),
+        log_path: env.store().log_path(&run_id),
+        session_path: env.store().session_path(&run_id),
+        session_id: "00000000-0000-4000-8000-000000000601".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-02T10:00:00Z".to_string(),
+        finished_at: Some("2026-12-02T10:01:00Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Dirty,
+        summary: Some("Stopped with uncommitted changes".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&receipt).unwrap();
+
+    // Force-release `syrah`: snapshots `uncommitted.txt` to `refs/vignoble/paused/<run_id>` and cleans `syrah`.
+    env.cep_cmd()
+        .args(["release", "-f", "--no-tick", "syrah"])
+        .assert()
+        .success();
+
+    let paused_ref = format!("refs/vignoble/paused/{}", run_id);
+    let expected_stash_sha = env
+        .git()
+        .git(&["rev-parse", "--verify", &paused_ref])
+        .unwrap();
+
+    // Reconciling via `saisonnier list` backfills `paused_stash_sha` and preserves `RunStatus::Dirty`
+    // (does not flip to `Completed` even though `feat/dirty-force-release` advanced past `start_sha`).
+    env.cmd().arg("list").assert().success();
+
+    let reconciled = env.store().read_receipt(&run_id).unwrap();
+    assert_eq!(reconciled.status, RunStatus::Dirty);
+    assert_eq!(
+        reconciled.paused_stash_sha.as_deref(),
+        Some(expected_stash_sha.as_str())
+    );
+}
+
+#[test]
+fn test_find_free_ceps_skips_dirty_unlocked_worktree_without_stashing_human_edits() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+printf "%s\n" "$SAISONNIER_PROMPT" > task-done.txt
+git add task-done.txt
+git commit -q -m "Complete $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+
+    // Put uncommitted human edits in unlocked `syrah`.
+    fs::write(syrah_path.join("README.md"), "human edit in syrah\n").unwrap();
+    fs::write(syrah_path.join("human-notes.txt"), "do not touch\n").unwrap();
+
+    // Also lock `merlot` temporarily on `feat/busy-branch` to verify branch collision skipping.
+    run_git(&merlot_path, &["checkout", "-b", "feat/busy-branch"]);
+    run_git(&merlot_path, &["checkout", "--detach"]);
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["enqueue", "-b", "feat/clean-merlot", "Run on clean merlot"])
+        .assert()
+        .success();
+
+    // `syrah` was skipped without stashing or wiping the human edits; `merlot` ran the task.
+    assert_eq!(
+        fs::read_to_string(syrah_path.join("README.md")).unwrap(),
+        "human edit in syrah\n"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_path.join("human-notes.txt")).unwrap(),
+        "do not touch\n"
+    );
+    assert!(env.git().git(&["stash", "list"]).unwrap().trim().is_empty());
+
+    let receipt = env
+        .store()
+        .find_receipt_by_branch("feat/clean-merlot")
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.status, RunStatus::Completed);
+    assert_eq!(receipt.cep, "merlot");
+
+    // Verify branch collision guard: if a ready task targets a branch checked out in a locked worktree,
+    // `tick` skips the colliding task and still runs subsequent non-colliding tasks.
+    fs::remove_file(syrah_path.join("human-notes.txt")).unwrap();
+    run_git(&syrah_path, &["checkout", "--", "README.md"]);
+    run_git(&syrah_path, &["checkout", "-b", "feat/locked-branch"]);
+    lock_worktree(&env.git(), &syrah_path, Some("manual-lock")).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/locked-branch",
+            "Colliding branch task",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/non-colliding",
+            "Non-colliding task",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .arg("tick")
+        .assert()
+        .success();
+
+    let non_colliding = env
+        .store()
+        .find_receipt_by_branch("feat/non-colliding")
+        .unwrap()
+        .unwrap();
+    assert_eq!(non_colliding.status, RunStatus::Completed);
+    assert_eq!(non_colliding.cep, "merlot");
+
+    let remaining = env.store().list_tasks().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].branch.as_deref(), Some("feat/locked-branch"));
+}
+
+#[test]
+fn test_tick_reserves_parent_cep_for_continuation_ahead_of_older_backlog_task() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+printf "%s\n" "$SAISONNIER_CEP" >> cep-history.txt
+git add cep-history.txt
+git commit -q -m "Run on $SAISONNIER_CEP"
+'''
+"#,
+    );
+
+    // 1. Complete an initial parent run on `syrah`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "-b",
+            "feat/parent-affinity",
+            "Initial parent turn",
+        ])
+        .assert()
+        .success();
+
+    let parent_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/parent-affinity")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent_receipt.status, RunStatus::Completed);
+    let parent_cep = parent_receipt.cep.clone();
+    let other_cep = if parent_cep == "syrah" {
+        "merlot"
+    } else {
+        "syrah"
+    };
+
+    // 2. Enqueue an older backlog task FIRST (`--no-tick`), then enqueue a continuation task for `parent_receipt` (`--no-tick`).
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/older-backlog",
+            "Older backlog task",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--continue-from",
+            &parent_receipt.run_id,
+            "Continuation task that wants parent cep",
+        ])
+        .assert()
+        .success();
+
+    let queued = env.store().list_tasks().unwrap();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].branch.as_deref(), Some("feat/older-backlog"));
+    assert_eq!(
+        queued[1].continue_from.as_deref(),
+        Some(parent_receipt.run_id.as_str())
+    );
+
+    // 3. Run `saisonnier tick --inline`:
+    //    `parent_cep` (which is first in `free_ceps`) is reserved for the continuation task (`queued[1]`),
+    //    while the older backlog task (`queued[0]`) is assigned `other_cep`.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .arg("tick")
+        .assert()
+        .success();
+
+    let backlog_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/older-backlog")
+        .unwrap()
+        .unwrap();
+    assert_eq!(backlog_receipt.status, RunStatus::Completed);
+    assert_eq!(backlog_receipt.cep, other_cep);
+
+    let cont_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/parent-affinity")
+        .unwrap()
+        .unwrap();
+    assert_ne!(cont_receipt.run_id, parent_receipt.run_id);
+    assert_eq!(cont_receipt.status, RunStatus::Completed);
+    assert_eq!(cont_receipt.cep, parent_cep);
+}
+
+#[test]
+fn test_tick_in_place_handoff_succeeds_when_free_ceps_is_empty() {
+    let env = TestEnv::setup(&["syrah"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+grep -q "dirty parent work" wip.txt
+printf "completed in-place handoff\n" >> wip.txt
+git add wip.txt
+git commit -q -m "Finish in-place handoff on syrah"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+    let parent_id = "20261202-110000-locked-parent".to_string();
+    let lock_reason = format!("saisonnier:{} (feat/in-place-only)", parent_id);
+
+    run_git(&syrah_path, &["checkout", "-b", "feat/in-place-only"]);
+    fs::write(syrah_path.join("wip.txt"), "dirty parent work\n").unwrap();
+    lock_worktree(&env.git(), &syrah_path, Some(&lock_reason)).unwrap();
+
+    let parent_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: parent_id.clone(),
+        task_id: "20261202-110000-task".to_string(),
+        title: Some("Locked dirty parent".to_string()),
+        cep: "syrah".to_string(),
+        branch: "feat/in-place-only".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha,
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&parent_id),
+        log_path: env.store().log_path(&parent_id),
+        session_path: env.store().session_path(&parent_id),
+        session_id: "00000000-0000-4000-8000-000000000701".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-02T11:00:00Z".to_string(),
+        finished_at: Some("2026-12-02T11:01:00Z".to_string()),
+        exit_code: Some(1),
+        status: RunStatus::Failed,
+        summary: Some("Failed with locked dirty worktree".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&parent_receipt).unwrap();
+
+    // Stage a continuation task with a broken branch checkout first to verify lock rollback on mid-handoff failure:
+    // create a conflicting branch checked out in main repo so checking out `main` in `syrah` fails, and verify `lock_reason` is restored.
+    let bad_task = saisonnier::store::QueuedTask {
+        schema_version: SCHEMA_VERSION,
+        task_id: "20261202-110100-bad-handoff".to_string(),
+        created_at: "2026-12-02T11:01:00Z".to_string(),
+        title: None,
+        prompt: "Try invalid base checkout".to_string(),
+        branch: Some("feat/new-branch-from-missing-base".to_string()),
+        base: Some("refs/heads/nonexistent-base-ref".to_string()),
+        profile: Some("worker".to_string()),
+        model: None,
+        continue_from: Some(parent_id.clone()),
+        labels: Default::default(),
+        hold: false,
+        interactive: false,
+        paused_stash_sha: None,
+        paused_from_run: None,
+    };
+    env.store().write_task(&bad_task).unwrap();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .arg("tick")
+        .assert()
+        .failure();
+
+    let syrah_after_fail = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert_eq!(
+        syrah_after_fail.locked.as_deref(),
+        Some(lock_reason.as_str()),
+        "expected parent lock reason to be restored after failed in-place handoff"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_path.join("wip.txt")).unwrap(),
+        "dirty parent work\n"
+    );
+    env.store().remove_task(&bad_task.task_id).unwrap();
+
+    // Now enqueue a valid continuation task and run `tick`:
+    // `free_ceps` is empty (`syrah` is locked by `parent_id`), yet in-place handoff claims `syrah` and completes.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_id,
+            "Continue in-place on syrah when free_ceps is empty",
+        ])
+        .assert()
+        .success();
+
+    let cont_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/in-place-only")
+        .unwrap()
+        .unwrap();
+    assert_ne!(cont_receipt.run_id, parent_id);
+    assert_eq!(cont_receipt.status, RunStatus::Completed);
+    assert_eq!(cont_receipt.cep, "syrah");
+
+    // Verify `enqueue --hold --continue-from` on a finished parent that still owns a dirty locked worktree:
+    // snapshots the dirty worktree to `refs/vignoble/paused/<run_id>`, unlocks the worktree into the pool,
+    // and populates `paused_stash_sha` on both parent receipt and held task.
+    let hold_parent_id = "20261202-110200-hold-parent".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/hold-parent-dirty"]);
+    fs::write(syrah_path.join("hold-wip.txt"), "hold parent dirty\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/hold-parent-dirty)",
+            hold_parent_id
+        )),
+    )
+    .unwrap();
+    let hold_parent_receipt = RunReceipt {
+        run_id: hold_parent_id.clone(),
+        task_id: "20261202-110200-task".to_string(),
+        branch: "feat/hold-parent-dirty".to_string(),
+        status: RunStatus::Dirty,
+        ..parent_receipt
+    };
+    env.store().write_receipt(&hold_parent_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--hold",
+            "--continue-from",
+            &hold_parent_id,
+            "Held continuation from dirty locked parent",
+        ])
+        .assert()
+        .success();
+
+    let updated_hold_parent = env.store().read_receipt(&hold_parent_id).unwrap();
+    assert!(
+        updated_hold_parent.paused_stash_sha.is_some(),
+        "expected parent paused_stash_sha to be populated on enqueue --hold"
+    );
+    let held_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(held_tasks.len(), 1);
+    assert_eq!(
+        held_tasks[0].paused_stash_sha,
+        updated_hold_parent.paused_stash_sha
+    );
+    let syrah_after_hold_enqueue = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(
+        syrah_after_hold_enqueue.locked.is_none(),
+        "expected syrah to be unlocked into the pool when continuation is enqueued with --hold"
+    );
+}

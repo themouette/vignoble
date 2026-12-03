@@ -29,7 +29,7 @@ use saisonnier::{
         reconcile_running_receipts,
         resume::{self, ResumeArgs},
         tick::{self, TickArgs},
-        try_release_run_worktree, ExecutionContext as SaisonnierContext,
+        ExecutionContext as SaisonnierContext,
     },
     store::{
         format_unix_millis_iso8601_utc, now_unix_secs, parse_iso8601_utc_secs, parse_label_spec,
@@ -950,19 +950,6 @@ fn handle_resume_run(
                 anyhow::anyhow!("Provide a follow-up prompt to continue the run autonomously")
             })?
             .to_string();
-
-        // Release a clean worktree held by this finished run so the follow-up task can claim it.
-        let _ = try_release_run_worktree(ctx, &receipt, false);
-        if let Ok(tasks) = ctx.store.list_tasks() {
-            for existing in tasks {
-                if existing.hold
-                    && (existing.paused_from_run.as_deref() == Some(receipt.run_id.as_str())
-                        || existing.continue_from.as_deref() == Some(receipt.run_id.as_str()))
-                {
-                    let _ = ctx.store.remove_task(&existing.task_id);
-                }
-            }
-        }
 
         enqueue::execute(
             ctx,

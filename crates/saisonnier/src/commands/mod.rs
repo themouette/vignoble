@@ -29,7 +29,7 @@ pub use git_core::worktree::extract_saisonnier_run_id;
 use git_core::{
     worktree::{
         is_worktree_dirty, list_agent_markers, list_worktrees, release_worktree_to_pool,
-        set_agent_marker, worktree_head_sha,
+        resolve_paused_stash_commit, set_agent_marker, worktree_head_sha,
     },
     GitRunner,
 };
@@ -207,10 +207,24 @@ pub fn reconcile_running_receipts_with_inline(
                 orphaned_released = true;
             }
 
+            let mut stash_backfilled = false;
+            if matches!(
+                receipt.status,
+                RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed
+            ) && receipt.paused_stash_sha.is_none()
+                && find_worktree_owned_by_run(&worktrees, &receipt).is_none()
+            {
+                if let Some(stash_sha) = resolve_paused_stash_commit(&ctx.git, &receipt.run_id) {
+                    receipt.paused_stash_sha = Some(stash_sha);
+                    ctx.store.write_receipt(&receipt)?;
+                    stash_backfilled = true;
+                }
+            }
+
             let prev_status = receipt.status;
             let branch_updated =
                 reconcile_released_receipt_branch(ctx, &worktrees, &all_receipts, &mut receipt)?;
-            if branch_updated || orphaned_released {
+            if branch_updated || orphaned_released || stash_backfilled {
                 reconciled += 1;
             }
             if branch_updated
@@ -986,6 +1000,12 @@ pub(crate) fn reconcile_crashed_worktree(
     receipt: &mut crate::store::RunReceipt,
 ) {
     let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) else {
+        if receipt.paused_stash_sha.is_none() {
+            if let Some(stash_sha) = resolve_paused_stash_commit(&ctx.git, &receipt.run_id) {
+                receipt.paused_stash_sha = Some(stash_sha);
+                let _ = ctx.store.write_receipt(receipt);
+            }
+        }
         return;
     };
     if is_receipt_process_alive(receipt) {
@@ -1087,6 +1107,7 @@ fn reconcile_released_receipt_branch(
     if matches!(receipt.status, RunStatus::Paused | RunStatus::Cancelled)
         || receipt.status != RunStatus::Dirty
         || receipt.paused_stash_sha.is_some()
+        || resolve_paused_stash_commit(&ctx.git, &receipt.run_id).is_some()
     {
         return Ok(false);
     }

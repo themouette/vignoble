@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `vignoble`: Add active-run hold controls (**"⏸ Hold & Release Cep"** and **"⏸ Hold Now"**), `POST /api/runs/<id>/hold` (and `/pause`), `"⏸ paused"` status badge and filter chip, and stashed diff review (`git stash show --include-untracked`) in `vignoble ui`.
 - `saisonnier` / `vignoble`: Support pausing active workers with `saisonnier hold` (alias `saisonnier pause`, `--now` / `--immediate`, `--timeout <secs>`, `--no-tick`), snapshotting uncommitted staged, unstaged, and untracked changes to `refs/vignoble/paused/<run_id>`, releasing the `cep` worktree back to the pool, re-queuing a held continuation task, and restoring the worktree snapshot and agent session across `cep` worktrees on `saisonnier unhold` or `saisonnier resume`.
 
+### Fixed
+- `cep` / `saisonnier` / `vignoble`: synchronize worktree stash operations via `<git-common-dir>/vignoble/stash.lock`, snapshot dirty `saisonnier` worktrees to `refs/vignoble/paused/<run_id>` and stash dirty manual worktrees to `refs/stash` on `cep release -f` (without `--keep-branch`), backfill `paused_stash_sha` and preserve `dirty` status when a paused stash exists, filter dirty unlocked worktrees in `find_free_ceps`, reserve `parent.cep` for ready continuation tasks ahead of FIFO backlog tasks, and perform continuation enqueue mutations atomically under `tick.lock`.
+
 ## [0.5.4] - 2026-12-03
 
 ### Added
