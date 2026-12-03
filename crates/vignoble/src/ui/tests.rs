@@ -2651,12 +2651,13 @@ run = "true"
     assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
     let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
     assert_eq!(enq_json["ok"], json!(true));
-    assert!(enq_json["message"]
-        .as_str()
-        .unwrap()
-        .contains("tick warning:"));
     let queued = enq_json["state"]["queued"].as_array().unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0]["title"], json!("Task With Bad Base"));
     assert_eq!(queued[0]["branch"], json!("feat/bad-base"));
+    assert_eq!(queued[0]["hold"], json!(true));
+    assert!(queued[0]["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("nonexistent-base-ref"));
 }

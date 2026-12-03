@@ -514,3 +514,48 @@ pub fn execute_unhold(ctx: &ExecutionContext, args: &UnholdArgs) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_execute_unhold_clears_hold_and_last_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let store =
+            crate::store::VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut task = QueuedTask::sample_for_test("20261202-0001-held", "Fix issue");
+        task.hold = true;
+        task.last_error = Some("Unknown profile 'bogus'".to_string());
+        store.write_task(&task).unwrap();
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: crate::config::EffectiveConfig::default(),
+        };
+
+        execute_unhold(
+            &ctx,
+            &UnholdArgs {
+                targets: vec![task.task_id.clone()],
+                no_tick: true,
+                ..UnholdArgs::default()
+            },
+        )
+        .unwrap();
+
+        let updated = store.find_task(&task.task_id).unwrap().unwrap();
+        assert!(!updated.hold);
+        assert_eq!(updated.last_error, None);
+    }
+}

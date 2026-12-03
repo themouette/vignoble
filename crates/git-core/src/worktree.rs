@@ -1860,4 +1860,46 @@ detached
         let paused_refs = git.git(&["for-each-ref", "refs/vignoble/paused"]).unwrap();
         assert!(paused_refs.trim().is_empty());
     }
+
+    #[test]
+    fn test_apply_paused_worktree_snapshot_preserves_ref_until_deleted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        let git = init_test_repo(&repo_dir);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        crate::refs::tests::run_git(&repo_dir, &["add", "README.md"]);
+        crate::refs::tests::run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let wt_dir = tmp.path().join("syrah");
+        add_worktree_branch(&git, &wt_dir, "feat/apply-only", true, Some("main")).unwrap();
+
+        std::fs::write(wt_dir.join("README.md"), "stashed edit\n").unwrap();
+        std::fs::write(wt_dir.join("notes.txt"), "untracked note\n").unwrap();
+
+        let run_id = "20261202-0001-apply";
+        let ref_name = format!("refs/vignoble/paused/{}", run_id);
+        let stash_sha = snapshot_and_clean_worktree(&git, &wt_dir, run_id)
+            .unwrap()
+            .expect("expected stash sha");
+        assert!(!is_worktree_dirty(&git, &wt_dir).unwrap());
+
+        assert!(apply_paused_worktree_snapshot(&git, &wt_dir, run_id, Some(&stash_sha)).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("README.md")).unwrap(),
+            "stashed edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("notes.txt")).unwrap(),
+            "untracked note\n"
+        );
+        assert_eq!(
+            git.git(&["rev-parse", "--verify", &ref_name]).unwrap(),
+            stash_sha
+        );
+
+        delete_paused_worktree_ref(&git, run_id);
+        assert!(git
+            .git(&["rev-parse", "--verify", "--quiet", &ref_name])
+            .is_err());
+    }
 }

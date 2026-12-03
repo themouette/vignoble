@@ -831,3 +831,452 @@ fn avoid_git_ref_prefix_collision(git: &git_core::GitRunner, candidate: &str) ->
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CommandSpec, EffectiveConfig, ProfileConfig};
+    use crate::store::VignobleStore;
+    use git_core::worktree::{
+        add_worktree_branch, add_worktree_detached, snapshot_and_clean_worktree,
+    };
+    use git_core::GitRunner;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn setup_test_context() -> (tempfile::TempDir, PathBuf, ExecutionContext) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut config = EffectiveConfig {
+            default_profile: Some("test-fast".to_string()),
+            ..EffectiveConfig::default()
+        };
+        config.profiles.insert(
+            "test-fast".to_string(),
+            ProfileConfig {
+                run: Some(CommandSpec::Shell("echo ok".to_string())),
+                ..ProfileConfig::default()
+            },
+        );
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root: repo_dir.clone(),
+            repo_name: "my-repo".to_string(),
+            store,
+            config,
+        };
+        (tmp, repo_dir, ctx)
+    }
+
+    fn make_receipt(
+        store: &VignobleStore,
+        run_id: &str,
+        cep: &str,
+        branch: &str,
+        status: RunStatus,
+    ) -> RunReceipt {
+        RunReceipt {
+            prompt_file: store.prompt_path(run_id),
+            log_path: store.log_path(run_id),
+            session_path: store.session_path(run_id),
+            ..RunReceipt::sample_for_test(run_id, cep, branch, status)
+        }
+    }
+
+    #[test]
+    fn test_tick_defers_transient_branch_collisions_and_runs_subsequent_ready_tasks() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_detached(&ctx.git, &syrah_dir, Some("main")).unwrap();
+
+        let merlot_dir = tmp.path().join("merlot");
+        add_worktree_branch(&ctx.git, &merlot_dir, "feat/locked", true, Some("main")).unwrap();
+        lock_worktree(&ctx.git, &merlot_dir, Some("manual-lock")).unwrap();
+
+        let pinot_dir = tmp.path().join("pinot");
+        add_worktree_branch(&ctx.git, &pinot_dir, "feat/dirty", true, Some("main")).unwrap();
+        fs::write(pinot_dir.join("dirty.txt"), "dirty\n").unwrap();
+
+        let t_locked = QueuedTask {
+            branch: Some("feat/locked".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0001-locked", "Task on locked branch")
+        };
+        let t_dirty = QueuedTask {
+            branch: Some("feat/dirty".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-dirty", "Task on dirty branch")
+        };
+        let t_main = QueuedTask {
+            branch: Some("main".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0003-main", "Task on main branch")
+        };
+        let t_ready = QueuedTask {
+            branch: Some("feat/ready".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0004-ready", "Task on free branch")
+        };
+        for task in [&t_locked, &t_dirty, &t_main, &t_ready] {
+            ctx.store.write_task(task).unwrap();
+        }
+
+        execute(
+            &ctx,
+            &TickArgs {
+                inline: true,
+                ..TickArgs::default()
+            },
+        )
+        .unwrap();
+
+        for deferred_id in [&t_locked.task_id, &t_dirty.task_id, &t_main.task_id] {
+            let task = ctx.store.find_task(deferred_id).unwrap().unwrap();
+            assert!(!task.hold);
+            assert_eq!(task.last_error, None);
+        }
+        assert!(ctx.store.find_task(&t_ready.task_id).unwrap().is_none());
+        let receipt = ctx
+            .store
+            .find_receipt_by_task_id(&t_ready.task_id)
+            .unwrap()
+            .expect("expected receipt for ready task");
+        assert_eq!(receipt.branch, "feat/ready");
+    }
+
+    #[test]
+    fn test_tick_auto_detaches_clean_unlocked_linked_cep_holding_target_branch() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_detached(&ctx.git, &syrah_dir, Some("main")).unwrap();
+
+        let merlot_dir = tmp.path().join("merlot");
+        add_worktree_branch(&ctx.git, &merlot_dir, "feat/shared", true, Some("main")).unwrap();
+
+        let worktrees = list_worktrees(&ctx.git).unwrap();
+        let syrah_wt = worktrees
+            .iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap()
+            .clone();
+        assert!(!has_blocking_branch_collision(
+            &ctx.git,
+            &worktrees,
+            Some("feat/shared"),
+            &syrah_wt,
+            &HashSet::new(),
+        ));
+
+        let task = QueuedTask {
+            branch: Some("feat/shared".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0001-shared", "Claim shared branch")
+        };
+        ctx.store.write_task(&task).unwrap();
+
+        let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
+        commit_claimed_task(&ctx, &claimed).unwrap();
+
+        let after_worktrees = list_worktrees(&ctx.git).unwrap();
+        let merlot_after = after_worktrees
+            .iter()
+            .find(|wt| wt.short_name == "merlot")
+            .unwrap();
+        let syrah_after = after_worktrees
+            .iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        assert_eq!(merlot_after.head, WorktreeHead::Detached);
+        assert_eq!(syrah_after.branch_name(), Some("feat/shared"));
+    }
+
+    #[test]
+    fn test_claim_and_prepare_recreates_deleted_continuation_branch_at_parent_end_sha() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+        let base_sha = ctx.git.git(&["rev-parse", "main"]).unwrap();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/cont", true, Some("main")).unwrap();
+        fs::write(syrah_dir.join("feature.txt"), "parent commit work\n").unwrap();
+        let syrah_str = syrah_dir.to_string_lossy();
+        ctx.git
+            .git(&["-C", syrah_str.as_ref(), "add", "feature.txt"])
+            .unwrap();
+        ctx.git
+            .git(&["-C", syrah_str.as_ref(), "commit", "-m", "parent commit"])
+            .unwrap();
+        let end_sha = worktree_head_sha(&ctx.git, &syrah_dir).unwrap();
+        assert_ne!(end_sha, base_sha);
+
+        detach_worktree_head(&ctx.git, &syrah_dir).unwrap();
+        ctx.git.git(&["branch", "-D", "feat/cont"]).unwrap();
+        assert!(!ctx.git.branch_exists("feat/cont", None));
+
+        let parent_id = "20261202-0001-parent";
+        let mut parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/cont",
+            RunStatus::Completed,
+        );
+        parent_receipt.base = Some("main".to_string());
+        parent_receipt.start_sha = base_sha;
+        parent_receipt.end_sha = Some(end_sha.clone());
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let cont_task = QueuedTask {
+            branch: Some("feat/cont".to_string()),
+            base: Some("main".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-cont", "Continue parent work")
+        };
+        ctx.store.write_task(&cont_task).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        let claimed = claim_and_prepare_task(&ctx, &cont_task, &syrah_wt, true, None).unwrap();
+        assert_eq!(claimed.receipt.branch, "feat/cont");
+        assert_eq!(claimed.receipt.start_sha, end_sha);
+        assert_eq!(ctx.git.git(&["rev-parse", "feat/cont"]).unwrap(), end_sha);
+    }
+
+    #[test]
+    fn test_tick_holds_failing_task_preserves_paused_stash_and_continues_loop() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/paused", true, Some("main")).unwrap();
+        fs::write(syrah_dir.join("README.md"), "paused tracked edit\n").unwrap();
+        fs::write(syrah_dir.join("wip.txt"), "paused untracked file\n").unwrap();
+
+        let parent_id = "20261202-0001-paused";
+        let stash_sha = snapshot_and_clean_worktree(&ctx.git, &syrah_dir, parent_id)
+            .unwrap()
+            .expect("expected paused stash sha");
+        detach_worktree_head(&ctx.git, &syrah_dir).unwrap();
+
+        let mut parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/paused",
+            RunStatus::Paused,
+        );
+        parent_receipt.paused_stash_sha = Some(stash_sha.clone());
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+
+        let rollback_task = QueuedTask {
+            branch: Some("feat/paused".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            paused_from_run: Some(parent_id.to_string()),
+            paused_stash_sha: Some(stash_sha.clone()),
+            ..QueuedTask::sample_for_test("20261202-0002-rollback", "Resume paused work")
+        };
+        ctx.store.write_task(&rollback_task).unwrap();
+
+        let claimed = claim_and_prepare_task(&ctx, &rollback_task, &syrah_wt, true, None).unwrap();
+        assert!(claimed.applied_stash);
+        assert!(is_worktree_dirty(&ctx.git, &syrah_dir).unwrap());
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+
+        rollback_claimed_worktree(
+            &ctx,
+            &syrah_wt,
+            &claimed.receipt.run_id,
+            claimed.prior_lock.as_deref(),
+            claimed.applied_stash,
+        );
+        assert!(!is_worktree_dirty(&ctx.git, &syrah_dir).unwrap());
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+        assert_eq!(
+            ctx.store
+                .read_receipt(parent_id)
+                .unwrap()
+                .paused_stash_sha
+                .as_deref(),
+            Some(stash_sha.as_str())
+        );
+        ctx.store.remove_task(&rollback_task.task_id).unwrap();
+
+        let t_bad_profile = QueuedTask {
+            branch: Some("feat/paused".to_string()),
+            profile: Some("unknown-profile".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            paused_from_run: Some(parent_id.to_string()),
+            paused_stash_sha: Some(stash_sha.clone()),
+            ..QueuedTask::sample_for_test("20261202-0003-bad-profile", "Fail on unknown profile")
+        };
+        let t_bad_base = QueuedTask {
+            branch: Some("feat/new-branch".to_string()),
+            base: Some("refs/heads/nonexistent-base".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0004-bad-base", "Fail on missing base")
+        };
+        let t_good = QueuedTask {
+            branch: Some("feat/good".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0005-good", "Succeed after failures")
+        };
+        for task in [&t_bad_profile, &t_bad_base, &t_good] {
+            ctx.store.write_task(task).unwrap();
+        }
+
+        execute(
+            &ctx,
+            &TickArgs {
+                inline: true,
+                ..TickArgs::default()
+            },
+        )
+        .unwrap();
+
+        let held_profile = ctx
+            .store
+            .find_task(&t_bad_profile.task_id)
+            .unwrap()
+            .unwrap();
+        assert!(held_profile.hold);
+        assert!(held_profile
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Unknown profile 'unknown-profile'")));
+
+        let held_base = ctx.store.find_task(&t_bad_base.task_id).unwrap().unwrap();
+        assert!(held_base.hold);
+        assert!(held_base
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("does not resolve to a valid commit")));
+
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+        assert!(ctx.store.find_task(&t_good.task_id).unwrap().is_none());
+        let good_receipt = ctx
+            .store
+            .find_receipt_by_task_id(&t_good.task_id)
+            .unwrap()
+            .expect("expected receipt for good task");
+        assert_eq!(good_receipt.status, RunStatus::NoChanges);
+    }
+
+    #[test]
+    fn test_rollback_claimed_worktree_in_place_handoff_restores_prior_lock_and_preserves_dirty_files(
+    ) {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/in-place", true, Some("main")).unwrap();
+        let parent_id = "20261202-0001-inplace";
+        let prior_lock_reason = format!("saisonnier:{} (feat/in-place)", parent_id);
+        lock_worktree(&ctx.git, &syrah_dir, Some(&prior_lock_reason)).unwrap();
+
+        fs::write(syrah_dir.join("README.md"), "parent dirty tracked\n").unwrap();
+        fs::write(syrah_dir.join("untracked.txt"), "parent dirty untracked\n").unwrap();
+
+        let parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/in-place",
+            RunStatus::Dirty,
+        );
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let task = QueuedTask {
+            branch: Some("feat/in-place".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-child", "Continue in-place")
+        };
+        ctx.store.write_task(&task).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
+        assert!(!claimed.applied_stash);
+        assert_eq!(
+            claimed.prior_lock.as_deref(),
+            Some(prior_lock_reason.as_str())
+        );
+
+        rollback_claimed_worktree(
+            &ctx,
+            &syrah_wt,
+            &claimed.receipt.run_id,
+            claimed.prior_lock.as_deref(),
+            claimed.applied_stash,
+        );
+
+        let after_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        assert_eq!(after_wt.locked.as_deref(), Some(prior_lock_reason.as_str()));
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join("README.md")).unwrap(),
+            "parent dirty tracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join("untracked.txt")).unwrap(),
+            "parent dirty untracked\n"
+        );
+        assert_eq!(
+            get_agent_marker(&ctx.git, "syrah").as_deref(),
+            Some(AGENT_WARNING_SYMBOL)
+        );
+        assert!(ctx
+            .store
+            .find_receipt(&claimed.receipt.run_id)
+            .unwrap()
+            .is_none());
+    }
+}
