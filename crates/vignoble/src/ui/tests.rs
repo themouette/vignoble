@@ -2129,3 +2129,69 @@ echo "uncommitted worker edit" >> README.md
         .contains("uncommitted worker edit"));
     assert_eq!(fs::read(&index_lock).unwrap(), b"active-index-lock");
 }
+
+#[test]
+fn test_ui_server_enqueue_succeeds_when_auto_tick_fails() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("my-repo");
+    init_repo(&repo_dir);
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = "true"
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+    run_git(&repo_dir, &["add", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "-m", "Add config"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(repo_dir.clone(), false, "enq-tick-token".to_string(), port);
+    state.tmux_program = PathBuf::from("/nonexistent-vignoble-tmux-binary");
+    let server_state = Arc::new(state);
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("enq-tick-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    // Enqueue a task whose `base` ref does not exist so `tick` fails during branch checkout
+    // after the task is already written to the queue. The API still returns 200 OK with the
+    // queued task in `state.queued` so the UI closes the enqueue modal instead of duplicating tasks.
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("enq-tick-token"),
+        Some(&json!({
+            "title": "Task With Bad Base",
+            "prompt": "Test enqueue when tick checkout fails",
+            "branch": "feat/bad-base",
+            "base": "nonexistent-base-ref"
+        })),
+    );
+    assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+    let enq_json: Value = serde_json::from_str(&enq_body).unwrap();
+    assert_eq!(enq_json["ok"], json!(true));
+    assert!(enq_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("tick warning:"));
+    let queued = enq_json["state"]["queued"].as_array().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0]["title"], json!("Task With Bad Base"));
+    assert_eq!(queued[0]["branch"], json!("feat/bad-base"));
+}

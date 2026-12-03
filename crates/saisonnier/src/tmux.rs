@@ -188,6 +188,7 @@ pub fn kill_session_with_program(program: &OsStr, session: &str) -> Result<()> {
     let output = Command::new(program)
         .env_remove("TMUX")
         .args(["-L", &socket, "kill-session", "-t", &exact])
+        .stdin(Stdio::null())
         .output()
         .context("Failed to execute tmux kill-session")?;
     if !output.status.success() {
@@ -346,6 +347,7 @@ fn spawn_detached_exec_command_with_program(
             .env_remove("TMUX_PANE")
             .args(["-L", &socket])
             .args(&args)
+            .stdin(Stdio::null())
             .output()
             .context("Failed to execute tmux new-session")
     };

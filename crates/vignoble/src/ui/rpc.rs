@@ -93,13 +93,23 @@ impl StdoutToStderrGuard {
             extern "C" {
                 fn dup(oldfd: i32) -> i32;
                 fn dup2(oldfd: i32, newfd: i32) -> i32;
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
                 fn close(fd: i32) -> i32;
             }
+            const F_GETFD: i32 = 1;
+            const F_SETFD: i32 = 2;
+            const FD_CLOEXEC: i32 = 1;
+
             let _ = std::io::stdout().flush();
             unsafe {
                 let saved = dup(1);
                 if saved >= 0 {
-                    if dup2(2, 1) >= 0 {
+                    // Set FD_CLOEXEC so background child processes do not inherit the saved stdout pipe.
+                    let flags = fcntl(saved, F_GETFD);
+                    if flags >= 0
+                        && fcntl(saved, F_SETFD, flags | FD_CLOEXEC) >= 0
+                        && dup2(2, 1) >= 0
+                    {
                         return Self {
                             saved_stdout_fd: Some(saved),
                         };
