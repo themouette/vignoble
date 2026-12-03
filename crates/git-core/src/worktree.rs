@@ -655,6 +655,12 @@ pub fn resolve_paused_stash_commit(git: &GitRunner, run_id: &str) -> Option<Stri
         })
 }
 
+pub fn is_legacy_stash_commit(git: &GitRunner, commit_sha: &str) -> bool {
+    let second_parent_spec = format!("{}^2", commit_sha);
+    git.git_no_optional_locks(&["rev-parse", "--verify", "--quiet", &second_parent_spec])
+        .is_ok()
+}
+
 fn prepare_worktree_for_stash(
     git: &GitRunner,
     worktree_path: &Path,
@@ -668,8 +674,13 @@ fn prepare_worktree_for_stash(
     }
 
     if wt_git_dir.join("rebase-merge").exists() || wt_git_dir.join("rebase-apply").exists() {
+        let command = if action == "snapshot" {
+            "snapshot worktree"
+        } else {
+            "stash push --include-untracked"
+        };
         return Err(crate::GitError::CommandFailed {
-            command: "stash push --include-untracked".to_string(),
+            command: command.to_string(),
             stderr: format!(
                 "Cannot {} worktree '{}': interactive rebase is in progress",
                 action,
@@ -683,6 +694,78 @@ fn prepare_worktree_for_stash(
     }
 
     Ok(Some(wt_git_dir))
+}
+
+fn clear_unmerged_worktree_state_files(wt_git_dir: &Path) {
+    for state_file in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "MERGE_MSG",
+        "AUTO_MERGE",
+        "SQUASH_MSG",
+    ] {
+        let path = wt_git_dir.join(state_file);
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct TempIndexGuard {
+    path: PathBuf,
+}
+
+impl TempIndexGuard {
+    fn new(wt_git_dir: &Path, run_id: &str) -> Self {
+        let path = wt_git_dir.join(format!(
+            "vignoble-snapshot-index.{}.{}",
+            std::process::id(),
+            run_id
+        ));
+        let guard = Self { path };
+        guard.remove_files();
+        guard
+    }
+
+    fn remove_files(&self) {
+        let _ = std::fs::remove_file(&self.path);
+        let mut lock_os = self.path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let _ = std::fs::remove_file(PathBuf::from(lock_os));
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        self.remove_files();
+    }
+}
+
+fn git_with_index_file(git: &GitRunner, index_file: &Path, args: &[&str]) -> Result<String> {
+    if git.debug() {
+        println!(
+            "+ GIT_INDEX_FILE={} git {}",
+            index_file.display(),
+            args.join(" ")
+        );
+    }
+
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(git.cwd())
+        .env("GIT_INDEX_FILE", index_file)
+        .output()?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(crate::GitError::CommandFailed {
+            command: args.join(" "),
+            stderr,
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn stash_push_with_conflict_reset(
@@ -717,19 +800,7 @@ fn stash_push_with_conflict_reset(
     };
 
     if stash_push().is_err() {
-        for state_file in [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "MERGE_MSG",
-            "AUTO_MERGE",
-            "SQUASH_MSG",
-        ] {
-            let path = wt_git_dir.join(state_file);
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        clear_unmerged_worktree_state_files(wt_git_dir);
         git.git(&["-C", wt_str.as_ref(), "reset", "--mixed", "HEAD"])?;
         stash_push()?;
     }
@@ -776,74 +847,67 @@ pub fn snapshot_and_clean_worktree(
     run_id: &str,
 ) -> Result<Option<String>> {
     let ref_name = paused_worktree_ref_name(run_id)?;
-    let _stash_lock = acquire_stash_lock(git)?;
     let Some(wt_git_dir) = prepare_worktree_for_stash(git, worktree_path, "snapshot")? else {
         return Ok(None);
     };
 
     let wt_str = worktree_path.to_string_lossy();
-    let prev_stash_sha = git
-        .git(&[
-            "-C",
-            wt_str.as_ref(),
-            "rev-parse",
-            "--verify",
-            "refs/stash@{0}",
-        ])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let tree_sha = {
+        let temp_index = TempIndexGuard::new(&wt_git_dir, run_id);
+        git_with_index_file(
+            git,
+            &temp_index.path,
+            &["-C", wt_str.as_ref(), "read-tree", "HEAD"],
+        )?;
+        git_with_index_file(git, &temp_index.path, &["-C", wt_str.as_ref(), "add", "-A"])?;
+        git_with_index_file(
+            git,
+            &temp_index.path,
+            &["-C", wt_str.as_ref(), "write-tree"],
+        )?
+    };
 
-    let stash_msg = format!("saisonnier-pause:{}", run_id);
-    stash_push_with_conflict_reset(
-        git,
-        worktree_path,
-        &wt_git_dir,
-        "Vignoble Saisonnier",
-        "saisonnier@vignoble.local",
-        &stash_msg,
-    )?;
+    let commit_msg = format!("saisonnier-pause:{}", run_id);
+    let snapshot_sha = git.git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "-c",
+        "user.name=Vignoble Saisonnier",
+        "-c",
+        "user.email=saisonnier@vignoble.local",
+        "-C",
+        wt_str.as_ref(),
+        "commit-tree",
+        &tree_sha,
+        "-p",
+        "HEAD",
+        "-m",
+        &commit_msg,
+    ])?;
 
-    let new_stash_sha = git
-        .git(&[
-            "-C",
-            wt_str.as_ref(),
-            "rev-parse",
-            "--verify",
-            "refs/stash@{0}",
-        ])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    git.git(&["update-ref", &ref_name, &snapshot_sha])?;
 
-    if new_stash_sha.is_none() || new_stash_sha == prev_stash_sha {
-        if is_worktree_dirty(git, worktree_path)? {
-            return Err(crate::GitError::CommandFailed {
-                command: "stash push --include-untracked".to_string(),
-                stderr: format!(
-                    "Failed to create stash snapshot for dirty worktree '{}'",
-                    worktree_path.display()
-                ),
-            });
-        }
-        return Ok(None);
+    let index_lock = wt_git_dir.join("index.lock");
+    if index_lock.exists() {
+        let _ = std::fs::remove_file(&index_lock);
     }
-
-    let stash_sha = new_stash_sha.expect("verified Some above");
-    git.git(&["update-ref", &ref_name, &stash_sha])?;
-    let _ = git.git(&["-C", wt_str.as_ref(), "stash", "drop", "refs/stash@{0}"]);
+    clear_unmerged_worktree_state_files(&wt_git_dir);
+    git.git(&["-C", wt_str.as_ref(), "reset", "--hard", "HEAD"])?;
+    git.git(&["-C", wt_str.as_ref(), "clean", "-fdq"])?;
 
     if is_worktree_dirty(git, worktree_path)? {
         return Err(crate::GitError::CommandFailed {
-            command: "stash push --include-untracked".to_string(),
+            command: "clean -fdq".to_string(),
             stderr: format!(
-                "Worktree '{}' is still dirty after stash snapshot",
+                "Worktree '{}' is still dirty after snapshot",
                 worktree_path.display()
             ),
         });
     }
 
-    Ok(Some(stash_sha))
+    Ok(Some(snapshot_sha))
 }
 
 pub fn apply_paused_worktree_snapshot(
@@ -880,20 +944,68 @@ pub fn apply_paused_worktree_snapshot(
     };
 
     let wt_str = worktree_path.to_string_lossy();
-    if git
-        .git(&[
-            "-C",
-            wt_str.as_ref(),
-            "stash",
-            "apply",
-            "--index",
-            &target_sha,
-        ])
-        .is_err()
-    {
-        git.git(&["-C", wt_str.as_ref(), "stash", "apply", &target_sha])?;
+    if is_legacy_stash_commit(git, &target_sha) {
+        if git
+            .git(&[
+                "-C",
+                wt_str.as_ref(),
+                "stash",
+                "apply",
+                "--index",
+                &target_sha,
+            ])
+            .is_err()
+        {
+            git.git(&["-C", wt_str.as_ref(), "stash", "apply", &target_sha])?;
+        }
+        return Ok(true);
     }
 
+    let parent_spec = format!("{}^1", target_sha);
+    let parent_sha = git
+        .git(&["rev-parse", "--verify", "--quiet", &parent_spec])
+        .ok()
+        .map(|s| s.trim().to_string());
+    let head_sha = worktree_head_sha(git, worktree_path)
+        .ok()
+        .map(|s| s.trim().to_string());
+    let was_dirty = is_worktree_dirty(git, worktree_path)?;
+
+    if !was_dirty && parent_sha.is_some() && parent_sha == head_sha {
+        git.git(&[
+            "-C",
+            wt_str.as_ref(),
+            "restore",
+            &format!("--source={}", target_sha),
+            "--worktree",
+            "--",
+            ".",
+        ])?;
+        return Ok(true);
+    }
+
+    if let Err(err) = git.git(&[
+        "-C",
+        wt_str.as_ref(),
+        "cherry-pick",
+        "--no-commit",
+        &target_sha,
+    ]) {
+        let has_unmerged = !git
+            .git(&["-C", wt_str.as_ref(), "ls-files", "-u"])
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+        if !was_dirty || has_unmerged {
+            let _ = git.git(&["-C", wt_str.as_ref(), "reset", "--merge"]);
+        }
+        if let Ok(wt_git_dir) = worktree_git_dir(git, worktree_path) {
+            clear_unmerged_worktree_state_files(&wt_git_dir);
+        }
+        return Err(err);
+    }
+
+    let _ = git.git(&["-C", wt_str.as_ref(), "reset", "--mixed", "HEAD"]);
     Ok(true)
 }
 
