@@ -841,7 +841,7 @@ pub fn snapshot_and_clean_worktree(
     Ok(Some(stash_sha))
 }
 
-pub fn restore_paused_worktree_snapshot(
+pub fn apply_paused_worktree_snapshot(
     git: &GitRunner,
     worktree_path: &Path,
     run_id: &str,
@@ -889,8 +889,20 @@ pub fn restore_paused_worktree_snapshot(
         git.git(&["-C", wt_str.as_ref(), "stash", "apply", &target_sha])?;
     }
 
-    delete_paused_worktree_ref(git, run_id);
     Ok(true)
+}
+
+pub fn restore_paused_worktree_snapshot(
+    git: &GitRunner,
+    worktree_path: &Path,
+    run_id: &str,
+    stash_sha: Option<&str>,
+) -> Result<bool> {
+    let applied = apply_paused_worktree_snapshot(git, worktree_path, run_id, stash_sha)?;
+    if applied {
+        delete_paused_worktree_ref(git, run_id);
+    }
+    Ok(applied)
 }
 
 pub fn delete_paused_worktree_ref(git: &GitRunner, run_id: &str) {
