@@ -49,7 +49,7 @@ pub struct EnqueueArgs {
     pub model: Option<String>,
 
     /// Continue conversation session and inherit defaults from a previous run (<cep>, <branch>, or <run-id>)
-    #[arg(long = "continue-from", value_name = "TARGET")]
+    #[arg(short = 'c', long = "continue-from", value_name = "TARGET")]
     pub continue_from: Option<String>,
 
     /// Replace the full label map before applying incremental `--label` specs

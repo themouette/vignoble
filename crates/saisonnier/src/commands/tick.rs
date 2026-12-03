@@ -523,18 +523,6 @@ pub(crate) fn rollback_claimed_worktree(
     }
 }
 
-pub(crate) fn claim_and_prepare(
-    ctx: &ExecutionContext,
-    task: &QueuedTask,
-    cep: &WorktreeInfo,
-    inline: bool,
-    cli_model: Option<&str>,
-) -> Result<RunReceipt> {
-    let claimed = claim_and_prepare_task(ctx, task, cep, inline, cli_model)?;
-    commit_claimed_task(ctx, &claimed)?;
-    Ok(claimed.receipt)
-}
-
 pub(crate) fn claim_and_prepare_task(
     ctx: &ExecutionContext,
     task: &QueuedTask,

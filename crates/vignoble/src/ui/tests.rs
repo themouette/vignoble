@@ -483,15 +483,21 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     let deleted_detail_json: Value = serde_json::from_str(&deleted_detail_body).unwrap();
     assert_eq!(deleted_detail_json["branch_exists"], false);
 
-    let (no_action_code, _) = http_call(
+    let (default_recreate_code, default_recreate_body) = http_call(
         port,
         "POST",
         &format!("/api/runs/{}/resume", run_id),
         Some("test-secret-token"),
         Some(&json!({ "mode": "inline" })),
     );
-    assert_eq!(no_action_code, 400);
+    assert_eq!(
+        default_recreate_code, 200,
+        "default recreate resume failed: {}",
+        default_recreate_body
+    );
+    assert!(git.branch_exists("feat/ui-edited", None));
 
+    run_git(&repo_dir, &["branch", "-D", "feat/ui-edited"]);
     let (recreate_code, recreate_body) = http_call(
         port,
         "POST",

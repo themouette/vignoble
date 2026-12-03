@@ -1066,6 +1066,7 @@ fn handle_resume_run(
             model: model_override,
             branch: branch_opts.branch.clone(),
             recreate_branch: branch_opts.recreate_branch,
+            detach_holder: branch_opts.detach_holder,
             detach: branch_opts.detach,
             tmux: use_tmux,
             inline: !use_tmux,

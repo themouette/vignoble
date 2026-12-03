@@ -2,7 +2,7 @@
 display_name = "Pi"
 run = 'pi -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" "$SAISONNIER_PROMPT"'
 interactive = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH"'
+resume = 'pi ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_PATH" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "{session_path}"
 
 [saisonnier.profiles.pi.env]
@@ -104,7 +104,7 @@ export default function (pi: ExtensionAPI) {
 display_name = "Claude Code"
 run = 'if [ -n "${SAISONNIER_CONTINUE_FROM:-}" ]; then claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"; else claude -p ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT"; fi'
 interactive = 'if [ -n "${SAISONNIER_CONTINUE_FROM:-}" ]; then claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}; else claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session-id "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}; fi'
-resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID"'
+resume = 'claude ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/{session_id}.jsonl"
 
 [saisonnier.profiles.claude.plugin]
@@ -232,7 +232,7 @@ value = { source = { source = "directory", path = "{{install_dir}}" } }
 display_name = "Codex"
 run = 'if [ -n "${SAISONNIER_CONTINUE_FROM:-}" ]; then codex exec resume --json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_SESSION_ID" "$SAISONNIER_PROMPT" >> "$SAISONNIER_SESSION_PATH"; else codex exec --json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"; fi'
 interactive = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} resume "$SAISONNIER_SESSION_ID"'
+resume = 'codex ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "{session_path}"
 
 [saisonnier.profiles.codex.plugin]
@@ -279,7 +279,7 @@ value = { hooks = [{ type = "command", command = "vignoble agent-state clear || 
 display_name = "OpenCode"
 run = 'opencode run --format json ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_CONTINUE_FROM:+--session "$SAISONNIER_SESSION_ID"} "$SAISONNIER_PROMPT" >> "$SAISONNIER_SESSION_PATH"'
 interactive = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+--prompt "$SAISONNIER_PROMPT"}'
-resume = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_ID"'
+resume = 'opencode ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --session "$SAISONNIER_SESSION_ID" ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "{session_path}"
 
 [saisonnier.profiles.opencode.plugin]
@@ -349,7 +349,7 @@ export default VignoblePlugin;
 display_name = "Mistral Vibe"
 run = 'vibe -p "$SAISONNIER_PROMPT" ${SAISONNIER_CONTINUE_FROM:+--resume "$SAISONNIER_SESSION_ID"} ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} --output streaming >> "$SAISONNIER_SESSION_PATH"'
 interactive = 'vibe ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'vibe --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"}'
+resume = 'vibe --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "{session_path}"
 
 [saisonnier.profiles.vibe.plugin]

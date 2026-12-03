@@ -335,6 +335,7 @@ mod tests {
         assert!(raw_pi_cmd.contains("SAISONNIER_LABELS='env=staging,feature=auth'"));
         let pi_cmd = raw_pi_cmd.replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_out = Command::new("/bin/sh")
+            .env_remove("SAISONNIER_PROMPT")
             .args(["-c", &pi_cmd])
             .output()
             .unwrap();
@@ -357,6 +358,7 @@ mod tests {
             .unwrap()
             .replacen("; claude ", "; printf '%s\\n' ", 1);
         let claude_out = Command::new("/bin/sh")
+            .env_remove("SAISONNIER_PROMPT")
             .args(["-c", &claude_cmd])
             .output()
             .unwrap();
@@ -385,6 +387,7 @@ mod tests {
             .replacen("; pi ", "; printf '%s\\n' ", 1);
         let pi_no_model_out = Command::new("/bin/sh")
             .env("SAISONNIER_MODEL", "stale-tmux-model")
+            .env_remove("SAISONNIER_PROMPT")
             .args(["-c", &pi_no_model_cmd])
             .output()
             .unwrap();

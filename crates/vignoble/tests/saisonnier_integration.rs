@@ -4606,29 +4606,12 @@ printf '%s|%s|%s|%s\n' "{{cep}}" "{{branch}}" "$head_ref" "$head_sha" > '{}'
     let run = env.store().list_receipts().unwrap()[0].clone();
     assert_eq!(run.status, RunStatus::Completed);
     let end_sha = run.end_sha.clone().expect("expected end_sha");
-    let short_sha = &end_sha[..7];
 
     // Delete the local branch (simulating `sarment clean` after merge).
     run_git(&env.repo_dir, &["branch", "-D", "feat/merged-and-deleted"]);
     assert!(!env.git().branch_exists("feat/merged-and-deleted", None));
 
-    // 1. Non-TTY `saisonnier resume` without recovery flags fails with a clear message and leaves `syrah` unlocked.
-    env.cmd()
-        .args(["resume", "--inline", &run.run_id])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(format!(
-            "Cannot resume '{}': branch 'feat/merged-and-deleted' for run '{}' no longer exists locally. Pass '--recreate-branch' to recreate it at {}, '--detach' to resume on detached HEAD, or '-b <new-branch>' to create a new branch.",
-            run.run_id, run.run_id, short_sha
-        )));
-    let syrah_after_err = list_worktrees(&env.git())
-        .unwrap()
-        .into_iter()
-        .find(|w| w.short_name == "syrah")
-        .unwrap();
-    assert!(syrah_after_err.locked.is_none());
-
-    // 2. `--detach` resumes on detached HEAD at `end_sha` in `syrah` without recreating the deleted branch.
+    // 1. `--detach` resumes on detached HEAD at `end_sha` in `syrah` without recreating the deleted branch.
     env.cmd()
         .args(["resume", "--inline", "--detach", &run.run_id])
         .assert()
@@ -4639,7 +4622,22 @@ printf '%s|%s|%s|%s\n' "{{cep}}" "{{branch}}" "$head_ref" "$head_sha" > '{}'
     );
     assert!(!env.git().branch_exists("feat/merged-and-deleted", None));
 
-    // 3. `--recreate-branch` recreates `feat/merged-and-deleted` at `end_sha` in `syrah`.
+    // 2. Default `saisonnier resume` (without flags) recreates `feat/merged-and-deleted` at `end_sha` in `syrah`.
+    env.cmd()
+        .args(["resume", "--inline", &run.run_id])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&resume_state_file).unwrap().trim(),
+        format!(
+            "syrah|feat/merged-and-deleted|feat/merged-and-deleted|{}",
+            end_sha
+        )
+    );
+    assert!(env.git().branch_exists("feat/merged-and-deleted", None));
+
+    // 3. `--recreate-branch` remains supported as an explicit flag.
+    run_git(&env.repo_dir, &["branch", "-D", "feat/merged-and-deleted"]);
     env.cmd()
         .args(["resume", "--inline", "--recreate-branch", &run.run_id])
         .assert()
