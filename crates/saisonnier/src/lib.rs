@@ -265,7 +265,7 @@ pub enum Commands {
     /// Detach from the current interactive saisonnier tmux session (leaves the worker running)
     Detach(DetachArgs),
 
-    /// Send a prompt to a running interactive saisonnier session
+    /// Send a prompt to a running session or continue a finished, failed, or paused run
     #[command(visible_alias = "prompt")]
     Send(SendArgs),
 
@@ -623,7 +623,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Commands::Inspect(args) => inspect::execute(&ctx, &args),
         Commands::Resume(args) => resume::execute(&ctx, &args),
         Commands::Detach(args) => detach::execute(&args),
-        Commands::Send(args) => send::execute(&ctx, &args),
+        Commands::Send(args) => send::execute(&mut ctx, &args),
         Commands::Wait(args) => wait::execute(&ctx, &args),
         Commands::Tick(args) => tick::execute(&ctx, &args),
     }
