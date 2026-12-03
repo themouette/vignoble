@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - `vignoble`: make the run ID in `vignoble ui` Cep Worktree Pool lock reasons (`saisonnier:<run_id>` and `saisonnier:resume:<run_id>`) clickable to open that run in the main inspector.
 
+### Fixed
+- `vignoble`: show a loading spinner and status message in the `vignoble ui` left sidebar (and placeholder `…` counts in the topbar) while parcelle state data is not yet available instead of rendering misleading empty sections.
+
 ## [0.5.3] - 2026-12-02
 
 ### Added
