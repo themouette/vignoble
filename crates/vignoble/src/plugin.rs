@@ -1091,29 +1091,53 @@ mod tests {
         let pi_ext_path = tmp.path().join(".pi/agent/extensions/vignoble.ts");
         let pi_ext = fs::read_to_string(&pi_ext_path).unwrap();
         assert!(pi_ext.contains(r#"process.env.VIGNOBLE_SAISONNIER === "1""#));
+        assert!(pi_ext.contains(r#"["agent-state", "check-pause"]"#));
+        assert!(pi_ext.contains("if (res?.code === 0)"));
+        assert!(pi_ext.contains("tool_result"));
+        assert!(pi_ext.contains("turn_end"));
         assert!(pi_ext.contains(r#"pi.registerCommand("detach""#));
         assert!(pi_ext.contains("VIGNOBLE_TMUX_SOCKET"));
 
-        // Verify Claude settings & detach command
+        // Verify Claude settings, hooks, & detach command
         assert!(tmp
             .path()
             .join(".local/share/vignoble/claude-plugin/commands/detach.md")
             .is_file());
+        let claude_hooks_path = tmp
+            .path()
+            .join(".local/share/vignoble/claude-plugin/hooks/hooks.json");
+        let claude_hooks: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_hooks_path).unwrap()).unwrap();
+        let claude_post_tool = claude_hooks["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(claude_post_tool.len(), 1);
+        assert!(serde_json::to_string(&claude_post_tool[0])
+            .unwrap()
+            .contains("vignoble agent-state post-tool || true"));
         let settings: Value =
             serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
         assert_eq!(settings["theme"], "dark");
         assert_eq!(settings["enabledPlugins"]["other@plugin"], true);
         assert_eq!(settings["enabledPlugins"]["vignoble@vignoble-local"], true);
 
-        // Verify Codex hooks preserve user hook and add vignoble hooks
+        // Verify Codex hooks preserve user hook and add vignoble hooks (including PostToolUse)
         let codex_hooks: Value =
             serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
         let prompt_hooks = codex_hooks["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(prompt_hooks.len(), 2);
+        let codex_post_tool = codex_hooks["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(codex_post_tool.len(), 1);
+        assert!(serde_json::to_string(&codex_post_tool[0])
+            .unwrap()
+            .contains("vignoble agent-state post-tool || true"));
 
         // Verify OpenCode plugin
         let opencode_plugin = tmp.path().join(".config/opencode/plugins/vignoble.mjs");
         assert!(opencode_plugin.is_file());
+        let opencode_src = fs::read_to_string(&opencode_plugin).unwrap();
+        assert!(opencode_src.contains("function checkPause(cwd)"));
+        assert!(opencode_src.contains(r#"["agent-state", "check-pause"]"#));
+        assert!(opencode_src.contains("tool.execute.after"));
+        assert!(opencode_src.contains("session.idle"));
 
         // Verify Mistral Vibe hooks.toml preserves user settings/hooks and adds vignoble hooks
         let vibe_hooks = fs::read_to_string(&vibe_hooks_path).unwrap();
@@ -1386,6 +1410,24 @@ mod tests {
                     slug,
                     required_token
                 );
+            }
+            match slug {
+                "claude" | "codex" => {
+                    assert!(
+                        combined_hook_artifacts.contains("PostToolUse")
+                            && combined_hook_artifacts.contains("post-tool"),
+                        "Built-in agent '{}' plugin artifacts missing PostToolUse pause hook",
+                        slug
+                    );
+                }
+                "pi" | "opencode" => {
+                    assert!(
+                        combined_hook_artifacts.contains("check-pause"),
+                        "Built-in agent '{}' plugin artifacts missing check-pause hook",
+                        slug
+                    );
+                }
+                _ => {}
             }
             for unexpanded in [
                 "{{version}}",

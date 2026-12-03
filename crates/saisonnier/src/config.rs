@@ -991,18 +991,26 @@ pub fn profile_binary_name<'a>(slug: &'a str, profile: &'a ProfileConfig) -> &'a
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(slug),
-        Some(CommandSpec::Shell(script)) => script
-            .split_whitespace()
-            .find(|&tok| {
-                tok != "env"
-                    && (!tok.contains('=')
-                        || tok.starts_with('/')
-                        || tok.starts_with("./")
-                        || tok.starts_with("../"))
-            })
-            .map(|tok| tok.trim_matches(|c| c == '\'' || c == '"'))
-            .filter(|s| !s.is_empty())
-            .unwrap_or(slug),
+        Some(CommandSpec::Shell(script)) => {
+            let candidate = script
+                .trim_start()
+                .strip_prefix("if ")
+                .and_then(|s| s.split_once("then "))
+                .map(|(_, rest)| rest)
+                .unwrap_or(script);
+            candidate
+                .split_whitespace()
+                .find(|&tok| {
+                    tok != "env"
+                        && (!tok.contains('=')
+                            || tok.starts_with('/')
+                            || tok.starts_with("./")
+                            || tok.starts_with("../"))
+                })
+                .map(|tok| tok.trim_matches(|c| c == '\'' || c == '"'))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug)
+        }
         None => slug,
     }
 }
