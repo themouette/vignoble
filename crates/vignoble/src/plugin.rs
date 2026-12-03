@@ -224,7 +224,7 @@ version: {version}
 
 ## Autonomous Task Queue & Workers (`saisonnier`)
 
-- **Show queued tasks, active workers, and recent runs:** `saisonnier [-f <label-filter>]` (or `saisonnier list [-f <label-filter>] [--held | --ready] [--json]`; repeated `-f` flags combine with AND, comma-separated values `-f key:v1,v2` match any value with OR, and `-f -key:v1,v2` excludes any matching value; marks unread runs with `{unread}`, held tasks with `⏸`, and zero-commit runs with `{waiting}` `no_changes`).
+- **Show queued tasks, active workers, and recent runs:** `saisonnier [-f <label-filter>]` (or `saisonnier list [-f <label-filter>] [--held | --ready] [--json]`; repeated `-f` flags combine with AND, comma-separated values `-f key:v1,v2` match any value with OR, and `-f -key:v1,v2` excludes any matching value; marks unread runs with `{unread}`, held tasks with `⏸` or `⚠ [needs fix]`, and zero-commit runs with `{waiting}` `no_changes`).
 - **Start an interactive session in a pooled worktree:** `saisonnier run [-d] [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:v1,v2>] [-H|--hold] ["<prompt>"]` (pass `--print` for one-shot autonomous mode).
 - **Enqueue a task onto the pool:** `saisonnier enqueue [-b <branch>] [--base <ref>] [--profile <name>] [-m <model>] [-l <key:v1,v2>] [-H|--hold] "<prompt>"` (or `-f <file>`).
 - **Hold queued tasks or pause active workers (and unhold to resume):** `saisonnier hold [<cep|branch|task-or-run-id>...] [-f <label-filter>] [--now] [--timeout <secs>] [--no-tick]` (alias: `saisonnier pause`; snapshots uncommitted changes to `refs/vignoble/paused/<run_id>`, releases the `cep` worktree, and enqueues a held continuation task) and `saisonnier unhold [<branch|task-or-run-id>...] [-f <label-filter>] [--no-tick]`.
