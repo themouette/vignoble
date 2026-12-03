@@ -445,17 +445,7 @@ pub fn select_or_claim_cep_for_resume(
         Some(wt) if is_worktree_owned_by_run(wt, &receipt.run_id) || wt.locked.is_none() => {
             wt.clone()
         }
-        Some(wt) if receipt.status != RunStatus::Paused => {
-            let lock_reason = wt.locked.as_deref().unwrap_or("locked");
-            bail!(
-                "Cannot resume '{}': worktree '{}' is required for this session's history, but it is currently claimed ({}). Wait for it to finish or release it with 'cep release {}'.",
-                receipt.run_id,
-                receipt.cep,
-                lock_reason,
-                receipt.cep
-            );
-        }
-        None if receipt.status != RunStatus::Paused => {
+        None if receipt.status != RunStatus::Paused && receipt.paused_stash_sha.is_none() => {
             bail!(
                 "Cannot resume '{}': worktree '{}' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create {}'.",
                 receipt.run_id,
@@ -723,13 +713,17 @@ pub fn select_or_claim_cep_for_resume(
         return Err(err);
     }
 
-    if receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
+    let relocated_cep = orig.short_name != receipt.cep && !(orig.is_main && receipt.cep == "main");
+    if relocated_cep || receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
         let _ = crate::agent::copy_or_migrate_session_for_continuation(
             &ctx.config,
             receipt,
             &receipt.session_path,
             &orig.path,
         );
+    }
+
+    if receipt.status == RunStatus::Paused || receipt.paused_stash_sha.is_some() {
         match restore_paused_worktree_snapshot(
             &ctx.git,
             &orig.path,

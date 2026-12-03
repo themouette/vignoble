@@ -1069,3 +1069,206 @@ fn test_claim_and_release_main_worktree_via_main_locked() {
         .stdout(predicate::str::contains("(main)"))
         .stdout(predicate::str::contains("(main, pooled)").not());
 }
+
+#[test]
+fn test_cep_release_force_on_saisonnier_dirty_worktree_snapshots_to_paused_ref_and_cleans_pool() {
+    let env = TestGitEnv::setup();
+    env.cmd().args(["create", "syrah"]).assert().success();
+    env.cmd().args(["create", "merlot"]).assert().success();
+
+    let pool_dir = env._tmp.path().join("my-repo-worktrees");
+    let syrah_dir = pool_dir.join("syrah");
+    let merlot_dir = pool_dir.join("merlot");
+
+    // 1. Worktree locked by `saisonnier:<run_id>` with a live worker PID and tracked, staged, and untracked edits:
+    //    `cep release -f syrah` terminates the worker, waits for exit, snapshots changes to `refs/vignoble/paused/<run_id>`, and cleans `syrah`.
+    let run_id = "20261202-0001-saisonnier-force";
+    run_git(&syrah_dir, &["checkout", "-b", "feat/saisonnier-dirty"]);
+    run_git(
+        &env.local_dir,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            &format!("saisonnier:{} (feat/saisonnier-dirty)", run_id),
+            syrah_dir.to_str().unwrap(),
+        ],
+    );
+    let mut worker_child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let worker_pid = worker_child.id();
+    let reaper = std::thread::spawn(move || {
+        let _ = worker_child.wait();
+    });
+    let runs_dir = env.local_dir.join(".git/vignoble/runs");
+    fs::create_dir_all(&runs_dir).unwrap();
+    fs::write(
+        runs_dir.join(format!("{}.json", run_id)),
+        format!(
+            r#"{{"schema_version":1,"run_id":"{}","status":"running","pid":{}}}"#,
+            run_id, worker_pid
+        ),
+    )
+    .unwrap();
+    fs::write(syrah_dir.join("README.md"), "saisonnier tracked edit\n").unwrap();
+    fs::write(syrah_dir.join("staged.txt"), "saisonnier staged\n").unwrap();
+    run_git(&syrah_dir, &["add", "staged.txt"]);
+    fs::write(syrah_dir.join("untracked.txt"), "saisonnier untracked\n").unwrap();
+
+    env.cmd()
+        .args(["release", "-f", "--no-tick", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree syrah"));
+    reaper.join().unwrap();
+    assert!(!cli_core::is_pid_alive(worker_pid));
+
+    let syrah_status = run_git(&syrah_dir, &["status", "--porcelain"]);
+    assert!(syrah_status.is_empty(), "expected syrah to be clean");
+    assert_eq!(
+        run_git(&syrah_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+    let paused_ref = format!("refs/vignoble/paused/{}", run_id);
+    let stash_sha = run_git(&env.local_dir, &["rev-parse", "--verify", &paused_ref]);
+    assert!(!stash_sha.is_empty());
+    let stash_stat = run_git(
+        &env.local_dir,
+        &["stash", "show", "--include-untracked", "--stat", &stash_sha],
+    );
+    assert!(stash_stat.contains("README.md"));
+    assert!(stash_stat.contains("staged.txt"));
+    assert!(stash_stat.contains("untracked.txt"));
+
+    // 2. Manual (non-saisonnier) dirty worktree:
+    //    `cep release -f merlot` stashes changes to `refs/stash` without leaking `refs/vignoble/paused/*`.
+    env.cmd()
+        .args(["claim", "merlot", "-b", "feat/manual-dirty", "-m", "manual"])
+        .assert()
+        .success();
+    fs::write(merlot_dir.join("README.md"), "manual tracked edit\n").unwrap();
+    fs::write(merlot_dir.join("manual-new.txt"), "manual untracked\n").unwrap();
+
+    env.cmd()
+        .args(["release", "-f", "--no-tick", "merlot"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree merlot"));
+
+    let merlot_status = run_git(&merlot_dir, &["status", "--porcelain"]);
+    assert!(merlot_status.is_empty(), "expected merlot to be clean");
+    let stash_list = run_git(&env.local_dir, &["stash", "list"]);
+    assert!(stash_list.contains("cep-release:merlot"));
+    let paused_refs = run_git(
+        &env.local_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/vignoble/paused",
+        ],
+    );
+    assert_eq!(paused_refs.trim(), paused_ref);
+}
+
+#[test]
+fn test_cep_release_force_keep_branch_preserves_working_tree() {
+    let env = TestGitEnv::setup();
+    env.cmd().args(["create", "syrah"]).assert().success();
+    let syrah_dir = env._tmp.path().join("my-repo-worktrees").join("syrah");
+
+    let run_id = "20261202-0002-keep-branch";
+    run_git(&syrah_dir, &["checkout", "-b", "feat/keep-dirty"]);
+    run_git(
+        &env.local_dir,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            &format!("saisonnier:{} (feat/keep-dirty)", run_id),
+            syrah_dir.to_str().unwrap(),
+        ],
+    );
+    fs::write(syrah_dir.join("README.md"), "keep dirty edit\n").unwrap();
+    fs::write(syrah_dir.join("keep-untracked.txt"), "keep untracked\n").unwrap();
+
+    env.cmd()
+        .args(["release", "-f", "--keep-branch", "--no-tick", "syrah"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Released worktree syrah"));
+
+    assert_eq!(
+        run_git(&syrah_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "feat/keep-dirty"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_dir.join("README.md")).unwrap(),
+        "keep dirty edit\n"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_dir.join("keep-untracked.txt")).unwrap(),
+        "keep untracked\n"
+    );
+    let paused_refs = run_git(
+        &env.local_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/vignoble/paused",
+        ],
+    );
+    assert!(paused_refs.trim().is_empty());
+
+    // If a live saisonnier worker ignores SIGTERM past the 2-second poll window,
+    // `cep release -f` bails rather than snapshotting or detaching under the live process.
+    let stubborn_run_id = "20261202-0003-stubborn-worker";
+    run_git(
+        &env.local_dir,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            &format!("saisonnier:{} (feat/keep-dirty)", stubborn_run_id),
+            syrah_dir.to_str().unwrap(),
+        ],
+    );
+    let mut stubborn_child = std::process::Command::new("sh")
+        .args(["-c", "trap '' TERM; sleep 30"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let stubborn_pid = stubborn_child.id();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let runs_dir = env.local_dir.join(".git/vignoble/runs");
+    fs::create_dir_all(&runs_dir).unwrap();
+    fs::write(
+        runs_dir.join(format!("{}.json", stubborn_run_id)),
+        format!(
+            r#"{{"schema_version":1,"run_id":"{}","status":"running","pid":{}}}"#,
+            stubborn_run_id, stubborn_pid
+        ),
+    )
+    .unwrap();
+
+    env.cmd()
+        .args(["release", "-f", "--no-tick", "syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "still has a live saisonnier worker",
+        ));
+
+    let _ = stubborn_child.kill();
+    let _ = stubborn_child.wait();
+    assert_eq!(
+        fs::read_to_string(syrah_dir.join("README.md")).unwrap(),
+        "keep dirty edit\n"
+    );
+}

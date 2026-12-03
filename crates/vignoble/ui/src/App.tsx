@@ -3891,7 +3891,10 @@ function RunInspector({
     activeParcelle
   );
 
-  const handleTriggerResume = async (mode: "auto" | "followup") => {
+  const handleTriggerResume = async (
+    mode: "auto" | "followup",
+    promptOverride?: string
+  ) => {
     if (
       mode === "auto" &&
       effectiveBranchAction === "new_branch" &&
@@ -3901,6 +3904,10 @@ function RunInspector({
       notify("Enter a new branch name to resume", "error");
       return;
     }
+    const effectiveFollowUpPrompt =
+      mode === "followup"
+        ? (promptOverride ?? followUpPrompt).trim()
+        : undefined;
     setBusy(true);
     try {
       const res = await resumeRun(receipt.run_id, {
@@ -3911,8 +3918,7 @@ function RunInspector({
           mode === "auto" && effectiveBranchAction === "new_branch"
             ? newBranchName.trim()
             : undefined,
-        follow_up_prompt:
-          mode === "followup" ? followUpPrompt.trim() : undefined,
+        follow_up_prompt: effectiveFollowUpPrompt,
       });
       onStateUpdate(res.state);
       setLastResumeResult(res);
@@ -4430,6 +4436,53 @@ function RunInspector({
                   void handleReleaseWorktree(cepName, false, false)
                 }
               />
+            )}
+
+            {!isRunning && (
+              <div className="panel-card">
+                <div className="panel-card-header">
+                  <h3>
+                    Continue / Retry on <code>{receipt.branch}</code>
+                  </h3>
+                  {(receipt.status === "failed" ||
+                    receipt.status === "crashed") && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleTriggerResume(
+                          "followup",
+                          followUpPrompt.trim() ||
+                            "Investigate the failure from the previous turn, fix the issue, and complete the task."
+                        )
+                      }
+                    >
+                      🔁 Retry failed turn
+                    </button>
+                  )}
+                </div>
+                <label className="form-field">
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    aria-label={`Follow-up prompt for ${receipt.branch}`}
+                    placeholder="Send a follow-up prompt to continue working on this branch…"
+                    value={followUpPrompt}
+                    onChange={(e) => setFollowUpPrompt(e.target.value)}
+                  />
+                </label>
+                <div className="form-footer">
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy || !followUpPrompt.trim()}
+                    onClick={() => void handleTriggerResume("followup")}
+                  >
+                    🚀 Send Follow-up on {receipt.branch}
+                  </button>
+                </div>
+              </div>
             )}
 
             {/* Uncommitted Worktree Status */}

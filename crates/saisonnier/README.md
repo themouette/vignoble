@@ -49,7 +49,7 @@ saisonnier hold -f feature:auth
 saisonnier unhold <branch|task-or-run-id>
 saisonnier unhold -f feature:auth
 
-# Send a follow-up prompt to a running session and wait for its turn to finish
+# Send a follow-up prompt to a running session (or continue a finished, failed, or paused run) and wait
 saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
 
 # Wait for target(s), label filter (-f / -l), or active/queued tasks to enter blocked (❓), waiting (💬), or finished (--first for first finished)
