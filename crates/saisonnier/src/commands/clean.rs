@@ -25,7 +25,7 @@ pub struct CleanArgs {
     #[arg(short = 'a', long = "all")]
     pub all: bool,
 
-    /// Force release of a held worktree even if it has uncommitted changes
+    /// Force release of a held worktree even if it has uncommitted changes, and remove runs with unapplied stashed changes
     #[arg(long = "force")]
     pub force: bool,
 
