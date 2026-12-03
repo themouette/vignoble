@@ -75,7 +75,7 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 
 ```bash
 # Task & Queue Management
-saisonnier                                    # Show queued tasks, active workers, and recent runs
+saisonnier [-f <filter>]                      # Show queued tasks, active workers, and recent runs (optionally filtered by label)
 saisonnier run ["Add token refresh tests"]    # Start an interactive worker in a cep and attach (-d to detach)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override

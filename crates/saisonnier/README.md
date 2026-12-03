@@ -66,6 +66,7 @@ saisonnier label -f feature:auth +stage:review -wip
 
 # Filter queued tasks, active workers, and recent runs by label or hold state
 # (repeated -f flags combine with AND; comma-separated values -f key:v1,v2 match any with OR)
+saisonnier -f feature:auth,ui -f -env:prod
 saisonnier list -f feature:auth,ui -f -env:prod
 saisonnier list --held
 saisonnier list --ready

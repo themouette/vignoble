@@ -197,6 +197,15 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
+
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
@@ -310,6 +319,41 @@ impl Commands {
         }
     }
 
+    fn apply_top_level_filter(&mut self, mut top_filter: Vec<String>) -> Result<()> {
+        if top_filter.is_empty() {
+            return Ok(());
+        }
+        let target = match self {
+            Commands::List(a) => &mut a.filter,
+            Commands::Edit(a) => &mut a.filter,
+            Commands::Hold(a) => &mut a.filter,
+            Commands::Unhold(a) => &mut a.filter,
+            Commands::Label(a) => &mut a.filter,
+            Commands::Cancel(a) => &mut a.filter,
+            Commands::Clean(a) => &mut a.filter,
+            Commands::Wait(a) => &mut a.filter,
+            Commands::Run(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier run'"),
+            Commands::Enqueue(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier enqueue'")
+            }
+            Commands::Logs(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier logs'"),
+            Commands::Inspect(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier inspect'")
+            }
+            Commands::Resume(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier resume'")
+            }
+            Commands::Detach(_) => {
+                anyhow::bail!("'--filter' cannot be used with 'saisonnier detach'")
+            }
+            Commands::Send(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier send'"),
+            Commands::Tick(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier tick'"),
+        };
+        top_filter.append(target);
+        *target = top_filter;
+        Ok(())
+    }
+
     fn clear_parcelle(&mut self) {
         match self {
             Commands::List(a) => a.parcelle = None,
@@ -407,6 +451,7 @@ pub fn run(cli: Cli) -> Result<()> {
         .command
         .unwrap_or_else(|| Commands::List(ListArgs::default()));
     command.apply_top_level_parcelle(cli.parcelle);
+    command.apply_top_level_filter(cli.filter)?;
 
     if let Commands::Detach(args) = &command {
         return detach::execute(args);

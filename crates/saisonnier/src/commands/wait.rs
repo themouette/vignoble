@@ -46,7 +46,7 @@ pub struct WaitArgs {
     /// Filter queued tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
-        short_alias = 'l',
+        visible_short_alias = 'l',
         long = "filter",
         visible_alias = "label",
         value_name = "FILTER",
