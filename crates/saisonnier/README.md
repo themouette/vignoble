@@ -87,8 +87,9 @@ saisonnier resume --detach <run-id>
 saisonnier resume -b feat/reopened <run-id>
 saisonnier detach
 
-# Cancel queued tasks or stop running workers by target or label filter
+# Cancel queued tasks or stop running workers (auto-stashes and releases the cep by default; pass --no-release / --keep-cep to keep claimed)
 saisonnier cancel <cep|branch|task-or-run-id>...
+saisonnier cancel --no-release <cep|branch|run-id>
 saisonnier cancel -f feature:auth
 
 # Remove finished run receipts and release held ceps (optionally filtered by label)

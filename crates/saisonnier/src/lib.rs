@@ -169,7 +169,7 @@ fn colored_after_help() -> String {
          \x20 {bin_name} attach [<cep|branch|run-id>]\n\
          \x20 {bin_name} detach\n\n\
          \x20 # Cancel queued tasks, stop running workers, or clean finished runs\n\
-         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>]\n\
+         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>] [--no-release]\n\
          \x20 {bin_name} clean [<run-id>...] [-a] [-f <filter>]\n\n\
          {}",
         status_format_and_symbols_help_section(),
@@ -246,7 +246,7 @@ pub enum Commands {
     /// Add, update, or remove key:value labels on a queued task or run receipt
     Label(LabelArgs),
 
-    /// Remove a queued task or stop an active saisonnier
+    /// Remove a queued task or stop an active saisonnier and release its cep
     #[command(visible_alias = "stop")]
     Cancel(CancelArgs),
 
