@@ -1,10 +1,12 @@
 use crate::config::{
-    atomic_write_file, discover_global_config_paths, load_toml_file, PathExpandContext,
+    atomic_write_file, discover_cascading_paths_with_context, discover_global_config_paths,
+    load_toml_file, PathExpandContext,
 };
 use crate::error::{CliError, Result};
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
@@ -780,6 +782,175 @@ pub fn load_registered_parcelles(
         apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
     }
     Ok(parcelles)
+}
+
+/// Load registered parcelles plus any repo-local `[parcelle.<name>]` entries from cascading configs.
+pub fn load_completable_parcelles(
+    cwd: &Path,
+    expand_ctx: &PathExpandContext,
+) -> Result<BTreeMap<String, ParcelleConfig>> {
+    let main_root = GitRunner::new(cwd, false).main_repo_root().ok();
+    let mut parcelles = BTreeMap::new();
+    for path in discover_cascading_paths_with_context(
+        VIGNOBLE_APP_NAME,
+        cwd,
+        main_root.as_deref(),
+        None,
+        Some(expand_ctx),
+    ) {
+        if let Ok(parsed) = load_toml_file::<ParcelleFileSection>(&path) {
+            apply_partial_parcelles(&mut parcelles, parsed.parcelle, expand_ctx);
+        }
+    }
+    Ok(parcelles)
+}
+
+/// Complete a parcelle name (or `<local-parcelle>:<cep>`) against `parcelles`.
+pub fn complete_parcelle_input(
+    parcelles: &BTreeMap<String, ParcelleConfig>,
+    raw_input: &str,
+    cwd: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Vec<String> {
+    if raw_input
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Vec::new();
+    }
+
+    if let Some((parcelle_prefix, cep_prefix)) = raw_input.split_once(':') {
+        if parcelle_prefix.is_empty() || cep_prefix.contains(':') {
+            return Vec::new();
+        }
+        let Ok((_, cfg)) =
+            resolve_parcelle_with_context(parcelles, parcelle_prefix, cwd, expand_ctx)
+        else {
+            return Vec::new();
+        };
+        if !cfg.is_local() {
+            return Vec::new();
+        }
+        let raw_path = cfg.path.trim();
+        if raw_path.is_empty() {
+            return Vec::new();
+        }
+        let local_path = match expand_ctx {
+            Some(ctx) => ctx.expand_path(raw_path),
+            None => PathBuf::from(raw_path),
+        };
+        let git = GitRunner::new(&local_path, false);
+        let Ok(worktrees) = git_core::worktree::list_worktrees(&git) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = worktrees
+            .into_iter()
+            .filter(|wt| !wt.short_name.is_empty() && wt.short_name.starts_with(cep_prefix))
+            .map(|wt| format!("{parcelle_prefix}:{}", wt.short_name))
+            .collect();
+        names.sort();
+        names.dedup();
+        return names;
+    }
+
+    let mut out: Vec<String> = parcelles
+        .keys()
+        .filter(|name| name.starts_with(raw_input))
+        .cloned()
+        .collect();
+
+    if !raw_input.is_empty() && !raw_input.contains('/') {
+        for name in parcelles.keys() {
+            let Some((_, short)) = name.rsplit_once('/') else {
+                continue;
+            };
+            if !short.starts_with(raw_input) || parcelles.contains_key(short) {
+                continue;
+            }
+            let suffix = format!("/{short}");
+            let count = parcelles.keys().filter(|k| k.ends_with(&suffix)).count();
+            if count == 1 && !out.iter().any(|existing| existing == short) {
+                out.push(short.to_string());
+            }
+        }
+    }
+
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn parse_internal_complete_subcommand(
+    args: &[OsString],
+    subcmd: &str,
+) -> Option<(String, Option<String>, usize)> {
+    let mut parcelle: Option<String> = None;
+    let mut idx = 1;
+    let mut found = false;
+    while idx < args.len() {
+        let s = args[idx].to_str()?;
+        if s == subcmd {
+            found = true;
+            idx += 1;
+            break;
+        } else if s == "-d" || s == "--debug" {
+            idx += 1;
+        } else if s == "-f" || s == "--filter" {
+            idx += 1;
+            let _ = args.get(idx)?.to_str()?;
+            idx += 1;
+        } else if s.starts_with("--filter=") || s.starts_with("-f=") {
+            idx += 1;
+        } else if s == "-P" || s == "--parcelle" {
+            idx += 1;
+            let val = args.get(idx)?.to_str()?.trim();
+            if !val.is_empty() {
+                parcelle = Some(val.to_string());
+            }
+            idx += 1;
+        } else {
+            let val = s
+                .strip_prefix("--parcelle=")
+                .or_else(|| s.strip_prefix("-P="))?;
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                parcelle = Some(trimmed.to_string());
+            }
+            idx += 1;
+        }
+    }
+    if !found {
+        return None;
+    }
+    if args.get(idx).and_then(|s| s.to_str()) == Some("--") {
+        idx += 1;
+    }
+    let raw_input = if idx < args.len() {
+        let val = args[idx].to_str()?.to_string();
+        idx += 1;
+        val
+    } else {
+        String::new()
+    };
+    Some((raw_input, parcelle, idx))
+}
+
+pub fn try_parse_internal_complete_parcelles(args: &[OsString]) -> Option<String> {
+    parse_internal_complete_subcommand(args, "complete-parcelles")
+        .map(|(raw_input, _, _)| raw_input)
+}
+
+pub fn execute_complete_parcelles(raw_input: &str) {
+    let Ok(expand_ctx) = PathExpandContext::from_env() else {
+        return;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Ok(parcelles) = load_completable_parcelles(&cwd, &expand_ctx) else {
+        return;
+    };
+    for candidate in complete_parcelle_input(&parcelles, raw_input, Some(&cwd), Some(&expand_ctx)) {
+        println!("{candidate}");
+    }
 }
 
 fn quoted_toml_key(name: &str) -> Key {
@@ -1619,5 +1790,69 @@ path = "/srv/old-path"
         fs::create_dir_all(xdg_parcelles.parent().unwrap()).unwrap();
         fs::write(&xdg_parcelles, "").unwrap();
         assert_eq!(writable_parcelles_toml_path(&xdg_ctx), xdg_parcelles);
+    }
+
+    #[test]
+    fn test_complete_parcelle_input_and_try_parse_internal_complete_parcelles() {
+        let mut parcelles = BTreeMap::new();
+        parcelles.insert("dd-source".to_string(), ParcelleConfig::local("/work/dd"));
+        parcelles.insert("web-ui".to_string(), ParcelleConfig::local("/work/web-ui"));
+        parcelles.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/api"),
+        );
+        parcelles.insert(
+            "devbox/shared".to_string(),
+            ParcelleConfig::remote("user@devbox", "/srv/shared"),
+        );
+        parcelles.insert(
+            "staging/shared".to_string(),
+            ParcelleConfig::remote("user@staging", "/srv/shared"),
+        );
+
+        assert_eq!(
+            complete_parcelle_input(&parcelles, "", None, None),
+            vec![
+                "dd-source".to_string(),
+                "devbox/api".to_string(),
+                "devbox/shared".to_string(),
+                "staging/shared".to_string(),
+                "web-ui".to_string()
+            ]
+        );
+        assert_eq!(
+            complete_parcelle_input(&parcelles, "web", None, None),
+            vec!["web-ui".to_string()]
+        );
+        assert_eq!(
+            complete_parcelle_input(&parcelles, "devbox/", None, None),
+            vec!["devbox/api".to_string(), "devbox/shared".to_string()]
+        );
+        // Unambiguous short name ("api" from "devbox/api") completes when typing a non-empty prefix without '/'.
+        assert_eq!(
+            complete_parcelle_input(&parcelles, "ap", None, None),
+            vec!["api".to_string()]
+        );
+        // Ambiguous short name ("shared" appears in both devbox/shared and staging/shared) is not offered.
+        assert!(complete_parcelle_input(&parcelles, "sha", None, None).is_empty());
+        // Remote parcelle with ':' returns empty without SSH.
+        assert!(complete_parcelle_input(&parcelles, "devbox/api:", None, None).is_empty());
+
+        let to_os =
+            |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
+        assert_eq!(
+            try_parse_internal_complete_parcelles(&to_os(&["vignoble", "complete-parcelles"])),
+            Some(String::new())
+        );
+        assert_eq!(
+            try_parse_internal_complete_parcelles(&to_os(&[
+                "saisonnier",
+                "complete-parcelles",
+                "--",
+                "web"
+            ])),
+            Some("web".to_string())
+        );
+        assert!(try_parse_internal_complete_parcelles(&to_os(&["vignoble", "list"])).is_none());
     }
 }

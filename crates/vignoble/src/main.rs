@@ -436,6 +436,10 @@ fn exit_retired_parcelle() -> ! {
 
 fn main() {
     let args: Vec<OsString> = env::args_os().collect();
+    if let Some(raw_input) = cli_core::parcelle::try_parse_internal_complete_parcelles(&args) {
+        cli_core::parcelle::execute_complete_parcelles(&raw_input);
+        std::process::exit(0);
+    }
     if let Some(first) = args.first() {
         match invoked_tool_name(Path::new(first)) {
             Some("sarment") => sarment::main_from_args(args),
