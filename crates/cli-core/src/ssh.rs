@@ -16,6 +16,35 @@ pub const OPENSSH_HASH_LEN: usize = 40;
 pub const NON_LOGIN_PATH_EXPORT: &str =
     "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH";
 pub const SSH_AUTH_REQUIRED_PREFIX: &str = "🔒 SSH auth required";
+pub const TERMINAL_RESET_SEQ: &str =
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[<u\x1b[?1049l\x1b[?25h\x1b[0m";
+
+/// Return the CSI escape sequence that resets mouse, bracketed paste, Kitty keyboard, and alternate screen modes.
+pub fn terminal_reset_sequence() -> &'static str {
+    TERMINAL_RESET_SEQ
+}
+
+/// Reset terminal escape modes and run `stty sane` when `allocate_tty` is active on a terminal.
+pub fn reset_terminal_modes_if_tty(allocate_tty: bool) {
+    use std::io::IsTerminal;
+    if !allocate_tty {
+        return;
+    }
+    if std::io::stdout().is_terminal() {
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(TERMINAL_RESET_SEQ.as_bytes());
+        let _ = stdout.flush();
+    }
+    #[cfg(unix)]
+    if std::io::stdin().is_terminal() {
+        let _ = Command::new("stty")
+            .arg("sane")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SshError {
@@ -307,15 +336,25 @@ impl SshCommandBuilder {
         args.push("-o".to_string());
         args.push(format!("ControlPath={}", control_path.display()));
 
-        if matches!(self.mode, SshMode::Background) {
-            args.push("-o".to_string());
-            args.push("BatchMode=yes".to_string());
-            args.push("-o".to_string());
-            args.push("ConnectTimeout=5".to_string());
-            args.push("-o".to_string());
-            args.push("ServerAliveInterval=15".to_string());
-            args.push("-o".to_string());
-            args.push("ServerAliveCountMax=2".to_string());
+        match self.mode {
+            SshMode::Background => {
+                args.push("-o".to_string());
+                args.push("BatchMode=yes".to_string());
+                args.push("-o".to_string());
+                args.push("ConnectTimeout=5".to_string());
+                args.push("-o".to_string());
+                args.push("ServerAliveInterval=15".to_string());
+                args.push("-o".to_string());
+                args.push("ServerAliveCountMax=2".to_string());
+            }
+            SshMode::Interactive { .. } => {
+                args.push("-o".to_string());
+                args.push("ConnectTimeout=10".to_string());
+                args.push("-o".to_string());
+                args.push("ServerAliveInterval=15".to_string());
+                args.push("-o".to_string());
+                args.push("ServerAliveCountMax=3".to_string());
+            }
         }
 
         args.push(self.host.clone());
@@ -541,20 +580,24 @@ pub fn run_ssh_interactive(
                 }
             }
         }
-        child.wait().map_err(|source| SshError::Io {
+        let wait_res = child.wait().map_err(|source| SshError::Io {
             host: host.to_string(),
             source,
-        })
+        });
+        reset_terminal_modes_if_tty(allocate_tty);
+        wait_res
     } else {
         cmd.stdin(Stdio::inherit());
         let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|source| SshError::Io {
             host: host.to_string(),
             source,
         })?;
-        child.wait().map_err(|source| SshError::Io {
+        let wait_res = child.wait().map_err(|source| SshError::Io {
             host: host.to_string(),
             source,
-        })
+        });
+        reset_terminal_modes_if_tty(allocate_tty);
+        wait_res
     }
 }
 
@@ -659,6 +702,12 @@ mod tests {
                 "ControlPersist=10m",
                 "-o",
                 "ControlPath=/tmp/vignoble-ssh-501/%C",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "devbox",
                 "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; saisonnier run'",
             ]
@@ -673,6 +722,14 @@ mod tests {
             .unwrap();
         assert!(!no_tty_args.contains(&"-t".to_string()));
         assert!(!no_tty_args.contains(&"BatchMode=yes".to_string()));
+        assert!(no_tty_args.contains(&"ConnectTimeout=10".to_string()));
+        assert!(no_tty_args.contains(&"ServerAliveInterval=15".to_string()));
+        assert!(no_tty_args.contains(&"ServerAliveCountMax=3".to_string()));
+
+        assert_eq!(
+            terminal_reset_sequence(),
+            "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[<u\x1b[?1049l\x1b[?25h\x1b[0m"
+        );
 
         let invalid = SshCommandBuilder::new("-oProxyCommand=evil", "true").build_args();
         assert!(matches!(invalid, Err(SshError::InvalidHost(_))));
