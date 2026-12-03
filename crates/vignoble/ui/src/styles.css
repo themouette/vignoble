@@ -797,6 +797,29 @@ pre {
   gap: 18px;
 }
 
+.sidebar-loading {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+
+.sidebar-loading-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sidebar-loading .muted-text {
+  margin: 0;
+}
+
 .list-section {
   display: flex;
   flex-direction: column;

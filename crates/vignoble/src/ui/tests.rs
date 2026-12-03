@@ -188,6 +188,8 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("group-clean-btn"));
     assert!(js_bundle.contains("wt-run-link"));
     assert!(js_bundle.contains("Inspect run "));
+    assert!(js_bundle.contains("sidebar-loading"));
+    assert!(js_bundle.contains("Fetching active workers, queued tasks, and recent runs"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -200,6 +202,7 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".group-clean-btn"));
     assert!(css_bundle.contains(".btn-link:disabled"));
     assert!(css_bundle.contains(".wt-run-link"));
+    assert!(css_bundle.contains(".sidebar-loading"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);

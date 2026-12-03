@@ -867,6 +867,9 @@ export function App(): React.ReactElement {
     loadStateInFlightParcelleRef.current = targetId;
     const seq = ++loadStateSeqRef.current;
     setActiveParcelleId(targetId);
+    if (!stateRef.current) {
+      setLoading(true);
+    }
 
     try {
       const next = await fetchAppState();
@@ -1841,18 +1844,24 @@ export function App(): React.ReactElement {
           <div className="stat-pill">
             <span className="stat-dot dot-cyan" />
             <span className="stat-label">Active</span>
-            <strong className="stat-value">{state?.active.length ?? 0}</strong>
+            <strong className="stat-value">
+              {state ? state.active.length : "…"}
+            </strong>
           </div>
           <div className="stat-pill">
             <span className="stat-dot dot-yellow" />
             <span className="stat-label">Queued</span>
-            <strong className="stat-value">{state?.queued.length ?? 0}</strong>
+            <strong className="stat-value">
+              {state ? state.queued.length : "…"}
+            </strong>
           </div>
           <div className="stat-pill">
             <span className="stat-dot dot-green" />
             <span className="stat-label">Free Ceps</span>
             <strong className="stat-value">
-              {availableCepsCount} / {poolWorktrees.length}
+              {state
+                ? `${availableCepsCount} / ${poolWorktrees.length}`
+                : "…"}
             </strong>
           </div>
         </div>
@@ -1865,7 +1874,7 @@ export function App(): React.ReactElement {
             aria-expanded={showWorktreeDrawer}
             onClick={() => setShowWorktreeDrawer((v) => !v)}
           >
-            🌿 Worktree Pool ({poolWorktrees.length})
+            🌿 Worktree Pool{state ? ` (${poolWorktrees.length})` : ""}
           </button>
           <button
             type="button"
@@ -2163,6 +2172,7 @@ export function App(): React.ReactElement {
               className="input search-input"
               aria-label="Filter tasks, runs, branches, ceps, and labels"
               placeholder="Filter tasks, runs, branches, labels (key:value)…"
+              disabled={!state}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
             />
@@ -2172,6 +2182,7 @@ export function App(): React.ReactElement {
                 <select
                   className="input group-by-select"
                   aria-label="Group sidebar items by label key"
+                  disabled={!state}
                   value={effectiveGroupBy}
                   onChange={(e) => setUserGroupBy(e.target.value)}
                 >
@@ -2197,7 +2208,23 @@ export function App(): React.ReactElement {
           </div>
 
           <div className="sidebar-scroll">
-            {effectiveGroupBy === "none" ? (
+            {!state ? (
+              <div
+                className="sidebar-loading"
+                role="status"
+                aria-live="polite"
+              >
+                <div className="spinner" />
+                <p className="sidebar-loading-title">
+                  {activeParcelle
+                    ? `Loading ${activeParcelle.name}…`
+                    : "Loading parcelle state…"}
+                </p>
+                <p className="muted-text">
+                  Fetching active workers, queued tasks, and recent runs…
+                </p>
+              </div>
+            ) : effectiveGroupBy === "none" ? (
               <>
                 {/* Section 1: Active Workers */}
                 <div className="list-section">
@@ -2533,11 +2560,12 @@ export function App(): React.ReactElement {
                 <button
                   type="button"
                   className="btn btn-primary"
+                  disabled={!state}
                   onClick={() => openEnqueueWithLabels({})}
                 >
                   + Enqueue New Task
                 </button>
-                {poolWorktrees.length === 0 && (
+                {state && poolWorktrees.length === 0 && (
                   <button
                     type="button"
                     className="btn btn-secondary"
