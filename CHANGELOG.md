@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
 ### Added
 - `saisonnier`: Add `-c` / `--continue-from <TARGET>` to `saisonnier run` (including `--print` delegation and `-P` / `--parcelle` SSH relay) to start or queue an interactive continuation inheriting the parent run's branch, base, profile, model, labels, title, session, and paused stash, and forward `${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}` in built-in `resume` templates.
 - `saisonnier` / `vignoble`: Surface `QueuedTask.last_error` (`⚠ [needs fix]`) across `saisonnier list`, `saisonnier inspect`, and `vignoble ui` (card badge and task error banner), clear `last_error` on `edit`, `unhold`, and Web UI run-now actions, and default Web UI resume `branchAction` to `"detach_holder"` when `branch_holder_can_detach` is true so resumed sessions stay on the original branch.
@@ -168,7 +170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/themouette/vignoble/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/themouette/vignoble/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/themouette/vignoble/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/themouette/vignoble/compare/v0.5.1...v0.5.2
