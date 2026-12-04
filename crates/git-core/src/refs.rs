@@ -271,7 +271,13 @@ fn collect_local_branches_status(
 
 /// Resolve the upstream ref for a branch name (`<remote>/<branch>` if it exists, or `<branch>`).
 pub fn guess_upstream(git: &GitRunner, branch: &str, remote: &str) -> Option<String> {
-    if let Ok(full) = git.git(&["rev-parse", "--symbolic-full-name", branch]) {
+    if let Ok(full) = git.git(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--symbolic-full-name",
+        branch,
+    ]) {
         if full.starts_with("refs/remotes/") {
             return Some(branch.to_string());
         }
@@ -279,7 +285,13 @@ pub fn guess_upstream(git: &GitRunner, branch: &str, remote: &str) -> Option<Str
 
     let tracked = format!("{}@{{u}}", branch);
     if git
-        .git(&["rev-parse", "--symbolic-full-name", &tracked])
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            &tracked,
+        ])
         .is_ok()
     {
         return Some(tracked);
@@ -287,7 +299,13 @@ pub fn guess_upstream(git: &GitRunner, branch: &str, remote: &str) -> Option<Str
 
     let remote_candidate = format!("remotes/{}/{}", remote, branch);
     if git
-        .git(&["rev-parse", "--symbolic-full-name", &remote_candidate])
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            &remote_candidate,
+        ])
         .is_ok()
     {
         return Some(remote_candidate);
@@ -546,6 +564,15 @@ pub(crate) mod tests {
             guess_upstream(&git, "upstream/main", "origin").as_deref(),
             Some("upstream/main")
         );
+
+        // Nested `<service>/staging` refs and matching working-tree paths do not resolve a missing
+        // top-level `staging` branch.
+        run_git(
+            work_dir,
+            &["push", "origin", "HEAD:refs/heads/zoltron/staging"],
+        );
+        std::fs::create_dir_all(work_dir.join("remotes/origin/staging")).unwrap();
+        assert_eq!(guess_upstream(&git, "staging", "origin"), None);
 
         // Detached HEAD in the current worktree does not appear as a branch entry.
         run_git(work_dir, &["checkout", "--detach", "HEAD"]);

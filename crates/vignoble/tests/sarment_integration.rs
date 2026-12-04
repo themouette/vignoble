@@ -657,3 +657,34 @@ fn test_clean_skips_remote_prompt_when_branch_only_tracked_base_ref() {
         .stdout(predicate::str::contains("has been deleted"))
         .stdout(predicate::str::contains("Do you want to delete remote branch").not());
 }
+
+#[test]
+fn test_ignores_nested_staging_refs_when_top_level_staging_branch_is_absent() {
+    let env = TestGitEnv::setup();
+
+    // Monorepos often contain per-service remote branches ending in `/staging` (such as
+    // `origin/zoltron/staging`) and `git maintenance` prefetch refs without a top-level `staging`
+    // branch. Default stage resolution skips `staging` instead of treating `staging` as an active
+    // stage ref.
+    run_git(
+        &env.local_dir,
+        &["push", "origin", "HEAD:refs/heads/zoltron/staging"],
+    );
+    run_git(
+        &env.local_dir,
+        &[
+            "update-ref",
+            "refs/prefetch/remotes/origin/zoltron/staging",
+            "HEAD",
+        ],
+    );
+    run_git(&env.local_dir, &["checkout", "-b", "feat/active"]);
+    commit_file(&env.local_dir, "active.txt", "v1\n", "Active work");
+    run_git(&env.local_dir, &["checkout", "main"]);
+
+    env.cmd()
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("feat/active"))
+        .stdout(predicate::str::contains("In staging").not());
+}
