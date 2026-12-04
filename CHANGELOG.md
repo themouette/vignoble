@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `git-core` / `sarment`: Require exact ref verification (`git show-ref --verify --quiet`) in `GitRunner::branch_exists` and pass `--verify --quiet` to `git rev-parse --symbolic-full-name` in `guess_upstream` so nested refs ending in `/<stage>` (such as `refs/remotes/origin/<service>/staging`) and matching working-tree paths are not mistaken for top-level stage branches.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

@@ -133,16 +133,10 @@ impl GitRunner {
     pub fn branch_exists(&self, branch: &str, remote: Option<&str>) -> bool {
         let full_ref = match remote {
             Some(r) => format!("refs/remotes/{}/{}", r, branch),
+            None if branch.starts_with("refs/") => branch.to_string(),
             None => format!("refs/heads/{}", branch),
         };
         self.git(&["show-ref", "--verify", "--quiet", &full_ref])
-            .or_else(|_| {
-                let fallback = match remote {
-                    Some(r) => format!("{}/{}", r, branch),
-                    None => branch.to_string(),
-                };
-                self.git(&["show-ref", "--quiet", &fallback])
-            })
             .is_ok()
     }
 
@@ -254,5 +248,57 @@ mod tests {
         assert_eq!(split_remote_branch("release/2026", &remotes), None);
         assert_eq!(split_remote_branch("main", &remotes), None);
         assert_eq!(split_remote_branch("origin/", &remotes), None);
+    }
+
+    #[test]
+    fn test_branch_exists_requires_exact_ref_and_ignores_suffix_matches() {
+        use crate::refs::tests::run_git;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let origin_dir = tmp.path().join("origin.git");
+        let work_dir = tmp.path().join("work");
+        std::fs::create_dir_all(&origin_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        run_git(&origin_dir, &["init", "--bare", "-b", "main"]);
+        run_git(&work_dir, &["init", "-b", "main"]);
+        run_git(&work_dir, &["config", "user.name", "Test"]);
+        run_git(&work_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&work_dir, &["config", "commit.gpgsign", "false"]);
+        run_git(
+            &work_dir,
+            &["remote", "add", "origin", origin_dir.to_str().unwrap()],
+        );
+
+        std::fs::write(work_dir.join("README.md"), "init\n").unwrap();
+        run_git(&work_dir, &["add", "."]);
+        run_git(&work_dir, &["commit", "-m", "initial"]);
+        run_git(&work_dir, &["push", "-u", "origin", "main"]);
+
+        // Create nested `/staging` refs on remote, local, and prefetch namespaces without
+        // creating `refs/heads/staging` or `refs/remotes/origin/staging`.
+        run_git(
+            &work_dir,
+            &["push", "origin", "HEAD:refs/heads/zoltron/staging"],
+        );
+        run_git(&work_dir, &["branch", "service/staging", "HEAD"]);
+        run_git(
+            &work_dir,
+            &[
+                "update-ref",
+                "refs/prefetch/remotes/origin/zoltron/staging",
+                "HEAD",
+            ],
+        );
+
+        let git = GitRunner::new(&work_dir, false);
+        assert!(git.branch_exists("main", None));
+        assert!(git.branch_exists("main", Some("origin")));
+        assert!(git.branch_exists("service/staging", None));
+        assert!(git.branch_exists("zoltron/staging", Some("origin")));
+
+        assert!(!git.branch_exists("staging", None));
+        assert!(!git.branch_exists("staging", Some("origin")));
     }
 }
