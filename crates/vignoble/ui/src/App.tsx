@@ -229,6 +229,96 @@ function firstLine(text: string, maxLen = 85): string {
   return line.slice(0, maxLen) + "…";
 }
 
+type LogSegment =
+  | { kind: "text"; text: string }
+  | {
+      kind: "subagent";
+      id: string;
+      header: string;
+      body: string;
+      stepCount: number;
+      isTrailing: boolean;
+    };
+
+function parseLogSegments(log: string): LogSegment[] {
+  if (!log) return [];
+  const lines = log.split("\n");
+  const segments: LogSegment[] = [];
+  let textLines: string[] = [];
+  let subagentIndex = 0;
+
+  const flushText = () => {
+    if (textLines.length > 0) {
+      segments.push({ kind: "text", text: textLines.join("\n") + "\n" });
+      textLines = [];
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\[subagent(?::[^\]]+)?\]/.test(line)) {
+      const childLines: string[] = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        if (lines[j].startsWith("  ")) {
+          childLines.push(lines[j].slice(2));
+          j += 1;
+          continue;
+        }
+        if (lines[j].trim() === "") {
+          let k = j + 1;
+          while (k < lines.length && lines[k].trim() === "") {
+            k += 1;
+          }
+          if (k < lines.length && lines[k].startsWith("  ")) {
+            while (j < k) {
+              childLines.push("");
+              j += 1;
+            }
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (childLines.length > 0) {
+        flushText();
+        const toolSteps = childLines.filter((l) =>
+          /^\[[A-Za-z0-9_.:-]+\]/.test(l)
+        ).length;
+        const stepCount =
+          toolSteps > 0
+            ? toolSteps
+            : childLines.filter((l) => l.trim().length > 0).length;
+        const isTrailing = lines
+          .slice(j)
+          .every((rem) => rem.trim().length === 0);
+        segments.push({
+          kind: "subagent",
+          id: `subagent-${subagentIndex++}-${line}`,
+          header: line,
+          body: childLines.join("\n"),
+          stepCount,
+          isTrailing,
+        });
+        i = j;
+        continue;
+      }
+    }
+
+    if (i === lines.length - 1 && line === "") {
+      i += 1;
+      continue;
+    }
+    textLines.push(line);
+    i += 1;
+  }
+
+  flushText();
+  return segments;
+}
+
 function formatParcelleCliCommand(
   command: string,
   activeParcelle: ParcelleEntry | null
@@ -3667,11 +3757,18 @@ function RunInspector({
   const [editingTitle, setEditingTitle] = useState<boolean>(false);
   const [titleDraft, setTitleDraft] = useState<string>("");
   const [summaryExpanded, setSummaryExpanded] = useState<boolean>(true);
+  const [subagentOpenOverrides, setSubagentOpenOverrides] = useState<
+    Record<string, boolean>
+  >({});
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
   const mergedExistingLabels = useMemo(
     () => mergeExistingLabels(existingLabels, detail?.receipt.labels),
     [existingLabels, detail?.receipt.labels]
+  );
+  const logSegments = useMemo(
+    () => parseLogSegments(detail?.log ?? ""),
+    [detail?.log]
   );
 
   useEffect(() => {
@@ -4611,7 +4708,55 @@ function RunInspector({
               </div>
             </div>
             <pre className="code-block logs-block">
-              {detail.log || "(Log output is empty)"}
+              {logSegments.length === 0
+                ? "(Log output is empty)"
+                : logSegments.map((seg, idx) => {
+                    if (seg.kind === "text") {
+                      return (
+                        <React.Fragment key={`log-text-${idx}`}>
+                          {renderLinkedText(seg.text)}
+                        </React.Fragment>
+                      );
+                    }
+                    const overrideKey = `${receipt.run_id}:${seg.id}`;
+                    const defaultOpen = isRunning && seg.isTrailing;
+                    const isOpen =
+                      overrideKey in subagentOpenOverrides
+                        ? subagentOpenOverrides[overrideKey]
+                        : defaultOpen;
+                    return (
+                      <details
+                        key={seg.id}
+                        className="log-subagent-block"
+                        open={isOpen}
+                      >
+                        <summary
+                          className="log-subagent-summary"
+                          aria-expanded={isOpen}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setSubagentOpenOverrides((prev) => ({
+                              ...prev,
+                              [overrideKey]: !isOpen,
+                            }));
+                          }}
+                        >
+                          <span className="log-subagent-title">
+                            {isOpen ? "▾ " : "▸ "}
+                            {renderLinkedText(seg.header)}
+                          </span>
+                          <span className="log-subagent-badge">
+                            {seg.stepCount}{" "}
+                            {seg.stepCount === 1 ? "step" : "steps"}
+                            {isRunning && seg.isTrailing ? " • running" : ""}
+                          </span>
+                        </summary>
+                        <div className="log-subagent-body">
+                          {renderLinkedText(seg.body)}
+                        </div>
+                      </details>
+                    );
+                  })}
             </pre>
           </div>
         )}
