@@ -1340,6 +1340,32 @@ pre {
   gap: 16px;
 }
 
+.task-error-banner {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.task-error-banner-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fca5a5;
+}
+
+.task-error-banner-body {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #fecaca;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

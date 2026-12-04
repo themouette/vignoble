@@ -115,6 +115,7 @@ fn status_format_and_symbols_help_section() -> String {
          \x20 * 👀 : terminal client is currently attached to the worker's tmux session\n\
          \x20 * •  : task is queued waiting for a free cep\n\
          \x20 * ⏸  : task is queued on hold (skipped by tick until unheld) or run was paused (`paused`)\n\
+         \x20 * {} : queued task was placed on hold after a claim or startup error (clears on `edit` or `unhold`)\n\
          \x20 * {} : finished run is unread (clears after `inspect`, `logs`, or `resume`)\n\
          \x20 * {} : run completed cleanly with new commits (`completed`)\n\
          \x20 * {} : run left uncommitted changes (`dirty`) or terminated unexpectedly (`crashed`)\n\
@@ -131,6 +132,7 @@ fn status_format_and_symbols_help_section() -> String {
         AGENT_WORKING_SYMBOL,
         AGENT_BLOCKED_SYMBOL,
         AGENT_WAITING_SYMBOL,
+        color_str("⚠ [needs fix]", "orange"),
         RUN_UNREAD_SYMBOL,
         color_str("✔", "green"),
         color_str(AGENT_WARNING_SYMBOL, "orange"),

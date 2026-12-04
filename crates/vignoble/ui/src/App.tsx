@@ -1256,6 +1256,8 @@ export function App(): React.ReactElement {
           (t.effective_profile ?? "").toLowerCase(),
           t.effective_model,
           t.hold ? "held" : "ready",
+          t.last_error ? "needs fixing" : null,
+          t.last_error,
         ],
         t.labels,
         searchQuery
@@ -1631,6 +1633,11 @@ export function App(): React.ReactElement {
           <span className="status-badge badge-yellow">#{queuePos} queued</span>
           {task.hold && (
             <span className="status-badge badge-orange">⏸ held</span>
+          )}
+          {task.last_error && (
+            <span className="status-badge badge-red" title={task.last_error}>
+              ⚠ Needs Fixing
+            </span>
           )}
           <span className="profile-tag">
             {task.effective_profile ?? "(unset)"}
@@ -3239,6 +3246,9 @@ function QueuedTaskInspector({
             {task.hold && (
               <span className="status-badge badge-orange">⏸ held</span>
             )}
+            {task.last_error && (
+              <span className="status-badge badge-red">⚠ Needs Fixing</span>
+            )}
             <span className="mono-id">{task.task_id}</span>
             {isDirty && (
               <span className="badge badge-orange">Unsaved edits</span>
@@ -3374,6 +3384,15 @@ function QueuedTaskInspector({
         </div>
       </div>
 
+      {task.last_error && (
+        <div className="task-error-banner" role="alert">
+          <div className="task-error-banner-title">
+            ⚠ Needs Fixing — task was placed on hold after failing to start:
+          </div>
+          <pre className="task-error-banner-body">{task.last_error}</pre>
+        </div>
+      )}
+
       <form className="editor-form" onSubmit={handleSave}>
         <label className="form-field">
           <span>Title (optional)</span>
@@ -3421,6 +3440,10 @@ function QueuedTaskInspector({
                   ? `Default (${state.config.default_profile})`
                   : "Default (unset)"}
               </option>
+              {profile &&
+                !state.config.profiles.some((p) => p.name === profile) && (
+                  <option value={profile}>{profile} (unknown)</option>
+                )}
               {state.config.profiles.map((p) => (
                 <option key={p.name} value={p.name}>
                   {p.name}
@@ -3669,7 +3692,9 @@ function RunInspector({
     if (detail && !detail.branch_exists) {
       setBranchAction("recreate");
     } else if (detail && detail.branch_checked_out_in) {
-      setBranchAction("detach");
+      setBranchAction(
+        detail.branch_holder_can_detach ? "detach_holder" : "detach"
+      );
     } else {
       setBranchAction("");
     }
@@ -3682,6 +3707,7 @@ function RunInspector({
     detail?.receipt.status,
     detail?.branch_exists,
     detail?.branch_checked_out_in,
+    detail?.branch_holder_can_detach,
   ]);
 
   if (loading && !detail) {
@@ -3870,7 +3896,9 @@ function RunInspector({
     : !detail.branch_exists
     ? "recreate"
     : detail.branch_checked_out_in
-    ? "detach"
+    ? detail.branch_holder_can_detach
+      ? "detach_holder"
+      : "detach"
     : undefined;
 
   let cliBranchFlags = "";
@@ -4772,18 +4800,6 @@ function RunInspector({
                     How would you like to resume in <code>{receipt.cep}</code>?
                   </div>
                   <div className="branch-recovery-options">
-                    <label className="radio-row">
-                      <input
-                        type="radio"
-                        name="branch-recovery"
-                        checked={effectiveBranchAction === "detach"}
-                        onChange={() => setBranchAction("detach")}
-                      />
-                      <span>
-                        Resume on detached HEAD at{" "}
-                        <code>{receipt.branch}</code> (<code>--detach</code>)
-                      </span>
-                    </label>
                     {detail.branch_holder_can_detach !== false && (
                       <label className="radio-row">
                         <input
@@ -4799,6 +4815,18 @@ function RunInspector({
                         </span>
                       </label>
                     )}
+                    <label className="radio-row">
+                      <input
+                        type="radio"
+                        name="branch-recovery"
+                        checked={effectiveBranchAction === "detach"}
+                        onChange={() => setBranchAction("detach")}
+                      />
+                      <span>
+                        Resume on detached HEAD at{" "}
+                        <code>{receipt.branch}</code> (<code>--detach</code>)
+                      </span>
+                    </label>
                     <label className="radio-row">
                       <input
                         type="radio"

@@ -2661,3 +2661,154 @@ run = "true"
         .unwrap()
         .contains("nonexistent-base-ref"));
 }
+
+#[test]
+fn test_ui_server_exposes_last_error_and_clears_on_edit_and_run_now() {
+    let tmp = tempdir().unwrap();
+    let repo_dir = tmp.path().join("my-repo");
+    init_repo(&repo_dir);
+    let cfg = r#"
+[saisonnier]
+default_profile = "worker"
+base = "main"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "ran $SAISONNIER_PROMPT" >> README.md
+git add README.md
+git commit -m "Worker commit"
+'''
+"#;
+    fs::write(repo_dir.join(".vignoble.toml"), cfg).unwrap();
+    run_git(&repo_dir, &["add", ".vignoble.toml"]);
+    run_git(&repo_dir, &["commit", "-m", "Add config"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut state = ServerState::new(
+        repo_dir.clone(),
+        false,
+        "last-error-token".to_string(),
+        port,
+    );
+    state.tmux_program = PathBuf::from("/nonexistent-vignoble-tmux-binary");
+    let server_state = Arc::new(state);
+    let ctx = server_state.build_saisonnier_context().unwrap();
+
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &server_state);
+        }
+    });
+
+    let (wt_code, _) = http_call(
+        port,
+        "POST",
+        "/api/worktrees",
+        Some("last-error-token"),
+        Some(&json!({ "name": "syrah" })),
+    );
+    assert_eq!(wt_code, 200);
+
+    // 1. Enqueue a task with a nonexistent base ref so auto-tick places it in Needs Fixing state.
+    let (enq_code, enq_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("last-error-token"),
+        Some(&json!({
+            "title": "Needs Fix Task",
+            "prompt": "Fix base ref and run",
+            "branch": "feat/needs-fix",
+            "base": "missing-base-ref"
+        })),
+    );
+    assert_eq!(enq_code, 200, "enqueue failed: {}", enq_body);
+
+    // Verify GET /api/state exposes `last_error` and `hold: true`.
+    let (state_code, state_body) =
+        http_call(port, "GET", "/api/state", Some("last-error-token"), None);
+    assert_eq!(state_code, 200);
+    let state_json: Value = serde_json::from_str(&state_body).unwrap();
+    let queued = state_json["queued"].as_array().unwrap();
+    assert_eq!(queued.len(), 1);
+    let task_id = queued[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(queued[0]["hold"], json!(true));
+    assert!(queued[0]["last_error"]
+        .as_str()
+        .is_some_and(|e| e.contains("missing-base-ref")));
+
+    // 2. Editing the task via PATCH /api/tasks/:id clears `last_error` while preserving `hold`.
+    let (edit_code, edit_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/tasks/{}", task_id),
+        Some("last-error-token"),
+        Some(&json!({
+            "base": "main",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(edit_code, 200, "edit failed: {}", edit_body);
+    let edit_json: Value = serde_json::from_str(&edit_body).unwrap();
+    let edited_task = &edit_json["state"]["queued"][0];
+    assert_eq!(edited_task["base"], json!("main"));
+    assert_eq!(edited_task["hold"], json!(true));
+    assert!(edited_task.get("last_error").is_none());
+
+    // 3. Seed `last_error` on the held task while `syrah` is temporarily locked, then call
+    //    `POST /api/tasks/:id/run-now` (`handle_run_task_now`) and verify `hold` and `last_error` are cleared.
+    let mut stored_task = ctx.store.find_task(&task_id).unwrap().unwrap();
+    stored_task.hold = true;
+    stored_task.last_error = Some("Previous spawn error".to_string());
+    ctx.store.write_task(&stored_task).unwrap();
+
+    let syrah_wt = list_worktrees(&ctx.git)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    git_core::worktree::lock_worktree(&ctx.git, &syrah_wt.path, Some("manual-lock")).unwrap();
+
+    let (run_busy_code, run_busy_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/run-now", task_id),
+        Some("last-error-token"),
+        None,
+    );
+    assert_eq!(run_busy_code, 200, "run-now failed: {}", run_busy_body);
+    let run_busy_json: Value = serde_json::from_str(&run_busy_body).unwrap();
+    let ready_task = &run_busy_json["state"]["queued"][0];
+    assert_eq!(ready_task["task_id"], json!(task_id));
+    assert_eq!(ready_task["hold"], json!(false));
+    assert!(ready_task.get("last_error").is_none());
+
+    // Unlock `syrah`, re-seed `hold = true` and `last_error = Some(...)`, and call `run-now`:
+    // the task clears `last_error` and runs to completion on `syrah`.
+    git_core::worktree::unlock_worktree(&ctx.git, &syrah_wt.path).unwrap();
+    let mut stored_task = ctx.store.find_task(&task_id).unwrap().unwrap();
+    stored_task.hold = true;
+    stored_task.last_error = Some("Another error before run-now".to_string());
+    ctx.store.write_task(&stored_task).unwrap();
+
+    let (run_ok_code, run_ok_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/run-now", task_id),
+        Some("last-error-token"),
+        None,
+    );
+    assert_eq!(run_ok_code, 200, "run-now failed: {}", run_ok_body);
+    let run_ok_json: Value = serde_json::from_str(&run_ok_body).unwrap();
+    assert_eq!(run_ok_json["state"]["queued"].as_array().unwrap().len(), 0);
+    assert_eq!(run_ok_json["state"]["recent"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        run_ok_json["state"]["recent"][0]["branch"],
+        json!("feat/needs-fix")
+    );
+    assert_eq!(
+        run_ok_json["state"]["recent"][0]["status"],
+        json!("completed")
+    );
+}
