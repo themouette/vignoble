@@ -18,14 +18,14 @@ use git_core::{
 };
 use saisonnier::{
     commands::{
-        is_worktree_owned_by_run, logs, reconcile_running_receipts,
+        is_same_session_continuation, is_worktree_owned_by_run, logs, reconcile_running_receipts,
         ExecutionContext as SaisonnierContext,
     },
-    store::{first_line_preview, now_unix_secs, QueuedTask, RunReceipt, RunStatus},
+    store::{first_line_preview, now_unix_secs, QueuedTask, RunReceipt, RunStatus, RunTurn},
     tmux,
 };
 use serde::{Deserialize, Serialize};
-use std::{ffi::OsStr, fs, path::Path, thread};
+use std::{collections::HashSet, ffi::OsStr, fs, path::Path, thread};
 
 pub(super) const MAX_DIFF_BYTES: usize = 200_000;
 
@@ -48,7 +48,7 @@ pub(crate) struct ConfigView {
     pub tmux_available: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct QueuedTaskView {
     #[serde(flatten)]
     pub task: QueuedTask,
@@ -66,6 +66,8 @@ pub(crate) struct RunView {
     pub prompt_preview: Option<String>,
     pub cep_held: bool,
     pub attached: bool,
+    pub turn_count: usize,
+    pub pending_task: Option<QueuedTaskView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,13 +132,25 @@ pub(crate) struct AppStateResponse {
     pub worktrees: Vec<WorktreeView>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(super) struct CommitEntry {
     sha: String,
     short_sha: String,
     subject: String,
     author: String,
     relative_time: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct TurnDetailView {
+    index: usize,
+    turn: RunTurn,
+    duration_label: String,
+    prompt: String,
+    log: String,
+    commits: Vec<CommitEntry>,
+    diff_stat: String,
+    diff: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -158,6 +172,8 @@ pub(super) struct RunDetailResponse {
     branch_checked_out_in: Option<String>,
     branch_holder_can_detach: bool,
     resume_cli_command: String,
+    turns: Vec<TurnDetailView>,
+    pending_task: Option<QueuedTaskView>,
 }
 
 pub(super) enum ResolvedParcelleTarget {
@@ -283,6 +299,28 @@ pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<Parcelle
     })
 }
 
+fn build_queued_task_view(ctx: &SaisonnierContext, task: QueuedTask) -> QueuedTaskView {
+    let effective_profile = task
+        .profile
+        .clone()
+        .or_else(|| ctx.config.default_profile.clone());
+    let effective_model = effective_profile
+        .as_deref()
+        .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
+        .or_else(|| {
+            task.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    QueuedTaskView {
+        task,
+        effective_profile,
+        effective_model,
+    }
+}
+
 pub(super) fn collect_app_state(
     ctx: &SaisonnierContext,
     tmux_bin: &OsStr,
@@ -340,31 +378,7 @@ pub(crate) fn collect_app_state_with_current_root(
         tmux_available: tmux::is_tmux_program_available(tmux_bin),
     };
 
-    let queued: Vec<QueuedTaskView> = raw_tasks
-        .into_iter()
-        .map(|task| {
-            let effective_profile = task
-                .profile
-                .clone()
-                .or_else(|| ctx.config.default_profile.clone());
-            let effective_model = effective_profile
-                .as_deref()
-                .and_then(|p| ctx.config.resolve_model(p, task.model.as_deref(), None))
-                .or_else(|| {
-                    task.model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                });
-            QueuedTaskView {
-                task,
-                effective_profile,
-                effective_model,
-            }
-        })
-        .collect();
-
+    let mut attached_task_ids = HashSet::new();
     let mut active = Vec::new();
     let mut recent = Vec::new();
 
@@ -386,6 +400,18 @@ pub(crate) fn collect_app_state_with_current_root(
                 .get(&receipt.tmux_session)
                 .copied()
                 .unwrap_or(false);
+        let turn_count = receipt.effective_turns().len();
+        let pending_task = raw_tasks
+            .iter()
+            .find(|t| {
+                !attached_task_ids.contains(t.task_id.as_str())
+                    && is_same_session_continuation(t, &receipt)
+            })
+            .cloned()
+            .map(|t| {
+                attached_task_ids.insert(t.task_id.clone());
+                build_queued_task_view(ctx, t)
+            });
 
         let view = RunView {
             receipt: receipt.clone(),
@@ -395,6 +421,8 @@ pub(crate) fn collect_app_state_with_current_root(
             prompt_preview,
             cep_held,
             attached,
+            turn_count,
+            pending_task,
         };
 
         if receipt.status == RunStatus::Running {
@@ -403,6 +431,12 @@ pub(crate) fn collect_app_state_with_current_root(
             recent.push(view);
         }
     }
+
+    let queued: Vec<QueuedTaskView> = raw_tasks
+        .into_iter()
+        .filter(|task| !attached_task_ids.contains(task.task_id.as_str()))
+        .map(|task| build_queued_task_view(ctx, task))
+        .collect();
 
     let dirty_flags: Vec<bool> = thread::scope(|s| {
         let handles: Vec<_> = worktrees
@@ -502,8 +536,43 @@ pub(super) fn collect_run_detail(
         && !receipt.tmux_session.is_empty()
         && tmux::is_session_attached_with_program(tmux_bin, &receipt.tmux_session);
 
+    let held_wt_path = held_wt.map(|w| w.path.as_path());
     let (commits, diff_stat, diff, worktree_status) =
-        collect_git_review_info(ctx, &receipt, held_wt.map(|w| w.path.as_path()));
+        collect_git_review_info(ctx, &receipt, held_wt_path);
+
+    let effective_turns = receipt.effective_turns();
+    let total_turns = effective_turns.len();
+    let turns: Vec<TurnDetailView> = effective_turns
+        .into_iter()
+        .enumerate()
+        .map(|(turn_idx, turn)| {
+            let is_latest_turn = turn_idx + 1 == total_turns;
+            let turn_duration_label = turn.duration_label(now);
+            let turn_prompt = fs::read_to_string(&turn.prompt_file).unwrap_or_default();
+            let turn_log = logs::read_turn_log_content(&ctx.config, &receipt, turn_idx, &turn)
+                .unwrap_or_default();
+            let (turn_commits, turn_diff_stat, turn_diff) =
+                collect_turn_git_review_info(ctx, &receipt, &turn, is_latest_turn, held_wt_path);
+            TurnDetailView {
+                index: turn_idx + 1,
+                turn,
+                duration_label: turn_duration_label,
+                prompt: turn_prompt,
+                log: turn_log,
+                commits: turn_commits,
+                diff_stat: turn_diff_stat,
+                diff: turn_diff,
+            }
+        })
+        .collect();
+
+    let pending_task = ctx
+        .store
+        .list_tasks()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|t| is_same_session_continuation(t, &receipt))
+        .map(|t| build_queued_task_view(ctx, t));
 
     let can_resume = receipt.status != RunStatus::Running
         && ctx
@@ -549,7 +618,115 @@ pub(super) fn collect_run_detail(
         branch_checked_out_in,
         branch_holder_can_detach,
         resume_cli_command,
+        turns,
+        pending_task,
     })
+}
+
+fn collect_commits_and_diff_for_range(
+    ctx: &SaisonnierContext,
+    start_sha: &str,
+    end_ref: &str,
+) -> (Vec<CommitEntry>, String, String) {
+    let mut commits = Vec::new();
+    let mut diff_stat = String::new();
+    let mut diff = String::new();
+
+    if !is_safe_hex_sha(start_sha) {
+        return (commits, diff_stat, diff);
+    }
+
+    let range = format!("{}..{}", start_sha, end_ref);
+    if let Ok(raw_log) = ctx.git.git(&[
+        "log",
+        "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr",
+        "-n",
+        "50",
+        &range,
+    ]) {
+        for line in raw_log.lines() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() >= 5 {
+                commits.push(CommitEntry {
+                    sha: parts[0].to_string(),
+                    short_sha: parts[1].to_string(),
+                    subject: parts[2].to_string(),
+                    author: parts[3].to_string(),
+                    relative_time: parts[4].to_string(),
+                });
+            }
+        }
+    }
+
+    if end_ref != start_sha {
+        diff_stat = ctx
+            .git
+            .git(&["diff", "--stat", start_sha, end_ref])
+            .unwrap_or_default();
+        diff = ctx
+            .git
+            .git(&["diff", start_sha, end_ref])
+            .unwrap_or_default();
+        truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+    }
+
+    (commits, diff_stat, diff)
+}
+
+fn read_paused_stash_diff(ctx: &SaisonnierContext, stash_sha: &str) -> (String, String) {
+    if is_legacy_stash_commit(&ctx.git, stash_sha) {
+        (
+            ctx.git
+                .git_no_optional_locks(&[
+                    "stash",
+                    "show",
+                    "--include-untracked",
+                    "--stat",
+                    stash_sha,
+                ])
+                .unwrap_or_default(),
+            ctx.git
+                .git_no_optional_locks(&["stash", "show", "--include-untracked", "-p", stash_sha])
+                .unwrap_or_default(),
+        )
+    } else {
+        (
+            ctx.git
+                .git_no_optional_locks(&["show", "--format=", "--stat", stash_sha])
+                .unwrap_or_default(),
+            ctx.git
+                .git_no_optional_locks(&["show", "--format=", "-p", stash_sha])
+                .unwrap_or_default(),
+        )
+    }
+}
+
+fn append_stash_diff(
+    diff_stat: &mut String,
+    diff: &mut String,
+    stash_stat: String,
+    stash_diff: String,
+) {
+    if diff.is_empty() {
+        if !stash_stat.is_empty() {
+            *diff_stat = stash_stat;
+        }
+        if !stash_diff.is_empty() {
+            *diff = stash_diff;
+        }
+    } else {
+        if !stash_stat.is_empty() {
+            if !diff_stat.is_empty() {
+                diff_stat.push_str("\n\n");
+            }
+            diff_stat.push_str(&stash_stat);
+        }
+        if !stash_diff.is_empty() {
+            diff.push_str("\n\n");
+            diff.push_str(&stash_diff);
+        }
+    }
+    truncate_diff_utf8(diff, MAX_DIFF_BYTES);
 }
 
 fn collect_git_review_info(
@@ -560,49 +737,18 @@ fn collect_git_review_info(
     let target_ref = if ctx.git.branch_exists(&receipt.branch, None) {
         Some(format!("refs/heads/{}", receipt.branch))
     } else {
-        receipt.end_sha.clone()
+        receipt
+            .end_sha
+            .as_deref()
+            .filter(|sha| is_safe_hex_sha(sha))
+            .map(String::from)
     };
 
-    let mut commits = Vec::new();
-    let mut diff_stat = String::new();
-    let mut diff = String::new();
+    let (commits, mut diff_stat, mut diff) = match target_ref.as_deref() {
+        Some(end_ref) => collect_commits_and_diff_for_range(ctx, &receipt.start_sha, end_ref),
+        None => (Vec::new(), String::new(), String::new()),
+    };
     let mut worktree_status = String::new();
-
-    if let Some(ref end_ref) = target_ref {
-        let range = format!("{}..{}", receipt.start_sha, end_ref);
-        if let Ok(raw_log) = ctx.git.git(&[
-            "log",
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr",
-            "-n",
-            "50",
-            &range,
-        ]) {
-            for line in raw_log.lines() {
-                let parts: Vec<&str> = line.split('\x1f').collect();
-                if parts.len() >= 5 {
-                    commits.push(CommitEntry {
-                        sha: parts[0].to_string(),
-                        short_sha: parts[1].to_string(),
-                        subject: parts[2].to_string(),
-                        author: parts[3].to_string(),
-                        relative_time: parts[4].to_string(),
-                    });
-                }
-            }
-        }
-
-        if end_ref != &receipt.start_sha {
-            diff_stat = ctx
-                .git
-                .git(&["diff", "--stat", &receipt.start_sha, end_ref])
-                .unwrap_or_default();
-            diff = ctx
-                .git
-                .git(&["diff", &receipt.start_sha, end_ref])
-                .unwrap_or_default();
-            truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
-        }
-    }
 
     if let Some(wt_path) = held_wt_path {
         let wt_str = wt_path.to_string_lossy();
@@ -622,63 +768,75 @@ fn collect_git_review_info(
             truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
     } else if let Some(stash_sha) = resolve_paused_stash_commit(ctx, receipt) {
-        let (stash_stat, stash_diff) = if is_legacy_stash_commit(&ctx.git, &stash_sha) {
-            (
-                ctx.git
-                    .git_no_optional_locks(&[
-                        "stash",
-                        "show",
-                        "--include-untracked",
-                        "--stat",
-                        &stash_sha,
-                    ])
-                    .unwrap_or_default(),
-                ctx.git
-                    .git_no_optional_locks(&[
-                        "stash",
-                        "show",
-                        "--include-untracked",
-                        "-p",
-                        &stash_sha,
-                    ])
-                    .unwrap_or_default(),
-            )
-        } else {
-            (
-                ctx.git
-                    .git_no_optional_locks(&["show", "--format=", "--stat", &stash_sha])
-                    .unwrap_or_default(),
-                ctx.git
-                    .git_no_optional_locks(&["show", "--format=", "-p", &stash_sha])
-                    .unwrap_or_default(),
-            )
-        };
+        let (stash_stat, stash_diff) = read_paused_stash_diff(ctx, &stash_sha);
         if worktree_status.is_empty() && !stash_stat.is_empty() {
             worktree_status = stash_stat.clone();
         }
-        if diff.is_empty() {
-            if !stash_stat.is_empty() {
-                diff_stat = stash_stat;
-            }
-            if !stash_diff.is_empty() {
-                diff = stash_diff;
-            }
-        } else {
-            if !stash_stat.is_empty() {
-                if !diff_stat.is_empty() {
-                    diff_stat.push_str("\n\n");
-                }
-                diff_stat.push_str(&stash_stat);
-            }
-            if !stash_diff.is_empty() {
-                diff.push_str("\n\n");
-                diff.push_str(&stash_diff);
-            }
-        }
-        truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+        append_stash_diff(&mut diff_stat, &mut diff, stash_stat, stash_diff);
     }
 
     (commits, diff_stat, diff, worktree_status)
+}
+
+fn collect_turn_git_review_info(
+    ctx: &SaisonnierContext,
+    receipt: &RunReceipt,
+    turn: &RunTurn,
+    is_latest_turn: bool,
+    held_wt_path: Option<&std::path::Path>,
+) -> (Vec<CommitEntry>, String, String) {
+    if !is_safe_hex_sha(&turn.start_sha) {
+        return (Vec::new(), String::new(), String::new());
+    }
+
+    let target_ref = match turn.end_sha.as_deref() {
+        Some(end_sha) => is_safe_hex_sha(end_sha).then(|| end_sha.to_string()),
+        None if is_latest_turn => {
+            if ctx.git.branch_exists(&receipt.branch, None) {
+                Some(format!("refs/heads/{}", receipt.branch))
+            } else {
+                receipt
+                    .end_sha
+                    .as_deref()
+                    .filter(|sha| is_safe_hex_sha(sha))
+                    .map(String::from)
+            }
+        }
+        None => None,
+    };
+
+    let (commits, mut diff_stat, mut diff) = match target_ref.as_deref() {
+        Some(end_ref) if end_ref != turn.start_sha => {
+            collect_commits_and_diff_for_range(ctx, &turn.start_sha, end_ref)
+        }
+        _ => (Vec::new(), String::new(), String::new()),
+    };
+
+    if is_latest_turn {
+        if let Some(wt_path) = held_wt_path {
+            let wt_str = wt_path.to_string_lossy();
+            let wt_status = ctx
+                .git
+                .git_no_optional_locks(&["-C", wt_str.as_ref(), "status", "--short"])
+                .unwrap_or_default();
+            if diff.is_empty() && !wt_status.is_empty() {
+                diff_stat = ctx
+                    .git
+                    .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "--stat", "HEAD"])
+                    .unwrap_or_default();
+                diff = ctx
+                    .git
+                    .git_no_optional_locks(&["-C", wt_str.as_ref(), "diff", "HEAD"])
+                    .unwrap_or_default();
+                truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
+            }
+        } else if let Some(stash_sha) = resolve_paused_stash_commit(ctx, receipt) {
+            let (stash_stat, stash_diff) = read_paused_stash_diff(ctx, &stash_sha);
+            append_stash_diff(&mut diff_stat, &mut diff, stash_stat, stash_diff);
+        }
+    }
+
+    (commits, diff_stat, diff)
 }
 
 fn is_safe_hex_sha(sha: &str) -> bool {
