@@ -1137,10 +1137,7 @@ fn test_cep_release_force_on_saisonnier_dirty_worktree_snapshots_to_paused_ref_a
     let paused_ref = format!("refs/vignoble/paused/{}", run_id);
     let stash_sha = run_git(&env.local_dir, &["rev-parse", "--verify", &paused_ref]);
     assert!(!stash_sha.is_empty());
-    let stash_stat = run_git(
-        &env.local_dir,
-        &["stash", "show", "--include-untracked", "--stat", &stash_sha],
-    );
+    let stash_stat = run_git(&env.local_dir, &["show", "--format=", "--stat", &stash_sha]);
     assert!(stash_stat.contains("README.md"));
     assert!(stash_stat.contains("staged.txt"));
     assert!(stash_stat.contains("untracked.txt"));

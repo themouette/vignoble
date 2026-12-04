@@ -2599,6 +2599,70 @@ fn test_collect_git_review_info_renders_paused_stash_diff_when_cep_released() {
     let json_3: Value = serde_json::from_str(&body_3).unwrap();
     assert_eq!(json_3["worktree_status"], json!(""));
     assert_eq!(json_3["diff"], json!(""));
+
+    // Legacy multi-parent `git stash` commit on disk also renders tracked and untracked diffs.
+    let run_id_4 = "20261202-130300000-legacy-stash";
+    git_core::worktree::checkout_branch_in_worktree(
+        &ctx.git,
+        &syrah_wt.path,
+        "feat/legacy-stash",
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    fs::write(syrah_wt.path.join("README.md"), "# Legacy stash tracked\n").unwrap();
+    fs::write(
+        syrah_wt.path.join("legacy_untracked.rs"),
+        "pub fn legacy_stash_fn() {}\n",
+    )
+    .unwrap();
+    run_git(
+        &syrah_wt.path,
+        &["stash", "push", "--include-untracked", "-m", "legacy-stash"],
+    );
+    let legacy_stash_sha = ctx
+        .git
+        .git(&["rev-parse", "--verify", "refs/stash@{0}"])
+        .unwrap();
+    ctx.git
+        .git(&[
+            "update-ref",
+            &format!("refs/vignoble/paused/{}", run_id_4),
+            &legacy_stash_sha,
+        ])
+        .unwrap();
+    run_git(&syrah_wt.path, &["stash", "drop", "refs/stash@{0}"]);
+    git_core::worktree::release_worktree_to_pool(&ctx.git, &syrah_wt.path, "syrah", false).unwrap();
+
+    let mut receipt_4 = make_test_receipt(
+        &ctx,
+        run_id_4,
+        "syrah",
+        "feat/legacy-stash",
+        saisonnier::store::RunStatus::Paused,
+        &start_sha,
+        "Legacy stash run",
+    );
+    receipt_4.paused_stash_sha = Some(legacy_stash_sha);
+    ctx.store.write_receipt(&receipt_4).unwrap();
+
+    let (code_4, body_4) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id_4),
+        Some("stash-review-token"),
+        None,
+    );
+    assert_eq!(code_4, 200, "detail 4 failed: {}", body_4);
+    let json_4: Value = serde_json::from_str(&body_4).unwrap();
+    assert_eq!(json_4["cep_held"], json!(false));
+    assert!(json_4["diff_stat"]
+        .as_str()
+        .unwrap()
+        .contains("legacy_untracked.rs"));
+    let diff_4 = json_4["diff"].as_str().unwrap();
+    assert!(diff_4.contains("# Legacy stash tracked"));
+    assert!(diff_4.contains("pub fn legacy_stash_fn() {}"));
 }
 
 #[test]

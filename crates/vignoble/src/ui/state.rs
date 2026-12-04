@@ -10,7 +10,10 @@ use cli_core::{
 };
 use git_core::{
     refs::collect_branches_status_for,
-    worktree::{list_agent_markers, list_worktrees, list_worktrees_with_current_root},
+    worktree::{
+        is_legacy_stash_commit, list_agent_markers, list_worktrees,
+        list_worktrees_with_current_root,
+    },
     GitRunner, WorktreeHead,
 };
 use saisonnier::{
@@ -619,14 +622,37 @@ fn collect_git_review_info(
             truncate_diff_utf8(&mut diff, MAX_DIFF_BYTES);
         }
     } else if let Some(stash_sha) = resolve_paused_stash_commit(ctx, receipt) {
-        let stash_stat = ctx
-            .git
-            .git_no_optional_locks(&["stash", "show", "--include-untracked", "--stat", &stash_sha])
-            .unwrap_or_default();
-        let stash_diff = ctx
-            .git
-            .git_no_optional_locks(&["stash", "show", "--include-untracked", "-p", &stash_sha])
-            .unwrap_or_default();
+        let (stash_stat, stash_diff) = if is_legacy_stash_commit(&ctx.git, &stash_sha) {
+            (
+                ctx.git
+                    .git_no_optional_locks(&[
+                        "stash",
+                        "show",
+                        "--include-untracked",
+                        "--stat",
+                        &stash_sha,
+                    ])
+                    .unwrap_or_default(),
+                ctx.git
+                    .git_no_optional_locks(&[
+                        "stash",
+                        "show",
+                        "--include-untracked",
+                        "-p",
+                        &stash_sha,
+                    ])
+                    .unwrap_or_default(),
+            )
+        } else {
+            (
+                ctx.git
+                    .git_no_optional_locks(&["show", "--format=", "--stat", &stash_sha])
+                    .unwrap_or_default(),
+                ctx.git
+                    .git_no_optional_locks(&["show", "--format=", "-p", &stash_sha])
+                    .unwrap_or_default(),
+            )
+        };
         if worktree_status.is_empty() && !stash_stat.is_empty() {
             worktree_status = stash_stat.clone();
         }

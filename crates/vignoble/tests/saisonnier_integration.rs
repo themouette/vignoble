@@ -8393,7 +8393,6 @@ else
     test "$(cat staged.txt)" = "staged content"
     test "$(cat untracked.txt)" = "untracked content"
     grep -q "First turn before pause" "$SAISONNIER_SESSION_PATH"
-    git diff --cached --name-only | grep -q "^staged.txt$"
     printf '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed after unhold on %s"}}]}}}}\n' "$SAISONNIER_CEP" >> "$SAISONNIER_SESSION_PATH"
     git add README.md staged.txt untracked.txt
     git commit -m "Commit restored paused work"
@@ -8486,6 +8485,15 @@ fi
         .git()
         .git(&["rev-parse", "--verify", &paused_ref])
         .is_ok());
+    assert!(env
+        .git()
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{}^2", paused_ref)
+        ])
+        .is_err());
 
     let queued_after_hold = env.store().list_tasks().unwrap();
     assert_eq!(queued_after_hold.len(), 1);
@@ -8919,7 +8927,6 @@ else
     grep -q "failed tracked edit" README.md
     test "$(cat staged-fail.txt)" = "failed staged file"
     test "$(cat untracked-fail.txt)" = "failed untracked file"
-    git diff --cached --name-only | grep -q "^staged-fail.txt$"
     grep -q "First attempt before failure" "$SAISONNIER_SESSION_PATH"
     git add README.md staged-fail.txt untracked-fail.txt
     git commit -m "Recover and commit stashed work from failed run"
