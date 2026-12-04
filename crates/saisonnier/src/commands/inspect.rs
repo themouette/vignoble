@@ -1,6 +1,6 @@
 use crate::{
     commands::{
-        is_same_session_continuation, logs, reconcile_running_receipts, resolve_target,
+        is_same_session_continuation, logs, reconcile_running_receipts, resolve_target, tick,
         ExecutionContext, ResolvedTarget,
     },
     config::EffectiveConfig,
@@ -13,6 +13,7 @@ use crate::{
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, render_markdown};
+use git_core::worktree::list_worktrees;
 use serde::Serialize;
 use std::fs;
 
@@ -46,6 +47,8 @@ enum InspectOutput {
     },
     Queued {
         task: Box<QueuedTask>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blocked_reason: Option<String>,
     },
 }
 
@@ -186,13 +189,25 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
             return Ok(());
         }
         Some(ResolvedTarget::Queued(task)) => {
+            let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+            let blocked_reason = tick::describe_task_branch_collision(ctx, &task, &worktrees);
             if args.json {
-                let output = InspectOutput::Queued { task };
+                let output = InspectOutput::Queued {
+                    task,
+                    blocked_reason,
+                };
                 println!("{}", serde_json::to_string_pretty(&output)?);
                 return Ok(());
             }
 
-            println!("{}", format_queued_task_inspect(&task, &ctx.config));
+            println!(
+                "{}",
+                format_queued_task_inspect_with_blocked(
+                    &task,
+                    &ctx.config,
+                    blocked_reason.as_deref()
+                )
+            );
             return Ok(());
         }
         None => {}
@@ -201,7 +216,16 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
     bail!("No run or queued task found matching '{}'", args.id)
 }
 
+#[cfg(test)]
 fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> String {
+    format_queued_task_inspect_with_blocked(task, config, None)
+}
+
+fn format_queued_task_inspect_with_blocked(
+    task: &QueuedTask,
+    config: &EffectiveConfig,
+    blocked_reason: Option<&str>,
+) -> String {
     let mut lines = Vec::new();
     let last_error = task
         .last_error
@@ -237,6 +261,10 @@ fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> St
     lines.push(format!("  Hold:        {}", task.hold));
     if let Some(err) = last_error {
         lines.push(format!("  Last error:  {}", color_str(err, "red")));
+    } else if !task.hold {
+        if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(format!("  Blocked:     {}", color_str(reason, "orange")));
+        }
     }
     lines.push(format!("  Created:     {}", task.created_at));
     if let Some(ref parent_id) = task.continue_from {
@@ -404,9 +432,11 @@ mod tests {
         assert!(!held_rendered.contains("Last error:"));
         let held_json = serde_json::to_value(InspectOutput::Queued {
             task: Box::new(held_task.clone()),
+            blocked_reason: None,
         })
         .unwrap();
         assert!(held_json["task"].get("last_error").is_none());
+        assert!(held_json.get("blocked_reason").is_none());
 
         let mut whitespace_task = held_task.clone();
         whitespace_task.last_error = Some("   ".to_string());
@@ -425,6 +455,7 @@ mod tests {
             .contains("Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."));
         let error_json = serde_json::to_value(InspectOutput::Queued {
             task: Box::new(error_task),
+            blocked_reason: None,
         })
         .unwrap();
         assert_eq!(
@@ -432,7 +463,24 @@ mod tests {
             "Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."
         );
 
-        // Verify `Turns (N):` and `Pending follow-up:` formatting and `InspectOutput::Run` JSON output.
+        let mut ready_task = QueuedTask::sample_for_test("20261202-0000-ready", "Ready task");
+        ready_task.branch = Some("main".to_string());
+        let blocked_reason =
+            "branch 'main' is checked out in worktree 'my-repo' (main worktree)".to_string();
+        let blocked_rendered = format_queued_task_inspect_with_blocked(
+            &ready_task,
+            &config,
+            Some(blocked_reason.as_str()),
+        );
+        assert!(blocked_rendered.contains(
+            "  Blocked:     branch 'main' is checked out in worktree 'my-repo' (main worktree)"
+        ));
+        let blocked_json = serde_json::to_value(InspectOutput::Queued {
+            task: Box::new(ready_task),
+            blocked_reason: Some(blocked_reason.clone()),
+        })
+        .unwrap();
+        assert_eq!(blocked_json["blocked_reason"], blocked_reason);
         let tmp = tempfile::TempDir::new().unwrap();
         let p1 = tmp.path().join("turn1.prompt.md");
         let p2 = tmp.path().join("turn2.prompt.md");

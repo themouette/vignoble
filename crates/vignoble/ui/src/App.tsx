@@ -437,6 +437,16 @@ function renderPendingFollowupBadge(
       </span>
     );
   }
+  if (pendingTask.blocked_reason) {
+    return (
+      <span
+        className="status-badge followup-badge badge-orange"
+        title={pendingTask.blocked_reason}
+      >
+        ⏳ branch in use
+      </span>
+    );
+  }
   return (
     <span className="status-badge followup-badge badge-yellow">
       • Follow-up queued
@@ -1483,6 +1493,8 @@ export function App(): React.ReactElement {
           t.hold ? "held" : "ready",
           t.last_error ? "needs fixing" : null,
           t.last_error,
+          t.blocked_reason ? "branch in use" : null,
+          t.blocked_reason,
         ],
         t.labels,
         searchQuery
@@ -1508,6 +1520,8 @@ export function App(): React.ReactElement {
           r.pending_task ? (r.pending_task.hold ? "held" : "queued") : null,
           r.pending_task?.last_error ? "needs fixing" : null,
           r.pending_task?.last_error,
+          r.pending_task?.blocked_reason ? "branch in use" : null,
+          r.pending_task?.blocked_reason,
           ...(r.pr_urls ?? []),
         ],
         r.labels,
@@ -1544,6 +1558,8 @@ export function App(): React.ReactElement {
           r.pending_task ? (r.pending_task.hold ? "held" : "queued") : null,
           r.pending_task?.last_error ? "needs fixing" : null,
           r.pending_task?.last_error,
+          r.pending_task?.blocked_reason ? "branch in use" : null,
+          r.pending_task?.blocked_reason,
           ...(r.pr_urls ?? []),
         ],
         r.labels,
@@ -1882,6 +1898,14 @@ export function App(): React.ReactElement {
           {task.last_error && (
             <span className="status-badge badge-red" title={task.last_error}>
               ⚠ Needs Fixing
+            </span>
+          )}
+          {!task.hold && !task.last_error && task.blocked_reason && (
+            <span
+              className="status-badge badge-orange"
+              title={task.blocked_reason}
+            >
+              ⏳ branch in use
             </span>
           )}
           <span className="profile-tag">
@@ -3434,9 +3458,10 @@ function QueuedTaskInspector({
         onStateUpdate(res.state);
       }
       notify(
-        nextHold
-          ? `Held task ${task.task_id}`
-          : `Unheld task ${task.task_id}`,
+        res.message ||
+          (nextHold
+            ? `Held task ${task.task_id}`
+            : `Unheld task ${task.task_id}`),
         "info"
       );
     } catch (err) {
@@ -3507,6 +3532,14 @@ function QueuedTaskInspector({
             )}
             {task.last_error && (
               <span className="status-badge badge-red">⚠ Needs Fixing</span>
+            )}
+            {!task.hold && !task.last_error && task.blocked_reason && (
+              <span
+                className="status-badge badge-orange"
+                title={task.blocked_reason}
+              >
+                ⏳ branch in use
+              </span>
             )}
             <span className="mono-id">{task.task_id}</span>
             {isDirty && (
@@ -3649,6 +3682,14 @@ function QueuedTaskInspector({
             ⚠ Needs Fixing — task was placed on hold after failing to start:
           </div>
           <pre className="task-error-banner-body">{task.last_error}</pre>
+        </div>
+      )}
+
+      {!task.last_error && task.blocked_reason && (
+        <div className="task-warning-banner" role="status">
+          <div className="task-warning-banner-title">
+            ⏳ Waiting on branch — {task.blocked_reason}
+          </div>
         </div>
       )}
 
@@ -4168,9 +4209,10 @@ function RunInspector({
       onStateUpdate(res.state);
       onRefreshDetail();
       notify(
-        nextHold
-          ? `Held follow-up task ${pendingTask.task_id}`
-          : `Unheld follow-up task ${pendingTask.task_id}`,
+        res.message ||
+          (nextHold
+            ? `Held follow-up task ${pendingTask.task_id}`
+            : `Unheld follow-up task ${pendingTask.task_id}`),
         "info"
       );
     } catch (err) {
@@ -4757,6 +4799,11 @@ function RunInspector({
             {pendingTask.last_error && (
               <pre className="pending-followup-error">
                 {pendingTask.last_error}
+              </pre>
+            )}
+            {!pendingTask.last_error && pendingTask.blocked_reason && (
+              <pre className="pending-followup-warning">
+                ⏳ Waiting on branch — {pendingTask.blocked_reason}
               </pre>
             )}
             {selectedTurn === "followup" ? (

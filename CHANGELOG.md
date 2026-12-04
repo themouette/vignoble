@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `saisonnier` / `vignoble`: Report blocking worktree branch collisions (`main worktree`, `locked`, or `uncommitted changes`) across `saisonnier tick` (`stderr` skip notes and `TickOutcome`), `saisonnier list` (`↳ waiting: ...`), `saisonnier inspect` (`Blocked:` metadata and `--json` `blocked_reason`), and `vignoble ui` (`blocked_reason` on queued tasks, `⏳ branch in use` badges, `⏳ Waiting on branch` inspector banner, and skip reasons in `/api/tick`, `/api/tasks/:id/run-now`, and `/api/tasks/:id/unhold` responses).
 - `saisonnier`: Add multi-turn session history (`TurnKind`, `RunTurn`, and `RunReceipt.turns` with lossless Turn 1 synthesis for pre-existing receipts), `Turns (N)` and `Pending follow-up` sections in `saisonnier inspect`, `-t` / `--turn <N|turn-id>` in `saisonnier logs` (with shell completions across Bash, Zsh, and Fish), and attached follow-up task resolution in `saisonnier list`, `saisonnier wait`, and `saisonnier cancel`.
 - `vignoble`: Expose `turn_count` and `pending_task` on `/api/state` (deduplicating attached same-session follow-up tasks from top-level `queued`) and per-turn `TurnDetailView` entries (`turns`) plus `pending_task` on `/api/runs/:id`, and add sidebar turn count and follow-up status badges, a Turn selector bar (`All Turns (Cumulative)`, `Turn 1..N`, `Queued Follow-up`), and inline pending follow-up actions (**Edit**, **Hold / Unhold**, **Run Now**, **Cancel**) in `vignoble ui`.
 

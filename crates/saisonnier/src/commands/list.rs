@@ -1,7 +1,7 @@
 use crate::{
     commands::{
         is_same_session_continuation, reconcile_running_receipts, resolve_filtered_targets,
-        resolve_same_session_parent, ExecutionContext, TargetScope,
+        resolve_same_session_parent, tick, ExecutionContext, TargetScope,
     },
     config::EffectiveConfig,
     parcelle,
@@ -14,7 +14,7 @@ use crate::{
 use anyhow::Result;
 use clap::Args;
 use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL};
-use git_core::worktree::list_agent_markers;
+use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
 
 #[derive(Args, Debug, Clone)]
@@ -200,6 +200,15 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         return Ok(());
     }
 
+    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let blocked_reasons: std::collections::HashMap<String, String> = queued
+        .iter()
+        .filter_map(|task| {
+            tick::describe_task_branch_collision(ctx, task, &worktrees)
+                .map(|reason| (task.task_id.clone(), reason))
+        })
+        .collect();
+
     let mut printed_section = false;
 
     if !active.is_empty() {
@@ -216,7 +225,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         }
         println!("{}", color_str("Queued tasks:", "bold"));
         for task in &standalone_queued {
-            println!("{}", format_queued_task_line(task, &ctx.config));
+            let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
+            println!(
+                "{}",
+                format_queued_task_line_with_blocked(task, &ctx.config, blocked)
+            );
         }
         printed_section = true;
     }
@@ -227,7 +240,10 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         }
         println!("{}", color_str("Recent runs:", "bold"));
         for item in &recent {
-            println!("{}", format_recent_run_lines(item, now));
+            println!(
+                "{}",
+                format_recent_run_lines_with_blocked(item, now, &blocked_reasons)
+            );
         }
     }
 
@@ -316,12 +332,21 @@ fn format_active_run_lines(item: &ActiveRunView) -> String {
     );
     for task in &item.pending_tasks {
         out.push('\n');
-        out.push_str(&format_attached_followup_line(task));
+        out.push_str(&format_attached_followup_line(task, None));
     }
     out
 }
 
+#[cfg(test)]
 fn format_recent_run_lines(item: &RecentRunView, now: u64) -> String {
+    format_recent_run_lines_with_blocked(item, now, &std::collections::HashMap::new())
+}
+
+fn format_recent_run_lines_with_blocked(
+    item: &RecentRunView,
+    now: u64,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+) -> String {
     let r = &item.receipt;
     let unread = if !r.seen {
         format!("{} ", RUN_UNREAD_SYMBOL)
@@ -348,13 +373,14 @@ fn format_recent_run_lines(item: &RecentRunView, now: u64) -> String {
         color_str(&duration, "grey"),
     );
     for task in &item.pending_tasks {
+        let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
         out.push('\n');
-        out.push_str(&format_attached_followup_line(task));
+        out.push_str(&format_attached_followup_line(task, blocked));
     }
     out
 }
 
-fn format_attached_followup_line(task: &QueuedTask) -> String {
+fn format_attached_followup_line(task: &QueuedTask, blocked_reason: Option<&str>) -> String {
     let last_error = task
         .last_error
         .as_deref()
@@ -391,11 +417,27 @@ fn format_attached_followup_line(task: &QueuedTask) -> String {
             "\n      {}",
             color_str(&format!("↳ {}", err), "red")
         ));
+    } else if !task.hold {
+        if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!(
+                "\n      {}",
+                color_str(&format!("↳ waiting: {}", reason), "orange")
+            ));
+        }
     }
     out
 }
 
+#[cfg(test)]
 fn format_queued_task_line(task: &QueuedTask, config: &EffectiveConfig) -> String {
+    format_queued_task_line_with_blocked(task, config, None)
+}
+
+fn format_queued_task_line_with_blocked(
+    task: &QueuedTask,
+    config: &EffectiveConfig,
+    blocked_reason: Option<&str>,
+) -> String {
     let branch = task.branch.as_deref().unwrap_or("(auto)");
     let effective_profile = task
         .profile
@@ -455,6 +497,13 @@ fn format_queued_task_line(task: &QueuedTask, config: &EffectiveConfig) -> Strin
             "\n    {}",
             color_str(&format!("↳ {}", err), "red")
         ));
+    } else if !task.hold {
+        if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!(
+                "\n    {}",
+                color_str(&format!("↳ waiting: {}", reason), "orange")
+            ));
+        }
     }
     out
 }
@@ -555,6 +604,15 @@ mod tests {
         assert!(!ready_rendered.contains("⚠ [needs fix]"));
         assert!(!ready_rendered.contains("(on hold)"));
         assert!(!ready_rendered.contains("↳"));
+
+        let blocked_rendered = format_queued_task_line_with_blocked(
+            &ready_task,
+            &config,
+            Some("branch 'feat/ready' is checked out in worktree 'my-repo' (main worktree)"),
+        );
+        assert!(blocked_rendered.contains(
+            "↳ waiting: branch 'feat/ready' is checked out in worktree 'my-repo' (main worktree)"
+        ));
 
         let mut held_task = QueuedTask::sample_for_test("20261202-0002-held", "Held prompt");
         held_task.branch = Some("feat/held".to_string());

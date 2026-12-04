@@ -1412,6 +1412,22 @@ pre {
   word-break: break-word;
 }
 
+.task-warning-banner {
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.45);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-warning-banner-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fdba74;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1571,6 +1587,15 @@ pre {
   font-family: var(--font-mono);
   font-size: 12px;
   color: #fca5a5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pending-followup-warning {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #fdba74;
   white-space: pre-wrap;
   word-break: break-word;
 }

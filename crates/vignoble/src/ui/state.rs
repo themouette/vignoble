@@ -54,6 +54,7 @@ pub(crate) struct QueuedTaskView {
     pub task: QueuedTask,
     pub effective_profile: Option<String>,
     pub effective_model: Option<String>,
+    pub blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -299,7 +300,11 @@ pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<Parcelle
     })
 }
 
-fn build_queued_task_view(ctx: &SaisonnierContext, task: QueuedTask) -> QueuedTaskView {
+fn build_queued_task_view(
+    ctx: &SaisonnierContext,
+    task: QueuedTask,
+    worktrees: &[git_core::WorktreeInfo],
+) -> QueuedTaskView {
     let effective_profile = task
         .profile
         .clone()
@@ -314,10 +319,13 @@ fn build_queued_task_view(ctx: &SaisonnierContext, task: QueuedTask) -> QueuedTa
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         });
+    let blocked_reason =
+        saisonnier::commands::tick::describe_task_branch_collision(ctx, &task, worktrees);
     QueuedTaskView {
         task,
         effective_profile,
         effective_model,
+        blocked_reason,
     }
 }
 
@@ -410,7 +418,7 @@ pub(crate) fn collect_app_state_with_current_root(
             .cloned()
             .map(|t| {
                 attached_task_ids.insert(t.task_id.clone());
-                build_queued_task_view(ctx, t)
+                build_queued_task_view(ctx, t, &worktrees)
             });
 
         let view = RunView {
@@ -435,7 +443,7 @@ pub(crate) fn collect_app_state_with_current_root(
     let queued: Vec<QueuedTaskView> = raw_tasks
         .into_iter()
         .filter(|task| !attached_task_ids.contains(task.task_id.as_str()))
-        .map(|task| build_queued_task_view(ctx, task))
+        .map(|task| build_queued_task_view(ctx, task, &worktrees))
         .collect();
 
     let dirty_flags: Vec<bool> = thread::scope(|s| {
@@ -572,7 +580,7 @@ pub(super) fn collect_run_detail(
         .unwrap_or_default()
         .into_iter()
         .find(|t| is_same_session_continuation(t, &receipt))
-        .map(|t| build_queued_task_view(ctx, t));
+        .map(|t| build_queued_task_view(ctx, t, &worktrees));
 
     let can_resume = receipt.status != RunStatus::Running
         && ctx
