@@ -242,6 +242,26 @@ version: {version}
 - **Main worktree fallback (`cep.use-main-worktree`):** Run `cep main --enable` (or `git config cep.use-main-worktree true`) to let `cep claim` and `saisonnier` claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, when the main checkout is unlocked, clean, and has no active agent marker.
 - **Target another local or remote parcelle:** Pass `-P <parcelle>` (or `--parcelle <parcelle>`) on any `saisonnier` subcommand (local parcelles execute in-process with isolated config, and remote parcelles relay over SSH).
 
+### Stacked Task Chains & In-Flight Splicing (`saisonnier`)
+
+- **Queue a dependent branch stack (`--hold`, `--base <prev-branch>`, `-l feature:<stack> -l step:<n>`):** Launch Step 1 immediately and stage downstream steps on hold with `--base <prev-branch>` and stack/step labels:
+  ```bash
+  saisonnier enqueue -b feat/auth-1 --base origin/main -l feature:auth -l step:1 "1. Add auth schema"
+  saisonnier enqueue --hold -b feat/auth-2 --base feat/auth-1 -l feature:auth -l step:2 -l depends-on:feat/auth-1 "2. Implement token service"
+  saisonnier enqueue --hold -b feat/auth-3 --base feat/auth-2 -l feature:auth -l step:3 -l depends-on:feat/auth-2 "3. Wire HTTP handlers"
+  ```
+- **Unhold the next step manually or via `hooks.on_completed`:** Release the next step with `saisonnier unhold --filter feature:<stack> --filter step:<n>` (or `-f depends-on:<prev-branch>`), or automate progression in `[saisonnier.hooks]` `on_completed` (passing `--no-tick` because `saisonnier` runs `tick` right after hooks finish):
+  ```toml
+  [saisonnier.hooks]
+  on_completed = 'saisonnier unhold --no-tick --filter "depends-on:$SAISONNIER_BRANCH" || true'
+  ```
+- **Splice new follow-up steps in-flight with `saisonnier edit`:** Insert an intermediate step (`feat/auth-1b`) ahead of a held downstream step (`feat/auth-2`) without cancelling the queue by retargeting downstream `--base` and labels with `saisonnier edit`:
+  ```bash
+  saisonnier edit -f feature:auth -f step:3 -l -step:3 -l +step:4
+  saisonnier edit -f feature:auth -f step:2 --base feat/auth-1b -l -step:2 -l +step:3 -l -depends-on:feat/auth-1 -l +depends-on:feat/auth-1b
+  saisonnier enqueue --hold -b feat/auth-1b --base feat/auth-1 -l feature:auth -l step:2 -l depends-on:feat/auth-1 "1b. Extract token validator"
+  ```
+
 ## Multi-Repository Parcelle Registry & Inventory (`vignoble`)
 
 - **List ceps and worker status across local and remote parcelles:** `vignoble` (or `vignoble list [<parcelle>] [--json]`; alias: `vignoble ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
@@ -1083,6 +1103,12 @@ mod tests {
             assert!(skill_md.contains("vignoble update --all"));
             assert!(skill_md.contains("SAISONNIER_BASE"));
             assert!(skill_md.contains("PI_CLIPBOARD_OSC52=1"));
+            assert!(skill_md.contains("Stacked Task Chains & In-Flight Splicing"));
+            assert!(skill_md.contains("--base feat/auth-1"));
+            assert!(skill_md.contains("-l feature:auth -l step:2"));
+            assert!(skill_md.contains("saisonnier unhold --filter"));
+            assert!(skill_md.contains("hooks.on_completed"));
+            assert!(skill_md.contains("saisonnier edit -f feature:auth"));
             assert!(!skill_md.contains("parcelle plant"));
             assert!(!skill_md.contains("parcelle visit"));
         }

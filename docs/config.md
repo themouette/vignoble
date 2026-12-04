@@ -1,6 +1,6 @@
 # `vignoble` Configuration Reference
 
-All tools in the **`vignoble`** suite (**`cep`**, **`sarment`**, and **`saisonnier`**) share a unified, cascading TOML configuration system.
+All tools in the **`vignoble`** suite (**`cep`**, **`sarment`**, and **`saisonnier`**) share a unified, cascading TOML configuration system. For end-to-end recipes combining these settings (such as stacked task chains with `on_completed` and branch hygiene in `pre_run`), see [**`docs/common-patterns.md`**](common-patterns.md).
 
 ---
 
@@ -339,6 +339,8 @@ path = "projects/my-repo"
 - `SAISONNIER_SESSION_PATH` (`{session_path}`)
 - `SAISONNIER_SESSION_ID` (`{session_id}`)
 - `SAISONNIER_LOG_PATH` (`{log_path}`)
+
+> **Tip:** See [**Common Workflows & Patterns (`docs/common-patterns.md`)**](common-patterns.md) for practical `[saisonnier.hooks]` recipes, including advancing stacked task chains in `on_completed` and running `sarment clean prod -y` in `pre_run`.
 
 #### Example: Scoping `PI_AUTOMODE_SETTINGS_JSON` to `saisonnier` Workers
 
