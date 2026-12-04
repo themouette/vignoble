@@ -1082,6 +1082,12 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             "Invalid parcelle '{name}': path cannot be empty."
         )));
     }
+    let repo_trimmed = cfg.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let host_alias_trimmed = cfg
+        .host_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
 
     let mut doc = if path.exists() {
         let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
@@ -1121,6 +1127,24 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             }
         }
         existing_table["path"] = value(path_trimmed);
+        let has_existing_repo = existing_table
+            .get("repo")
+            .and_then(Item::as_str)
+            .is_some_and(|r| !r.trim().is_empty());
+        if !has_existing_repo {
+            if let Some(repo) = repo_trimmed {
+                existing_table["repo"] = value(repo);
+            }
+        }
+        let has_existing_host_alias = existing_table
+            .get("host_alias")
+            .and_then(Item::as_str)
+            .is_some_and(|a| !a.trim().is_empty());
+        if !has_existing_host_alias {
+            if let Some(alias) = host_alias_trimmed {
+                existing_table["host_alias"] = value(alias);
+            }
+        }
     } else {
         let mut entry_table = Table::new();
         entry_table.set_implicit(false);
@@ -1128,8 +1152,91 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             entry_table["host"] = value(host);
         }
         entry_table["path"] = value(path_trimmed);
+        if let Some(repo) = repo_trimmed {
+            entry_table["repo"] = value(repo);
+        }
+        if let Some(alias) = host_alias_trimmed {
+            entry_table["host_alias"] = value(alias);
+        }
         let key = quoted_toml_key(name);
         parent_table.insert_formatted(&key, Item::Table(entry_table));
+    }
+
+    atomic_write_file(path, doc.to_string().as_bytes())
+}
+
+/// Set `repo` on one or more parcelle entries in a TOML file in a single read-modify-write pass.
+/// Skip entries that already have a non-empty `repo` unless `force` is true.
+pub fn set_parcelle_repo_in_toml_file<S: AsRef<str>>(
+    path: &Path,
+    updates: &[(S, RepoKey)],
+    force: bool,
+) -> Result<()> {
+    let mut normalized_updates: Vec<(&str, &str)> = Vec::new();
+    for (raw_name, repo_key) in updates {
+        let name = raw_name.as_ref();
+        validate_parcelle_name(name)?;
+        let repo_trimmed = repo_key.as_str().trim();
+        if !repo_trimmed.is_empty() {
+            normalized_updates.push((name, repo_trimmed));
+        }
+    }
+    if normalized_updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut doc = if path.exists() {
+        let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        raw.parse::<DocumentMut>()
+            .map_err(|e| CliError::ConfigLoad {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })?
+    } else {
+        DocumentMut::new()
+    };
+
+    if !doc.contains_key("parcelle") {
+        let mut parent = Table::new();
+        parent.set_implicit(true);
+        doc.insert("parcelle", Item::Table(parent));
+    }
+    let Some(parent_table) = doc["parcelle"].as_table_mut() else {
+        return Err(CliError::ConfigWrite {
+            path: path.display().to_string(),
+            error: "'parcelle' key in TOML document is not a table".to_string(),
+        });
+    };
+    parent_table.set_implicit(true);
+
+    let mut changed = false;
+    for (name, repo_trimmed) in normalized_updates {
+        if let Some(existing_table) = parent_table.get_mut(name).and_then(Item::as_table_mut) {
+            let has_existing_repo = existing_table
+                .get("repo")
+                .and_then(Item::as_str)
+                .is_some_and(|r| !r.trim().is_empty());
+            if has_existing_repo && !force {
+                continue;
+            }
+            existing_table.set_implicit(false);
+            existing_table["repo"] = value(repo_trimmed);
+            changed = true;
+        } else {
+            let mut entry_table = Table::new();
+            entry_table.set_implicit(false);
+            entry_table["repo"] = value(repo_trimmed);
+            let key = quoted_toml_key(name);
+            parent_table.insert_formatted(&key, Item::Table(entry_table));
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(());
     }
 
     atomic_write_file(path, doc.to_string().as_bytes())
@@ -1755,6 +1862,112 @@ mod tests {
         assert!(!after_remove.contains_key("devbox.1/web-ui.next"));
         assert!(after_remove.contains_key("local-repo"));
         assert!(after_remove.contains_key("web-ui"));
+
+        // Verify no-op behavior when `set_parcelle_repo_in_toml_file` has no applicable updates.
+        let untouched_path = tmp.path().join("untouched-parcelles.toml");
+        set_parcelle_repo_in_toml_file::<&str>(&untouched_path, &[], false).unwrap();
+        set_parcelle_repo_in_toml_file(&untouched_path, &[("web-ui", RepoKey::new("   "))], false)
+            .unwrap();
+        assert!(!untouched_path.exists());
+
+        // Fixture with custom key ordering and comments for never-clobber and byte-equal preservation checks.
+        let formatted_path = tmp.path().join("formatted-parcelles.toml");
+        let initial_fixture = concat!(
+            "# Top comment\n",
+            "[parcelle.\"devbox/pinned\"]\n",
+            "# Pinned comment\n",
+            "host_alias = \"work-box\"\n",
+            "repo = \"github.com/custom/pinned\"\n",
+            "path = \"/srv/pinned\"\n",
+            "host = \"user@devbox\"\n",
+            "\n",
+            "[parcelle.\"devbox/unfilled\"]\n",
+            "# Unfilled comment\n",
+            "path = \"/srv/unfilled\"\n",
+            "host = \"user@devbox\"\n",
+        );
+        fs::write(&formatted_path, initial_fixture).unwrap();
+
+        // Upserting `devbox/pinned` with a different `repo` leaves the existing `repo` and key order intact.
+        upsert_parcelle_in_toml_file(
+            &formatted_path,
+            "devbox/pinned",
+            &ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/srv/pinned".to_string(),
+                repo: Some("github.com/other/clobber".to_string()),
+                host_alias: Some("ignored-alias".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&formatted_path).unwrap(),
+            initial_fixture
+        );
+
+        // `set_parcelle_repo_in_toml_file` with `force = false` on an already-set entry is a no-op.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[("devbox/pinned", RepoKey::new("github.com/other/clobber"))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&formatted_path).unwrap(),
+            initial_fixture
+        );
+
+        // Batched `set_parcelle_repo_in_toml_file(..., force = false)` skips `devbox/pinned`,
+        // fills `devbox/unfilled`, and creates `[parcelle."static/from-config"]` with a quoted key.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[
+                ("devbox/pinned", RepoKey::new("github.com/other/clobber")),
+                (
+                    "devbox/unfilled",
+                    RepoKey::new("  github.com/owner/unfilled  "),
+                ),
+                (
+                    "static/from-config",
+                    RepoKey::new("github.com/owner/static"),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        let after_batch = fs::read_to_string(&formatted_path).unwrap();
+        let expected_after_batch = concat!(
+            "# Top comment\n",
+            "[parcelle.\"devbox/pinned\"]\n",
+            "# Pinned comment\n",
+            "host_alias = \"work-box\"\n",
+            "repo = \"github.com/custom/pinned\"\n",
+            "path = \"/srv/pinned\"\n",
+            "host = \"user@devbox\"\n",
+            "\n",
+            "[parcelle.\"devbox/unfilled\"]\n",
+            "# Unfilled comment\n",
+            "path = \"/srv/unfilled\"\n",
+            "host = \"user@devbox\"\n",
+            "repo = \"github.com/owner/unfilled\"\n",
+            "\n",
+            "[parcelle.\"static/from-config\"]\n",
+            "repo = \"github.com/owner/static\"\n",
+        );
+        assert_eq!(after_batch, expected_after_batch);
+
+        // `force = true` overwrites an existing `repo` while keeping custom key order and comments.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[("devbox/pinned", RepoKey::new("github.com/forced/pinned"))],
+            true,
+        )
+        .unwrap();
+        let after_force = fs::read_to_string(&formatted_path).unwrap();
+        assert_eq!(
+            after_force,
+            expected_after_batch.replace("github.com/custom/pinned", "github.com/forced/pinned")
+        );
     }
 
     #[test]
