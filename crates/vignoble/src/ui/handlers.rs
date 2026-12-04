@@ -129,6 +129,10 @@ struct UpdateLabelsRequest {
 struct CancelRequest {
     #[serde(default)]
     release: bool,
+    #[serde(default, alias = "keep_cep")]
+    no_release: bool,
+    #[serde(default)]
+    no_tick: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -363,9 +367,7 @@ fn dispatch_local_api(
                 &ctx,
                 &CancelArgs {
                     targets: vec![(*task_id).to_string()],
-                    filter: Vec::new(),
-                    release: false,
-                    parcelle: None,
+                    ..Default::default()
                 },
             )?;
             Ok(json!({
@@ -470,7 +472,9 @@ fn dispatch_local_api(
                 &CancelArgs {
                     targets: vec![(*run_id).to_string()],
                     filter: Vec::new(),
+                    no_release: body.no_release,
                     release: body.release,
+                    no_tick: body.no_tick,
                     parcelle: None,
                 },
             )?;

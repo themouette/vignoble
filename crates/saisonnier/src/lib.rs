@@ -169,7 +169,7 @@ fn colored_after_help() -> String {
          \x20 {bin_name} attach [<cep|branch|run-id>]\n\
          \x20 {bin_name} detach\n\n\
          \x20 # Cancel queued tasks, stop running workers, or clean finished runs\n\
-         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>]\n\
+         \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>] [--no-release]\n\
          \x20 {bin_name} clean [<run-id>...] [-a] [-f <filter>]\n\n\
          {}",
         status_format_and_symbols_help_section(),
@@ -246,7 +246,7 @@ pub enum Commands {
     /// Add, update, or remove key:value labels on a queued task or run receipt
     Label(LabelArgs),
 
-    /// Remove a queued task or stop an active saisonnier
+    /// Remove a queued task or stop an active saisonnier and release its cep
     #[command(visible_alias = "stop")]
     Cancel(CancelArgs),
 
@@ -954,9 +954,32 @@ mod tests {
                 assert_eq!(args.targets, vec!["syrah", "merlot"]);
                 assert_eq!(args.filter, vec!["feature:auth", "-env:prod"]);
                 assert!(args.release);
+                assert!(!args.no_release);
+                assert!(!args.no_tick);
             }
             other => panic!("expected Cancel via stop alias, got {:?}", other),
         }
+
+        let cancel_keep_cmd =
+            Cli::try_parse_from(["saisonnier", "cancel", "syrah", "--keep-cep", "--no-tick"])
+                .unwrap();
+        match cancel_keep_cmd.command {
+            Some(Commands::Cancel(args)) => {
+                assert_eq!(args.targets, vec!["syrah"]);
+                assert!(args.no_release);
+                assert!(args.no_tick);
+            }
+            other => panic!("expected Cancel, got {:?}", other),
+        }
+
+        assert!(Cli::try_parse_from([
+            "saisonnier",
+            "cancel",
+            "syrah",
+            "--no-release",
+            "--release"
+        ])
+        .is_err());
 
         let edit_filter_cmd = Cli::try_parse_from([
             "saisonnier",

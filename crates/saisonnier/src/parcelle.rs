@@ -114,5 +114,21 @@ mod tests {
             tilde_cmd,
             "cd \"$HOME\"/'projects/my repo' && saisonnier 'list'"
         );
+
+        let cancel_args = crate::commands::cancel::build_forwarded_cancel_args(
+            &crate::commands::cancel::CancelArgs {
+                targets: vec!["syrah".to_string()],
+                filter: vec!["feature:auth".to_string()],
+                no_release: true,
+                release: false,
+                no_tick: true,
+                parcelle: Some("devbox".to_string()),
+            },
+        );
+        let cancel_cmd = build_remote_command("/srv/repo", &cancel_args);
+        assert_eq!(
+            cancel_cmd,
+            "cd '/srv/repo' && saisonnier 'cancel' '--no-release' '--no-tick' '--filter' 'feature:auth' '--' 'syrah'"
+        );
     }
 }

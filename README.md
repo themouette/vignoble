@@ -85,7 +85,7 @@ saisonnier hold [<cep|branch|id>...] [--now]  # Put queued tasks on hold or paus
 saisonnier unhold [<branch|id>...]            # Release hold on queued or paused tasks and trigger tick
 saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
-saisonnier cancel [<cep|branch|id>...] [-f <filter>] # Remove queued tasks or stop active workers
+saisonnier cancel [<cep|branch|id>...] [-f <filter>] [--no-release] # Remove queued tasks or stop active workers and release their ceps (--keep-cep to keep claimed)
 saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
 
 # Worker & Run Execution

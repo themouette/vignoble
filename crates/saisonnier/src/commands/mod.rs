@@ -25,7 +25,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use cli_core::ui::{AgentMarker, AGENT_WARNING_SYMBOL};
-pub use git_core::worktree::extract_saisonnier_run_id;
+pub use git_core::worktree::{extract_saisonnier_run_id, is_saisonnier_keep_lock};
 use git_core::{
     worktree::{
         is_worktree_dirty, list_agent_markers, list_worktrees, release_worktree_to_pool,
@@ -200,6 +200,7 @@ pub fn reconcile_running_receipts_with_inline(
                         | RunStatus::Dirty
                         | RunStatus::Failed
                         | RunStatus::Crashed
+                        | RunStatus::Cancelled
                 )
                 && reconcile_orphaned_finished_worktree(ctx, &worktrees, &mut receipt)
             {
@@ -210,7 +211,7 @@ pub fn reconcile_running_receipts_with_inline(
             let mut stash_backfilled = false;
             if matches!(
                 receipt.status,
-                RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed
+                RunStatus::Dirty | RunStatus::Failed | RunStatus::Crashed | RunStatus::Cancelled
             ) && receipt.paused_stash_sha.is_none()
                 && find_worktree_owned_by_run(&worktrees, &receipt).is_none()
             {
@@ -341,14 +342,37 @@ pub fn reconcile_running_receipts_with_inline(
     Ok(reconciled)
 }
 
-pub fn is_receipt_process_alive(receipt: &crate::store::RunReceipt) -> bool {
-    if !receipt.tmux_session.is_empty() {
-        tmux::is_session_alive(&receipt.tmux_session)
-    } else if let Some(pid) = receipt.pid {
-        cli_core::is_pid_alive(pid)
-    } else {
+fn is_pid_zombie(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().starts_with('Z'))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
         false
     }
+}
+
+pub fn is_receipt_process_alive(receipt: &crate::store::RunReceipt) -> bool {
+    let tmux_alive =
+        !receipt.tmux_session.is_empty() && tmux::is_session_alive(&receipt.tmux_session);
+    let pid_alive = receipt
+        .pid
+        .map(|pid| cli_core::is_pid_alive(pid) && !is_pid_zombie(pid))
+        .unwrap_or(false);
+    tmux_alive || pid_alive
 }
 
 pub fn is_worktree_owned_by_run(wt: &git_core::WorktreeInfo, run_id: &str) -> bool {
@@ -1052,17 +1076,23 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
     let Some(wt) = find_worktree_owned_by_run(worktrees, receipt) else {
         return false;
     };
+    if is_saisonnier_keep_lock(wt.locked.as_deref()) {
+        return false;
+    }
     if is_receipt_process_alive(receipt) {
         return false;
     }
 
+    let current_head = worktree_head_sha(&ctx.git, &wt.path).ok();
+    let cancelled_on_expected_branch =
+        receipt.status == RunStatus::Cancelled && wt.branch_name() == Some(receipt.branch.as_str());
     let head_matches = match receipt.end_sha.as_deref() {
         Some(expected_end) => {
-            worktree_head_sha(&ctx.git, &wt.path).ok().as_deref() == Some(expected_end)
+            current_head.as_deref() == Some(expected_end) || cancelled_on_expected_branch
         }
         None => {
-            worktree_head_sha(&ctx.git, &wt.path).ok().as_deref()
-                == Some(receipt.start_sha.as_str())
+            current_head.as_deref() == Some(receipt.start_sha.as_str())
+                || cancelled_on_expected_branch
         }
     };
     let branch_matches = wt.branch_name() == Some(receipt.branch.as_str())
@@ -1075,6 +1105,25 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
 
     let clean = !is_worktree_dirty(&ctx.git, &wt.path).unwrap_or(true);
     if clean {
+        let mut updated = false;
+        if let Some(ref sha) = current_head {
+            if receipt.end_sha.as_deref() != Some(sha.as_str()) {
+                receipt.end_sha = Some(sha.clone());
+                updated = true;
+            }
+        }
+        if receipt.pid.is_some() {
+            receipt.pid = None;
+            updated = true;
+        }
+        if receipt.pause_requested {
+            receipt.pause_requested = false;
+            updated = true;
+        }
+        if updated {
+            let _ = ctx.store.write_receipt(receipt);
+        }
+        let _ = git_core::worktree::clear_pause_request(&ctx.git, &wt.short_name);
         if release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, false).is_ok() {
             return true;
         }
@@ -1085,10 +1134,29 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
     if let Ok(stash_sha) =
         git_core::worktree::snapshot_and_clean_worktree(&ctx.git, &wt.path, &receipt.run_id)
     {
+        let mut updated = false;
+        if let Some(ref sha) = current_head {
+            if receipt.end_sha.as_deref() != Some(sha.as_str()) {
+                receipt.end_sha = Some(sha.clone());
+                updated = true;
+            }
+        }
+        if receipt.pid.is_some() {
+            receipt.pid = None;
+            updated = true;
+        }
+        if receipt.pause_requested {
+            receipt.pause_requested = false;
+            updated = true;
+        }
         if let Some(sha) = stash_sha {
             receipt.paused_stash_sha = Some(sha);
+            updated = true;
+        }
+        if updated {
             let _ = ctx.store.write_receipt(receipt);
         }
+        let _ = git_core::worktree::clear_pause_request(&ctx.git, &wt.short_name);
         if release_worktree_to_pool(&ctx.git, &wt.path, &wt.short_name, false).is_ok() {
             return true;
         }
@@ -1230,13 +1298,22 @@ mod tests {
             extract_saisonnier_run_id("saisonnier:resume:20261128-0002-d4e5f6 (feat/y)"),
             Some("20261128-0002-d4e5f6")
         );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:keep:20261128-0003-f7a8b9 (feat/z)"),
+            Some("20261128-0003-f7a8b9")
+        );
         assert_eq!(extract_saisonnier_run_id("saisonnier:run-1"), Some("run-1"));
         assert_eq!(
             extract_saisonnier_run_id("saisonnier:resume:run-2"),
             Some("run-2")
         );
+        assert_eq!(
+            extract_saisonnier_run_id("saisonnier:keep:run-3"),
+            Some("run-3")
+        );
         assert_eq!(extract_saisonnier_run_id("saisonnier:"), None);
         assert_eq!(extract_saisonnier_run_id("saisonnier:resume:"), None);
+        assert_eq!(extract_saisonnier_run_id("saisonnier:keep:"), None);
         assert_eq!(extract_saisonnier_run_id("saisonnier:../evil"), None);
         assert_eq!(extract_saisonnier_run_id("manual-lock"), None);
     }
@@ -2304,5 +2381,119 @@ mod tests {
             err.to_string(),
             "Worktree 'merlot' is not currently claimed by any saisonnier run."
         );
+    }
+
+    #[test]
+    fn test_reconcile_orphaned_cancelled_worktree_releases_normal_lock_and_preserves_keep_lock() {
+        let tmp = TestDir::new();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "v1\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "v1"]).unwrap();
+        let start_sha = git.git(&["rev-parse", "HEAD"]).unwrap();
+
+        let syrah_dir = tmp.path().join("syrah");
+        let merlot_dir = tmp.path().join("merlot");
+        git_core::worktree::add_worktree_branch(
+            &git,
+            &syrah_dir,
+            "feat/cancelled-orphan",
+            true,
+            Some("main"),
+        )
+        .unwrap();
+        git_core::worktree::add_worktree_branch(
+            &git,
+            &merlot_dir,
+            "feat/cancelled-keep",
+            true,
+            Some("main"),
+        )
+        .unwrap();
+
+        let orphan_id = "20261202-010000-orphan";
+        let keep_id = "20261202-010001-keep";
+        git_core::worktree::lock_worktree(
+            &git,
+            &syrah_dir,
+            Some(&format!("saisonnier:{} (feat/cancelled-orphan)", orphan_id)),
+        )
+        .unwrap();
+        git_core::worktree::lock_worktree(
+            &git,
+            &merlot_dir,
+            Some(&format!(
+                "saisonnier:keep:{} (feat/cancelled-keep)",
+                keep_id
+            )),
+        )
+        .unwrap();
+
+        fs::write(syrah_dir.join("README.md"), "dirty cancelled edit\n").unwrap();
+        fs::write(merlot_dir.join("README.md"), "kept cancelled edit\n").unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut orphan_receipt = make_receipt(
+            &store,
+            orphan_id,
+            "syrah",
+            "feat/cancelled-orphan",
+            RunStatus::Cancelled,
+            "2026-12-02T01:00:00Z",
+        );
+        orphan_receipt.start_sha = start_sha.clone();
+        orphan_receipt.end_sha = None;
+        store.write_receipt(&orphan_receipt).unwrap();
+
+        let mut keep_receipt = make_receipt(
+            &store,
+            keep_id,
+            "merlot",
+            "feat/cancelled-keep",
+            RunStatus::Cancelled,
+            "2026-12-02T01:00:01Z",
+        );
+        keep_receipt.start_sha = start_sha.clone();
+        keep_receipt.end_sha = Some(start_sha);
+        store.write_receipt(&keep_receipt).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        let reconciled = reconcile_running_receipts_with_inline(&ctx, true).unwrap();
+        assert_eq!(reconciled, 1);
+
+        let updated_orphan = store.read_receipt(orphan_id).unwrap();
+        assert!(updated_orphan.paused_stash_sha.is_some());
+        assert!(updated_orphan.end_sha.is_some());
+
+        let updated_keep = store.read_receipt(keep_id).unwrap();
+        assert_eq!(updated_keep.paused_stash_sha, None);
+
+        let worktrees = list_worktrees(&git).unwrap();
+        let syrah = worktrees.iter().find(|w| w.short_name == "syrah").unwrap();
+        assert!(syrah.locked.is_none());
+        assert!(!is_worktree_dirty(&git, &syrah_dir).unwrap());
+
+        let merlot = worktrees.iter().find(|w| w.short_name == "merlot").unwrap();
+        assert_eq!(
+            merlot.locked.as_deref(),
+            Some("saisonnier:keep:20261202-010001-keep (feat/cancelled-keep)")
+        );
+        assert!(is_worktree_dirty(&git, &merlot_dir).unwrap());
     }
 }

@@ -8603,7 +8603,7 @@ sleep 60
     assert!(syrah_wt.locked.is_none());
     assert!(!git_core::worktree::is_worktree_dirty(&env.git(), &syrah_wt.path).unwrap());
 
-    // Cancel the held continuation task by the paused `run_id` and verify the stash ref is deleted.
+    // Cancel the held continuation task by the paused `run_id` and verify the paused receipt's stash ref is preserved.
     env.cmd()
         .args(["cancel", &paused.run_id])
         .assert()
@@ -8613,7 +8613,13 @@ sleep 60
     assert!(env
         .git()
         .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
-        .is_err());
+        .is_ok());
+    assert!(env
+        .store()
+        .read_receipt(&paused.run_id)
+        .unwrap()
+        .paused_stash_sha
+        .is_some());
 }
 
 #[test]
@@ -9593,5 +9599,180 @@ git commit -q -m "Finish in-place handoff on syrah"
     assert!(
         syrah_after_hold_enqueue.locked.is_none(),
         "expected syrah to be unlocked into the pool when continuation is enqueued with --hold"
+    );
+}
+
+#[test]
+fn test_cancel_auto_stashes_and_releases_by_default_and_respects_no_release_keep_lock() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+echo "drained after default cancel" > drained.txt
+git add drained.txt
+git commit -m "Commit after default cancel"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // 1. `saisonnier cancel --no-release` (`--keep-cep`) on `merlot` keeps `merlot` locked with
+    //    `saisonnier:keep:<run_id> (<branch>)` and marker `⚠`, and `tick` does not auto-release it.
+    let mut keep_sleeper = StdCommand::new("sleep").arg("30").spawn().unwrap();
+    let keep_run_id = "20261202-120001-keep1".to_string();
+    run_git(&merlot_path, &["checkout", "-b", "feat/cancel-keep"]);
+    fs::write(merlot_path.join("keep-wip.txt"), "keep dirty edit\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &merlot_path,
+        Some(&format!("saisonnier:{} (feat/cancel-keep)", keep_run_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "merlot", "🤖").unwrap();
+
+    let keep_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: keep_run_id.clone(),
+        task_id: "20261202-120001-task".to_string(),
+        title: None,
+        cep: "merlot".to_string(),
+        branch: "feat/cancel-keep".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: start_sha.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&keep_run_id),
+        log_path: env.store().log_path(&keep_run_id),
+        session_path: env.store().session_path(&keep_run_id),
+        session_id: "00000000-0000-4000-8000-000000000601".to_string(),
+        tmux_session: String::new(),
+        pid: Some(keep_sleeper.id()),
+        started_at: "2026-12-02T12:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&keep_receipt).unwrap();
+
+    env.cmd()
+        .args(["cancel", "--keep-cep", &keep_run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("preserved with"));
+    let _ = keep_sleeper.wait();
+
+    let merlot_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "merlot")
+        .unwrap();
+    assert_eq!(
+        merlot_wt.locked.as_deref(),
+        Some("saisonnier:keep:20261202-120001-keep1 (feat/cancel-keep)")
+    );
+    assert_eq!(
+        get_agent_marker(&env.git(), "merlot").as_deref(),
+        Some(cli_core::ui::AGENT_WARNING_SYMBOL)
+    );
+    assert!(merlot_path.join("keep-wip.txt").is_file());
+
+    // 2. Default `saisonnier cancel` (without `--release`) on a dirty running worker on `syrah`
+    //    auto-stashes dirty files to `refs/vignoble/paused/<run_id>`, releases `syrah`, and drains the queue.
+    let mut default_sleeper = StdCommand::new("sleep").arg("30").spawn().unwrap();
+    let default_run_id = "20261202-120002-default1".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/cancel-default"]);
+    fs::write(syrah_path.join("default-wip.txt"), "stashed on cancel\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!(
+            "saisonnier:{} (feat/cancel-default)",
+            default_run_id
+        )),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let default_receipt = RunReceipt {
+        run_id: default_run_id.clone(),
+        task_id: "20261202-120002-task".to_string(),
+        cep: "syrah".to_string(),
+        branch: "feat/cancel-default".to_string(),
+        prompt_file: env.store().prompt_path(&default_run_id),
+        log_path: env.store().log_path(&default_run_id),
+        session_path: env.store().session_path(&default_run_id),
+        session_id: "00000000-0000-4000-8000-000000000602".to_string(),
+        pid: Some(default_sleeper.id()),
+        started_at: "2026-12-02T12:00:02Z".to_string(),
+        ..keep_receipt
+    };
+    env.store().write_receipt(&default_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/drained-by-default-cancel",
+            "Run after default cancel",
+        ])
+        .assert()
+        .success();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args(["cancel", &default_run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("released worktree syrah"));
+    let _ = default_sleeper.wait();
+
+    let cancelled_default = env.store().read_receipt(&default_run_id).unwrap();
+    assert_eq!(cancelled_default.status, RunStatus::Cancelled);
+    assert!(cancelled_default.paused_stash_sha.is_some());
+    assert!(env
+        .git()
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/vignoble/paused/{}", default_run_id),
+        ])
+        .is_ok());
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let drained = env
+        .store()
+        .find_receipt_by_branch("feat/drained-by-default-cancel")
+        .unwrap()
+        .unwrap();
+    assert_eq!(drained.status, RunStatus::Completed);
+    assert_eq!(drained.cep, "syrah");
+
+    // `merlot` with `saisonnier:keep:` lock remains untouched by the tick reconciliation.
+    let merlot_after_tick = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "merlot")
+        .unwrap();
+    assert_eq!(
+        merlot_after_tick.locked.as_deref(),
+        Some("saisonnier:keep:20261202-120001-keep1 (feat/cancel-keep)")
     );
 }
