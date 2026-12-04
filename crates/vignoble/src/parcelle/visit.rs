@@ -317,11 +317,14 @@ mod tests {
         assert!(tmux_cmd.contains("cd -- '/srv/worktrees/api'"));
         assert!(tmux_cmd.contains("cep cd 'syrah'"));
         assert!(tmux_cmd.contains("new-session -A -s \"api/$cep_name\" -c \"$target_dir\""));
+        assert!(tmux_cmd.contains("set-option -g @continuum-restore off"));
+        assert!(tmux_cmd.contains("set-option -g @resurrect-dir /dev/null"));
 
         let ssh_eval = build_remote_ssh_eval_command("user@devbox", &tmux_cmd).unwrap();
         assert!(ssh_eval.starts_with("ssh -t -o 'ControlMaster=auto'"));
         assert!(ssh_eval.contains("'user@devbox'"));
         assert!(ssh_eval.contains("new-session -A -s"));
+        assert!(ssh_eval.contains("set-option -g @continuum-restore off"));
         assert!(ssh_eval.contains("api/"));
     }
 }

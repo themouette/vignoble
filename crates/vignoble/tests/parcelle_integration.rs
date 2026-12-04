@@ -1597,6 +1597,16 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
     let tmux_logged = fs::read_to_string(&tmux_log).unwrap();
     assert!(tmux_logged.contains("new-session -A -s api/syrah"));
     assert!(tmux_logged.contains(expected_remote_wt.to_str().unwrap()));
+    for &(opt, val) in cli_core::TMUX_SERVER_GLOBAL_OPTIONS {
+        assert!(
+            tmux_logged.contains(&format!("; set-option -g {opt} {val}")),
+            "expected '; set-option -g {opt} {val}' in:\n{tmux_logged}"
+        );
+    }
+    assert!(tmux_logged.contains(&format!(
+        "; set-option -as terminal-features {}",
+        cli_core::TERMINAL_FEATURES_APPEND
+    )));
 
     // 3. `cep detach devbox/api:syrah` detaches HEAD on the remote host while preserving the claim lock.
     parcelle_cmd()

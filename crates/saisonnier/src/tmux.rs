@@ -1,6 +1,9 @@
 use crate::template::shell_quote;
 use anyhow::{bail, Context, Result};
-pub use cli_core::{tmux_socket_name, tmux_socket_name_from, DEFAULT_TMUX_SOCKET};
+pub use cli_core::{
+    configure_tmux_server_options_with_program, tmux_socket_name, tmux_socket_name_from,
+    DEFAULT_TMUX_SOCKET, TERMINAL_FEATURES_APPEND, TMUX_SERVER_GLOBAL_OPTIONS,
+};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -8,8 +11,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const DETACH_KEYBINDING: &str = r"C-\";
-pub const TERMINAL_FEATURES_APPEND: &str =
-    ",*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys";
 pub const COMPATIBLE_TERM_FALLBACKS: &[&str] = &[
     "xterm-256color",
     "tmux-256color",
@@ -280,39 +281,7 @@ pub fn configure_session_with_program(program: &OsStr, session: &str, cep: &str,
     let target = format!("={}:", session);
     let status_text = status_bar_text(cep, branch);
 
-    for (opt, val) in [
-        ("@continuum-restore", "off"),
-        ("@continuum-save-interval", "0"),
-        ("@workspaces-restore-state", "ready"),
-        ("@resurrect-dir", "/dev/null"),
-        ("extended-keys", "on"),
-        ("extended-keys-format", "csi-u"),
-        ("set-clipboard", "on"),
-        ("allow-passthrough", "on"),
-    ] {
-        let _ = Command::new(program)
-            .env_remove("TMUX")
-            .args(["-L", &socket, "set-option", "-g", opt, val])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-
-    let _ = Command::new(program)
-        .env_remove("TMUX")
-        .args([
-            "-L",
-            &socket,
-            "set-option",
-            "-as",
-            "terminal-features",
-            TERMINAL_FEATURES_APPEND,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    configure_tmux_server_options_with_program(program, &socket);
 
     for (opt, val) in [
         ("status", "on"),
