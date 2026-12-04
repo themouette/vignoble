@@ -27,8 +27,9 @@ saisonnier resume             # 4. Attach to the session (or run `vignoble ui` t
 # Show queued tasks, active workers, and recent runs (marks unread runs with ✨ and zero-commit runs with 💬)
 saisonnier
 
-# Start an interactive session in tmux and attach immediately (prompt is optional)
+# Start an interactive session in tmux and attach immediately (prompt is optional; pass -c / --continue-from to continue a prior run)
 saisonnier run "Add unit tests for token refresh"
+saisonnier run --continue-from <cep|branch|run-id> "Now update the integration tests"
 
 # Start or queue an interactive session in the background (-d / --detach, or --hold to stage on hold)
 saisonnier run -d -b feat/token-tests --profile claude -m opus -l feature:auth -f task.md
@@ -79,9 +80,10 @@ saisonnier logs --raw -n 100 <cep|branch|run-id>
 # Inspect a queued task or run receipt, prompt, and trailing log output
 saisonnier inspect <cep|branch|task-or-run-id>
 
-# Resume a past run in its original cep or attach to an active run (streams live logs for active one-shot runs; auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
+# Resume a past run on its original branch (recreating deleted local branches at end_sha by default) or attach to an active run (streams live logs for active one-shot runs; auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
 saisonnier resume [<cep|branch|run-id>]
 saisonnier attach [<cep|branch|run-id>]
+saisonnier resume --detach-holder <run-id>
 saisonnier resume --recreate-branch <run-id>
 saisonnier resume --detach <run-id>
 saisonnier resume -b feat/reopened <run-id>
@@ -92,10 +94,11 @@ saisonnier cancel <cep|branch|task-or-run-id>...
 saisonnier cancel --no-release <cep|branch|run-id>
 saisonnier cancel -f feature:auth
 
-# Remove finished run receipts and release held ceps (optionally filtered by label)
+# Remove finished run receipts and release held ceps (clean --all protects unapplied stashed changes unless --force is passed)
 saisonnier clean
 saisonnier clean -f feature:auth
 saisonnier clean --all
+saisonnier clean --all --force
 saisonnier rm -a -f feature:auth
 
 # Claim free ceps for queued tasks and reconcile crashed sessions
@@ -135,7 +138,7 @@ PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{bran
 display_name = "Custom Agent"
 run = 'custom-agent --headless ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} "$SAISONNIER_PROMPT" > "$SAISONNIER_SESSION_PATH"'
 interactive = 'custom-agent ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
-resume = 'custom-agent --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"}'
+resume = 'custom-agent --resume "$SAISONNIER_SESSION_ID" ${SAISONNIER_MODEL:+--model "$SAISONNIER_MODEL"} ${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}'
 session_file = "{session_path}"
 
 [parcelle."work/web-ui"]

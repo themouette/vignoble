@@ -523,18 +523,6 @@ pub(crate) fn rollback_claimed_worktree(
     }
 }
 
-pub(crate) fn claim_and_prepare(
-    ctx: &ExecutionContext,
-    task: &QueuedTask,
-    cep: &WorktreeInfo,
-    inline: bool,
-    cli_model: Option<&str>,
-) -> Result<RunReceipt> {
-    let claimed = claim_and_prepare_task(ctx, task, cep, inline, cli_model)?;
-    commit_claimed_task(ctx, &claimed)?;
-    Ok(claimed.receipt)
-}
-
 pub(crate) fn claim_and_prepare_task(
     ctx: &ExecutionContext,
     task: &QueuedTask,
@@ -578,9 +566,16 @@ pub(crate) fn claim_and_prepare_task(
         .as_deref()
         .or(task.paused_from_run.as_deref())
         .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok());
+    let task_model = match parent_receipt.as_ref() {
+        Some(parent) if task.model.is_none() || task.model == parent.model => {
+            crate::agent::resolve_effective_receipt_model(&ctx.config, parent)
+                .or_else(|| task.model.clone())
+        }
+        _ => task.model.clone(),
+    };
     let model = ctx
         .config
-        .resolve_model(&profile_name, task.model.as_deref(), cli_model);
+        .resolve_model(&profile_name, task_model.as_deref(), cli_model);
     let run_id = generate_sortable_id();
     let session_id = match parent_receipt.as_ref() {
         Some(parent) if !parent.session_id.trim().is_empty() => parent.session_id.clone(),

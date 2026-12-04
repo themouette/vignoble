@@ -2050,7 +2050,7 @@ mod tests {
         assert_eq!(git_core::worktree::get_agent_marker(&git, "syrah"), None);
         assert_eq!(git_core::worktree::get_pause_request(&git, "syrah"), None);
 
-        // Verify 💬 and ❓ markers are treated as immediate cooperative checkpoints even while pid is alive.
+        // Verify 💬 is a cooperative checkpoint while 🤖 and ❓ are not.
         let mut live_receipt = make_receipt(
             &store,
             "20261201-0002-live",
@@ -2076,7 +2076,7 @@ mod tests {
 
         git_core::worktree::set_agent_marker(&git, "syrah", cli_core::ui::AGENT_BLOCKED_SYMBOL)
             .unwrap();
-        assert!(hold::has_reached_cooperative_checkpoint(
+        assert!(!hold::has_reached_cooperative_checkpoint(
             &ctx,
             &live_receipt
         ));

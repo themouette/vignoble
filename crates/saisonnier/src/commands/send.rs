@@ -7,15 +7,16 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::RunStatus,
+    store::{RunReceipt, RunStatus},
     tmux,
 };
 use anyhow::{bail, Result};
 use clap::Args;
 use cli_core::ui::{color_str, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL};
 use git_core::worktree::{
-    clear_agent_marker, list_agent_markers, list_worktrees, set_agent_marker,
+    clear_agent_marker, get_agent_marker, list_agent_markers, list_worktrees, set_agent_marker,
 };
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 #[derive(Args, Debug, Clone)]
@@ -55,7 +56,34 @@ pub struct SendArgs {
     pub parcelle: Option<String>,
 }
 
+pub(crate) fn ensure_agent_not_actively_working(
+    receipt: &RunReceipt,
+    target_cep: &str,
+    marker: Option<&str>,
+) -> Result<()> {
+    if marker.map(str::trim) == Some(AGENT_WORKING_SYMBOL) {
+        bail!(
+            "Run '{}' in worktree '{}' is actively working ({}). Wait for the current turn to finish with 'saisonnier wait {}', inspect live with 'saisonnier attach {}', or pause it with 'saisonnier hold {}'.",
+            receipt.run_id,
+            target_cep,
+            AGENT_WORKING_SYMBOL,
+            receipt.run_id,
+            receipt.run_id,
+            receipt.run_id
+        );
+    }
+    Ok(())
+}
+
 pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
+    execute_with_program(ctx, args, OsStr::new("tmux"))
+}
+
+pub fn execute_with_program(
+    ctx: &mut ExecutionContext,
+    args: &SendArgs,
+    tmux_bin: &OsStr,
+) -> Result<()> {
     let prompt = resolve_prompt_input(
         args.prompt.as_deref(),
         args.file.as_deref(),
@@ -112,6 +140,12 @@ pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
             .map(|wt| wt.short_name.clone())
             .unwrap_or_else(|| receipt.cep.clone());
         let marker = wait::resolve_receipt_marker(&receipt, &worktrees, &markers);
+        if receipt.status == RunStatus::Running
+            && is_receipt_process_alive(&receipt)
+            && !receipt.tmux_session.is_empty()
+        {
+            ensure_agent_not_actively_working(&receipt, &target_cep, marker.as_deref())?;
+        }
         (receipt, target_cep, marker)
     };
 
@@ -127,7 +161,7 @@ pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
                 branch: Some(receipt.branch.clone()),
                 base: receipt.base.clone(),
                 profile: Some(receipt.profile.clone()),
-                model: receipt.model.clone(),
+                model: None,
                 continue_from: Some(receipt.run_id.clone()),
                 replace_labels: Some(receipt.labels.clone()),
                 label: Vec::new(),
@@ -158,15 +192,24 @@ pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
         );
     }
 
-    if receipt.tmux_session.is_empty() || !tmux::is_session_alive(&receipt.tmux_session) {
+    if receipt.tmux_session.is_empty()
+        || !tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session)
+    {
         bail!(
             "Run '{}' does not have a live tmux session.",
             receipt.run_id
         );
     }
 
+    let current_marker = get_agent_marker(&ctx.git, &target_cep)
+        .or_else(|| get_agent_marker(&ctx.git, &receipt.cep))
+        .or_else(|| initial_marker.clone());
+    ensure_agent_not_actively_working(&receipt, &target_cep, current_marker.as_deref())?;
+
     set_agent_marker(&ctx.git, &target_cep, AGENT_WORKING_SYMBOL)?;
-    if let Err(err) = tmux::send_prompt_to_session(&receipt.tmux_session, &prompt) {
+    if let Err(err) =
+        tmux::send_prompt_to_session_with_program(tmux_bin, &receipt.tmux_session, &prompt)
+    {
         match initial_marker.as_deref() {
             Some(prev) => {
                 let _ = set_agent_marker(&ctx.git, &target_cep, prev);
@@ -200,4 +243,110 @@ pub fn execute(ctx: &mut ExecutionContext, args: &SendArgs) -> Result<()> {
             parcelle: None,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::EffectiveConfig, store::VignobleStore};
+    use cli_core::ui::AGENT_WAITING_SYMBOL;
+    use git_core::{
+        worktree::{add_worktree_branch, lock_worktree},
+        GitRunner,
+    };
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_send_refuses_when_agent_marker_is_working_and_proceeds_when_waiting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let syrah_wt = tmp.path().join("syrah");
+        add_worktree_branch(&git, &syrah_wt, "feat/send-guard", true, Some("main")).unwrap();
+
+        let run_id = "20261202-0040-sendguard";
+        lock_worktree(
+            &git,
+            &syrah_wt,
+            Some(&format!("saisonnier:{} (feat/send-guard)", run_id)),
+        )
+        .unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut receipt =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/send-guard", RunStatus::Running);
+        receipt.tmux_session = format!("saisonnier-{}", run_id);
+        receipt.pid = Some(std::process::id());
+        store.write_receipt(&receipt).unwrap();
+
+        let tmux_log = tmp.path().join("fake-tmux.log");
+        let fake_tmux = tmp.path().join("fake-tmux.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$3\" = \"list-panes\" ]; then\n  printf '0\\tsaisonnier exec\\n'\nfi\nexit 0\n",
+            tmux_log.display()
+        );
+        fs::write(&fake_tmux, script).unwrap();
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_tmux, perms).unwrap();
+        }
+
+        let mut ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: EffectiveConfig::default(),
+        };
+
+        let send_args = SendArgs {
+            target: run_id.to_string(),
+            prompt_arg: Some("Follow up prompt".to_string()),
+            prompt: None,
+            file: None,
+            wait: false,
+            until: Vec::new(),
+            timeout: None,
+            json: false,
+            parcelle: None,
+        };
+
+        // 1. Refuse dispatch when agent marker is `🤖` (`AGENT_WORKING_SYMBOL`).
+        set_agent_marker(&git, "syrah", AGENT_WORKING_SYMBOL).unwrap();
+        let err = execute_with_program(&mut ctx, &send_args, fake_tmux.as_os_str())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("actively working (🤖)"));
+        assert!(err.contains("saisonnier wait"));
+        assert!(err.contains("saisonnier attach"));
+        assert!(err.contains("saisonnier hold"));
+        assert!(!tmux_log.exists());
+
+        // 2. Proceed when agent marker is `💬` (`AGENT_WAITING_SYMBOL`).
+        set_agent_marker(&git, "syrah", AGENT_WAITING_SYMBOL).unwrap();
+        execute_with_program(&mut ctx, &send_args, fake_tmux.as_os_str()).unwrap();
+        assert_eq!(
+            get_agent_marker(&git, "syrah").as_deref(),
+            Some(AGENT_WORKING_SYMBOL)
+        );
+        let logged = fs::read_to_string(&tmux_log).unwrap();
+        assert!(logged.contains("load-buffer"));
+        assert!(logged.contains("paste-buffer"));
+    }
 }

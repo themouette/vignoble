@@ -149,7 +149,7 @@ fn colored_after_help() -> String {
          \x20 # Show queued tasks, active saisonniers, and recent runs\n\
          \x20 {bin_name}\n\n\
          \x20 # Start an interactive session (or detached in background with -d)\n\
-         \x20 {bin_name} run \"Add unit tests for auth token refresh\"\n\
+         \x20 {bin_name} run [-c <cep|branch|run-id>] \"Add unit tests for auth token refresh\"\n\
          \x20 {bin_name} run -d -b feat/token-tests --profile claude -m opus -f task.md\n\n\
          \x20 # Enqueue a one-shot autonomous task and drain the queue\n\
          \x20 {bin_name} enqueue \"Add unit tests for auth token refresh\"\n\n\
@@ -165,12 +165,12 @@ fn colored_after_help() -> String {
          \x20 {bin_name} logs -f <cep|branch|run-id>\n\
          \x20 {bin_name} inspect <cep|branch|run-id>\n\n\
          \x20 # Resume a past run or attach to an active run (auto-selects when omitted)\n\
-         \x20 {bin_name} resume [<cep|branch|run-id>]\n\
+         \x20 {bin_name} resume [<cep|branch|run-id>] [--detach-holder]\n\
          \x20 {bin_name} attach [<cep|branch|run-id>]\n\
          \x20 {bin_name} detach\n\n\
          \x20 # Cancel queued tasks, stop running workers, or clean finished runs\n\
          \x20 {bin_name} cancel [<cep|branch|task-or-run-id>...] [-f <filter>] [--no-release]\n\
-         \x20 {bin_name} clean [<run-id>...] [-a] [-f <filter>]\n\n\
+         \x20 {bin_name} clean [<run-id>...] [-a] [--force] [-f <filter>]\n\n\
          {}",
         status_format_and_symbols_help_section(),
         config_help_section(),

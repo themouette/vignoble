@@ -115,6 +115,261 @@ pub fn copy_or_migrate_session_for_continuation(
     )
 }
 
+fn canonicalize_or_parent(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let parent = path.parent()?;
+    let canon_parent = parent.canonicalize().ok()?;
+    let file_name = path.file_name()?;
+    Some(canon_parent.join(file_name))
+}
+
+fn push_unique_replacement(
+    out: &mut Vec<(String, String)>,
+    old_path: impl Into<String>,
+    new_path: impl Into<String>,
+) {
+    let old_s = old_path.into();
+    let new_s = new_path.into();
+    if old_s.is_empty() || new_s.is_empty() || old_s == new_s {
+        return;
+    }
+    if !out.iter().any(|(existing, _)| existing == &old_s) {
+        out.push((old_s, new_s));
+    }
+}
+
+fn infer_main_repo_root_from_session_path(session_path: &Path) -> Option<PathBuf> {
+    let git_dir = session_path.parent()?.parent()?.parent()?;
+    if git_dir.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        git_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+fn is_subpath_of_existing(replacements: &[(String, String)], candidate: &str) -> bool {
+    replacements.iter().any(|(existing, _)| {
+        candidate.starts_with(existing.as_str())
+            && candidate.as_bytes().get(existing.len()) == Some(&b'/')
+    })
+}
+
+fn build_worktree_path_replacements(
+    parent: &RunReceipt,
+    new_worktree_path: &Path,
+    source_raw: Option<&str>,
+) -> Vec<(String, String)> {
+    let parent_cep = parent.cep.trim();
+    let new_cep_name = new_worktree_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !parent_cep.is_empty() && parent_cep == new_cep_name {
+        return Vec::new();
+    }
+
+    let new_raw = new_worktree_path.to_string_lossy().into_owned();
+    let new_canon = canonicalize_or_parent(new_worktree_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|c| c != &new_raw);
+    let inferred_main_root = infer_main_repo_root_from_session_path(&parent.session_path);
+
+    let mut replacements = Vec::new();
+
+    if parent_cep == "main" {
+        if let Some(ref main_root) = inferred_main_root {
+            if main_root == new_worktree_path {
+                return Vec::new();
+            }
+            let old_raw = main_root.to_string_lossy().into_owned();
+            if let (Some(old_canon), Some(nc)) = (
+                canonicalize_or_parent(main_root).map(|p| p.to_string_lossy().into_owned()),
+                new_canon.as_deref(),
+            ) {
+                push_unique_replacement(&mut replacements, old_canon, nc);
+            }
+            push_unique_replacement(&mut replacements, old_raw, new_raw.clone());
+        }
+    } else if !parent_cep.is_empty() {
+        if let Some(parent_dir) = new_worktree_path.parent() {
+            let old_sibling = parent_dir.join(parent_cep);
+            if old_sibling != new_worktree_path {
+                let old_raw = old_sibling.to_string_lossy().into_owned();
+                if let (Some(old_canon), Some(nc)) = (
+                    canonicalize_or_parent(&old_sibling).map(|p| p.to_string_lossy().into_owned()),
+                    new_canon.as_deref(),
+                ) {
+                    push_unique_replacement(&mut replacements, old_canon, nc);
+                }
+                push_unique_replacement(&mut replacements, old_raw, new_raw.clone());
+            }
+        }
+    }
+
+    if let Some(raw) = source_raw {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(cwd) = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if cwd == new_raw
+                || new_canon.as_deref() == Some(cwd)
+                || is_subpath_of_existing(&replacements, cwd)
+            {
+                continue;
+            }
+            let cwd_path = Path::new(cwd);
+            let cwd_name = cwd_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if parent_cep == "main" {
+                let is_main_checkout = cwd_path.join(".git").exists()
+                    || inferred_main_root.as_deref() == Some(cwd_path)
+                    || replacements.is_empty();
+                if !is_main_checkout {
+                    continue;
+                }
+            } else if !parent_cep.is_empty() && cwd_name != parent_cep {
+                continue;
+            }
+            let target_new = match new_canon.as_ref() {
+                Some(nc) if cwd.starts_with("/private/") && nc.starts_with("/private/") => {
+                    nc.clone()
+                }
+                _ => new_raw.clone(),
+            };
+            push_unique_replacement(&mut replacements, cwd.to_string(), target_new);
+        }
+    }
+
+    replacements.sort_by_key(|(a, _)| std::cmp::Reverse(a.len()));
+    replacements
+}
+
+fn is_path_boundary_before(content: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    match content[..idx].chars().next_back() {
+        None => true,
+        Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/'),
+    }
+}
+
+fn is_path_boundary_after(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'),
+    }
+}
+
+fn rewrite_worktree_paths(content: &str, replacements: &[(String, String)]) -> String {
+    if replacements.is_empty()
+        || !replacements
+            .iter()
+            .any(|(old, _)| content.contains(old.as_str()))
+    {
+        return content.to_string();
+    }
+
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    while i < content.len() {
+        let rest = &content[i..];
+        let mut matched = None;
+        if is_path_boundary_before(content, i) {
+            for (old, new) in replacements {
+                if rest.starts_with(old.as_str()) && is_path_boundary_after(&rest[old.len()..]) {
+                    if new.starts_with(old.as_str())
+                        && rest.starts_with(new.as_str())
+                        && is_path_boundary_after(&rest[new.len()..])
+                    {
+                        matched = Some((new.len(), new.as_str()));
+                    } else {
+                        matched = Some((old.len(), new.as_str()));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((advance, replacement)) = matched {
+            out.push_str(replacement);
+            i += advance;
+        } else {
+            let ch = rest.chars().next().expect("non-empty slice");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn copy_or_rewrite_file(
+    source_path: &Path,
+    target_path: &Path,
+    replacements: &[(String, String)],
+) -> anyhow::Result<()> {
+    if let Some(parent_dir) = target_path.parent() {
+        fs::create_dir_all(parent_dir)?;
+    }
+    let is_jsonl = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+
+    if is_jsonl && !replacements.is_empty() {
+        if let Ok(raw) = fs::read_to_string(source_path) {
+            let rewritten = rewrite_worktree_paths(&raw, replacements);
+            if source_path != target_path || rewritten != raw {
+                fs::write(target_path, rewritten)?;
+            }
+            return Ok(());
+        }
+    }
+
+    if source_path != target_path {
+        fs::copy(source_path, target_path)?;
+    }
+    Ok(())
+}
+
+fn copy_companion_dir_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    replacements: &[(String, String)],
+) -> anyhow::Result<()> {
+    if src_dir == dst_dir || !src_dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst_dir)?;
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_companion_dir_recursive(&src_path, &dst_path, replacements)?;
+        } else if file_type.is_file() {
+            copy_or_rewrite_file(&src_path, &dst_path, replacements)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn copy_or_migrate_session_for_continuation_with_context(
     config: &EffectiveConfig,
     parent: &RunReceipt,
@@ -130,7 +385,21 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
         return Ok(());
     }
 
-    if source_path != new_session_path {
+    let source_raw = fs::read_to_string(&source_path).ok();
+    let replacements =
+        build_worktree_path_replacements(parent, new_worktree_path, source_raw.as_deref());
+    let rewritten_source = source_raw
+        .as_deref()
+        .map(|raw| rewrite_worktree_paths(raw, &replacements));
+
+    if let Some(ref rewritten) = rewritten_source {
+        if source_path != new_session_path || Some(rewritten.as_str()) != source_raw.as_deref() {
+            if let Some(parent_dir) = new_session_path.parent() {
+                fs::create_dir_all(parent_dir)?;
+            }
+            fs::write(new_session_path, rewritten)?;
+        }
+    } else if source_path != new_session_path {
         if let Some(parent_dir) = new_session_path.parent() {
             fs::create_dir_all(parent_dir)?;
         }
@@ -156,7 +425,26 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
         expand_ctx.expand_path("${CLAUDE_CONFIG_DIR:-~/.claude}/projects")
     };
 
-    let session_filename = format!("{}.jsonl", parent.session_id.trim());
+    let session_id = parent.session_id.trim();
+    let session_filename = format!("{}.jsonl", session_id);
+    let companion_source_dir = source_path
+        .parent()
+        .map(|p| p.join(session_id))
+        .filter(|d| d.is_dir())
+        .or_else(|| {
+            let pat = if session_file_pattern.contains("/projects/*/") {
+                session_file_pattern.to_string()
+            } else {
+                format!(
+                    "{}/{{session_id}}.jsonl",
+                    projects_base.join("*").to_string_lossy()
+                )
+            };
+            resolve_session_pattern(&pat, parent, expand_ctx)
+                .and_then(|ext| ext.parent().map(|p| p.join(session_id)))
+                .filter(|d| d.is_dir())
+        });
+
     let mut slugs = Vec::new();
     if let Ok(canon_path) = new_worktree_path.canonicalize() {
         if canon_path != new_worktree_path {
@@ -174,9 +462,19 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
     for slug in slugs {
         let target_dir = projects_base.join(&slug);
         let target_path = target_dir.join(&session_filename);
-        if source_path != target_path {
+        if let Some(ref rewritten) = rewritten_source {
+            if source_path != target_path || Some(rewritten.as_str()) != source_raw.as_deref() {
+                fs::create_dir_all(&target_dir)?;
+                fs::write(&target_path, rewritten)?;
+            }
+        } else if source_path != target_path {
             fs::create_dir_all(&target_dir)?;
             fs::copy(&source_path, &target_path)?;
+        }
+
+        if let Some(ref src_companion_dir) = companion_source_dir {
+            let dst_companion_dir = target_dir.join(session_id);
+            copy_companion_dir_recursive(src_companion_dir, &dst_companion_dir, &replacements)?;
         }
     }
 
@@ -375,6 +673,133 @@ pub fn extract_session_id_from_jsonl(content: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_valid_extracted_model(raw_model: &str) -> bool {
+    let trimmed = raw_model.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("<synthetic>")
+        && !trimmed.eq_ignore_ascii_case("synthetic")
+        && !(trimmed.starts_with('<') && trimmed.ends_with('>'))
+}
+
+fn extract_model_from_jsonl_event(val: &Value) -> Option<&str> {
+    let event_type = val.get("type").and_then(Value::as_str);
+    if event_type == Some("model_change") {
+        if let Some(m) = val
+            .get("modelId")
+            .or_else(|| val.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| is_valid_extracted_model(m))
+        {
+            return Some(m);
+        }
+    }
+
+    if let Some(msg) = val.get("message") {
+        let role = msg.get("role").and_then(Value::as_str).or(event_type);
+        if role == Some("assistant") {
+            if let Some(m) = msg
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| is_valid_extracted_model(m))
+            {
+                return Some(m);
+            }
+        }
+    }
+
+    let role = val.get("role").and_then(Value::as_str).or(event_type);
+    if matches!(
+        role,
+        Some("assistant" | "turn.started" | "step_start" | "message")
+    ) {
+        if let Some(m) = val
+            .get("model")
+            .or_else(|| val.get("part").and_then(|p| p.get("model")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| is_valid_extracted_model(m))
+        {
+            return Some(m);
+        }
+    }
+
+    None
+}
+
+fn recorded_model_matches_extracted(recorded: &str, extracted: &str) -> bool {
+    let (rec_base, _) = recorded.split_once(':').unwrap_or((recorded, ""));
+    let (ext_base, _) = extracted.split_once(':').unwrap_or((extracted, ""));
+    let rec_core = rec_base
+        .rsplit_once('/')
+        .map(|(_, b)| b)
+        .unwrap_or(rec_base)
+        .trim()
+        .to_ascii_lowercase();
+    let ext_core = ext_base
+        .rsplit_once('/')
+        .map(|(_, b)| b)
+        .unwrap_or(ext_base)
+        .trim()
+        .to_ascii_lowercase();
+
+    if rec_core.is_empty() || ext_core.is_empty() {
+        return false;
+    }
+    if rec_core == ext_core {
+        return true;
+    }
+    if let Some(rest) = ext_core.strip_prefix(&rec_core) {
+        if let Some(tag) = rest.strip_prefix('-') {
+            if tag == "latest" || (tag.len() >= 8 && tag.bytes().all(|b| b.is_ascii_digit())) {
+                return true;
+            }
+        }
+    }
+    !rec_core.bytes().any(|b| b.is_ascii_digit())
+        && ext_core.split(['-', '_']).any(|seg| seg == rec_core)
+}
+
+pub fn extract_last_session_model_from_jsonl(raw: &str, recorded: Option<&str>) -> Option<String> {
+    let recorded_clean = recorded.map(str::trim).filter(|s| !s.is_empty());
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(extracted) = extract_model_from_jsonl_event(&val) {
+            if let Some(rec) = recorded_clean {
+                if recorded_model_matches_extracted(rec, extracted) {
+                    return Some(rec.to_string());
+                }
+            }
+            return Some(extracted.to_string());
+        }
+    }
+    recorded_clean.map(str::to_string)
+}
+
+pub fn resolve_effective_receipt_model(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+) -> Option<String> {
+    let recorded = receipt
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(session_path) = resolve_session_jsonl_path(config, receipt) {
+        if let Ok(raw) = fs::read_to_string(&session_path) {
+            return extract_last_session_model_from_jsonl(&raw, recorded);
+        }
+    }
+    recorded.map(str::to_string)
 }
 
 const PRIORITY_ARG_KEYS: &[&str] = &[
@@ -2552,5 +2977,210 @@ mod tests {
         )
         .unwrap();
         assert!(!projects_dir.join("escaped.jsonl").exists());
+    }
+
+    #[test]
+    fn test_copy_or_migrate_session_rewrites_worktree_paths_and_copies_companion_dir() {
+        use crate::store::RunStatus;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let config = EffectiveConfig::default();
+
+        let runs_dir = tmp.path().join(".git/vignoble/runs");
+        fs::create_dir_all(&runs_dir).unwrap();
+        let chardonnay_wt = tmp.path().join("worktrees/chardonnay");
+        let syrah_wt = tmp.path().join("worktrees/syrah");
+        fs::create_dir_all(&chardonnay_wt).unwrap();
+        fs::create_dir_all(&syrah_wt).unwrap();
+
+        let chardonnay_slug = encode_claude_project_slug(&chardonnay_wt);
+        let syrah_slug = encode_claude_project_slug(&syrah_wt);
+        let session_id = "00000000-0000-4000-8000-000000000222";
+        let projects_dir = tmp.path().join(".claude/projects");
+        let chardonnay_dir = projects_dir.join(&chardonnay_slug);
+        let chardonnay_session = chardonnay_dir.join(format!("{}.jsonl", session_id));
+        let chardonnay_companion = chardonnay_dir.join(session_id);
+
+        let old_wt_str = chardonnay_wt.to_string_lossy();
+        let new_wt_str = syrah_wt.to_string_lossy();
+        let transcript = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{old}\",\"message\":{{\"role\":\"user\",\"content\":\"Edit {old}/src/lib.rs without touching {old}-extra\"}}}}\n",
+            old = old_wt_str
+        );
+        fs::create_dir_all(chardonnay_companion.join("subagents")).unwrap();
+        fs::create_dir_all(chardonnay_companion.join("tool-results")).unwrap();
+        fs::write(&chardonnay_session, &transcript).unwrap();
+        fs::write(
+            chardonnay_companion.join("subagents/agent-1.jsonl"),
+            format!("{{\"cwd\":\"{}/src\"}}\n", old_wt_str),
+        )
+        .unwrap();
+        fs::write(
+            chardonnay_companion.join("tool-results/out.txt"),
+            "tool output\n",
+        )
+        .unwrap();
+
+        let parent = RunReceipt {
+            profile: "claude".to_string(),
+            session_path: runs_dir.join("20261201-0010-run1.session.jsonl"),
+            session_id: session_id.to_string(),
+            ..RunReceipt::sample_for_test(
+                "20261201-0010-run1",
+                "chardonnay",
+                "feat/rewrite",
+                RunStatus::Paused,
+            )
+        };
+
+        // Same-worktree migration leaves transcript paths unchanged.
+        let same_wt_session = runs_dir.join("20261201-0011-same.session.jsonl");
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &same_wt_session,
+            &chardonnay_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&same_wt_session).unwrap(), transcript);
+
+        // Cross-worktree migration rewrites old worktree paths and copies companion files.
+        let child_session = runs_dir.join("20261201-0012-child.session.jsonl");
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &child_session,
+            &syrah_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+
+        let expected_transcript = format!(
+            "{{\"type\":\"user\",\"cwd\":\"{new_wt}\",\"message\":{{\"role\":\"user\",\"content\":\"Edit {new_wt}/src/lib.rs without touching {old_wt}-extra\"}}}}\n",
+            new_wt = new_wt_str,
+            old_wt = old_wt_str
+        );
+        assert_eq!(
+            fs::read_to_string(&child_session).unwrap(),
+            expected_transcript
+        );
+
+        let syrah_dir = projects_dir.join(&syrah_slug);
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join(format!("{}.jsonl", session_id))).unwrap(),
+            expected_transcript
+        );
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join(session_id).join("subagents/agent-1.jsonl")).unwrap(),
+            format!("{{\"cwd\":\"{}/src\"}}\n", new_wt_str)
+        );
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join(session_id).join("tool-results/out.txt")).unwrap(),
+            "tool output\n"
+        );
+
+        // Migration from `main` checkout to a linked `cep` rewrites repo root and preserves subdirectory suffixes.
+        let main_root = tmp.path().to_path_buf();
+        let main_root_str = main_root.to_string_lossy();
+        let main_session_src = runs_dir.join("20261201-0020-main.session.jsonl");
+        let main_transcript = format!(
+            "{{\"type\":\"session\",\"cwd\":\"{main}\"}}\n{{\"type\":\"tool\",\"cwd\":\"{main}/crates/saisonnier\",\"path\":\"{main}/crates/saisonnier/src/lib.rs\"}}\n",
+            main = main_root_str
+        );
+        fs::write(&main_session_src, &main_transcript).unwrap();
+        let main_parent = RunReceipt {
+            profile: "pi".to_string(),
+            session_path: main_session_src,
+            session_id: "00000000-0000-4000-8000-000000000223".to_string(),
+            ..RunReceipt::sample_for_test(
+                "20261201-0020-main",
+                "main",
+                "feat/from-main",
+                RunStatus::Paused,
+            )
+        };
+        let from_main_child = runs_dir.join("20261201-0021-from-main.session.jsonl");
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &main_parent,
+            &from_main_child,
+            &syrah_wt,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&from_main_child).unwrap(),
+            format!(
+                "{{\"type\":\"session\",\"cwd\":\"{syrah}\"}}\n{{\"type\":\"tool\",\"cwd\":\"{syrah}/crates/saisonnier\",\"path\":\"{syrah}/crates/saisonnier/src/lib.rs\"}}\n",
+                syrah = new_wt_str
+            )
+        );
+    }
+
+    #[test]
+    fn test_extract_last_session_model_from_jsonl_ignores_synthetic_and_preserves_aliases() {
+        let jsonl = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"Turn 1"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Model set to opus"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"Turn 2"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Done"}]}}"#,
+            "\n",
+        );
+
+        // Mid-session model switch from sonnet to opus updates the model.
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, Some("sonnet")).as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, Some("sonnet:high")).as_deref(),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, None).as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        // Matching base alias or thinking suffix is preserved.
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, Some("opus")).as_deref(),
+            Some("opus")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, Some("opus:high")).as_deref(),
+            Some("opus:high")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(jsonl, Some("claude-opus-4-6:high")).as_deref(),
+            Some("claude-opus-4-6:high")
+        );
+
+        let dated_sonnet = r#"{"type":"assistant","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[]}}"#;
+        assert_eq!(
+            extract_last_session_model_from_jsonl(dated_sonnet, Some("claude-sonnet-4-5:high"))
+                .as_deref(),
+            Some("claude-sonnet-4-5:high")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(dated_sonnet, Some("sonnet:high")).as_deref(),
+            Some("sonnet:high")
+        );
+
+        // Empty or synthetic-only transcript falls back to recorded model.
+        let synthetic_only =
+            r#"{"type":"assistant","message":{"role":"assistant","model":"<synthetic>"}}"#;
+        assert_eq!(
+            extract_last_session_model_from_jsonl(synthetic_only, Some("haiku")).as_deref(),
+            Some("haiku")
+        );
+        assert_eq!(
+            extract_last_session_model_from_jsonl(synthetic_only, None),
+            None
+        );
     }
 }

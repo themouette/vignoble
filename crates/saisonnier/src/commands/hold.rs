@@ -14,14 +14,13 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use clap::Args;
-use cli_core::ui::{
-    color_str, AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, GREEN_TICK_SYMBOL,
-};
+use cli_core::ui::{color_str, AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, GREEN_TICK_SYMBOL};
 use git_core::worktree::{
     clear_agent_marker, clear_pause_request, detach_worktree_head_with_retry, get_agent_marker,
     list_worktrees, set_agent_marker, set_pause_request, snapshot_and_clean_worktree,
     unlock_worktree, worktree_head_sha,
 };
+use serde_json::Value;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -98,6 +97,114 @@ pub struct UnholdArgs {
     pub parcelle: Option<String>,
 }
 
+fn extract_tool_input_object(block: &Value) -> Option<Value> {
+    let args_val = block
+        .get("input")
+        .or_else(|| block.get("arguments"))
+        .or_else(|| block.get("args"))
+        .or_else(|| {
+            block.get("state").and_then(|s| {
+                s.get("input")
+                    .or_else(|| s.get("arguments"))
+                    .or_else(|| s.get("args"))
+            })
+        })?;
+    match args_val {
+        Value::Object(_) => Some(args_val.clone()),
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object),
+        _ => None,
+    }
+}
+
+fn inspect_tool_block_background_delta(block: &Value) -> isize {
+    let name = block
+        .get("name")
+        .or_else(|| block.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(name, "KillShell" | "TaskStop") {
+        return -1;
+    }
+    if name == "Monitor" {
+        return 1;
+    }
+    if let Some(input_obj) = extract_tool_input_object(block) {
+        if input_obj.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            return 1;
+        }
+    }
+    0
+}
+
+fn apply_background_delta(in_flight: &mut usize, delta: isize) {
+    if delta > 0 {
+        *in_flight = in_flight.saturating_add(delta as usize);
+    } else if delta < 0 {
+        *in_flight = in_flight.saturating_sub((-delta) as usize);
+    }
+}
+
+fn has_in_flight_background_tool_calls(session_raw: &str) -> bool {
+    let mut in_flight: usize = 0;
+
+    for line in session_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let notifications = trimmed.matches("<task-notification>").count();
+        if notifications > 0 {
+            in_flight = in_flight.saturating_sub(notifications);
+        }
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let event_type = val.get("type").and_then(Value::as_str);
+        if matches!(
+            event_type,
+            Some("tool_use" | "toolCall" | "tool_call" | "function_call" | "tool")
+        ) {
+            apply_background_delta(&mut in_flight, inspect_tool_block_background_delta(&val));
+        }
+        if let Some(item) = val.get("item") {
+            apply_background_delta(&mut in_flight, inspect_tool_block_background_delta(item));
+        }
+        if let Some(part) = val.get("part") {
+            apply_background_delta(&mut in_flight, inspect_tool_block_background_delta(part));
+        }
+
+        let msg = val.get("message").unwrap_or(&val);
+        if let Some(Value::Array(items)) = msg.get("content") {
+            for item in items {
+                if matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("tool_use" | "toolCall" | "tool_call" | "function_call" | "tool")
+                ) {
+                    apply_background_delta(
+                        &mut in_flight,
+                        inspect_tool_block_background_delta(item),
+                    );
+                }
+            }
+        }
+        if let Some(Value::Array(tool_calls)) = msg.get("tool_calls") {
+            for tc in tool_calls {
+                let target = tc.get("function").unwrap_or(tc);
+                apply_background_delta(&mut in_flight, inspect_tool_block_background_delta(target));
+            }
+        }
+    }
+
+    in_flight > 0
+}
+
 pub(crate) fn has_reached_cooperative_checkpoint(
     ctx: &ExecutionContext,
     receipt: &RunReceipt,
@@ -110,13 +217,20 @@ pub(crate) fn has_reached_cooperative_checkpoint(
             return true;
         }
     }
-    if let Some(marker) = get_agent_marker(&ctx.git, &receipt.cep) {
-        let trimmed = marker.trim();
-        if trimmed == AGENT_WAITING_SYMBOL || trimmed == AGENT_BLOCKED_SYMBOL {
-            return true;
+    let Some(marker) = get_agent_marker(&ctx.git, &receipt.cep) else {
+        return false;
+    };
+    if marker.trim() != AGENT_WAITING_SYMBOL {
+        return false;
+    }
+    if let Some(session_path) = crate::agent::resolve_session_jsonl_path(&ctx.config, receipt) {
+        if let Ok(raw) = fs::read_to_string(&session_path) {
+            if has_in_flight_background_tool_calls(&raw) {
+                return false;
+            }
         }
     }
-    false
+    true
 }
 
 fn terminate_running_worker(receipt: &RunReceipt) {
@@ -169,6 +283,7 @@ pub fn finalize_paused_run(
             return Ok((receipt, task));
         }
         let prompt = fs::read_to_string(&receipt.prompt_file).unwrap_or_default();
+        let effective_model = crate::agent::resolve_effective_receipt_model(&ctx.config, &receipt);
         let fallback_task = QueuedTask {
             schema_version: SCHEMA_VERSION,
             task_id: generate_sortable_id(),
@@ -178,7 +293,7 @@ pub fn finalize_paused_run(
             branch: Some(receipt.branch.clone()),
             base: receipt.base.clone(),
             profile: Some(receipt.profile.clone()),
-            model: receipt.model.clone(),
+            model: effective_model,
             continue_from: Some(receipt.run_id.clone()),
             labels: receipt.labels.clone(),
             hold: true,
@@ -187,6 +302,7 @@ pub fn finalize_paused_run(
             paused_from_run: Some(receipt.run_id.clone()),
             last_error: None,
         };
+        ctx.store.write_task(&fallback_task)?;
         return Ok((receipt, fallback_task));
     }
 
@@ -199,6 +315,11 @@ pub fn finalize_paused_run(
                 if !minted_id.trim().is_empty() {
                     receipt.session_id = minted_id;
                 }
+            }
+            if let Some(effective_model) =
+                crate::agent::extract_last_session_model_from_jsonl(&raw, receipt.model.as_deref())
+            {
+                receipt.model = Some(effective_model);
             }
             session_raw = Some(raw);
         }
@@ -432,24 +553,43 @@ pub fn execute_hold(ctx: &ExecutionContext, args: &HoldArgs) -> Result<()> {
     }
 
     let mut released_any_cep = false;
+    let mut finalize_errors = Vec::new();
     {
         let _lock = ctx.store.acquire_tick_lock()?;
         for receipt in &running_receipts {
-            let (paused_receipt, held_task) = finalize_paused_run(ctx, &receipt.run_id)?;
-            released_any_cep = true;
-            println!(
-                "{} Paused run {} in worktree {} -> held task {} ({})",
-                color_str("⏸", "yellow"),
-                color_str(&paused_receipt.run_id, "cyan"),
-                color_str(&paused_receipt.cep, "green"),
-                color_str(&held_task.task_id, "cyan"),
-                color_str(&paused_receipt.branch, "yellow")
-            );
+            match finalize_paused_run(ctx, &receipt.run_id) {
+                Ok((paused_receipt, held_task)) => {
+                    released_any_cep = true;
+                    println!(
+                        "{} Paused run {} in worktree {} -> held task {} ({})",
+                        color_str("⏸", "yellow"),
+                        color_str(&paused_receipt.run_id, "cyan"),
+                        color_str(&paused_receipt.cep, "green"),
+                        color_str(&held_task.task_id, "cyan"),
+                        color_str(&paused_receipt.branch, "yellow")
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: failed to finalize paused run '{}': {}",
+                        receipt.run_id, err
+                    );
+                    finalize_errors.push(format!("{}: {}", receipt.run_id, err));
+                }
+            }
         }
     }
 
     if released_any_cep && !args.no_tick {
         let _ = tick::execute(ctx, &TickArgs::default());
+    }
+
+    if !finalize_errors.is_empty() {
+        bail!(
+            "Failed to finalize {} held run(s): {}",
+            finalize_errors.len(),
+            finalize_errors.join("; ")
+        );
     }
 
     Ok(())
@@ -557,5 +697,229 @@ mod tests {
         let updated = store.find_task(&task.task_id).unwrap().unwrap();
         assert!(!updated.hold);
         assert_eq!(updated.last_error, None);
+    }
+
+    #[test]
+    fn test_has_reached_cooperative_checkpoint_rejects_blocked_marker_and_in_flight_background_tools(
+    ) {
+        use cli_core::ui::{AGENT_BLOCKED_SYMBOL, AGENT_WORKING_SYMBOL};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let store =
+            crate::store::VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let run_id = "20261202-0010-coop";
+        let session_path = store.session_path(run_id);
+        let mut receipt =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/coop", RunStatus::Running);
+        receipt.pid = Some(std::process::id());
+        receipt.session_path = session_path.clone();
+        store.write_receipt(&receipt).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: crate::config::EffectiveConfig::default(),
+        };
+
+        // Working (`🤖`) and Blocked (`❓`) markers are not cooperative checkpoints.
+        set_agent_marker(&git, "syrah", AGENT_WORKING_SYMBOL).unwrap();
+        assert!(!has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        set_agent_marker(&git, "syrah", AGENT_BLOCKED_SYMBOL).unwrap();
+        assert!(!has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        // Waiting (`💬`) without background tasks is a cooperative checkpoint.
+        set_agent_marker(&git, "syrah", AGENT_WAITING_SYMBOL).unwrap();
+        assert!(has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        // In-flight `run_in_background == true` blocks the checkpoint until `<task-notification>`.
+        fs::write(
+            &session_path,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#,
+        )
+        .unwrap();
+        assert!(!has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        fs::write(
+            &session_path,
+            concat!(
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#,
+                "\n",
+                r#"{"type":"user","message":{"role":"user","content":"<task-notification><status>completed</status></task-notification>"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert!(has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        // In-flight `Monitor` tool call blocks the checkpoint until `TaskStop` or `KillShell`.
+        fs::write(
+            &session_path,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Monitor","input":{"command":"tail -f app.log"}}]}}"#,
+        )
+        .unwrap();
+        assert!(!has_reached_cooperative_checkpoint(&ctx, &receipt));
+
+        fs::write(
+            &session_path,
+            concat!(
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Monitor","input":{"command":"tail -f app.log"}}]}}"#,
+                "\n",
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"TaskStop","input":{"task_id":"t2"}}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        assert!(has_reached_cooperative_checkpoint(&ctx, &receipt));
+    }
+
+    #[test]
+    fn test_finalize_paused_run_persists_fallback_task_when_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let store =
+            crate::store::VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let run_id = "20261202-0020-paused";
+        let prompt_path = store.write_prompt(run_id, "Resume paused work").unwrap();
+        let mut receipt =
+            RunReceipt::sample_for_test(run_id, "syrah", "feat/paused", RunStatus::Paused);
+        receipt.prompt_file = prompt_path;
+        receipt.paused_stash_sha = Some("deadbeef".to_string());
+        store.write_receipt(&receipt).unwrap();
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: crate::config::EffectiveConfig::default(),
+        };
+
+        assert!(store.list_tasks().unwrap().is_empty());
+        let (_paused_receipt, fallback_task) = finalize_paused_run(&ctx, run_id).unwrap();
+        let persisted = store.find_task(&fallback_task.task_id).unwrap();
+        assert!(
+            persisted.is_some(),
+            "fallback_task must be written to queue/"
+        );
+        let persisted = persisted.unwrap();
+        assert!(persisted.hold);
+        assert_eq!(persisted.paused_from_run.as_deref(), Some(run_id));
+        assert_eq!(persisted.continue_from.as_deref(), Some(run_id));
+        assert_eq!(persisted.paused_stash_sha.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn test_execute_hold_multi_target_finalizes_remaining_targets_when_one_fails() {
+        use git_core::worktree::{add_worktree_branch, lock_worktree};
+        use std::path::PathBuf;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let syrah_wt = tmp.path().join("syrah");
+        let merlot_wt = tmp.path().join("merlot");
+        add_worktree_branch(&git, &syrah_wt, "feat/syrah", true, Some("main")).unwrap();
+        add_worktree_branch(&git, &merlot_wt, "feat/merlot", true, Some("main")).unwrap();
+
+        let run1_id = "20261202-0030-run1";
+        let run2_id = "20261202-0031-run2";
+        lock_worktree(
+            &git,
+            &syrah_wt,
+            Some(&format!("saisonnier:{} (feat/syrah)", run1_id)),
+        )
+        .unwrap();
+        lock_worktree(
+            &git,
+            &merlot_wt,
+            Some(&format!("saisonnier:{} (feat/merlot)", run2_id)),
+        )
+        .unwrap();
+
+        // Simulate an active rebase in `syrah` so snapshotting `run1` fails, while `merlot` is dirty but cleanable.
+        let syrah_git_dir = PathBuf::from(
+            git.git(&["-C", syrah_wt.to_str().unwrap(), "rev-parse", "--git-dir"])
+                .unwrap(),
+        );
+        fs::create_dir_all(syrah_git_dir.join("rebase-merge")).unwrap();
+        fs::write(syrah_wt.join("README.md"), "rebasing\n").unwrap();
+        fs::write(merlot_wt.join("README.md"), "merlot progress\n").unwrap();
+
+        let store =
+            crate::store::VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut r1 =
+            RunReceipt::sample_for_test(run1_id, "syrah", "feat/syrah", RunStatus::Running);
+        r1.prompt_file = store.write_prompt(run1_id, "Task 1").unwrap();
+        r1.pid = Some(std::process::id());
+        store.write_receipt(&r1).unwrap();
+
+        let mut r2 =
+            RunReceipt::sample_for_test(run2_id, "merlot", "feat/merlot", RunStatus::Running);
+        r2.prompt_file = store.write_prompt(run2_id, "Task 2").unwrap();
+        r2.pid = Some(std::process::id());
+        store.write_receipt(&r2).unwrap();
+
+        let ctx = ExecutionContext {
+            git: git.clone(),
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: crate::config::EffectiveConfig::default(),
+        };
+
+        let err = execute_hold(
+            &ctx,
+            &HoldArgs {
+                targets: vec![run1_id.to_string(), run2_id.to_string()],
+                now: true,
+                no_tick: true,
+                ..HoldArgs::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains(run1_id));
+        let updated_r1 = store.read_receipt(run1_id).unwrap();
+        assert_eq!(updated_r1.status, RunStatus::Dirty);
+
+        let updated_r2 = store.read_receipt(run2_id).unwrap();
+        assert_eq!(
+            updated_r2.status,
+            RunStatus::Paused,
+            "second target must still be finalized when first target fails"
+        );
+        assert!(updated_r2.paused_stash_sha.is_some());
+        let tasks = store.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].paused_from_run.as_deref(), Some(run2_id));
     }
 }

@@ -76,7 +76,7 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 ```bash
 # Task & Queue Management
 saisonnier [-f <filter>]                      # Show queued tasks, active workers, and recent runs (optionally filtered by label)
-saisonnier run ["Add token refresh tests"]    # Start an interactive worker in a cep and attach (-d to detach)
+saisonnier run [-c <target>] ["Add token refresh tests"] # Start or continue an interactive worker in a cep and attach (-d to detach)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
 saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth,sso')
@@ -86,10 +86,10 @@ saisonnier unhold [<branch|id>...]            # Release hold on queued or paused
 saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
 saisonnier cancel [<cep|branch|id>...] [-f <filter>] [--no-release] # Remove queued tasks or stop active workers and release their ceps (--keep-cep to keep claimed)
-saisonnier clean [<run-id>...] [-a] [-f <filter>]    # Remove finished run receipts and release held ceps (aliases: rm, prune)
+saisonnier clean [<run-id>...] [-a] [--force] [-f <filter>] # Remove finished run receipts and release held ceps (aliases: rm, prune)
 
 # Worker & Run Execution
-saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or resume a past run in its original cep (alias: attach; --recreate-branch / --detach / -b <branch>)
+saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or resume a past run on its original branch (alias: attach; --detach-holder / --detach / -b <branch>)
 saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
 saisonnier send <target> "Update tests too"   # Send a prompt to a live worker or continue a finished/failed/paused run (pass -w to wait)
 saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active tasks need input (❓/💬) or finish (--first for first finished)
