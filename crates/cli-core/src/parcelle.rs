@@ -3,16 +3,54 @@ use crate::config::{
     load_toml_file, PathExpandContext,
 };
 use crate::error::{CliError, Result};
+pub use crate::repo_url::RepoKey;
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
 
 pub const VIGNOBLE_APP_NAME: &str = "vignoble";
 pub const PARCELLES_FILE_NAME: &str = "parcelles.toml";
+pub const LOCAL_HOST_KEY: &str = "local";
+
+/// Canonical host group identifier (`host_alias`, short SSH host label, or `"local"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostKey(pub String);
+
+impl HostKey {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn local() -> Self {
+        Self(LOCAL_HOST_KEY.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.0 == LOCAL_HOST_KEY
+    }
+}
+
+impl fmt::Display for HostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for HostKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -51,6 +89,43 @@ impl ParcelleConfig {
 
     pub fn is_local(&self) -> bool {
         !self.is_remote()
+    }
+
+    /// Return the host group key (`host_alias`, short label of `host`, or `"local"`).
+    pub fn host_key(&self) -> HostKey {
+        if let Some(alias) = self
+            .host_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            return HostKey::new(alias);
+        }
+        if let Some(host) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            let label = short_host_label(host);
+            if !label.is_empty() {
+                return HostKey::new(label);
+            }
+        }
+        HostKey::local()
+    }
+
+    /// Return the repository key (`repo` when set, or the directory basename of `path`).
+    pub fn repo_key(&self) -> RepoKey {
+        if let Some(repo) = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            return RepoKey::new(repo);
+        }
+        RepoKey::dirname_fallback(Path::new(self.path.trim()))
     }
 }
 
@@ -1102,6 +1177,132 @@ mod tests {
         let remote = ParcelleConfig::remote("user@devbox", "/home/user/web-ui");
         assert!(remote.is_remote());
         assert!(!remote.is_local());
+
+        let host_cases = &[
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("work-cluster"),
+                "/home/user/web-ui",
+                "work-cluster",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("  trimmed-alias  "),
+                "/home/user/web-ui",
+                "trimmed-alias",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("   "),
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                None,
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("devbox"),
+                None,
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "192.168.1.50/api",
+                Some("ubuntu@192.168.1.50"),
+                None,
+                "/srv/api",
+                "192.168.1.50",
+                false,
+            ),
+            ("web-ui", None, None, "/Users/dev/web-ui", "local", true),
+            (
+                "work/web-ui",
+                None,
+                None,
+                "/Users/dev/work/web-ui",
+                "local",
+                true,
+            ),
+            (
+                "work/web-ui",
+                Some("   "),
+                Some(""),
+                "/Users/dev/work/web-ui",
+                "local",
+                true,
+            ),
+        ];
+
+        for &(parcelle_name, host, host_alias, path, expected_host_key, expected_is_local) in
+            host_cases
+        {
+            let cfg = ParcelleConfig {
+                host: host.map(str::to_string),
+                path: path.to_string(),
+                repo: None,
+                host_alias: host_alias.map(str::to_string),
+            };
+            let mut map = BTreeMap::new();
+            map.insert(parcelle_name.to_string(), cfg);
+            let stored = map.get(parcelle_name).unwrap();
+            let hk = stored.host_key();
+            assert_eq!(
+                hk,
+                HostKey::new(expected_host_key),
+                "unexpected host_key for parcelle '{parcelle_name}'"
+            );
+            assert_eq!(hk.as_str(), expected_host_key);
+            assert_eq!(hk.to_string(), expected_host_key);
+            assert_eq!(hk.as_ref(), expected_host_key);
+            assert_eq!(hk.is_local(), expected_is_local);
+        }
+        assert_eq!(HostKey::local().as_str(), "local");
+        assert!(HostKey::local().is_local());
+
+        let repo_cases: &[(Option<&str>, &str, &str, bool)] = &[
+            (
+                Some("github.com/owner/web-ui"),
+                "/Users/dev/checkout-dir",
+                "github.com/owner/web-ui",
+                false,
+            ),
+            (
+                Some("  gitlab.com/group/sub/api  "),
+                "/srv/api",
+                "gitlab.com/group/sub/api",
+                false,
+            ),
+            (None, "/Users/dev/work/web-ui", "web-ui", true),
+            (Some(""), "/home/user/projects/api/", "api", true),
+            (Some("   "), "  ~/work/my-service  ", "my-service", true),
+            (None, "/", "repo", true),
+        ];
+
+        for &(repo, path, expected_repo_key, expected_fallback) in repo_cases {
+            let cfg = ParcelleConfig {
+                host: None,
+                path: path.to_string(),
+                repo: repo.map(str::to_string),
+                host_alias: None,
+            };
+            let rk = cfg.repo_key();
+            assert_eq!(rk, RepoKey::new(expected_repo_key));
+            assert_eq!(rk.as_str(), expected_repo_key);
+            assert_eq!(rk.is_dirname_fallback(), expected_fallback);
+        }
     }
 
     #[test]
