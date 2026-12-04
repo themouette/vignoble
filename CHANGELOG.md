@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `saisonnier`: Add multi-turn session history (`TurnKind`, `RunTurn`, and `RunReceipt.turns` with lossless Turn 1 synthesis for pre-existing receipts), `Turns (N)` and `Pending follow-up` sections in `saisonnier inspect`, `-t` / `--turn <N|turn-id>` in `saisonnier logs` (with shell completions across Bash, Zsh, and Fish), and attached follow-up task resolution in `saisonnier list`, `saisonnier wait`, and `saisonnier cancel`.
+- `vignoble`: Expose `turn_count` and `pending_task` on `/api/state` (deduplicating attached same-session follow-up tasks from top-level `queued`) and per-turn `TurnDetailView` entries (`turns`) plus `pending_task` on `/api/runs/:id`, and add sidebar turn count and follow-up status badges, a Turn selector bar (`All Turns (Cumulative)`, `Turn 1..N`, `Queued Follow-up`), and inline pending follow-up actions (**Edit**, **Hold / Unhold**, **Run Now**, **Cancel**) in `vignoble ui`.
+
 ### Changed
 
+- `saisonnier`: Reopen existing `RunReceipt` sessions in place on same-branch continuations (`send`, `resume`, `unhold`, `enqueue -c`, `run -c`, and Web UI follow-ups) while preserving Turn 1's `start_sha` for cumulative session commits and status, and fork a new `RunReceipt` only when `-c <target> -b <new-branch>` targets a different branch.
 - `vignoble`: Swap the two lines on the right side of the `vignoble ui` top header so action controls (`Worktree Pool`, `Tick Queue`, `Clean Completed`, `+ Enqueue Task`) appear above the status pills (`Active`, `Queued`, `Free Ceps`), and show a hover tooltip on the `🌱 Plant` button explaining parcelle enrollment (`Enroll this parcelle (repository + machine) so you can see its status from anywhere on this host.`).
 
 ### Fixed

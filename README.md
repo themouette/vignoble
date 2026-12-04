@@ -75,9 +75,10 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 
 ```bash
 # Task & Queue Management
-saisonnier [-f <filter>]                      # Show queued tasks, active workers, and recent runs (optionally filtered by label)
-saisonnier run [-c <target>] ["Add token refresh tests"] # Start or continue an interactive worker in a cep and attach (-d to detach)
+saisonnier [-f <filter>]                      # Show queued tasks, active workers, and recent multi-turn sessions (with attached follow-ups)
+saisonnier run [-c <target>] ["Add token refresh tests"] # Start an interactive worker or continue a session in place (-c -b <new-branch> to fork)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
+saisonnier enqueue -c <target> "Address review" # Continue an existing session in place on its branch (or pass -b <new-branch> to fork)
 saisonnier enqueue -m opus "Fix flaky test"   # Queue a task with a specific model override
 saisonnier enqueue -l feature:auth "Add SSO"  # Queue a task with key:value labels (filter with 'saisonnier list -f feature:auth,sso')
 saisonnier enqueue --hold "Staged follow-up"  # Queue a task on hold (release with 'saisonnier unhold <target>')
@@ -85,16 +86,16 @@ saisonnier hold [<cep|branch|id>...] [--now]  # Put queued tasks on hold or paus
 saisonnier unhold [<branch|id>...]            # Release hold on queued or paused tasks and trigger tick
 saisonnier label [<id>...] [-f <filter>] +env:staging,prod -old # Add or remove key:value labels on tasks or runs
 saisonnier edit [<task-id>] [-f <filter>]     # Edit a queued task in $EDITOR (or via -t/-p/-F/-b/--base/--profile/-m/-l/--hold/--unhold)
-saisonnier cancel [<cep|branch|id>...] [-f <filter>] [--no-release] # Remove queued tasks or stop active workers and release their ceps (--keep-cep to keep claimed)
-saisonnier clean [<run-id>...] [-a] [--force] [-f <filter>] # Remove finished run receipts and release held ceps (aliases: rm, prune)
+saisonnier cancel [<cep|branch|id>...] [-f <filter>] [--no-release] # Remove queued/follow-up tasks or stop active workers and release their ceps (--keep-cep to keep claimed)
+saisonnier clean [<run-id>...] [-a] [--force] [-f <filter>] # Remove finished run receipts (and all turn artifacts) and release held ceps (aliases: rm, prune)
 
 # Worker & Run Execution
-saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or resume a past run on its original branch (alias: attach; --detach-holder / --detach / -b <branch>)
+saisonnier resume [<cep|branch|run-id>]       # Attach to a live worker (or follow live logs for an active one-shot run) or reopen a past session on its original branch (alias: attach; --detach-holder / --detach / -b <branch>)
 saisonnier detach                             # Detach from the current saisonnier tmux viewport (or press Ctrl-\ / type /detach)
-saisonnier send <target> "Update tests too"   # Send a prompt to a live worker or continue a finished/failed/paused run (pass -w to wait)
-saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active tasks need input (❓/💬) or finish (--first for first finished)
-saisonnier logs -f <cep|branch|run-id>        # View or follow (-f) output logs (pass --raw to disable Markdown)
-saisonnier inspect <cep|branch|id>            # Inspect a queued task or run receipt, prompt, and log tail
+saisonnier send <target> "Update tests too"   # Send a prompt to a live worker or append a follow-up turn to a stopped session (pass -w to wait)
+saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active/follow-up tasks need input (❓/💬) or finish (--first for first finished)
+saisonnier logs -f [-t <turn>] <cep|branch|run-id> # View or follow (-f) session or per-turn (-t / --turn <N|turn-id>) output logs (pass --raw to disable Markdown)
+saisonnier inspect <cep|branch|id>            # Inspect a task or session receipt, cumulative commits, Turns (N) breakdown, and pending follow-ups
 saisonnier tick                               # Claim available ceps for queued tasks and reconcile crashed runs
 saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
 ```
