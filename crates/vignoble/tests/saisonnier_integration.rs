@@ -4486,7 +4486,7 @@ fn test_interactive_run_parcelle_tty_and_list_attention_order() {
     fs::write(
         &fake_ssh,
         format!(
-            "#!/bin/sh\nstdin_data=$(cat || true)\nprintf 'ARGS=%s|STDIN=%s\\n' \"$*\" \"$stdin_data\" >> '{}'\n",
+            "#!/bin/sh\nstdin_data=$(cat || true)\nprintf 'ARGS=%s|STDIN=%s\\n' \"$*\" \"$stdin_data\" >> '{}'\nexit \"${{FAKE_SSH_EXIT:-0}}\"\n",
             ssh_log.display()
         ),
     )
@@ -4546,6 +4546,7 @@ path = "/work/repo"
             "ARGS=-t -o ControlMaster=auto -o ControlPersist=10m -o ControlPath=/tmp/vignoble-ssh-"
         ) && lines[0].contains(" devbox /bin/sh -c ")
             && lines[0].contains("PATH=")
+            && lines[0].contains("trap : INT;")
             && lines[0].contains("--prompt")
             && lines[0].contains("Hello interactive parcelle")
             && lines[0].ends_with("|STDIN="),
@@ -4557,12 +4558,43 @@ path = "/work/repo"
             "ARGS=-o ControlMaster=auto -o ControlPersist=10m -o ControlPath=/tmp/vignoble-ssh-"
         ) && lines[1].contains(" devbox /bin/sh -c ")
             && lines[1].contains("PATH=")
+            && lines[1].contains("trap : INT;")
             && lines[1].contains("--file")
             && lines[1].contains("--detach")
             && lines[1].ends_with("|STDIN=Hello detached parcelle"),
         "expected detached run -d --parcelle to omit -t and pass prompt via stdin, got: {}",
         lines[1]
     );
+
+    // Interactive TTY relay treats exit status 130 (remote Ctrl-C) as clean cancellation,
+    // while genuine SSH transport failure (255) and non-TTY exit 130 still fail loudly.
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("FAKE_SSH_EXIT", "130")
+        .args(["attach", "--parcelle", "remote", "syrah"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("FAKE_SSH_EXIT", "255")
+        .args(["attach", "--parcelle", "remote", "syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Remote saisonnier on parcelle 'remote' exited with exit status: 255",
+        ));
+
+    env.cmd()
+        .env("PATH", &path_with_fakes)
+        .env("FAKE_SSH_EXIT", "130")
+        .args(["list", "--parcelle", "remote"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Remote saisonnier on parcelle 'remote' exited with exit status: 130",
+        ));
 
     // 3. `saisonnier list` orders active runs by attention priority: `❓` > `💬` > `🤖`.
     let sha = worktree_head_sha(&env.git(), &env.cep_path("syrah")).unwrap();
@@ -7582,6 +7614,73 @@ exit 0
     };
     env.store().write_receipt(&oneshot_receipt).unwrap();
 
+    // Pressing Ctrl-C (SIGINT) during `saisonnier attach` or `saisonnier logs -f` on an active one-shot run
+    // flushes pending output, prints the detach notice, exits 0, and leaves the worker running untouched.
+    let attach_sigint_child = StdCommand::new(&env.saisonnier_bin)
+        .current_dir(&env.repo_dir)
+        .env("HOME", env._tmp.path())
+        .env("PATH", &path_with_fakes)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("VIGNOBLE_TMUX_SOCKET", &env.tmux_socket)
+        .env_remove("TMUX")
+        .args(["attach"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..100 {
+        if env
+            .store()
+            .read_receipt(&oneshot_run_id)
+            .map(|r| r.seen)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&oneshot_log_path)
+            .unwrap();
+        writeln!(f, "streamed before sigint").unwrap();
+        f.flush().unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(StdCommand::new("kill")
+        .args(["-INT", &attach_sigint_child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let attach_sigint_out = attach_sigint_child.wait_with_output().unwrap();
+    assert!(
+        attach_sigint_out.status.success(),
+        "expected attach to exit 0 on SIGINT, got {:?}, stderr: {}",
+        attach_sigint_out.status,
+        String::from_utf8_lossy(&attach_sigint_out.stderr)
+    );
+    let attach_sigint_stdout = String::from_utf8_lossy(&attach_sigint_out.stdout);
+    let attach_sigint_stderr = String::from_utf8_lossy(&attach_sigint_out.stderr);
+    assert!(attach_sigint_stdout.contains("initial oneshot line"));
+    assert!(attach_sigint_stdout.contains("streamed before sigint"));
+    assert!(attach_sigint_stderr.contains("Following live logs for one-shot run"));
+    assert!(attach_sigint_stderr.contains(
+        "Detached from saisonnier on syrah (still running — reattach with 'saisonnier resume syrah')"
+    ));
+    let after_sigint = env.store().read_receipt(&oneshot_run_id).unwrap();
+    assert_eq!(after_sigint.status, RunStatus::Running);
+    assert!(after_sigint.finished_at.is_none());
+    assert!(session_alive_marker.is_file());
+
+    let mut reset_unseen = after_sigint;
+    reset_unseen.seen = false;
+    env.store().write_receipt(&reset_unseen).unwrap();
+
     let store_for_thread = env.store();
     let id_for_thread = oneshot_run_id.clone();
     let log_for_thread = oneshot_log_path.clone();
@@ -8040,6 +8139,48 @@ resume = "echo resumed"
         paused_stash_sha: None,
     };
     env.store().write_receipt(&live_attn_receipt).unwrap();
+
+    // Pressing Ctrl-C (SIGINT) during `saisonnier wait --json` exits 0 with empty stdout and keeps the worker and queued task intact.
+    let tick_lock = env.store().tick_lock_path();
+    let _ = fs::remove_file(&tick_lock);
+    let wait_sigint_child = StdCommand::new(&env.saisonnier_bin)
+        .current_dir(&env.repo_dir)
+        .env("HOME", env._tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("VIGNOBLE_TMUX_SOCKET", &env.tmux_socket)
+        .args(["wait", "-l", "feature:attn", "--timeout", "10", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let poll_wait_start = std::time::Instant::now();
+    while !tick_lock.is_file() && poll_wait_start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(StdCommand::new("kill")
+        .args(["-INT", &wait_sigint_child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let wait_sigint_out = wait_sigint_child.wait_with_output().unwrap();
+    assert!(
+        wait_sigint_out.status.success(),
+        "expected wait to exit 0 on SIGINT, got {:?}",
+        wait_sigint_out.status
+    );
+    assert!(
+        wait_sigint_out.stdout.is_empty(),
+        "expected empty stdout on SIGINT with --json, got: {}",
+        String::from_utf8_lossy(&wait_sigint_out.stdout)
+    );
+    assert_eq!(
+        env.store().read_receipt(&live_attn_id).unwrap().status,
+        RunStatus::Running
+    );
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
 
     let git_for_attn = env.git();
     let attn_thread = spawn_after_wait_started(

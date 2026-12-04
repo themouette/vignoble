@@ -20,8 +20,9 @@ use cli_core::{
         resolve_parcelle_with_context, validate_parcelle_token, ParcelleConfig,
     },
     ssh::{
-        build_remote_tmux_attach_script, quote_remote_target_dir, run_ssh_background,
-        run_ssh_interactive, shell_quote, SshCommandBuilder, SshError, SshMode, SshOutput,
+        build_remote_tmux_attach_script, is_interrupt_exit_status, quote_remote_target_dir,
+        run_ssh_background, run_ssh_interactive, shell_quote, SshCommandBuilder, SshError, SshMode,
+        SshOutput,
     },
     tmux_socket_name,
     ui::{color_str, GREEN_TICK_SYMBOL},
@@ -627,7 +628,7 @@ pub fn open_or_emit_remote_script(
     }
 
     let status = run_ssh_interactive(host, script, None, true)?;
-    if !status.success() {
+    if !status.success() && !is_interrupt_exit_status(&status) {
         bail!(
             "Remote session on parcelle '{}' ({}) exited with {}",
             parcelle_name,
