@@ -1,6 +1,7 @@
 use crate::{
     commands::{
-        reconcile_running_receipts, resolve_filtered_targets, ExecutionContext, TargetScope,
+        is_same_session_continuation, reconcile_running_receipts, resolve_filtered_targets,
+        resolve_same_session_parent, ExecutionContext, TargetScope,
     },
     config::EffectiveConfig,
     parcelle,
@@ -73,13 +74,21 @@ pub struct ActiveRunView {
     pub marker: Option<String>,
     pub elapsed_secs: Option<u64>,
     pub attached: bool,
+    pub pending_tasks: Vec<QueuedTask>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecentRunView {
+    #[serde(flatten)]
+    pub receipt: RunReceipt,
+    pub pending_tasks: Vec<QueuedTask>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
     pub queued: Vec<QueuedTask>,
     pub active: Vec<ActiveRunView>,
-    pub recent: Vec<RunReceipt>,
+    pub recent: Vec<RecentRunView>,
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
@@ -138,7 +147,13 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
 
     let mut active = Vec::new();
     let mut recent = Vec::new();
-    for receipt in receipts {
+    for mut receipt in receipts {
+        receipt.ensure_initial_turn_recorded();
+        let pending_tasks: Vec<QueuedTask> = queued
+            .iter()
+            .filter(|task| is_same_session_continuation(task, &receipt))
+            .cloned()
+            .collect();
         if receipt.status == RunStatus::Running {
             let marker = markers.get(&receipt.cep).cloned();
             let elapsed_secs = receipt.elapsed_secs(now);
@@ -152,14 +167,18 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
                 marker,
                 elapsed_secs,
                 attached,
+                pending_tasks,
             });
         } else {
-            recent.push(receipt);
+            recent.push(RecentRunView {
+                receipt,
+                pending_tasks,
+            });
         }
     }
 
-    if !args.all && recent.len() > args.limit {
-        recent.truncate(args.limit);
+    if !args.all {
+        truncate_recent_runs(&mut recent, args.limit);
     }
 
     if args.json {
@@ -174,7 +193,9 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
 
     sort_active_runs_by_attention(&mut active);
 
-    if queued.is_empty() && active.is_empty() && recent.is_empty() {
+    let standalone_queued = filter_standalone_queued(&queued, &active, &recent);
+
+    if standalone_queued.is_empty() && active.is_empty() && recent.is_empty() {
         println!("No queued tasks, active saisonniers, or past runs.");
         return Ok(());
     }
@@ -184,43 +205,17 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     if !active.is_empty() {
         println!("{}", color_str("Active saisonniers:", "bold"));
         for item in &active {
-            let r = &item.receipt;
-            let marker = item.marker.as_deref().unwrap_or(AGENT_WORKING_SYMBOL);
-            let elapsed = item
-                .elapsed_secs
-                .map(format_duration)
-                .unwrap_or_else(|| "-".to_string());
-            let profile_label = match r.model.as_deref() {
-                Some(model) => format!("{}:{}", r.profile, model),
-                None => r.profile.clone(),
-            };
-            let labels_suffix = format_labels_suffix(&r.labels);
-            let attachment_label = if item.attached {
-                color_str("👀 attached", "cyan")
-            } else {
-                color_str("detached", "grey")
-            };
-            println!(
-                "  {} {}  {}  {}  [{}]{}  {}  {}",
-                marker,
-                color_str(&r.run_id, "cyan"),
-                color_str(&r.cep, "green"),
-                r.branch,
-                profile_label,
-                labels_suffix,
-                attachment_label,
-                color_str(&elapsed, "grey"),
-            );
+            println!("{}", format_active_run_lines(item));
         }
         printed_section = true;
     }
 
-    if !queued.is_empty() {
+    if !standalone_queued.is_empty() {
         if printed_section {
             println!();
         }
         println!("{}", color_str("Queued tasks:", "bold"));
-        for task in &queued {
+        for task in &standalone_queued {
             println!("{}", format_queued_task_line(task, &ctx.config));
         }
         printed_section = true;
@@ -231,33 +226,173 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             println!();
         }
         println!("{}", color_str("Recent runs:", "bold"));
-        for r in &recent {
-            let unread = if !r.seen {
-                format!("{} ", RUN_UNREAD_SYMBOL)
-            } else {
-                "  ".to_string()
-            };
-            let badge = color_str(r.status.badge(), r.status.color());
-            let status_label = color_str(&format!("{:<10}", r.status.as_str()), r.status.color());
-            let commit_state = format_commit_state(r);
-            let labels_suffix = format_labels_suffix(&r.labels);
-            let duration = r.duration_label(now);
-            println!(
-                "  {}{} {}  {}  {}  {}  ({}){}  {}",
-                unread,
-                badge,
-                color_str(&r.run_id, "cyan"),
-                status_label,
-                color_str(&r.cep, "green"),
-                r.branch,
-                commit_state,
-                labels_suffix,
-                color_str(&duration, "grey"),
-            );
+        for item in &recent {
+            println!("{}", format_recent_run_lines(item, now));
         }
     }
 
     Ok(())
+}
+
+fn truncate_recent_runs(recent: &mut Vec<RecentRunView>, limit: usize) {
+    if recent.len() <= limit {
+        return;
+    }
+    if limit == 0 {
+        recent.clear();
+        return;
+    }
+    let pinned_count = recent
+        .iter()
+        .filter(|r| !r.pending_tasks.is_empty())
+        .count();
+    let mut unpinned_budget = limit.saturating_sub(pinned_count);
+    recent.retain(|r| {
+        if !r.pending_tasks.is_empty() {
+            true
+        } else if unpinned_budget > 0 {
+            unpinned_budget -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn filter_standalone_queued<'a>(
+    queued: &'a [QueuedTask],
+    active: &[ActiveRunView],
+    recent: &[RecentRunView],
+) -> Vec<&'a QueuedTask> {
+    let displayed_receipts: Vec<RunReceipt> = active
+        .iter()
+        .map(|a| a.receipt.clone())
+        .chain(recent.iter().map(|r| r.receipt.clone()))
+        .collect();
+    queued
+        .iter()
+        .filter(|task| resolve_same_session_parent(task, &displayed_receipts).is_none())
+        .collect()
+}
+
+fn format_turns_suffix(receipt: &RunReceipt) -> String {
+    let turn_count = receipt.effective_turns().len();
+    if turn_count > 1 {
+        format!("  ({} turns)", turn_count)
+    } else {
+        String::new()
+    }
+}
+
+fn format_active_run_lines(item: &ActiveRunView) -> String {
+    let r = &item.receipt;
+    let marker = item.marker.as_deref().unwrap_or(AGENT_WORKING_SYMBOL);
+    let elapsed = item
+        .elapsed_secs
+        .map(format_duration)
+        .unwrap_or_else(|| "-".to_string());
+    let profile_label = match r.model.as_deref() {
+        Some(model) => format!("{}:{}", r.profile, model),
+        None => r.profile.clone(),
+    };
+    let turns_suffix = format_turns_suffix(r);
+    let labels_suffix = format_labels_suffix(&r.labels);
+    let attachment_label = if item.attached {
+        color_str("👀 attached", "cyan")
+    } else {
+        color_str("detached", "grey")
+    };
+    let mut out = format!(
+        "  {} {}  {}  {}  [{}]{}{}  {}  {}",
+        marker,
+        color_str(&r.run_id, "cyan"),
+        color_str(&r.cep, "green"),
+        r.branch,
+        profile_label,
+        turns_suffix,
+        labels_suffix,
+        attachment_label,
+        color_str(&elapsed, "grey"),
+    );
+    for task in &item.pending_tasks {
+        out.push('\n');
+        out.push_str(&format_attached_followup_line(task));
+    }
+    out
+}
+
+fn format_recent_run_lines(item: &RecentRunView, now: u64) -> String {
+    let r = &item.receipt;
+    let unread = if !r.seen {
+        format!("{} ", RUN_UNREAD_SYMBOL)
+    } else {
+        "  ".to_string()
+    };
+    let badge = color_str(r.status.badge(), r.status.color());
+    let status_label = color_str(&format!("{:<10}", r.status.as_str()), r.status.color());
+    let commit_state = format_commit_state(r);
+    let turns_suffix = format_turns_suffix(r);
+    let labels_suffix = format_labels_suffix(&r.labels);
+    let duration = r.duration_label(now);
+    let mut out = format!(
+        "  {}{} {}  {}  {}  {}  ({}){}{}  {}",
+        unread,
+        badge,
+        color_str(&r.run_id, "cyan"),
+        status_label,
+        color_str(&r.cep, "green"),
+        r.branch,
+        commit_state,
+        turns_suffix,
+        labels_suffix,
+        color_str(&duration, "grey"),
+    );
+    for task in &item.pending_tasks {
+        out.push('\n');
+        out.push_str(&format_attached_followup_line(task));
+    }
+    out
+}
+
+fn format_attached_followup_line(task: &QueuedTask) -> String {
+    let last_error = task
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let badge = if last_error.is_some() {
+        color_str("⚠ [needs fix]", "orange")
+    } else if task.hold {
+        color_str("⏸", "yellow")
+    } else {
+        "•".to_string()
+    };
+    let status_label = if task.hold {
+        format!("queued follow-up  {}", color_str("(on hold)", "yellow"))
+    } else {
+        "queued follow-up".to_string()
+    };
+    let preview_source = task
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&task.prompt);
+    let preview = first_line_preview(preview_source, 60);
+    let mut out = format!(
+        "    ↳ {} {}  {}  {}",
+        badge,
+        color_str(&task.task_id, "cyan"),
+        status_label,
+        color_str(&format!("\"{}\"", preview), "grey"),
+    );
+    if let Some(err) = last_error {
+        out.push_str(&format!(
+            "\n      {}",
+            color_str(&format!("↳ {}", err), "red")
+        ));
+    }
+    out
 }
 
 fn format_queued_task_line(task: &QueuedTask, config: &EffectiveConfig) -> String {
@@ -380,6 +515,7 @@ mod tests {
             marker: marker.map(str::to_string),
             elapsed_secs: Some(10),
             attached: false,
+            pending_tasks: Vec::new(),
         }
     }
 
@@ -439,5 +575,102 @@ mod tests {
         assert!(error_rendered.contains("(on hold)"));
         assert!(error_rendered
             .contains("Base ref 'nonexistent-base-ref' does not resolve to a valid commit."));
+
+        // Partition standalone queued tasks vs. attached pending_tasks, format (N turns) and ↳ rows,
+        // retain sessions with pending_tasks during truncation, and serialize pending_tasks in JSON.
+        let mut r1 = RunReceipt::sample_for_test(
+            "20261204-0001-r1",
+            "syrah",
+            "feat/session-1",
+            RunStatus::Completed,
+        );
+        r1.end_sha = Some("2222222222222222222222222222222222222222".to_string());
+        r1.ensure_initial_turn_recorded();
+        let mut t2 = r1.turns[0].clone();
+        t2.turn_id = "20261204-0002-turn2".to_string();
+        r1.turns.push(t2);
+
+        let mut r2 = RunReceipt::sample_for_test(
+            "20261204-0000-r2",
+            "merlot",
+            "feat/session-2",
+            RunStatus::Paused,
+        );
+        r2.ensure_initial_turn_recorded();
+
+        let mut attached_ready =
+            QueuedTask::sample_for_test("20261204-0010-followup1", "Add follow-up tests");
+        attached_ready.branch = Some("feat/session-1".to_string());
+        attached_ready.continue_from = Some(r1.run_id.clone());
+
+        let mut attached_held =
+            QueuedTask::sample_for_test("20261204-0011-followup2", "Resume paused work");
+        attached_held.branch = Some("feat/session-2".to_string());
+        attached_held.paused_from_run = Some(r2.run_id.clone());
+        attached_held.hold = true;
+        attached_held.last_error = Some("Worktree busy".to_string());
+
+        let queued = vec![
+            ready_task.clone(),
+            attached_ready.clone(),
+            attached_held.clone(),
+        ];
+        let mut recent = vec![
+            RecentRunView {
+                receipt: r1.clone(),
+                pending_tasks: vec![attached_ready.clone()],
+            },
+            RecentRunView {
+                receipt: RunReceipt::sample_for_test(
+                    "20261204-0000-unpinned",
+                    "pinot",
+                    "feat/unpinned",
+                    RunStatus::Completed,
+                ),
+                pending_tasks: Vec::new(),
+            },
+            RecentRunView {
+                receipt: r2.clone(),
+                pending_tasks: vec![attached_held.clone()],
+            },
+        ];
+
+        // Truncating to limit=2 retains both sessions that have pending_tasks and drops the unpinned one.
+        truncate_recent_runs(&mut recent, 2);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].receipt.run_id, r1.run_id);
+        assert_eq!(recent[1].receipt.run_id, r2.run_id);
+
+        let standalone = filter_standalone_queued(&queued, &[], &recent);
+        assert_eq!(standalone, vec![&ready_task]);
+
+        let r1_rendered = format_recent_run_lines(&recent[0], 100);
+        assert!(r1_rendered.contains("(2 turns)"));
+        assert!(r1_rendered.contains(
+            "    ↳ • 20261204-0010-followup1  queued follow-up  \"Add follow-up tests\""
+        ));
+
+        let r2_rendered = format_recent_run_lines(&recent[1], 100);
+        assert!(!r2_rendered.contains("turns)"));
+        assert!(r2_rendered.contains("⚠ [needs fix]"));
+        assert!(r2_rendered.contains("queued follow-up"));
+        assert!(r2_rendered.contains("(on hold)"));
+        assert!(r2_rendered.contains("↳ Worktree busy"));
+
+        let report_json = serde_json::to_value(StatusReport {
+            queued,
+            active: Vec::new(),
+            recent,
+        })
+        .unwrap();
+        assert_eq!(report_json["queued"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            report_json["recent"][0]["pending_tasks"][0]["task_id"],
+            "20261204-0010-followup1"
+        );
+        assert_eq!(
+            report_json["recent"][0]["turns"].as_array().unwrap().len(),
+            2
+        );
     }
 }

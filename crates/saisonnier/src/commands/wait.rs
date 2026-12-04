@@ -1,8 +1,8 @@
 use crate::{
     commands::{
-        extract_saisonnier_run_id, is_worktree_owned_by_run, match_queued_tasks_by_target,
-        push_unique_run, push_unique_task, reconcile_running_receipts, ExecutionContext,
-        ResolvedTargets,
+        extract_saisonnier_run_id, is_same_session_continuation, is_worktree_owned_by_run,
+        match_queued_tasks_by_target, push_unique_run, push_unique_task,
+        reconcile_running_receipts, resolve_same_session_parent, ExecutionContext, ResolvedTargets,
     },
     parcelle,
     store::{
@@ -225,6 +225,20 @@ fn resolve_wait_targets_from_snapshot(
         .collect();
     let mut tasks = Vec::new();
     let mut runs = Vec::new();
+    let push_receipt_and_continuations =
+        |runs: &mut Vec<RunReceipt>, tasks: &mut Vec<QueuedTask>, receipt: RunReceipt| {
+            for task in all_tasks
+                .iter()
+                .filter(|t| is_same_session_continuation(t, &receipt))
+            {
+                if matches_filters(&task.labels) {
+                    push_unique_task(tasks, task.clone());
+                }
+            }
+            if matches_filters(&receipt.labels) {
+                push_unique_run(runs, receipt);
+            }
+        };
 
     for target in targets {
         if target.is_empty() {
@@ -238,9 +252,7 @@ fn resolve_wait_targets_from_snapshot(
         if let Some(wt) = pool_wt {
             if let Some(run_id) = wt.locked.as_deref().and_then(extract_saisonnier_run_id) {
                 if let Ok(receipt) = store.read_receipt(run_id) {
-                    if matches_filters(&receipt.labels) {
-                        push_unique_run(&mut runs, receipt);
-                    }
+                    push_receipt_and_continuations(&mut runs, &mut tasks, receipt);
                     continue;
                 }
             }
@@ -254,9 +266,7 @@ fn resolve_wait_targets_from_snapshot(
 
         // When a branch has both a running receipt and queued tasks, track both.
         if let Some(receipt) = running_branch_receipt {
-            if matches_filters(&receipt.labels) {
-                push_unique_run(&mut runs, receipt);
-            }
+            push_receipt_and_continuations(&mut runs, &mut tasks, receipt);
             for task in all_tasks
                 .iter()
                 .filter(|t| t.branch.as_deref() == Some(target.as_str()))
@@ -269,16 +279,20 @@ fn resolve_wait_targets_from_snapshot(
         }
 
         if let Some(receipt) = find_receipt_in(&running_receipts, target)? {
-            if matches_filters(&receipt.labels) {
-                push_unique_run(&mut runs, receipt);
-            }
+            push_receipt_and_continuations(&mut runs, &mut tasks, receipt);
             continue;
         }
 
-        // Prefer a queued task over a finished receipt on the same branch.
+        // Prefer a queued task over a finished receipt on the same branch; when the queued task
+        // is a same-session continuation, also track its parent session receipt.
         let matched_tasks = match_queued_tasks_by_target(all_tasks, target)?;
         if !matched_tasks.is_empty() {
             for task in matched_tasks {
+                if let Some(parent) = resolve_same_session_parent(&task, all_receipts) {
+                    if matches_filters(&parent.labels) {
+                        push_unique_run(&mut runs, parent.clone());
+                    }
+                }
                 if matches_filters(&task.labels) {
                     push_unique_task(&mut tasks, task);
                 }
@@ -287,16 +301,12 @@ fn resolve_wait_targets_from_snapshot(
         }
 
         if let Some(receipt) = branch_receipt {
-            if matches_filters(&receipt.labels) {
-                push_unique_run(&mut runs, receipt);
-            }
+            push_receipt_and_continuations(&mut runs, &mut tasks, receipt);
             continue;
         }
 
         if let Some(receipt) = find_receipt_in(all_receipts, target)? {
-            if matches_filters(&receipt.labels) {
-                push_unique_run(&mut runs, receipt);
-            }
+            push_receipt_and_continuations(&mut runs, &mut tasks, receipt);
             continue;
         }
 
@@ -306,9 +316,7 @@ fn resolve_wait_targets_from_snapshot(
                     .iter()
                     .find(|r| r.cep == wt.short_name || (wt.is_main && r.cep == "main"))
                 {
-                    if matches_filters(&receipt.labels) {
-                        push_unique_run(&mut runs, receipt.clone());
-                    }
+                    push_receipt_and_continuations(&mut runs, &mut tasks, receipt.clone());
                     continue;
                 }
             }
@@ -399,18 +407,13 @@ where
         if sigint.is_interrupted() {
             return Ok(None);
         }
-        let tracked_receipts = {
+        let (tracked_receipts, remaining_task_objects) = {
             let _lock = ctx.store.acquire_tick_lock().ok();
             let _ = reconcile_running_receipts(ctx);
 
-            // Check find_receipt_by_task_id before task_path so a task popped by tick is not reported as cancelled.
             let mut remaining_tasks = Vec::with_capacity(tracked_task_ids.len());
             for task_id in &tracked_task_ids {
-                if let Some(receipt) = ctx.store.find_receipt_by_task_id(task_id)? {
-                    if !tracked_run_ids.contains(&receipt.run_id) {
-                        tracked_run_ids.push(receipt.run_id);
-                    }
-                } else if ctx.store.task_path(task_id).is_file() {
+                if ctx.store.task_path(task_id).is_file() {
                     remaining_tasks.push(task_id.clone());
                 } else if let Some(receipt) = ctx.store.find_receipt_by_task_id(task_id)? {
                     if !tracked_run_ids.contains(&receipt.run_id) {
@@ -422,6 +425,7 @@ where
             }
             tracked_task_ids = remaining_tasks;
 
+            let current_tasks = ctx.store.list_tasks()?;
             if args.targets.is_empty() {
                 let matches_filters = |labels: &Labels| {
                     label_filters.is_empty() || matches_label_filters(labels, &label_filters)
@@ -436,26 +440,39 @@ where
                         tracked_task_ids.retain(|tid| tid != &r.task_id);
                     }
                 }
-                for t in ctx.store.list_tasks()? {
-                    let already_promoted = all_receipts.iter().any(|r| r.task_id == t.task_id);
+                for t in &current_tasks {
+                    let already_promoted = all_receipts.iter().any(|r| {
+                        r.task_id == t.task_id
+                            || r.turns.iter().any(|turn| turn.task_id == t.task_id)
+                    });
                     if matches_filters(&t.labels)
                         && !already_promoted
                         && !tracked_task_ids.contains(&t.task_id)
                     {
-                        tracked_task_ids.push(t.task_id);
+                        tracked_task_ids.push(t.task_id.clone());
                     }
                 }
             }
+
+            let remaining_task_objects: Vec<QueuedTask> = current_tasks
+                .into_iter()
+                .filter(|t| tracked_task_ids.contains(&t.task_id))
+                .collect();
 
             let mut receipts = Vec::with_capacity(tracked_run_ids.len());
             for run_id in &tracked_run_ids {
                 receipts.push(ctx.store.read_receipt(run_id)?);
             }
-            receipts
+            (receipts, remaining_task_objects)
         };
 
         for receipt in &tracked_receipts {
-            if receipt.status != RunStatus::Running {
+            let has_pending_continuation = remaining_task_objects
+                .iter()
+                .any(|t| is_same_session_continuation(t, receipt));
+            if receipt.status == RunStatus::Running || has_pending_continuation {
+                finished_epochs.remove(&receipt.run_id);
+            } else {
                 finished_epochs
                     .entry(receipt.run_id.clone())
                     .or_insert(poll_epoch);
@@ -478,7 +495,10 @@ where
 
         if args.first && until_accepts_finished(&args.until) {
             for receipt in &tracked_receipts {
-                if receipt.status != RunStatus::Running {
+                let has_pending_continuation = remaining_task_objects
+                    .iter()
+                    .any(|t| is_same_session_continuation(t, receipt));
+                if receipt.status != RunStatus::Running && !has_pending_continuation {
                     let marker = resolve_receipt_marker(receipt, &worktrees, &markers);
                     if let Some(outcome) =
                         evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
@@ -536,6 +556,24 @@ where
                             "Timed out after {}s waiting for task '{}'.",
                             timeout_secs,
                             task_id
+                        );
+                    }
+                    ([task_id], [run_id]) => {
+                        if args
+                            .targets
+                            .first()
+                            .is_some_and(|t| !t.is_empty() && task_id.starts_with(t))
+                        {
+                            bail!(
+                                "Timed out after {}s waiting for task '{}'.",
+                                timeout_secs,
+                                task_id
+                            );
+                        }
+                        bail!(
+                            "Timed out after {}s waiting for run '{}'.",
+                            timeout_secs,
+                            run_id
                         );
                     }
                     _ => {
@@ -1190,6 +1228,97 @@ mod tests {
             RunStatus::Running
         );
         assert!(store.task_path(&t_sigint.task_id).is_file());
+        store.remove_task(&t_sigint.task_id).unwrap();
+        store.remove_receipt(&r_sigint.run_id).unwrap();
+
+        // 6. Waiting on a stopped session that has a queued same-session continuation task
+        //    does not return Turn 1 prematurely (even with --first), and waits until Turn 2
+        //    reopens the session in place and finishes.
+        let mut r_session = RunReceipt::sample_for_test(
+            "20261201-0400-session",
+            "syrah",
+            "feat/session-wait",
+            RunStatus::Completed,
+        );
+        r_session.started_at = "2026-12-01T00:05:00Z".to_string();
+        r_session.finished_at = Some("2026-12-01T00:05:10Z".to_string());
+        r_session.summary = Some("Turn 1 summary".to_string());
+        r_session.ensure_initial_turn_recorded();
+        store.write_receipt(&r_session).unwrap();
+
+        let t_cont = QueuedTask {
+            branch: Some("feat/session-wait".to_string()),
+            continue_from: Some(r_session.run_id.clone()),
+            ..QueuedTask::sample_for_test("20261201-0401-cont", "Turn 2 continuation")
+        };
+        store.write_task(&t_cont).unwrap();
+
+        let resolved_cont = resolve_wait_targets_in(
+            &store,
+            &[],
+            &[r_session.run_id.clone()],
+            &[],
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(resolved_cont.tasks, vec![t_cont.clone()]);
+        assert_eq!(resolved_cont.runs, vec![r_session.clone()]);
+
+        let store_for_cont = store.clone();
+        let session_id_for_cont = r_session.run_id.clone();
+        let cont_task_id = t_cont.task_id.clone();
+        let session_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                targets: vec![r_session.run_id.clone()],
+                until: vec![WaitUntil::Finished],
+                first: true,
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch, _| match epoch {
+                1 => {
+                    let mut reopened = store_for_cont.read_receipt(&session_id_for_cont).unwrap();
+                    reopened.task_id = cont_task_id.clone();
+                    reopened.status = RunStatus::Running;
+                    reopened.finished_at = None;
+                    reopened.pid = Some(std::process::id());
+                    let mut turn2 = reopened.turns[0].clone();
+                    turn2.turn_id = "20261201-0402-turn2".to_string();
+                    turn2.task_id = cont_task_id.clone();
+                    turn2.status = RunStatus::Running;
+                    turn2.finished_at = None;
+                    reopened.turns.push(turn2);
+                    store_for_cont.write_receipt(&reopened).unwrap();
+                    store_for_cont.remove_task(&cont_task_id).unwrap();
+                }
+                2 => {
+                    let mut done = store_for_cont.read_receipt(&session_id_for_cont).unwrap();
+                    done.status = RunStatus::Completed;
+                    done.finished_at = Some("2026-12-01T00:05:30Z".to_string());
+                    done.summary = Some("Turn 2 summary".to_string());
+                    done.pid = None;
+                    done.finalize_active_turn(
+                        RunStatus::Completed,
+                        done.end_sha.clone(),
+                        Some("2026-12-01T00:05:30Z".to_string()),
+                        Some(0),
+                        Some("Turn 2 summary".to_string()),
+                    );
+                    store_for_cont.write_receipt(&done).unwrap();
+                }
+                _ => {}
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(session_outcome.receipt.run_id, r_session.run_id);
+        assert_eq!(session_outcome.receipt.turns.len(), 2);
+        assert_eq!(
+            session_outcome.receipt.summary.as_deref(),
+            Some("Turn 2 summary")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

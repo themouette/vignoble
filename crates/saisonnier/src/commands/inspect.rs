@@ -1,10 +1,14 @@
 use crate::{
     commands::{
-        logs, reconcile_running_receipts, resolve_target, ExecutionContext, ResolvedTarget,
+        is_same_session_continuation, logs, reconcile_running_receipts, resolve_target,
+        ExecutionContext, ResolvedTarget,
     },
     config::EffectiveConfig,
     parcelle,
-    store::{format_labels_display, short_sha_len, QueuedTask, RunReceipt},
+    store::{
+        first_line_preview, format_labels_display, now_unix_secs, short_sha, short_sha_len,
+        QueuedTask, RunReceipt, RunTurn,
+    },
 };
 use anyhow::{bail, Result};
 use clap::Args;
@@ -35,6 +39,8 @@ pub struct InspectArgs {
 enum InspectOutput {
     Run {
         receipt: Box<RunReceipt>,
+        turns: Vec<RunTurn>,
+        pending_tasks: Vec<QueuedTask>,
         prompt: Option<String>,
         log_tail: Option<String>,
     },
@@ -66,13 +72,23 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
     match resolved {
         Some(ResolvedTarget::Run(mut receipt)) => {
             let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
+            receipt.ensure_initial_turn_recorded();
             ctx.store.mark_receipt_seen(&mut receipt);
+            let turns = receipt.effective_turns();
+            let pending_tasks: Vec<QueuedTask> = ctx
+                .store
+                .list_tasks()?
+                .into_iter()
+                .filter(|t| is_same_session_continuation(t, &receipt))
+                .collect();
             let prompt = fs::read_to_string(&receipt.prompt_file).ok();
             let log_tail = logs::read_inspect_log_tail(&ctx.config, &receipt, args.lines);
 
             if args.json {
                 let output = InspectOutput::Run {
                     receipt,
+                    turns,
+                    pending_tasks,
                     prompt,
                     log_tail,
                 };
@@ -143,6 +159,12 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 display_session_path.display(),
                 receipt.session_id
             );
+
+            println!("{}", format_run_turns_section(&turns, now_unix_secs()));
+
+            if !pending_tasks.is_empty() {
+                println!("{}", format_pending_followups_section(&pending_tasks));
+            }
 
             if let Some(ref text) = prompt {
                 println!("\n{}", color_str("Prompt:", "bold"));
@@ -256,6 +278,85 @@ fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> St
     lines.join("\n")
 }
 
+fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
+    let mut lines = vec![format!(
+        "\n{}",
+        color_str(&format!("Turns ({}):", turns.len()), "bold")
+    )];
+    for (idx, turn) in turns.iter().enumerate() {
+        let badge = color_str(turn.status.badge(), turn.status.color());
+        let status_str = color_str(turn.status.as_str(), turn.status.color());
+        let commit_range = match turn.end_sha.as_deref() {
+            Some(end) => format!("{}..{}", short_sha(&turn.start_sha), short_sha(end)),
+            None => format!("{}..(in progress)", short_sha(&turn.start_sha)),
+        };
+        let duration = color_str(&turn.duration_label(now_unix_secs), "grey");
+        let prompt_preview = fs::read_to_string(&turn.prompt_file)
+            .ok()
+            .map(|text| first_line_preview(&text, 60))
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("  \"{}\"", p))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  #{} {} {}  [{}]  {}  {}  ({})  {}{}",
+            idx + 1,
+            badge,
+            color_str(&turn.turn_id, "cyan"),
+            turn.kind.as_str(),
+            status_str,
+            color_str(&turn.cep, "green"),
+            commit_range,
+            duration,
+            prompt_preview
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_pending_followups_section(pending_tasks: &[QueuedTask]) -> String {
+    if pending_tasks.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!("\n{}", color_str("Pending follow-up:", "bold"))];
+    for task in pending_tasks {
+        let last_error = task
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let badge = if last_error.is_some() {
+            color_str("⚠ [needs fix]", "orange")
+        } else if task.hold {
+            color_str("⏸", "yellow")
+        } else {
+            "•".to_string()
+        };
+        let status_label = if task.hold {
+            color_str("queued (on hold)", "yellow")
+        } else {
+            "queued".to_string()
+        };
+        let preview_source = task
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&task.prompt);
+        let preview = first_line_preview(preview_source, 60);
+        lines.push(format!(
+            "  {} {}  {}  \"{}\"",
+            badge,
+            color_str(&task.task_id, "cyan"),
+            status_label,
+            preview
+        ));
+        if let Some(err) = last_error {
+            lines.push(format!("    {}", color_str(&format!("↳ {}", err), "red")));
+        }
+    }
+    lines.join("\n")
+}
+
 fn format_inspect_summary(summary: &str) -> String {
     let mut lines = summary.lines();
     let Some(first) = lines.next() else {
@@ -329,6 +430,86 @@ mod tests {
         assert_eq!(
             error_json["task"]["last_error"],
             "Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."
+        );
+
+        // Verify `Turns (N):` and `Pending follow-up:` formatting and `InspectOutput::Run` JSON output.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let p1 = tmp.path().join("turn1.prompt.md");
+        let p2 = tmp.path().join("turn2.prompt.md");
+        fs::write(&p1, "Implement initial feature\nMore details").unwrap();
+        fs::write(&p2, "Address code review feedback").unwrap();
+
+        let mut receipt = RunReceipt::sample_for_test(
+            "20261204-0100-run1",
+            "syrah",
+            "feat/inspect-turns",
+            crate::store::RunStatus::Completed,
+        );
+        receipt.prompt_file = p1.clone();
+        receipt.end_sha = Some("2222222222222222222222222222222222222222".to_string());
+        receipt.started_at = "1970-01-01T00:00:00Z".to_string();
+        receipt.finished_at = Some("1970-01-01T00:00:15Z".to_string());
+        receipt.ensure_initial_turn_recorded();
+        receipt.turns.push(RunTurn {
+            turn_id: "20261204-0101-turn2".to_string(),
+            task_id: "20261204-0101-task2".to_string(),
+            kind: crate::store::TurnKind::Send,
+            cep: "merlot".to_string(),
+            model: Some("opus".to_string()),
+            prompt_file: p2,
+            log_path: tmp.path().join("turn2.log"),
+            start_sha: "2222222222222222222222222222222222222222".to_string(),
+            end_sha: Some("3333333333333333333333333333333333333333".to_string()),
+            started_at: "1970-01-01T00:00:20Z".to_string(),
+            finished_at: Some("1970-01-01T00:01:05Z".to_string()),
+            exit_code: Some(0),
+            status: crate::store::RunStatus::Completed,
+            summary: Some("Updated tests".to_string()),
+        });
+
+        let turns = receipt.effective_turns();
+        let turns_rendered = format_run_turns_section(&turns, 100);
+        assert!(turns_rendered.contains("Turns (2):"));
+        assert!(turns_rendered.contains("#1"));
+        assert!(turns_rendered.contains("20261204-0100-run1"));
+        assert!(turns_rendered.contains("[run]"));
+        assert!(turns_rendered.contains("1111111..2222222"));
+        assert!(turns_rendered.contains("15s"));
+        assert!(turns_rendered.contains("\"Implement initial feature\""));
+        assert!(turns_rendered.contains("#2"));
+        assert!(turns_rendered.contains("20261204-0101-turn2"));
+        assert!(turns_rendered.contains("[send]"));
+        assert!(turns_rendered.contains("merlot"));
+        assert!(turns_rendered.contains("2222222..3333333"));
+        assert!(turns_rendered.contains("45s"));
+        assert!(turns_rendered.contains("\"Address code review feedback\""));
+
+        let mut pending = QueuedTask::sample_for_test("20261204-0102-next", "Final polish prompt");
+        pending.continue_from = Some(receipt.run_id.clone());
+        pending.hold = true;
+        pending.last_error = Some("CEP pool full".to_string());
+        let pending_rendered = format_pending_followups_section(std::slice::from_ref(&pending));
+        assert!(pending_rendered.contains("Pending follow-up:"));
+        assert!(pending_rendered.contains("20261204-0102-next"));
+        assert!(pending_rendered.contains("⚠ [needs fix]"));
+        assert!(pending_rendered.contains("queued (on hold)"));
+        assert!(pending_rendered.contains("\"Final polish prompt\""));
+        assert!(pending_rendered.contains("↳ CEP pool full"));
+
+        let run_json = serde_json::to_value(InspectOutput::Run {
+            receipt: Box::new(receipt),
+            turns,
+            pending_tasks: vec![pending],
+            prompt: Some("Address code review feedback".to_string()),
+            log_tail: Some("tail".to_string()),
+        })
+        .unwrap();
+        assert_eq!(run_json["kind"], "run");
+        assert_eq!(run_json["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(run_json["pending_tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run_json["pending_tasks"][0]["task_id"],
+            "20261204-0102-next"
         );
     }
 }

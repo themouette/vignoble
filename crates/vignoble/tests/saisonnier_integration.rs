@@ -5128,6 +5128,66 @@ git commit -m "Step: $SAISONNIER_PROMPT"
             parent_receipt.run_id
         )));
 
+    // Verify `saisonnier list` attaches the pending follow-up under the parent session
+    // instead of rendering a standalone `Queued tasks:` section, and `list --json` + `inspect`
+    // expose `pending_tasks` and `Turns (1):`.
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Queued tasks:").not())
+        .stdout(predicate::str::contains(&parent_receipt.run_id))
+        .stdout(predicate::str::contains(format!(
+            "↳ • {}  queued follow-up  \"Second turn\"",
+            followup_task.task_id
+        )));
+
+    let list_json_with_pending: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["list", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(
+        list_json_with_pending["recent"][0]["pending_tasks"][0]["task_id"],
+        followup_task.task_id
+    );
+    assert_eq!(
+        list_json_with_pending["recent"][0]["turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    env.cmd()
+        .args(["inspect", &parent_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Turns (1):"))
+        .stdout(predicate::str::contains("#1"))
+        .stdout(predicate::str::contains("Pending follow-up:"))
+        .stdout(predicate::str::contains(&followup_task.task_id))
+        .stdout(predicate::str::contains("\"Second turn\""));
+
+    let inspect_pending_json: Value = serde_json::from_slice(
+        &env.cmd()
+            .args(["inspect", "--json", &parent_receipt.run_id])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(inspect_pending_json["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        inspect_pending_json["pending_tasks"][0]["task_id"],
+        followup_task.task_id
+    );
+
     // 3. Run `saisonnier tick` with both `merlot` and `syrah` free:
     //    verify `tick` prefers `syrah`, reopens `parent_receipt` in place for a same-branch
     //    continuation, appends Turn 2, preserves `session_id` and `start_sha`, and appends
@@ -5152,6 +5212,58 @@ git commit -m "Step: $SAISONNIER_PROMPT"
         reopened_receipt.summary.as_deref(),
         Some("Done: Second turn (prior_lines=3)")
     );
+
+    // Verify `saisonnier list` shows `(2 turns)`, `saisonnier inspect` shows `Turns (2):`,
+    // and `saisonnier logs --turn 1` vs. `--turn 2` (and `--turn <prefix>`) isolate each turn's log.
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(2 turns)"));
+
+    env.cmd()
+        .args(["inspect", &reopened_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Turns (2):"))
+        .stdout(predicate::str::contains("#1"))
+        .stdout(predicate::str::contains("\"Initial turn\""))
+        .stdout(predicate::str::contains("#2"))
+        .stdout(predicate::str::contains("\"Second turn\""))
+        .stdout(predicate::str::contains("Pending follow-up:").not());
+
+    let turn2_prefix = &reopened_receipt.turns[1].turn_id[..16];
+    env.cmd()
+        .args(["logs", "--raw", "--turn", "1", &reopened_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Initial turn"))
+        .stdout(predicate::str::contains("Second turn").not());
+
+    env.cmd()
+        .args(["logs", "--raw", "--turn", "2", &reopened_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Second turn"))
+        .stdout(predicate::str::contains("Initial turn").not());
+
+    env.cmd()
+        .args([
+            "logs",
+            "--raw",
+            "-t",
+            turn2_prefix,
+            &reopened_receipt.run_id,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Second turn"));
+
+    env.cmd()
+        .args(["logs", "--turn", "3", &reopened_receipt.run_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("out of range"));
 
     let reopened_session_raw = fs::read_to_string(&reopened_receipt.session_path).unwrap();
     assert_eq!(reopened_session_raw.lines().count(), 5);
@@ -5211,6 +5323,99 @@ git commit -m "Step: $SAISONNIER_PROMPT"
             "Continued:   {}",
             parent_receipt.run_id
         )));
+
+    // 5. Enqueue a pending follow-up on `parent_receipt` with a stashed `paused_stash_sha`,
+    //    verify `saisonnier cancel <parent_run_id>` removes the pending follow-up without dropping
+    //    `paused_stash_sha`, and verify `saisonnier wait <parent_run_id>` waits for a newly
+    //    queued follow-up to run and finish on `parent_receipt`.
+    let mut parent_with_stash = env.store().read_receipt(&parent_receipt.run_id).unwrap();
+    let stash_sha = parent_with_stash.end_sha.clone().unwrap();
+    parent_with_stash.paused_stash_sha = Some(stash_sha.clone());
+    env.store().write_receipt(&parent_with_stash).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_receipt.run_id,
+            "--hold",
+            "--no-tick",
+            "Cancelled follow-up turn",
+        ])
+        .assert()
+        .success();
+    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+
+    env.cmd()
+        .args(["cancel", &parent_receipt.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Removed queued task"));
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    assert_eq!(
+        env.store()
+            .read_receipt(&parent_receipt.run_id)
+            .unwrap()
+            .paused_stash_sha,
+        Some(stash_sha)
+    );
+
+    parent_with_stash = env.store().read_receipt(&parent_receipt.run_id).unwrap();
+    parent_with_stash.paused_stash_sha = None;
+    env.store().write_receipt(&parent_with_stash).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_receipt.run_id,
+            "--no-tick",
+            "Waited third turn",
+        ])
+        .assert()
+        .success();
+
+    let bin_for_tick = env.saisonnier_bin.clone();
+    let repo_for_tick = env.repo_dir.clone();
+    let home_for_tick = env._tmp.path().to_path_buf();
+    let socket_for_tick = env.tmux_socket.clone();
+    let tick_handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        StdCommand::new(bin_for_tick)
+            .current_dir(repo_for_tick)
+            .env("HOME", home_for_tick)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("VIGNOBLE_TMUX_SOCKET", socket_for_tick)
+            .args(["tick", "--inline"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    });
+
+    let wait_json: Value = serde_json::from_slice(
+        &env.cmd()
+            .args([
+                "wait",
+                "--json",
+                "--until",
+                "finished",
+                &parent_receipt.run_id,
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(tick_handle.join().unwrap().success());
+    assert_eq!(wait_json["run_id"], parent_receipt.run_id);
+    assert_eq!(wait_json["turns"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        wait_json["summary"],
+        "Done: Waited third turn (prior_lines=5)"
+    );
 }
 
 #[test]

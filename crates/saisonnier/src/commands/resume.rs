@@ -331,6 +331,7 @@ pub fn execute_with_options_and_program(
             &receipt,
             &crate::commands::logs::LogsArgs {
                 run_id: receipt.run_id.clone(),
+                turn: None,
                 follow: true,
                 lines: None,
                 raw: false,

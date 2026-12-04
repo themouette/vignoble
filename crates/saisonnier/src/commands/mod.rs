@@ -862,12 +862,35 @@ pub fn resolve_filtered_targets_in(
                                 }
                             }
                         }
+                        for task in all_tasks
+                            .iter()
+                            .filter(|t| is_same_session_continuation(t, &receipt))
+                        {
+                            if scope.accepts_task(task) && matches_filters(&task.labels) {
+                                push_unique_task(&mut tasks, task.clone());
+                            }
+                        }
                         if matches_filters(&receipt.labels) {
                             push_unique_run(&mut runs, receipt);
                         }
                     }
                     Ok(Some(receipt)) => {
-                        if let Some(task) = parent_matched_task {
+                        let same_session_tasks: Vec<&QueuedTask> = all_tasks
+                            .iter()
+                            .filter(|t| is_same_session_continuation(t, &receipt))
+                            .collect();
+                        if !same_session_tasks.is_empty() {
+                            for task in same_session_tasks {
+                                if scope.accepts_task(task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, (*task).clone());
+                                }
+                            }
+                            if let Some(task) = parent_matched_task {
+                                if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, task);
+                                }
+                            }
+                        } else if let Some(task) = parent_matched_task {
                             if scope.accepts_task(&task) && matches_filters(&task.labels) {
                                 push_unique_task(&mut tasks, task);
                             }
@@ -1970,7 +1993,7 @@ mod tests {
             &store,
             "20261201-010000-paused1",
             "syrah",
-            "feat/paused-one",
+            "feat/paused-branch",
             RunStatus::Paused,
             "2026-12-01T01:00:00Z",
         );
@@ -2009,6 +2032,22 @@ mod tests {
         assert_eq!(resolved_paused.tasks[0].task_id, "20261201-020000-task1");
         assert!(resolved_paused.runs.is_empty());
 
+        // Targeting the paused session by its initial turn task_id or unlocked cep also resolves its pending follow-up task.
+        let resolved_by_turn1_task = resolve_filtered_targets_in(
+            &store,
+            &[make_wt("syrah", false, None)],
+            TargetScope::QueuedAndRunning,
+            &["syrah".to_string(), paused_receipt.task_id.clone()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved_by_turn1_task.tasks.len(), 1);
+        assert_eq!(
+            resolved_by_turn1_task.tasks[0].task_id,
+            "20261201-020000-task1"
+        );
+        assert!(resolved_by_turn1_task.runs.is_empty());
+
         let resolved_running = resolve_filtered_targets_in(
             &store,
             &[],
@@ -2020,6 +2059,34 @@ mod tests {
         assert!(resolved_running.tasks.is_empty());
         assert_eq!(resolved_running.runs.len(), 1);
         assert_eq!(resolved_running.runs[0].run_id, "20261201-015000-parent2");
+
+        // When a Running parent also has a same-branch follow-up task, TargetScope::QueuedAndRunning
+        // includes both the running receipt and the attached same-session follow-up while still
+        // excluding cross-branch children.
+        let same_branch_running_followup = QueuedTask {
+            branch: Some("feat/running-two".to_string()),
+            continue_from: Some("20261201-015000-parent2".to_string()),
+            ..QueuedTask::sample_for_test("20261201-026000-task3", "Same branch followup")
+        };
+        store.write_task(&same_branch_running_followup).unwrap();
+        let resolved_running_with_followup = resolve_filtered_targets_in(
+            &store,
+            &[],
+            TargetScope::QueuedAndRunning,
+            &["20261201-015000-parent2".to_string()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(resolved_running_with_followup.tasks.len(), 1);
+        assert_eq!(
+            resolved_running_with_followup.tasks[0].task_id,
+            "20261201-026000-task3"
+        );
+        assert_eq!(resolved_running_with_followup.runs.len(), 1);
+        assert_eq!(
+            resolved_running_with_followup.runs[0].run_id,
+            "20261201-015000-parent2"
+        );
     }
 
     #[test]

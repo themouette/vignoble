@@ -156,11 +156,18 @@ fn execute_with_timeout(
                         t.paused_from_run.as_deref() == Some(parent_id)
                             || t.continue_from.as_deref() == Some(parent_id)
                     });
-                let owned_by_parent_receipt = ctx
-                    .store
-                    .read_receipt(parent_id)
-                    .map(|parent| parent.paused_stash_sha.is_some())
-                    .unwrap_or(false);
+                let owned_by_parent_receipt = match ctx.store.read_receipt(parent_id) {
+                    Ok(mut parent) => {
+                        if parent.paused_stash_sha.is_none() {
+                            if let Some(ref stash_sha) = task.paused_stash_sha {
+                                parent.paused_stash_sha = Some(stash_sha.clone());
+                                let _ = ctx.store.write_receipt(&parent);
+                            }
+                        }
+                        parent.paused_stash_sha.is_some()
+                    }
+                    Err(_) => false,
+                };
                 if !still_referenced_by_task && !owned_by_parent_receipt {
                     delete_paused_worktree_ref(&ctx.git, parent_id);
                 }
@@ -449,6 +456,27 @@ mod tests {
         )
         .unwrap();
 
+        assert!(store.list_tasks().unwrap().is_empty());
+        assert_eq!(
+            git.git(&["rev-parse", "--verify", &paused_ref]).unwrap(),
+            stash_sha
+        );
+        assert_eq!(
+            store.read_receipt(parent_id).unwrap().paused_stash_sha,
+            Some(stash_sha.clone())
+        );
+
+        // 1b. Cancelling by the parent session `<run_id>` (when a pending follow-up is attached)
+        //     also removes the queued follow-up task cleanly without dropping `paused_stash_sha`.
+        store.write_task(&followup_task).unwrap();
+        execute(
+            &ctx,
+            &CancelArgs {
+                targets: vec![parent_id.to_string()],
+                ..CancelArgs::default()
+            },
+        )
+        .unwrap();
         assert!(store.list_tasks().unwrap().is_empty());
         assert_eq!(
             git.git(&["rev-parse", "--verify", &paused_ref]).unwrap(),
