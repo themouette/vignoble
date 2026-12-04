@@ -795,8 +795,11 @@ mod tests {
             tmux_perms.set_mode(0o755);
             fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
 
-            let script =
-                build_remote_tmux_attach_script(&shell_quote(&work_dir.to_string_lossy()), "'s'", "vignoble");
+            let script = build_remote_tmux_attach_script(
+                &shell_quote(&work_dir.to_string_lossy()),
+                "'s'",
+                "vignoble",
+            );
             let orig_path = std::env::var_os("PATH").unwrap_or_default();
             let mut path_env = std::ffi::OsString::from(&bin_dir);
             path_env.push(":");
@@ -822,7 +825,12 @@ mod tests {
                     None,
                 ),
                 (None, "screen-256color\n", "screen-256color", None),
-                (Some("dumb"), "xterm-256color\n", "xterm-256color", Some("dumb")),
+                (
+                    Some("dumb"),
+                    "xterm-256color\n",
+                    "xterm-256color",
+                    Some("dumb"),
+                ),
                 (
                     Some("-bad-flag"),
                     "xterm-256color\n",

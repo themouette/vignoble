@@ -178,6 +178,7 @@ fi
 
 case "$subcmd" in
   new-session|new-window)
+    printf '%s' "${{TERM:-}}" > "$STATE_DIR/last_term"
     if [ -f "$STATE_DIR/fail_new_session" ]; then
       cat "$STATE_DIR/fail_new_session" >&2
       exit 1
@@ -185,9 +186,14 @@ case "$subcmd" in
     sess=""
     workdir=""
     cmd=""
+    attach_if_exists=0
     while [ $# -gt 0 ]; do
       case "$1" in
-        -d|-A|-P)
+        -A)
+          attach_if_exists=1
+          shift
+          ;;
+        -d|-P)
           shift
           ;;
         -s)
@@ -211,6 +217,10 @@ case "$subcmd" in
       sess="default"
     fi
     skey="$(session_key "$sess")"
+    if [ "$subcmd" = "new-session" ] && [ "$attach_if_exists" = "0" ] && [ -f "$STATE_DIR/sessions/$skey.name" ]; then
+      echo "duplicate session: $sess" >&2
+      exit 1
+    fi
     printf '%s\n' "$sess" > "$STATE_DIR/sessions/$skey.name"
     printf '%s\n' "$workdir" > "$STATE_DIR/sessions/$skey.workdir"
     printf '%s\n' "$cmd" > "$STATE_DIR/sessions/$skey.cmd"
@@ -220,11 +230,10 @@ case "$subcmd" in
         cd "$workdir" || exit 1
       fi
       /bin/sh -c "$cmd"
-      rc=$?
       if [ ! -f "$STATE_DIR/keep_session_after_exec" ]; then
         rm -f "$STATE_DIR/sessions/$skey.name" "$STATE_DIR/sessions/$skey.workdir" "$STATE_DIR/sessions/$skey.cmd" "$STATE_DIR/dead/$skey" "$STATE_DIR/attached/$skey"
       fi
-      exit $rc
+      exit 0
     fi
     exit 0
     ;;
@@ -458,6 +467,7 @@ case "$subcmd" in
     ;;
 
   attach-session|switch-client|detach-client)
+    printf '%s' "${{TERM:-}}" > "$STATE_DIR/last_term"
     if [ -f "$STATE_DIR/fail_attach" ]; then
       cat "$STATE_DIR/fail_attach" >&2
       exit 1
@@ -713,5 +723,37 @@ exit 0
 
     pub fn clear_invocations(&self) {
         let _ = fs::remove_file(self.state_dir.join("invocations.log"));
+    }
+
+    pub fn last_term(&self) -> Option<String> {
+        fs::read_to_string(self.state_dir.join("last_term"))
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_supported_terms(&self, terms: &[&str]) {
+        let supported_file = self.state_dir.join("supported_terms");
+        let body = if terms.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", terms.join("\n"))
+        };
+        fs::write(&supported_file, body).unwrap();
+
+        let infocmp_bin = self
+            .bin_dir
+            .join(format!("infocmp{}", std::env::consts::EXE_SUFFIX));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--\" ]; then shift; fi\ngrep -qxF \"$1\" '{}'\n",
+            supported_file.display()
+        );
+        fs::write(&infocmp_bin, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&infocmp_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&infocmp_bin, perms).unwrap();
+        }
     }
 }

@@ -4012,6 +4012,9 @@ fn test_interactive_tmux_scrollback_capture_send_and_wait() {
     )
     .unwrap();
 
+    let inactive_sessions_dir = env._tmp.path().join("inactive-sessions");
+    fs::create_dir_all(&inactive_sessions_dir).unwrap();
+
     let fake_tmux = fake_bin_dir.join("tmux");
     fs::write(
         &fake_tmux,
@@ -4021,7 +4024,11 @@ printf 'ARGS=%s\n' "$*" >> '{log}'
 if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
 if [ "$1" = "-L" ]; then shift 2; fi
 case "$1" in
-  has-session) exit 0 ;;
+  has-session)
+    for last; do :; done
+    [ ! -f '{inactive}'/"$last" ]
+    exit $?
+    ;;
   capture-pane)
     cat '{scrollback}'
     exit 0
@@ -4034,6 +4041,13 @@ case "$1" in
     exit 0
     ;;
   new-session|new-window)
+    sess=""
+    prev=""
+    for arg in "$@"; do
+      if [ "$prev" = "-s" ]; then sess="$arg"; fi
+      prev="$arg"
+    done
+    if [ -n "$sess" ]; then rm -f '{inactive}'/"=$sess"; fi
     for last; do :; done
     exec /bin/sh -c "$last"
     ;;
@@ -4043,6 +4057,7 @@ exit 0
             log = tmux_log.display(),
             scrollback = pane_scrollback.display(),
             buf = buffer_file.display(),
+            inactive = inactive_sessions_dir.display(),
         ),
     )
     .unwrap();
@@ -4130,6 +4145,11 @@ git commit -m "Resume print run"
         fs::read_to_string(&print_run.log_path).unwrap().trim(),
         "from print run"
     );
+    fs::write(
+        inactive_sessions_dir.join(format!("=saisonnier-{}", print_run.run_id)),
+        "1",
+    )
+    .unwrap();
 
     env.cmd()
         .env("PATH", &path_with_fakes)
@@ -7190,6 +7210,12 @@ case "$1" in
     if [ -f '{stale}' ]; then exit 0; fi
     exit 1
     ;;
+  list-panes)
+    if [ -f '{stale}' ]; then
+      printf '0\t"sh -c cat\\ /home/bits/.local/share/tmux/servers/0006/resurrect/restore.VxmcCi/pane_contents/pane-saisonnier:1.0; exec /usr/bin/zsh"\n'
+    fi
+    exit 0
+    ;;
   kill-session)
     rm -f '{stale}'
     exit 0
@@ -7453,20 +7479,31 @@ fn test_attach_and_resume_fallback_to_follow_logs_for_active_oneshot_and_attach_
     let fake_bin_dir = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin_dir).unwrap();
     let tmux_log = env._tmp.path().join("tmux-oneshot-attach.log");
+    let session_alive_marker = env._tmp.path().join("oneshot-session-alive");
+    fs::write(&session_alive_marker, "1").unwrap();
     let fake_tmux = fake_bin_dir.join("tmux");
     fs::write(
         &fake_tmux,
         format!(
             r#"#!/bin/sh
-printf '%s\n' "$*" >> '{}'
+printf '%s\n' "$*" >> '{log}'
 if [ "$1" = "-V" ]; then echo 'tmux 3.4'; exit 0; fi
 if [ "$1" = "-L" ]; then shift 2; fi
 case "$1" in
-  has-session|attach-session|switch-client|set-option|bind-key) exit 0 ;;
+  has-session)
+    [ -f '{alive}' ]
+    exit $?
+    ;;
+  new-session)
+    touch '{alive}'
+    exit 0
+    ;;
+  attach-session|switch-client|set-option|bind-key) exit 0 ;;
 esac
 exit 0
 "#,
-            tmux_log.display()
+            log = tmux_log.display(),
+            alive = session_alive_marker.display(),
         ),
     )
     .unwrap();
@@ -7582,6 +7619,7 @@ exit 0
 
     // When a failed one-shot run still holds `saisonnier:<run_id>`, `saisonnier resume` relocks the worktree with `saisonnier:resume:<run_id>`.
     // Subsequent `saisonnier attach` calls then attach to the interactive `tmux` session.
+    let _ = fs::remove_file(&session_alive_marker);
     let mut failed_receipt = env.store().read_receipt(&oneshot_run_id).unwrap();
     failed_receipt.status = RunStatus::Failed;
     failed_receipt.exit_code = Some(1);
@@ -10606,6 +10644,207 @@ git commit -q -m "Resume turn"
             "feat/scenario-e|origin/main|sonnet-4|{}|{}|Interactive continuation prompt",
             send_receipt.session_id, send_receipt.run_id
         )
+    );
+
+    // E.5: When `$TERM` is unknown (`xterm-kitty`), `saisonnier` selects the first supported terminfo (`tmux-256color`).
+    // `saisonnier attach` on a `Cancelled` receipt with a live `tmux` session heals the receipt to `Running`,
+    // re-locks `syrah`, restores `🤖`, and attaches without killing the session.
+    fake_tmux.set_supported_terms(&["tmux-256color", "xterm"]);
+    let syrah_path = env.cep_path("syrah");
+    let live_heal_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/scenario-e")
+        .unwrap()
+        .unwrap();
+    let live_heal_id = live_heal_receipt.run_id.clone();
+    let live_heal_session = format!("saisonnier-{}", live_heal_id);
+    run_git(&syrah_path, &["checkout", "feat/scenario-e"]);
+    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
+    git_core::worktree::clear_agent_marker(&env.git(), "syrah").unwrap();
+
+    let mut desync = live_heal_receipt.clone();
+    desync.cep = "syrah".to_string();
+    desync.status = RunStatus::Cancelled;
+    desync.tmux_session = live_heal_session.clone();
+    desync.finished_at = Some("2026-12-04T04:00:00Z".to_string());
+    desync.exit_code = Some(130);
+    desync.seen = false;
+    env.store().write_receipt(&desync).unwrap();
+    fake_tmux.register_session(&live_heal_session, &syrah_path, "saisonnier exec");
+    fake_tmux.clear_invocations();
+
+    env.cmd_with_tmux(&fake_tmux)
+        .env("TERM", "xterm-kitty")
+        .args(["attach", &live_heal_id])
+        .assert()
+        .success();
+
+    assert_eq!(
+        fake_tmux.last_term().as_deref(),
+        Some("tmux-256color"),
+        "expected unknown TERM=xterm-kitty to fall back to tmux-256color"
+    );
+    assert!(
+        fake_tmux.is_session_registered(&live_heal_session),
+        "live tmux session must never be killed on attach/resume"
+    );
+    let e5_invocations = fake_tmux.invocations();
+    assert!(!e5_invocations.iter().any(|l| l.contains("kill-session")));
+    assert!(!e5_invocations.iter().any(|l| l.contains("new-session")));
+    assert!(e5_invocations
+        .iter()
+        .any(|l| l.contains(&format!("attach-session -t ={}", live_heal_session))));
+
+    let healed_e5 = env.store().read_receipt(&live_heal_id).unwrap();
+    assert_eq!(healed_e5.status, RunStatus::Running);
+    assert!(healed_e5.finished_at.is_none());
+    assert!(healed_e5.exit_code.is_none());
+    assert!(healed_e5.seen);
+    let syrah_after_e5 = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert_eq!(
+        syrah_after_e5.locked.as_deref(),
+        Some(format!("saisonnier:{} (feat/scenario-e)", live_heal_id).as_str())
+    );
+    assert_eq!(get_agent_marker(&env.git(), "syrah").as_deref(), Some("🤖"));
+
+    fake_tmux.remove_session(&live_heal_session);
+    git_core::worktree::release_worktree_to_pool(&env.git(), &syrah_path, "syrah", false).unwrap();
+    let mut done_e5 = healed_e5;
+    done_e5.status = RunStatus::Completed;
+    done_e5.tmux_session.clear();
+    done_e5.finished_at = Some("2026-12-04T04:01:00Z".to_string());
+    done_e5.exit_code = Some(0);
+    env.store().write_receipt(&done_e5).unwrap();
+
+    // E.6: An interactive run with `.session.jsonl` turns and `tmux capture-pane` TUI output
+    // uses the structured `.session.jsonl` transcript in `receipt.summary`, `saisonnier logs`,
+    // `saisonnier inspect`, and `vignoble api GET /api/runs/<id>`.
+    let fail_resume_flag = env._tmp.path().join("fail-startup-resume");
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "inter_worker"
+
+[saisonnier.profiles.inter_worker]
+interactive = '''
+set -eu
+echo '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","name":"bash","arguments":{{"command":"cargo test"}}}}]}}}}' >> "$SAISONNIER_SESSION_PATH"
+echo '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Interactive structured summary from session.jsonl"}}]}}}}\n' >> "$SAISONNIER_SESSION_PATH"
+printf "inter\n" >> turns.txt
+git add turns.txt
+git commit -q -m "Interactive turn commit"
+'''
+resume = '''
+set -eu
+if [ -f '{}' ]; then
+  exit 1
+fi
+exit 0
+'''
+"#,
+        fail_resume_flag.display()
+    ));
+
+    fake_tmux.set_scrollback("╔══ TUI Chrome Banner ══╗\nGemini 4 Argon | powerline footer\n");
+    env.cmd_with_tmux(&fake_tmux)
+        .args([
+            "run",
+            "-b",
+            "feat/inter-jsonl",
+            "Interactive structured turn",
+        ])
+        .assert()
+        .success();
+
+    let inter_jsonl = env
+        .store()
+        .find_receipt_by_branch("feat/inter-jsonl")
+        .unwrap()
+        .unwrap();
+    assert_eq!(inter_jsonl.status, RunStatus::Completed);
+    assert_eq!(
+        inter_jsonl.summary.as_deref(),
+        Some("Interactive structured summary from session.jsonl"),
+        "expected structured assistant turn summary instead of TUI footer"
+    );
+    let log_on_disk = fs::read_to_string(&inter_jsonl.log_path).unwrap_or_default();
+    assert!(
+        !log_on_disk.contains("TUI Chrome Banner"),
+        "expected capture-pane TUI dump not to be written when .session.jsonl has turns"
+    );
+
+    // When `.log` also contains output, `logs`, `inspect`, and `vignoble ui` still return
+    // the structured `.session.jsonl` transcript.
+    fs::write(
+        &inter_jsonl.log_path,
+        "╔══ TUI Chrome Banner ══╗\nGemini 4 Argon | powerline footer\n",
+    )
+    .unwrap();
+    env.cmd()
+        .args(["logs", "--raw", &inter_jsonl.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::eq(
+            "[bash] cargo test\nInteractive structured summary from session.jsonl\n",
+        ));
+    env.cmd()
+        .args(["inspect", &inter_jsonl.run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Interactive structured summary from session.jsonl",
+        ))
+        .stdout(predicate::str::contains("TUI Chrome Banner").not());
+
+    let ui_detail_out = env
+        .vignoble_cmd()
+        .env("PATH", fake_tmux.path_env())
+        .args(["api", "GET", &format!("/api/runs/{}", inter_jsonl.run_id)])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let ui_detail_json: Value = serde_json::from_slice(&ui_detail_out.stdout).unwrap();
+    assert_eq!(
+        ui_detail_json["log"].as_str(),
+        Some("[bash] cargo test\nInteractive structured summary from session.jsonl\n")
+    );
+
+    // A clean resume with no new turns (`exit 0`, `!session_updated`) keeps `receipt.summary`
+    // and does not read `receipt.log_path`.
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["resume", &inter_jsonl.run_id])
+        .assert()
+        .success();
+    let after_noop_resume = env.store().read_receipt(&inter_jsonl.run_id).unwrap();
+    assert_eq!(
+        after_noop_resume.summary.as_deref(),
+        Some("Interactive structured summary from session.jsonl")
+    );
+
+    // E.7: A startup failure before the first turn (`exit_code != 0 && !session_updated`) writes
+    // `tmux` scrollback to `<run_id>.log` and stores the error in `receipt.summary`.
+    fs::remove_file(&inter_jsonl.log_path).unwrap();
+    fs::write(&fail_resume_flag, "1\n").unwrap();
+    fake_tmux.set_scrollback("Fatal startup error: expired auth token\n");
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["resume", &inter_jsonl.run_id])
+        .assert()
+        .success();
+
+    let after_crash_resume = env.store().read_receipt(&inter_jsonl.run_id).unwrap();
+    assert_eq!(after_crash_resume.status, RunStatus::Failed);
+    assert_eq!(
+        fs::read_to_string(&after_crash_resume.log_path).unwrap(),
+        "Fatal startup error: expired auth token\n"
+    );
+    assert_eq!(
+        after_crash_resume.summary.as_deref(),
+        Some("Fatal startup error: expired auth token")
     );
 }
 
