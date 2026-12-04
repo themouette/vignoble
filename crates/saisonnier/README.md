@@ -24,18 +24,20 @@ saisonnier resume             # 4. Attach to the session (or run `vignoble ui` t
 ## Usage
 
 ```bash
-# Show queued tasks, active workers, and recent runs (marks unread runs with ✨ and zero-commit runs with 💬)
+# Show queued tasks, active workers, and recent multi-turn sessions (with turn counts and attached follow-ups)
 saisonnier
 
-# Start an interactive session in tmux and attach immediately (prompt is optional; pass -c / --continue-from to continue a prior run)
+# Start an interactive session in tmux and attach immediately (prompt is optional; pass -c / --continue-from to reopen a prior session in place on the same branch, or combine -c with -b <new-branch> to fork a new session)
 saisonnier run "Add unit tests for token refresh"
 saisonnier run --continue-from <cep|branch|run-id> "Now update the integration tests"
+saisonnier run --continue-from <cep|branch|run-id> -b feat/token-tests-v2 "Explore an alternative approach"
 
 # Start or queue an interactive session in the background (-d / --detach, or --hold to stage on hold)
 saisonnier run -d -b feat/token-tests --profile claude -m opus -l feature:auth -f task.md
 
 # Enqueue a one-shot autonomous task (`enqueue` or `run --print`)
 saisonnier enqueue "Add unit tests for token refresh"
+saisonnier enqueue -c <cep|branch|run-id> "Address review feedback on the same branch"
 
 # Enqueue with explicit branch, agent profile, model, labels, or prompt file
 saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth -l depends-on:3,5 -f task.md
@@ -43,17 +45,17 @@ saisonnier enqueue -b feat/token-tests --profile claude -m opus -l feature:auth 
 # Enqueue a task on hold (skipped by tick until unheld)
 saisonnier enqueue --hold -b feat/staged-work "Prepare migration plan"
 
-# Put queued tasks on hold, pause active workers (releasing their cep), or unhold to resume
+# Put queued tasks on hold, pause active workers (releasing their cep), or unhold to resume in the same session
 saisonnier hold <cep|branch|task-or-run-id>
 saisonnier pause --now <cep|branch|run-id>
 saisonnier hold -f feature:auth
 saisonnier unhold <branch|task-or-run-id>
 saisonnier unhold -f feature:auth
 
-# Send a follow-up prompt to a running session (or continue a finished, failed, or paused run) and wait
+# Send a follow-up prompt to a running session (or append a follow-up turn to a finished, failed, or paused session) and wait
 saisonnier send <cep|branch|run-id> "Also test expired refresh tokens" --wait
 
-# Wait for target(s), label filter (-f / -l), or active/queued tasks to enter blocked (❓), waiting (💬), or finished (--first for first finished)
+# Wait for target(s), label filter (-f / -l), or active/queued tasks (including attached session follow-ups) to enter blocked (❓), waiting (💬), or finished (--first for first finished)
 saisonnier wait [<cep|branch|task-or-run-id>...] [-f <filter>] [--until blocked|waiting|finished] [--first] [--timeout <secs>]
 
 # Edit a queued task in $EDITOR or via flags (or batch-edit by label filter with -f)
@@ -73,11 +75,12 @@ saisonnier list -f feature:auth,ui -f -env:prod
 saisonnier list --held
 saisonnier list --ready
 
-# View or follow (-f) run logs (rendered as Markdown; pass --raw for plain text)
+# View or follow (-f) session or per-turn (-t / --turn <N|turn-id>) logs (rendered as Markdown; pass --raw for plain text)
 saisonnier logs -f <cep|branch|run-id>
+saisonnier logs --turn 1 <cep|branch|run-id>
 saisonnier logs --raw -n 100 <cep|branch|run-id>
 
-# Inspect a queued task or run receipt, prompt, and trailing log output
+# Inspect a queued task or session receipt, cumulative commits, chronological Turns (N) breakdown, and pending follow-ups
 saisonnier inspect <cep|branch|task-or-run-id>
 
 # Resume a past run on its original branch (recreating deleted local branches at end_sha by default) or attach to an active run (streams live logs for active one-shot runs; auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)

@@ -45,6 +45,25 @@ export interface QueuedTask {
   effective_model: string | null;
 }
 
+export type TurnKind = "run" | "interactive" | "send" | "resume";
+
+export interface RunTurn {
+  turn_id: string;
+  task_id: string;
+  kind: TurnKind;
+  cep: string;
+  model?: string | null;
+  prompt_file: string;
+  log_path: string;
+  start_sha: string;
+  end_sha: string | null;
+  started_at: string;
+  finished_at: string | null;
+  exit_code: number | null;
+  status: RunStatus;
+  summary: string | null;
+}
+
 export interface RunReceipt {
   schema_version: number;
   run_id: string;
@@ -74,6 +93,7 @@ export interface RunReceipt {
   pr_urls?: string[];
   pause_requested?: boolean;
   paused_stash_sha?: string | null;
+  turns?: RunTurn[];
 }
 
 export interface RunView extends RunReceipt {
@@ -84,6 +104,8 @@ export interface RunView extends RunReceipt {
   prompt_preview: string | null;
   cep_held: boolean;
   attached: boolean;
+  turn_count?: number;
+  pending_task?: QueuedTask | null;
 }
 
 export type ActiveRunView = RunView;
@@ -150,6 +172,17 @@ export type ResumeBranchAction =
   | "detach_holder"
   | "new_branch";
 
+export interface TurnDetailView {
+  index: number;
+  turn: RunTurn;
+  duration_label: string;
+  prompt: string;
+  log: string;
+  commits: CommitEntry[];
+  diff_stat: string;
+  diff: string;
+}
+
 export interface RunDetailResponse {
   receipt: RunReceipt;
   marker: string | null;
@@ -168,6 +201,8 @@ export interface RunDetailResponse {
   branch_checked_out_in: string | null;
   branch_holder_can_detach?: boolean;
   resume_cli_command: string;
+  turns?: TurnDetailView[];
+  pending_task?: QueuedTask | null;
 }
 
 export type SelectionTarget =

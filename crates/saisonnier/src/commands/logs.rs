@@ -715,8 +715,7 @@ fn split_formatted_session_jsonl_by_turn(content: &str) -> Vec<String> {
     segments
 }
 
-#[cfg(test)]
-fn read_turn_log_content(
+pub fn read_turn_log_content(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
     turn_index: usize,
@@ -727,7 +726,7 @@ fn read_turn_log_content(
     read_turn_log_content_with_context(config, receipt, turn_index, turn, &expand_ctx)
 }
 
-pub(crate) fn read_turn_log_content_with_context(
+pub fn read_turn_log_content_with_context(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
     turn_index: usize,
