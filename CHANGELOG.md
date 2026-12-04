@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `saisonnier` / `vignoble`: Format subagent launch tool calls (`subagent`, `Task`, `Agent`) as `[subagent:<agent>] <label>` (and management actions as `[subagent] <action> <id>`), interleave and live-stream companion subagent `.jsonl` transcripts (`<run-id>.session/*/run-*/session.jsonl` and `<session_id>/subagents/*.jsonl`) indented beneath their parent launch line across `saisonnier logs [-f]`, `saisonnier inspect`, and `vignoble ui`, copy and clean `.session` companion directories on continuation and receipt removal, and render subagent log sections as collapsible `<details>` blocks in the `vignoble ui` Logs tab.
+
 ## [0.6.1] - 2026-12-04
 
 ### Fixed
