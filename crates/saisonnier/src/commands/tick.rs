@@ -6,7 +6,7 @@ use crate::{
     parcelle,
     store::{
         generate_sortable_id, generate_uuid_v4, normalize_title, now_iso8601_utc, QueuedTask,
-        RunReceipt, RunStatus, SCHEMA_VERSION,
+        RunReceipt, RunStatus, RunTurn, TurnKind, SCHEMA_VERSION,
     },
     template::{current_user, render_branch_template},
     tmux,
@@ -283,6 +283,8 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                             ctx,
                             &cep,
                             &claimed.receipt.run_id,
+                            &claimed.turn_id,
+                            claimed.prev_parent_receipt.as_ref(),
                             claimed.prior_lock.as_deref(),
                             claimed.applied_stash,
                         );
@@ -303,6 +305,8 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                         ctx,
                         &cep,
                         &claimed.receipt.run_id,
+                        &claimed.turn_id,
+                        claimed.prev_parent_receipt.as_ref(),
                         claimed.prior_lock.as_deref(),
                         claimed.applied_stash,
                     );
@@ -465,6 +469,8 @@ fn sync_free_ceps_with_worktrees(free_ceps: &mut [WorktreeInfo], worktrees: &[Wo
 #[derive(Debug, Clone)]
 pub(crate) struct ClaimedTask {
     pub receipt: RunReceipt,
+    pub turn_id: String,
+    pub prev_parent_receipt: Option<RunReceipt>,
     pub task_id: String,
     pub parent_id: Option<String>,
     pub applied_stash: bool,
@@ -487,14 +493,34 @@ pub(crate) fn commit_claimed_task(ctx: &ExecutionContext, claimed: &ClaimedTask)
     Ok(())
 }
 
+fn cleanup_uncommitted_turn_artifacts(
+    store: &crate::store::VignobleStore,
+    run_id: &str,
+    turn_id: &str,
+    prev_parent_receipt: Option<&RunReceipt>,
+) {
+    if let Some(prev) = prev_parent_receipt {
+        let _ = store.write_receipt(prev);
+        for path in [store.prompt_path(turn_id), store.log_path(turn_id)] {
+            if path != prev.prompt_file && path != prev.log_path && path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    } else {
+        let _ = store.remove_receipt(run_id);
+    }
+}
+
 pub(crate) fn rollback_claimed_worktree(
     ctx: &ExecutionContext,
     cep: &WorktreeInfo,
     run_id: &str,
+    turn_id: &str,
+    prev_parent_receipt: Option<&RunReceipt>,
     prior_lock: Option<&str>,
     applied_stash: bool,
 ) {
-    let _ = ctx.store.remove_receipt(run_id);
+    cleanup_uncommitted_turn_artifacts(&ctx.store, run_id, turn_id, prev_parent_receipt);
     let wt_str = cep.path.to_string_lossy();
     if let Some(prev_lock) = prior_lock {
         if applied_stash {
@@ -576,7 +602,21 @@ pub(crate) fn claim_and_prepare_task(
     let model = ctx
         .config
         .resolve_model(&profile_name, task_model.as_deref(), cli_model);
-    let run_id = generate_sortable_id();
+    let same_session_parent = parent_receipt
+        .as_ref()
+        .filter(|parent| crate::commands::is_same_session_continuation(task, parent))
+        .cloned();
+    let (run_id, turn_id, prev_parent_receipt) = match same_session_parent {
+        Some(ref parent) => (
+            parent.run_id.clone(),
+            generate_sortable_id(),
+            Some(parent.clone()),
+        ),
+        None => {
+            let id = generate_sortable_id();
+            (id.clone(), id, None)
+        }
+    };
     let session_id = match parent_receipt.as_ref() {
         Some(parent) if !parent.session_id.trim().is_empty() => parent.session_id.clone(),
         _ => generate_uuid_v4(),
@@ -637,8 +677,8 @@ pub(crate) fn claim_and_prepare_task(
         }
     }
 
-    let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
-    let log_path = ctx.store.log_path(&run_id);
+    let prompt_file = ctx.store.write_prompt(&turn_id, &task.prompt)?;
+    let log_path = ctx.store.log_path(&turn_id);
     let session_path = ctx.store.session_path(&run_id);
     if let Some(ref parent) = parent_receipt {
         if let Err(err) = crate::agent::copy_or_migrate_session_for_continuation(
@@ -654,7 +694,12 @@ pub(crate) fn claim_and_prepare_task(
                 session_path.display()
             )
         }) {
-            let _ = ctx.store.remove_receipt(&run_id);
+            cleanup_uncommitted_turn_artifacts(
+                &ctx.store,
+                &run_id,
+                &turn_id,
+                prev_parent_receipt.as_ref(),
+            );
             return Err(err);
         }
     }
@@ -662,7 +707,12 @@ pub(crate) fn claim_and_prepare_task(
     let lock_reason = format!("saisonnier:{} ({})", run_id, branch);
     if prior_lock.is_some() {
         if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
-            let _ = ctx.store.remove_receipt(&run_id);
+            cleanup_uncommitted_turn_artifacts(
+                &ctx.store,
+                &run_id,
+                &turn_id,
+                prev_parent_receipt.as_ref(),
+            );
             return Err(err.into());
         }
     }
@@ -670,7 +720,12 @@ pub(crate) fn claim_and_prepare_task(
         if let Some(ref prev) = prior_lock {
             let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
         }
-        let _ = ctx.store.remove_receipt(&run_id);
+        cleanup_uncommitted_turn_artifacts(
+            &ctx.store,
+            &run_id,
+            &turn_id,
+            prev_parent_receipt.as_ref(),
+        );
         return Err(err.into());
     }
 
@@ -709,7 +764,7 @@ pub(crate) fn claim_and_prepare_task(
             )?;
         }
 
-        let start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
+        let turn_start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
 
         if task.paused_stash_sha.is_some()
             || task.paused_from_run.is_some()
@@ -747,37 +802,122 @@ pub(crate) fn claim_and_prepare_task(
         } else {
             None
         };
+        let started_at = now_iso8601_utc();
 
-        let receipt = RunReceipt {
-            schema_version: SCHEMA_VERSION,
-            run_id: run_id.clone(),
-            task_id: task.task_id.clone(),
-            title: normalize_title(task.title.as_deref()),
-            cep: cep.short_name.clone(),
-            branch,
-            base,
-            start_sha,
-            end_sha: None,
-            profile: profile_name,
-            model,
-            prompt_file,
-            log_path,
-            session_path,
-            session_id,
-            tmux_session,
-            pid,
-            started_at: now_iso8601_utc(),
-            finished_at: None,
-            exit_code: None,
-            status: RunStatus::Running,
-            summary: None,
-            seen: false,
-            labels: task.labels.clone(),
-            interactive: task.interactive,
-            continue_from: task.continue_from.clone(),
-            pr_urls: Vec::new(),
-            pause_requested: false,
-            paused_stash_sha: None,
+        let receipt = if let Some(mut parent) = same_session_parent {
+            let prev_kind = parent
+                .turns
+                .last()
+                .map(|t| t.kind)
+                .unwrap_or(if parent.interactive {
+                    TurnKind::Interactive
+                } else {
+                    TurnKind::Run
+                });
+            let turn_kind = if task.paused_from_run.is_some() {
+                prev_kind
+            } else if task.interactive {
+                TurnKind::Interactive
+            } else {
+                TurnKind::Send
+            };
+            parent.ensure_initial_turn_recorded();
+            parent.turns.push(RunTurn {
+                turn_id: turn_id.clone(),
+                task_id: task.task_id.clone(),
+                kind: turn_kind,
+                cep: cep.short_name.clone(),
+                model: model.clone(),
+                prompt_file: prompt_file.clone(),
+                log_path: log_path.clone(),
+                start_sha: turn_start_sha,
+                end_sha: None,
+                started_at,
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+            });
+            parent.task_id = task.task_id.clone();
+            if let Some(title) = normalize_title(task.title.as_deref()) {
+                parent.title = Some(title);
+            }
+            parent.cep = cep.short_name.clone();
+            parent.branch = branch;
+            if base.is_some() {
+                parent.base = base;
+            }
+            parent.profile = profile_name;
+            parent.model = model;
+            parent.prompt_file = prompt_file;
+            parent.log_path = log_path;
+            parent.session_path = session_path;
+            parent.session_id = session_id;
+            parent.tmux_session = tmux_session;
+            parent.pid = pid;
+            parent.status = RunStatus::Running;
+            parent.finished_at = None;
+            parent.exit_code = None;
+            parent.seen = false;
+            if !task.labels.is_empty() {
+                parent.labels = task.labels.clone();
+            }
+            parent.interactive = task.interactive;
+            parent.pause_requested = false;
+            parent
+        } else {
+            let initial_turn = RunTurn {
+                turn_id: turn_id.clone(),
+                task_id: task.task_id.clone(),
+                kind: if task.interactive {
+                    TurnKind::Interactive
+                } else {
+                    TurnKind::Run
+                },
+                cep: cep.short_name.clone(),
+                model: model.clone(),
+                prompt_file: prompt_file.clone(),
+                log_path: log_path.clone(),
+                start_sha: turn_start_sha.clone(),
+                end_sha: None,
+                started_at: started_at.clone(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+            };
+            RunReceipt {
+                schema_version: SCHEMA_VERSION,
+                run_id: run_id.clone(),
+                task_id: task.task_id.clone(),
+                title: normalize_title(task.title.as_deref()),
+                cep: cep.short_name.clone(),
+                branch,
+                base,
+                start_sha: turn_start_sha,
+                end_sha: None,
+                profile: profile_name,
+                model,
+                prompt_file,
+                log_path,
+                session_path,
+                session_id,
+                tmux_session,
+                pid,
+                started_at,
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+                seen: false,
+                labels: task.labels.clone(),
+                interactive: task.interactive,
+                continue_from: task.continue_from.clone(),
+                pr_urls: Vec::new(),
+                pause_requested: false,
+                paused_stash_sha: None,
+                turns: vec![initial_turn],
+            }
         };
 
         ctx.store.write_receipt(&receipt)?;
@@ -788,13 +928,23 @@ pub(crate) fn claim_and_prepare_task(
     let receipt = match prep_result {
         Ok(receipt) => receipt,
         Err(err) => {
-            rollback_claimed_worktree(ctx, cep, &run_id, prior_lock.as_deref(), applied_stash);
+            rollback_claimed_worktree(
+                ctx,
+                cep,
+                &run_id,
+                &turn_id,
+                prev_parent_receipt.as_ref(),
+                prior_lock.as_deref(),
+                applied_stash,
+            );
             return Err(err);
         }
     };
 
     Ok(ClaimedTask {
         receipt,
+        turn_id,
+        prev_parent_receipt,
         task_id: task.task_id.clone(),
         parent_id: stash_parent_id,
         applied_stash,
@@ -1028,7 +1178,7 @@ mod tests {
             RunStatus::Completed,
         );
         parent_receipt.base = Some("main".to_string());
-        parent_receipt.start_sha = base_sha;
+        parent_receipt.start_sha = base_sha.clone();
         parent_receipt.end_sha = Some(end_sha.clone());
         ctx.store.write_receipt(&parent_receipt).unwrap();
 
@@ -1046,8 +1196,12 @@ mod tests {
             .find(|wt| wt.short_name == "syrah")
             .unwrap();
         let claimed = claim_and_prepare_task(&ctx, &cont_task, &syrah_wt, true, None).unwrap();
+        assert_eq!(claimed.receipt.run_id, parent_id);
         assert_eq!(claimed.receipt.branch, "feat/cont");
-        assert_eq!(claimed.receipt.start_sha, end_sha);
+        assert_eq!(claimed.receipt.start_sha, base_sha);
+        assert_eq!(claimed.receipt.turns.len(), 2);
+        assert_eq!(claimed.receipt.turns[0].start_sha, base_sha);
+        assert_eq!(claimed.receipt.turns[1].start_sha, end_sha);
         assert_eq!(ctx.git.git(&["rev-parse", "feat/cont"]).unwrap(), end_sha);
     }
 
@@ -1109,6 +1263,8 @@ mod tests {
             &ctx,
             &syrah_wt,
             &claimed.receipt.run_id,
+            &claimed.turn_id,
+            claimed.prev_parent_receipt.as_ref(),
             claimed.prior_lock.as_deref(),
             claimed.applied_stash,
         );
@@ -1221,6 +1377,8 @@ mod tests {
             "feat/in-place",
             RunStatus::Dirty,
         );
+        ctx.store.write_prompt(parent_id, "Parent prompt").unwrap();
+        fs::write(ctx.store.log_path(parent_id), "Parent log\n").unwrap();
         ctx.store.write_receipt(&parent_receipt).unwrap();
 
         let task = QueuedTask {
@@ -1237,6 +1395,10 @@ mod tests {
             .unwrap();
         let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
         assert!(!claimed.applied_stash);
+        assert_eq!(claimed.receipt.run_id, parent_id);
+        assert_eq!(claimed.receipt.turns.len(), 2);
+        assert!(ctx.store.prompt_path(&claimed.turn_id).is_file());
+        fs::write(ctx.store.log_path(&claimed.turn_id), "Turn 2 partial log\n").unwrap();
         assert_eq!(
             claimed.prior_lock.as_deref(),
             Some(prior_lock_reason.as_str())
@@ -1246,6 +1408,8 @@ mod tests {
             &ctx,
             &syrah_wt,
             &claimed.receipt.run_id,
+            &claimed.turn_id,
+            claimed.prev_parent_receipt.as_ref(),
             claimed.prior_lock.as_deref(),
             claimed.applied_stash,
         );
@@ -1268,10 +1432,11 @@ mod tests {
             get_agent_marker(&ctx.git, "syrah").as_deref(),
             Some(AGENT_WARNING_SYMBOL)
         );
-        assert!(ctx
-            .store
-            .find_receipt(&claimed.receipt.run_id)
-            .unwrap()
-            .is_none());
+        let restored = ctx.store.read_receipt(parent_id).unwrap();
+        assert_eq!(restored, parent_receipt);
+        assert!(ctx.store.prompt_path(parent_id).is_file());
+        assert!(ctx.store.log_path(parent_id).is_file());
+        assert!(!ctx.store.prompt_path(&claimed.turn_id).exists());
+        assert!(!ctx.store.log_path(&claimed.turn_id).exists());
     }
 }

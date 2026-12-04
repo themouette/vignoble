@@ -167,6 +167,31 @@ pub fn resolve_prompt_input(
     Ok(None)
 }
 
+pub fn is_same_session_continuation(task: &QueuedTask, parent: &RunReceipt) -> bool {
+    let references_parent = task.paused_from_run.as_deref() == Some(parent.run_id.as_str())
+        || task.continue_from.as_deref() == Some(parent.run_id.as_str());
+    if !references_parent {
+        return false;
+    }
+    task.branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .is_none_or(|b| b == parent.branch.as_str())
+}
+
+pub fn resolve_same_session_parent<'a>(
+    task: &QueuedTask,
+    receipts: &'a [RunReceipt],
+) -> Option<&'a RunReceipt> {
+    let parent_id = task
+        .paused_from_run
+        .as_deref()
+        .or(task.continue_from.as_deref())?;
+    let parent = receipts.iter().find(|r| r.run_id == parent_id)?;
+    is_same_session_continuation(task, parent).then_some(parent)
+}
+
 /// Reconciles `running` receipts after process exit, releases clean worktrees held by finished runs, and updates `dirty` receipts when their branch advances.
 pub fn reconcile_running_receipts(ctx: &ExecutionContext) -> Result<usize> {
     reconcile_running_receipts_with_inline(ctx, ExecutionContext::should_run_inline(false))
@@ -278,16 +303,25 @@ pub fn reconcile_running_receipts_with_inline(
                 }
                 continue;
             }
-            if receipt.end_sha.is_none() {
-                receipt.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &receipt);
-            }
-            receipt.status = RunStatus::Crashed;
-            receipt.finished_at = Some(now_iso8601_utc());
-            receipt.summary = Some(if !receipt.tmux_session.is_empty() {
+            let crashed_end_sha = resolve_crashed_end_sha(ctx, &worktrees, &receipt)
+                .or_else(|| receipt.end_sha.clone());
+            let finished_at = now_iso8601_utc();
+            let crash_summary = Some(if !receipt.tmux_session.is_empty() {
                 "tmux session terminated unexpectedly".to_string()
             } else {
                 "inline worker process terminated unexpectedly".to_string()
             });
+            receipt.finalize_active_turn(
+                RunStatus::Crashed,
+                crashed_end_sha.clone(),
+                Some(finished_at.clone()),
+                None,
+                crash_summary.clone(),
+            );
+            receipt.end_sha = crashed_end_sha;
+            receipt.status = RunStatus::Crashed;
+            receipt.finished_at = Some(finished_at);
+            receipt.summary = crash_summary;
             ctx.store.write_receipt(&receipt)?;
             let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &receipt);
             crashed_for_hooks.push((receipt, wt_path));
@@ -1109,6 +1143,9 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
         if let Some(ref sha) = current_head {
             if receipt.end_sha.as_deref() != Some(sha.as_str()) {
                 receipt.end_sha = Some(sha.clone());
+                if let Some(turn) = receipt.active_turn_mut() {
+                    turn.end_sha = Some(sha.clone());
+                }
                 updated = true;
             }
         }
@@ -1138,6 +1175,9 @@ pub(crate) fn reconcile_orphaned_finished_worktree(
         if let Some(ref sha) = current_head {
             if receipt.end_sha.as_deref() != Some(sha.as_str()) {
                 receipt.end_sha = Some(sha.clone());
+                if let Some(turn) = receipt.active_turn_mut() {
+                    turn.end_sha = Some(sha.clone());
+                }
                 updated = true;
             }
         }
@@ -1215,11 +1255,22 @@ fn reconcile_released_receipt_branch(
 
     let mut changed = false;
     if branch_sha != receipt.start_sha && receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
-        receipt.end_sha = Some(branch_sha);
+        receipt.end_sha = Some(branch_sha.clone());
         receipt.status = RunStatus::Completed;
+        if let Some(turn) = receipt.active_turn_mut() {
+            turn.end_sha = Some(branch_sha);
+            if turn.status == RunStatus::Dirty
+                && turn.end_sha.as_deref() != Some(turn.start_sha.as_str())
+            {
+                turn.status = RunStatus::Completed;
+            }
+        }
         changed = true;
     } else if receipt.end_sha.as_deref() != Some(branch_sha.as_str()) {
-        receipt.end_sha = Some(branch_sha);
+        receipt.end_sha = Some(branch_sha.clone());
+        if let Some(turn) = receipt.active_turn_mut() {
+            turn.end_sha = Some(branch_sha);
+        }
         changed = true;
     }
 
@@ -2495,5 +2546,52 @@ mod tests {
             Some("saisonnier:keep:20261202-010001-keep (feat/cancelled-keep)")
         );
         assert!(is_worktree_dirty(&git, &merlot_dir).unwrap());
+    }
+
+    #[test]
+    fn test_is_same_session_continuation_and_resolve_same_session_parent() {
+        let parent = RunReceipt::sample_for_test(
+            "20261204-0001-parent",
+            "syrah",
+            "feat/same-branch",
+            RunStatus::Completed,
+        );
+        let other = RunReceipt::sample_for_test(
+            "20261204-0002-other",
+            "merlot",
+            "feat/other-branch",
+            RunStatus::Completed,
+        );
+        let receipts = vec![parent.clone(), other];
+
+        let mut same_implicit = QueuedTask::sample_for_test("20261204-0003-t1", "Follow up");
+        same_implicit.continue_from = Some(parent.run_id.clone());
+        assert!(is_same_session_continuation(&same_implicit, &parent));
+        assert_eq!(
+            resolve_same_session_parent(&same_implicit, &receipts),
+            Some(&parent)
+        );
+
+        let mut same_explicit = same_implicit.clone();
+        same_explicit.branch = Some("  feat/same-branch  ".to_string());
+        assert!(is_same_session_continuation(&same_explicit, &parent));
+        assert_eq!(
+            resolve_same_session_parent(&same_explicit, &receipts),
+            Some(&parent)
+        );
+
+        let mut same_paused = QueuedTask::sample_for_test("20261204-0004-t2", "Resume paused");
+        same_paused.paused_from_run = Some(parent.run_id.clone());
+        same_paused.branch = Some(String::new());
+        assert!(is_same_session_continuation(&same_paused, &parent));
+
+        let mut cross_branch = same_implicit.clone();
+        cross_branch.branch = Some("feat/forked-branch".to_string());
+        assert!(!is_same_session_continuation(&cross_branch, &parent));
+        assert_eq!(resolve_same_session_parent(&cross_branch, &receipts), None);
+
+        let unrelated = QueuedTask::sample_for_test("20261204-0005-t3", "New task");
+        assert!(!is_same_session_continuation(&unrelated, &parent));
+        assert_eq!(resolve_same_session_parent(&unrelated, &receipts), None);
     }
 }

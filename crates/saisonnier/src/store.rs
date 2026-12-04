@@ -240,6 +240,65 @@ impl RunStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnKind {
+    Run,
+    Interactive,
+    Send,
+    Resume,
+}
+
+impl TurnKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Interactive => "interactive",
+            Self::Send => "send",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunTurn {
+    pub turn_id: String,
+    pub task_id: String,
+    pub kind: TurnKind,
+    pub cep: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt_file: PathBuf,
+    pub log_path: PathBuf,
+    pub start_sha: String,
+    pub end_sha: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub status: RunStatus,
+    pub summary: Option<String>,
+}
+
+impl RunTurn {
+    pub fn elapsed_secs(&self, now_unix_secs: u64) -> Option<u64> {
+        let start_secs = parse_iso8601_utc_secs(&self.started_at)?;
+        let end_secs = self.finished_at.as_deref().and_then(parse_iso8601_utc_secs);
+        match end_secs {
+            Some(end) => Some(end.saturating_sub(start_secs)),
+            None if self.status == RunStatus::Running => {
+                Some(now_unix_secs.saturating_sub(start_secs))
+            }
+            None => None,
+        }
+    }
+
+    pub fn duration_label(&self, now_unix_secs: u64) -> String {
+        self.elapsed_secs(now_unix_secs)
+            .map(format_duration)
+            .unwrap_or_else(|| "-".to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunReceipt {
     pub schema_version: u32,
@@ -281,9 +340,96 @@ pub struct RunReceipt {
     pub pause_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_stash_sha: Option<String>,
+    #[serde(default)]
+    pub turns: Vec<RunTurn>,
 }
 
 impl RunReceipt {
+    fn synthesized_initial_turn(&self) -> RunTurn {
+        RunTurn {
+            turn_id: self.run_id.clone(),
+            task_id: self.task_id.clone(),
+            kind: if self.interactive {
+                TurnKind::Interactive
+            } else {
+                TurnKind::Run
+            },
+            cep: self.cep.clone(),
+            model: self.model.clone(),
+            prompt_file: self.prompt_file.clone(),
+            log_path: self.log_path.clone(),
+            start_sha: self.start_sha.clone(),
+            end_sha: self.end_sha.clone(),
+            started_at: self.started_at.clone(),
+            finished_at: self.finished_at.clone(),
+            exit_code: self.exit_code,
+            status: self.status,
+            summary: self.summary.clone(),
+        }
+    }
+
+    pub fn effective_turns(&self) -> Vec<RunTurn> {
+        if !self.turns.is_empty() {
+            self.turns.clone()
+        } else {
+            vec![self.synthesized_initial_turn()]
+        }
+    }
+
+    pub fn ensure_initial_turn_recorded(&mut self) {
+        if self.turns.is_empty() {
+            self.turns.push(self.synthesized_initial_turn());
+        }
+    }
+
+    pub fn active_turn_mut(&mut self) -> Option<&mut RunTurn> {
+        self.turns.last_mut()
+    }
+
+    pub fn classify_completion_status(
+        start_sha: &str,
+        end_sha: Option<&str>,
+        exit_code: i32,
+        dirty: bool,
+    ) -> RunStatus {
+        if exit_code == 0 && !dirty {
+            if end_sha == Some(start_sha) {
+                RunStatus::NoChanges
+            } else {
+                RunStatus::Completed
+            }
+        } else if exit_code == 0 {
+            RunStatus::Dirty
+        } else {
+            RunStatus::Failed
+        }
+    }
+
+    pub fn finalize_active_turn(
+        &mut self,
+        status: RunStatus,
+        end_sha: Option<String>,
+        finished_at: Option<String>,
+        exit_code: Option<i32>,
+        summary: Option<String>,
+    ) {
+        if let Some(turn) = self.active_turn_mut() {
+            turn.status = status;
+            if end_sha.is_some() {
+                turn.end_sha = end_sha;
+            }
+            if finished_at.is_some() {
+                turn.finished_at = finished_at;
+            }
+            if exit_code.is_some() {
+                turn.exit_code = exit_code;
+            }
+            if summary.is_some() {
+                turn.summary = summary;
+            }
+        }
+    }
+
     pub fn elapsed_secs(&self, now_unix_secs: u64) -> Option<u64> {
         let start_secs = parse_iso8601_utc_secs(&self.started_at)?;
         let end_secs = self.finished_at.as_deref().and_then(parse_iso8601_utc_secs);
@@ -334,6 +480,7 @@ impl RunReceipt {
             pr_urls: Vec::new(),
             pause_requested: false,
             paused_stash_sha: None,
+            turns: Vec::new(),
         }
     }
 }
@@ -1019,15 +1166,47 @@ impl VignobleStore {
     pub fn remove_receipt(&self, run_id: &str) -> Result<bool> {
         validate_store_id(run_id)?;
         let receipt_path = self.receipt_path(run_id);
+        let existing_receipt = self.read_receipt(run_id).ok();
         let existed = receipt_path.is_file();
         if existed {
             fs::remove_file(&receipt_path)?;
         }
-        for path in [
+        let runs_dir = self.runs_dir();
+        let mut artifact_paths = vec![
             self.prompt_path(run_id),
             self.log_path(run_id),
             self.session_path(run_id),
-        ] {
+        ];
+        if let Some(receipt) = existing_receipt {
+            for turn in &receipt.turns {
+                if validate_store_id(&turn.turn_id).is_ok() {
+                    for candidate in [
+                        self.prompt_path(&turn.turn_id),
+                        self.log_path(&turn.turn_id),
+                    ] {
+                        if !artifact_paths.contains(&candidate) {
+                            artifact_paths.push(candidate);
+                        }
+                    }
+                }
+                for path in [&turn.prompt_file, &turn.log_path] {
+                    if path.parent() == Some(runs_dir.as_path())
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| {
+                                name.strip_suffix(".prompt.md")
+                                    .or_else(|| name.strip_suffix(".log"))
+                                    .is_some_and(|stem| validate_store_id(stem).is_ok())
+                            })
+                        && !artifact_paths.contains(path)
+                    {
+                        artifact_paths.push(path.clone());
+                    }
+                }
+            }
+        }
+        for path in artifact_paths {
             if path.is_file() {
                 let _ = fs::remove_file(path);
             }
@@ -1151,11 +1330,7 @@ impl VignobleStore {
         if let Some(exact_task) = newest_receipt_for_exact_task_id(&receipts, task_id_prefix) {
             return Ok(Some(exact_task.clone()));
         }
-        let matches = deduplicate_latest_by_task_id(
-            receipts
-                .iter()
-                .filter(|r| r.task_id.starts_with(task_id_prefix)),
-        );
+        let matches = deduplicate_latest_by_task_id(&receipts, task_id_prefix);
         match matches.as_slice() {
             [only] => Ok(Some((*only).clone())),
             [] => Ok(None),
@@ -1191,8 +1366,7 @@ pub fn find_receipt_in(receipts: &[RunReceipt], id: &str) -> Result<Option<RunRe
         [] => {}
         _ => bail!("Run ID prefix '{}' is ambiguous", id),
     }
-    let task_prefix_matches =
-        deduplicate_latest_by_task_id(receipts.iter().filter(|r| r.task_id.starts_with(id)));
+    let task_prefix_matches = deduplicate_latest_by_task_id(receipts, id);
     match task_prefix_matches.as_slice() {
         [only] => Ok(Some((*only).clone())),
         [] => Ok(None),
@@ -1208,29 +1382,46 @@ fn receipt_recency_key(r: &RunReceipt) -> (bool, &str, &str) {
     )
 }
 
+fn receipt_has_exact_task_id(r: &RunReceipt, task_id: &str) -> bool {
+    r.task_id == task_id || r.turns.iter().any(|t| t.task_id == task_id)
+}
+
 fn newest_receipt_for_exact_task_id<'a>(
     receipts: &'a [RunReceipt],
     task_id: &str,
 ) -> Option<&'a RunReceipt> {
     receipts
         .iter()
-        .filter(|r| r.task_id == task_id)
+        .filter(|r| receipt_has_exact_task_id(r, task_id))
         .max_by(|a, b| receipt_recency_key(a).cmp(&receipt_recency_key(b)))
 }
 
 fn deduplicate_latest_by_task_id<'a>(
-    receipts: impl Iterator<Item = &'a RunReceipt>,
+    receipts: &'a [RunReceipt],
+    task_id_prefix: &str,
 ) -> Vec<&'a RunReceipt> {
     let mut by_task: BTreeMap<&'a str, &'a RunReceipt> = BTreeMap::new();
     for receipt in receipts {
-        match by_task.get(receipt.task_id.as_str()) {
-            Some(existing) if receipt_recency_key(existing) >= receipt_recency_key(receipt) => {}
-            _ => {
-                by_task.insert(receipt.task_id.as_str(), receipt);
+        let matched_task_ids = std::iter::once(receipt.task_id.as_str())
+            .chain(receipt.turns.iter().map(|t| t.task_id.as_str()))
+            .filter(|tid| tid.starts_with(task_id_prefix));
+        for tid in matched_task_ids {
+            match by_task.get(tid) {
+                Some(existing) if receipt_recency_key(existing) >= receipt_recency_key(receipt) => {
+                }
+                _ => {
+                    by_task.insert(tid, receipt);
+                }
             }
         }
     }
-    by_task.into_values().collect()
+    let mut unique_runs: Vec<&'a RunReceipt> = Vec::new();
+    for receipt in by_task.into_values() {
+        if !unique_runs.iter().any(|r| r.run_id == receipt.run_id) {
+            unique_runs.push(receipt);
+        }
+    }
+    unique_runs
 }
 
 pub fn select_most_recent_branch_receipt(
@@ -1543,6 +1734,27 @@ mod tests {
         assert!(receipt.pr_urls.is_empty());
         assert!(!receipt.pause_requested);
         assert_eq!(receipt.paused_stash_sha, None);
+        assert!(receipt.turns.is_empty());
+        let synthesized = receipt.effective_turns();
+        assert_eq!(synthesized.len(), 1);
+        assert_eq!(synthesized[0].turn_id, "20261129-0002-abcdef");
+        assert_eq!(synthesized[0].task_id, "20261129-0001-abcdef");
+        assert_eq!(synthesized[0].kind, TurnKind::Run);
+        assert_eq!(synthesized[0].cep, "syrah");
+        assert_eq!(synthesized[0].start_sha, "0000000");
+        assert_eq!(synthesized[0].status, RunStatus::Running);
+
+        let mut interactive_legacy = receipt.clone();
+        interactive_legacy.interactive = true;
+        assert_eq!(
+            interactive_legacy.effective_turns()[0].kind,
+            TurnKind::Interactive
+        );
+        interactive_legacy.ensure_initial_turn_recorded();
+        assert_eq!(interactive_legacy.turns.len(), 1);
+        interactive_legacy.ensure_initial_turn_recorded();
+        assert_eq!(interactive_legacy.turns.len(), 1);
+
         assert_eq!(normalize_title(None), None);
         assert_eq!(normalize_title(Some("")), None);
         assert_eq!(normalize_title(Some("   \n\t  ")), None);
@@ -2180,6 +2392,103 @@ mod tests {
             task_err.to_string(),
             "Task ID prefix '20261201-0010-shared' is ambiguous"
         );
+
+        // Multi-turn receipt: historical turn task_ids resolve to the session receipt,
+        // and remove_receipt cleans up all deduplicated turn prompt/log files in runs_dir.
+        let multi_id = "20261201-0040-multi";
+        let turn1_task_id = "20261201-0041-turn1-task";
+        let turn2_id = "20261201-0042-turn2";
+        let turn2_task_id = "20261201-0042-turn2-task";
+        let turn1_prompt = store.write_prompt(multi_id, "Turn 1 prompt").unwrap();
+        let turn1_log = store.log_path(multi_id);
+        fs::write(&turn1_log, "Turn 1 log\n").unwrap();
+        let turn2_prompt = store.write_prompt(turn2_id, "Turn 2 prompt").unwrap();
+        let turn2_log = store.log_path(turn2_id);
+        fs::write(&turn2_log, "Turn 2 log\n").unwrap();
+        let session_file = store.session_path(multi_id);
+        fs::write(&session_file, "{}\n").unwrap();
+        let outside_file = dir.join("outside-keep.log");
+        fs::write(&outside_file, "must not be deleted\n").unwrap();
+
+        let mut multi =
+            RunReceipt::sample_for_test(multi_id, "syrah", "feat/multi", RunStatus::Completed);
+        multi.task_id = turn1_task_id.to_string();
+        multi.prompt_file = turn1_prompt.clone();
+        multi.log_path = turn1_log.clone();
+        multi.session_path = session_file.clone();
+        multi.ensure_initial_turn_recorded();
+        multi.turns.push(RunTurn {
+            turn_id: turn2_id.to_string(),
+            task_id: turn2_task_id.to_string(),
+            kind: TurnKind::Send,
+            cep: "merlot".to_string(),
+            model: Some("opus".to_string()),
+            prompt_file: turn2_prompt.clone(),
+            log_path: turn2_log.clone(),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            started_at: "2026-12-01T00:42:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        multi.turns.push(RunTurn {
+            turn_id: "../invalid".to_string(),
+            task_id: turn2_task_id.to_string(),
+            kind: TurnKind::Resume,
+            cep: "merlot".to_string(),
+            model: None,
+            prompt_file: outside_file.clone(),
+            log_path: outside_file.clone(),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            started_at: "2026-12-01T00:43:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        multi.finalize_active_turn(
+            RunStatus::NoChanges,
+            Some("1111111111111111111111111111111111111111".to_string()),
+            Some("2026-12-01T00:44:00Z".to_string()),
+            Some(0),
+            Some("Turn 3 summary".to_string()),
+        );
+        multi.task_id = turn2_task_id.to_string();
+        multi.prompt_file = turn2_prompt.clone();
+        multi.log_path = turn2_log.clone();
+        store.write_receipt(&multi).unwrap();
+
+        assert_eq!(
+            store
+                .find_receipt_by_task_id(turn1_task_id)
+                .unwrap()
+                .unwrap()
+                .run_id,
+            multi_id
+        );
+        assert_eq!(
+            store
+                .find_receipt_by_task_id("20261201-0041-turn1")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            multi_id
+        );
+        assert_eq!(
+            store.find_receipt(turn1_task_id).unwrap().unwrap().run_id,
+            multi_id
+        );
+
+        assert!(store.remove_receipt(multi_id).unwrap());
+        assert!(!turn1_prompt.exists());
+        assert!(!turn1_log.exists());
+        assert!(!turn2_prompt.exists());
+        assert!(!turn2_log.exists());
+        assert!(!session_file.exists());
+        assert!(outside_file.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

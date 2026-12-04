@@ -192,10 +192,19 @@ fn execute_with_timeout(
                     set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL)?;
                 }
             }
+            let finished_at = now_iso8601_utc();
+            let cancel_summary = Some("cancelled by user".to_string());
             receipt.pause_requested = false;
             receipt.status = RunStatus::Cancelled;
-            receipt.finished_at = Some(now_iso8601_utc());
-            receipt.summary = Some("cancelled by user".to_string());
+            receipt.finished_at = Some(finished_at.clone());
+            receipt.summary = cancel_summary.clone();
+            receipt.finalize_active_turn(
+                RunStatus::Cancelled,
+                receipt.end_sha.clone(),
+                Some(finished_at),
+                None,
+                cancel_summary,
+            );
             ctx.store.write_receipt(&receipt)?;
             terminate_running_worker(&receipt);
             if args.no_release {
@@ -286,7 +295,10 @@ fn execute_with_timeout(
             }
 
             if let Ok(sha) = worktree_head_sha(&ctx.git, &wt.path) {
-                receipt.end_sha = Some(sha);
+                receipt.end_sha = Some(sha.clone());
+                if let Some(turn) = receipt.active_turn_mut() {
+                    turn.end_sha = Some(sha);
+                }
             }
             receipt.pid = None;
 
