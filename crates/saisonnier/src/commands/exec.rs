@@ -88,7 +88,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                 receipt.profile
             )
         })?
-    } else if is_interactive && receipt.continue_from.is_some() {
+    } else if is_interactive && (receipt.continue_from.is_some() || receipt.turns.len() > 1) {
         profile
             .resume
             .as_ref()
@@ -145,14 +145,18 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         })?
     };
 
-    let parent_receipt_and_prompt = receipt
-        .continue_from
-        .as_deref()
-        .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok())
-        .map(|parent| {
-            let parent_prompt = fs::read_to_string(&parent.prompt_file).unwrap_or_default();
-            (parent, parent_prompt)
-        });
+    let parent_receipt_and_prompt = if receipt.turns.len() < 2 {
+        receipt
+            .continue_from
+            .as_deref()
+            .and_then(|parent_id| ctx.store.read_receipt(parent_id).ok())
+            .map(|parent| {
+                let parent_prompt = fs::read_to_string(&parent.prompt_file).unwrap_or_default();
+                (parent, parent_prompt)
+            })
+    } else {
+        None
+    };
 
     let prompt = build_execution_prompt(
         &raw_prompt,
@@ -216,6 +220,11 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
                     receipt.pr_urls = latest.pr_urls;
                     if latest.paused_stash_sha.is_some() {
                         receipt.paused_stash_sha = latest.paused_stash_sha;
+                    }
+                    if latest.turns.len() > receipt.turns.len() {
+                        receipt.turns = latest.turns;
+                        receipt.prompt_file = latest.prompt_file;
+                        receipt.log_path = latest.log_path;
                     }
                 }
                 None
@@ -459,27 +468,52 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             if latest.paused_stash_sha.is_some() {
                 receipt.paused_stash_sha = latest.paused_stash_sha;
             }
+            if latest.turns.len() > receipt.turns.len() {
+                receipt.turns = latest.turns;
+                receipt.prompt_file = latest.prompt_file;
+                receipt.log_path = latest.log_path;
+            }
         }
 
-        receipt.finished_at = Some(now_iso8601_utc());
+        let finished_at = now_iso8601_utc();
+        let turn_status = receipt
+            .active_turn_mut()
+            .map(|turn| {
+                RunReceipt::classify_completion_status(
+                    &turn.start_sha,
+                    end_sha.as_deref(),
+                    exit_code,
+                    dirty,
+                )
+            })
+            .unwrap_or_else(|| {
+                RunReceipt::classify_completion_status(
+                    &receipt.start_sha,
+                    end_sha.as_deref(),
+                    exit_code,
+                    dirty,
+                )
+            });
+        receipt.finalize_active_turn(
+            turn_status,
+            end_sha.clone(),
+            Some(finished_at.clone()),
+            Some(exit_code),
+            summary.clone(),
+        );
+        receipt.finished_at = Some(finished_at);
         receipt.exit_code = Some(exit_code);
         receipt.end_sha = end_sha.clone();
         receipt.summary = summary;
         receipt.seen = receipt.seen || args.resume;
         // Exit code 0 with no dirty files and no commits since start_sha maps to NoChanges.
         // Non-zero exit codes map to Failed even when 0 session turns occurred.
-        receipt.status = if exit_code == 0 && !dirty {
-            let head_unchanged = end_sha.as_deref() == Some(receipt.start_sha.as_str());
-            if head_unchanged {
-                RunStatus::NoChanges
-            } else {
-                RunStatus::Completed
-            }
-        } else if exit_code == 0 {
-            RunStatus::Dirty
-        } else {
-            RunStatus::Failed
-        };
+        receipt.status = RunReceipt::classify_completion_status(
+            &receipt.start_sha,
+            end_sha.as_deref(),
+            exit_code,
+            dirty,
+        );
         crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
         ctx.store.write_receipt(&receipt)?;
     }
@@ -686,7 +720,10 @@ pub(crate) fn resolve_continue_from_env(
     has_prior_session: bool,
 ) -> Option<&str> {
     if has_prior_session {
-        receipt.continue_from.as_deref()
+        receipt
+            .continue_from
+            .as_deref()
+            .or_else(|| (receipt.turns.len() > 1).then_some(receipt.run_id.as_str()))
     } else {
         None
     }
@@ -769,18 +806,36 @@ pub(crate) fn build_execution_prompt(
     };
 
     if has_prior_session {
-        if let Some((parent_receipt, parent_prompt)) = parent {
-            if parent_receipt.status == RunStatus::Paused
+        let prior_context = if let Some((parent_receipt, parent_prompt)) = parent {
+            Some((
+                parent_receipt.status,
+                parent_receipt.cep.as_str(),
+                std::borrow::Cow::Borrowed(parent_prompt),
+            ))
+        } else if receipt.continue_from.is_none() && receipt.turns.len() >= 2 {
+            let prev_turn = &receipt.turns[receipt.turns.len() - 2];
+            let prev_prompt = fs::read_to_string(&prev_turn.prompt_file).unwrap_or_default();
+            Some((
+                prev_turn.status,
+                prev_turn.cep.as_str(),
+                std::borrow::Cow::Owned(prev_prompt),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((prior_status, prior_cep, prior_prompt)) = prior_context {
+            if prior_status == RunStatus::Paused
                 && !raw_prompt.trim().is_empty()
-                && raw_prompt.trim() == parent_prompt.trim()
+                && raw_prompt.trim() == prior_prompt.trim()
             {
                 prompt =
                     "Continue working on the task from where this session was paused.".to_string();
             }
-            if parent_receipt.cep != receipt.cep {
+            if prior_cep != receipt.cep {
                 let relocation_note = format!(
                     "[Note: This session was paused in worktree '{}' and resumed in worktree '{}' ({}) on branch '{}'. Use relative paths or '{}' for file operations.]",
-                    parent_receipt.cep,
+                    prior_cep,
                     receipt.cep,
                     worktree_path.display(),
                     receipt.branch,
@@ -819,6 +874,11 @@ pub(crate) fn refresh_receipt_metadata(ctx: &ExecutionContext, receipt: &mut Run
         receipt.pr_urls = latest.pr_urls;
         if latest.paused_stash_sha.is_some() {
             receipt.paused_stash_sha = latest.paused_stash_sha;
+        }
+        if latest.turns.len() > receipt.turns.len() {
+            receipt.turns = latest.turns;
+            receipt.prompt_file = latest.prompt_file;
+            receipt.log_path = latest.log_path;
         }
     }
 }
@@ -960,7 +1020,11 @@ pub fn execute_hook_with_options(
     } else {
         cmd.env_remove("SAISONNIER_MODEL");
     }
-    if let Some(ref parent_id) = receipt.continue_from {
+    if let Some(parent_id) = receipt
+        .continue_from
+        .as_deref()
+        .or_else(|| (receipt.turns.len() > 1).then_some(receipt.run_id.as_str()))
+    {
         cmd.env("SAISONNIER_CONTINUE_FROM", parent_id);
     } else {
         cmd.env_remove("SAISONNIER_CONTINUE_FROM");

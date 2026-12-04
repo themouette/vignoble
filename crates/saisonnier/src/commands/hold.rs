@@ -319,7 +319,10 @@ pub fn finalize_paused_run(
             if let Some(effective_model) =
                 crate::agent::extract_last_session_model_from_jsonl(&raw, receipt.model.as_deref())
             {
-                receipt.model = Some(effective_model);
+                receipt.model = Some(effective_model.clone());
+                if let Some(turn) = receipt.active_turn_mut() {
+                    turn.model = Some(effective_model);
+                }
             }
             session_raw = Some(raw);
         }
@@ -350,16 +353,25 @@ pub fn finalize_paused_run(
                 {
                     let _ = clear_pause_request(&ctx.git, &wt.short_name);
                     let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
+                    let finished_at = now_iso8601_utc();
+                    let err_summary = Some(format!(
+                        "Failed to release worktree '{}' while pausing: {}",
+                        wt.short_name, err
+                    ));
                     receipt.pause_requested = false;
                     receipt.pid = None;
                     receipt.paused_stash_sha = paused_stash_sha;
                     receipt.end_sha = end_sha.or(receipt.end_sha);
-                    receipt.finished_at = Some(now_iso8601_utc());
+                    receipt.finished_at = Some(finished_at.clone());
                     receipt.status = RunStatus::Dirty;
-                    receipt.summary = Some(format!(
-                        "Failed to release worktree '{}' while pausing: {}",
-                        wt.short_name, err
-                    ));
+                    receipt.summary = err_summary.clone();
+                    receipt.finalize_active_turn(
+                        RunStatus::Dirty,
+                        receipt.end_sha.clone(),
+                        Some(finished_at),
+                        None,
+                        err_summary,
+                    );
                     let _ = ctx.store.write_receipt(&receipt);
                     return Err(err.into());
                 }
@@ -369,17 +381,26 @@ pub fn finalize_paused_run(
             Err(err) => {
                 let _ = clear_pause_request(&ctx.git, &wt.short_name);
                 let _ = set_agent_marker(&ctx.git, &wt.short_name, AGENT_WARNING_SYMBOL);
+                let finished_at = now_iso8601_utc();
+                let err_summary = Some(format!(
+                    "Failed to snapshot worktree '{}' while pausing: {}",
+                    wt.short_name, err
+                ));
                 receipt.pause_requested = false;
                 receipt.pid = None;
                 receipt.end_sha = worktree_head_sha(&ctx.git, &wt.path)
                     .ok()
                     .or(receipt.end_sha);
-                receipt.finished_at = Some(now_iso8601_utc());
+                receipt.finished_at = Some(finished_at.clone());
                 receipt.status = RunStatus::Dirty;
-                receipt.summary = Some(format!(
-                    "Failed to snapshot worktree '{}' while pausing: {}",
-                    wt.short_name, err
-                ));
+                receipt.summary = err_summary.clone();
+                receipt.finalize_active_turn(
+                    RunStatus::Dirty,
+                    receipt.end_sha.clone(),
+                    Some(finished_at),
+                    None,
+                    err_summary,
+                );
                 let _ = ctx.store.write_receipt(&receipt);
                 return Err(err.into());
             }
@@ -433,12 +454,21 @@ pub fn finalize_paused_run(
         .or_else(|| receipt.summary.take())
         .or_else(|| Some("paused by user".to_string()));
 
+    let finished_at = now_iso8601_utc();
+    let resolved_end_sha = end_sha.or(receipt.end_sha.clone());
+    receipt.finalize_active_turn(
+        RunStatus::Paused,
+        resolved_end_sha.clone(),
+        Some(finished_at.clone()),
+        None,
+        summary.clone(),
+    );
     receipt.status = RunStatus::Paused;
     receipt.pause_requested = false;
     receipt.pid = None;
     receipt.paused_stash_sha = paused_stash_sha;
-    receipt.end_sha = end_sha.or(receipt.end_sha);
-    receipt.finished_at = Some(now_iso8601_utc());
+    receipt.end_sha = resolved_end_sha;
+    receipt.finished_at = Some(finished_at);
     receipt.summary = summary;
     crate::agent::sync_receipt_pr_urls(&ctx.config, &ctx.git, &mut receipt);
     ctx.store.write_receipt(&receipt)?;

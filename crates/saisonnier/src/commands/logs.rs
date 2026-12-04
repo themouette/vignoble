@@ -105,6 +105,11 @@ pub fn execute_resolved_with_sigint(
                     let needs_hooks = updated.end_sha.is_none();
                     if needs_hooks {
                         updated.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &updated);
+                        if let Some(turn) = updated.active_turn_mut() {
+                            if turn.end_sha.is_none() {
+                                turn.end_sha = updated.end_sha.clone();
+                            }
+                        }
                         let _ = ctx.store.write_receipt(&updated);
                         let wt_path = resolve_receipt_worktree_path(ctx, &worktrees, &updated);
                         let resolved_model = ctx.config.resolve_model(
@@ -324,13 +329,22 @@ fn stream_run_logs_with_sigint<W: Write>(
         if current.status == RunStatus::Running && !is_receipt_process_alive(&current) {
             current = store.read_receipt(&receipt.run_id)?;
             if current.status == RunStatus::Running {
-                current.status = RunStatus::Crashed;
-                current.finished_at = Some(now_iso8601_utc());
-                current.summary = Some(if !current.tmux_session.is_empty() {
+                let finished_at = now_iso8601_utc();
+                let crash_summary = Some(if !current.tmux_session.is_empty() {
                     "tmux session terminated unexpectedly".to_string()
                 } else {
                     "inline worker process terminated unexpectedly".to_string()
                 });
+                current.finalize_active_turn(
+                    RunStatus::Crashed,
+                    current.end_sha.clone(),
+                    Some(finished_at.clone()),
+                    None,
+                    crash_summary.clone(),
+                );
+                current.status = RunStatus::Crashed;
+                current.finished_at = Some(finished_at);
+                current.summary = crash_summary;
                 store.write_receipt(&current)?;
             }
         }

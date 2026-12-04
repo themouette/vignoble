@@ -475,6 +475,8 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
                     ctx,
                     &cep,
                     &receipt.run_id,
+                    &claimed.turn_id,
+                    claimed.prev_parent_receipt.as_ref(),
                     claimed.prior_lock.as_deref(),
                     claimed.applied_stash,
                 );
