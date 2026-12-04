@@ -156,11 +156,18 @@ fn execute_with_timeout(
                         t.paused_from_run.as_deref() == Some(parent_id)
                             || t.continue_from.as_deref() == Some(parent_id)
                     });
-                let owned_by_parent_receipt = ctx
-                    .store
-                    .read_receipt(parent_id)
-                    .map(|parent| parent.paused_stash_sha.is_some())
-                    .unwrap_or(false);
+                let owned_by_parent_receipt = match ctx.store.read_receipt(parent_id) {
+                    Ok(mut parent) => {
+                        if parent.paused_stash_sha.is_none() {
+                            if let Some(ref stash_sha) = task.paused_stash_sha {
+                                parent.paused_stash_sha = Some(stash_sha.clone());
+                                let _ = ctx.store.write_receipt(&parent);
+                            }
+                        }
+                        parent.paused_stash_sha.is_some()
+                    }
+                    Err(_) => false,
+                };
                 if !still_referenced_by_task && !owned_by_parent_receipt {
                     delete_paused_worktree_ref(&ctx.git, parent_id);
                 }

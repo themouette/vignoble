@@ -861,13 +861,36 @@ pub fn resolve_filtered_targets_in(
                                     push_unique_task(&mut tasks, task.clone());
                                 }
                             }
+                            for task in all_tasks
+                                .iter()
+                                .filter(|t| is_same_session_continuation(t, &receipt))
+                            {
+                                if scope.accepts_task(task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, task.clone());
+                                }
+                            }
                         }
                         if matches_filters(&receipt.labels) {
                             push_unique_run(&mut runs, receipt);
                         }
                     }
                     Ok(Some(receipt)) => {
-                        if let Some(task) = parent_matched_task {
+                        let same_session_tasks: Vec<&QueuedTask> = all_tasks
+                            .iter()
+                            .filter(|t| is_same_session_continuation(t, &receipt))
+                            .collect();
+                        if !same_session_tasks.is_empty() {
+                            for task in same_session_tasks {
+                                if scope.accepts_task(task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, (*task).clone());
+                                }
+                            }
+                            if let Some(task) = parent_matched_task {
+                                if scope.accepts_task(&task) && matches_filters(&task.labels) {
+                                    push_unique_task(&mut tasks, task);
+                                }
+                            }
+                        } else if let Some(task) = parent_matched_task {
                             if scope.accepts_task(&task) && matches_filters(&task.labels) {
                                 push_unique_task(&mut tasks, task);
                             }
