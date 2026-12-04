@@ -163,6 +163,8 @@ pub struct QueuedTask {
     pub paused_stash_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_from_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -184,6 +186,7 @@ impl QueuedTask {
             interactive: false,
             paused_stash_sha: None,
             paused_from_run: None,
+            last_error: None,
         }
     }
 }
@@ -1492,6 +1495,18 @@ mod tests {
         assert!(!task.hold);
         assert_eq!(task.paused_stash_sha, None);
         assert_eq!(task.paused_from_run, None);
+        assert_eq!(task.last_error, None);
+
+        let serialized_without_error = serde_json::to_value(&task).unwrap();
+        assert!(serialized_without_error.get("last_error").is_none());
+
+        let mut task_with_error = task.clone();
+        task_with_error.hold = true;
+        task_with_error.last_error = Some("Unknown profile 'bogus'".to_string());
+        let encoded_with_error = serde_json::to_string(&task_with_error).unwrap();
+        assert!(encoded_with_error.contains("\"last_error\":\"Unknown profile 'bogus'\""));
+        let decoded_with_error: QueuedTask = serde_json::from_str(&encoded_with_error).unwrap();
+        assert_eq!(decoded_with_error, task_with_error);
 
         let receipt_json = r#"{
             "schema_version": 1,

@@ -9043,6 +9043,7 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
         interactive: false,
         paused_stash_sha: None,
         paused_from_run: Some(first_run.run_id.clone()),
+        last_error: None,
     };
     env.store().write_task(&held_pause_task).unwrap();
     assert_eq!(env.store().list_tasks().unwrap().len(), 1);
@@ -9476,14 +9477,29 @@ git commit -q -m "Finish in-place handoff on syrah"
         interactive: false,
         paused_stash_sha: None,
         paused_from_run: None,
+        last_error: None,
     };
     env.store().write_task(&bad_task).unwrap();
 
-    env.cmd()
+    let tick_out = env
+        .cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .arg("tick")
         .assert()
-        .failure();
+        .success()
+        .get_output()
+        .clone();
+    let tick_stderr = String::from_utf8_lossy(&tick_out.stderr);
+    assert!(
+        tick_stderr.contains("placed on hold due to error"),
+        "expected error-hold warning on stderr, got: {tick_stderr}"
+    );
+    let held_bad_task = env.store().find_task(&bad_task.task_id).unwrap().unwrap();
+    assert!(held_bad_task.hold);
+    assert!(held_bad_task
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("nonexistent-base-ref")));
 
     let syrah_after_fail = list_worktrees(&env.git())
         .unwrap()

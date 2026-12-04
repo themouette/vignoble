@@ -1,7 +1,7 @@
 use crate::{
     commands::{
         exec, find_worktree_owned_by_run, is_receipt_process_alive,
-        reconcile_running_receipts_with_inline, ExecutionContext,
+        reconcile_running_receipts_with_inline, resume, ExecutionContext,
     },
     parcelle,
     store::{
@@ -13,15 +13,17 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use clap::Args;
+use cli_core::ui::AGENT_WARNING_SYMBOL;
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, get_agent_marker, is_main_worktree_pooled, is_worktree_dirty,
-        list_worktrees, lock_worktree, release_worktree_to_pool, restore_paused_worktree_snapshot,
-        unlock_worktree, worktree_head_sha,
+        apply_paused_worktree_snapshot, checkout_branch_in_worktree, clear_agent_marker,
+        delete_paused_worktree_ref, detach_worktree_head, get_agent_marker,
+        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree,
+        release_worktree_to_pool, set_agent_marker, unlock_worktree, worktree_head_sha,
     },
     WorktreeHead, WorktreeInfo,
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 
 #[derive(Args, Debug, Clone, Default)]
@@ -69,10 +71,11 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 break;
             }
 
-            let all_worktrees = list_worktrees(&ctx.git)?;
+            let mut all_worktrees = list_worktrees(&ctx.git)?;
             let mut free_ceps = find_free_ceps(ctx)?;
             let mut claimed_in_place: HashSet<String> = HashSet::new();
-            let mut reserved_branches: HashSet<String> = HashSet::new();
+            let mut reserved_affinity_branches: HashSet<String> = HashSet::new();
+            let mut active_branches: HashSet<String> = HashSet::new();
 
             let parent_receipts: Vec<Option<RunReceipt>> = tasks
                 .iter()
@@ -99,25 +102,29 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                                 .map(|p| p.branch.trim().to_string())
                                 .filter(|b| !b.is_empty())
                         })
+                        .or_else(|| {
+                            if !ctx.config.branch_template.contains("{run_id}") {
+                                let slug_source = task
+                                    .title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or(&task.prompt);
+                                let rendered = render_branch_template(
+                                    &ctx.config.branch_template,
+                                    "",
+                                    slug_source,
+                                    &current_user(),
+                                );
+                                Some(avoid_git_ref_prefix_collision(&ctx.git, &rendered))
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .collect();
 
-            let has_branch_collision = |branch: Option<&str>,
-                                        candidate_cep: &WorktreeInfo,
-                                        reserved: &HashSet<String>|
-             -> bool {
-                let Some(b) = branch else {
-                    return false;
-                };
-                if reserved.contains(b) {
-                    return true;
-                }
-                all_worktrees.iter().any(|wt| {
-                    wt.short_name != candidate_cep.short_name && wt.branch_name() == Some(b)
-                })
-            };
-
-            let mut assigned_ceps: Vec<Option<WorktreeInfo>> = vec![None; tasks.len()];
+            let mut affinity_ceps: Vec<Option<(WorktreeInfo, bool)>> = vec![None; tasks.len()];
 
             for idx in 0..tasks.len() {
                 if tasks[idx].continue_from.is_none() && tasks[idx].paused_from_run.is_none() {
@@ -132,12 +139,18 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                     if let Some(wt) = find_worktree_owned_by_run(&all_worktrees, parent)
                         .filter(|wt| !claimed_in_place.contains(&wt.short_name))
                     {
-                        if !has_branch_collision(branch, wt, &reserved_branches) {
+                        if !has_blocking_branch_collision(
+                            &ctx.git,
+                            &all_worktrees,
+                            branch,
+                            wt,
+                            &reserved_affinity_branches,
+                        ) {
                             claimed_in_place.insert(wt.short_name.clone());
                             if let Some(b) = branch {
-                                reserved_branches.insert(b.to_string());
+                                reserved_affinity_branches.insert(b.to_string());
                             }
-                            assigned_ceps[idx] = Some(wt.clone());
+                            affinity_ceps[idx] = Some((wt.clone(), false));
                             continue;
                         }
                     }
@@ -146,91 +159,168 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                 if let Some(pos) = free_ceps.iter().position(|wt| {
                     wt.short_name == parent.cep || (wt.is_main && parent.cep == "main")
                 }) {
-                    if !has_branch_collision(branch, &free_ceps[pos], &reserved_branches) {
+                    if !has_blocking_branch_collision(
+                        &ctx.git,
+                        &all_worktrees,
+                        branch,
+                        &free_ceps[pos],
+                        &reserved_affinity_branches,
+                    ) {
                         let wt = free_ceps.remove(pos);
                         if let Some(b) = branch {
-                            reserved_branches.insert(b.to_string());
+                            reserved_affinity_branches.insert(b.to_string());
                         }
-                        assigned_ceps[idx] = Some(wt);
+                        affinity_ceps[idx] = Some((wt, true));
                     }
-                }
-            }
-
-            for idx in 0..tasks.len() {
-                if assigned_ceps[idx].is_some() {
-                    continue;
-                }
-                if free_ceps.is_empty() {
-                    break;
-                }
-                let branch = known_branches[idx].as_deref();
-                let preferred_pos = branch
-                    .and_then(|b| {
-                        free_ceps.iter().position(|wt| {
-                            wt.branch_name() == Some(b)
-                                && !has_branch_collision(branch, wt, &reserved_branches)
-                        })
-                    })
-                    .or_else(|| {
-                        free_ceps
-                            .iter()
-                            .position(|wt| !has_branch_collision(branch, wt, &reserved_branches))
-                    });
-                if let Some(pos) = preferred_pos {
-                    let wt = free_ceps.remove(pos);
-                    if let Some(b) = branch {
-                        reserved_branches.insert(b.to_string());
-                    }
-                    assigned_ceps[idx] = Some(wt);
                 }
             }
 
             let mut started = Vec::new();
-            for (task, cep_opt) in tasks.into_iter().zip(assigned_ceps) {
-                let Some(cep) = cep_opt else {
-                    continue;
+            let mut indices_to_visit: VecDeque<usize> = (0..tasks.len()).collect();
+            let mut skipped_for_no_free_cep: Vec<usize> = Vec::new();
+
+            while let Some(idx) = indices_to_visit.pop_front() {
+                let task = &tasks[idx];
+                let branch = known_branches[idx].as_deref();
+
+                let (cep, from_free_pool) = if let Some((wt, from_pool)) = affinity_ceps[idx].take()
+                {
+                    if has_blocking_branch_collision(
+                        &ctx.git,
+                        &all_worktrees,
+                        branch,
+                        &wt,
+                        &active_branches,
+                    ) {
+                        if from_pool {
+                            return_cep_to_free_pool(&ctx.git, &mut free_ceps, wt);
+                            for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                indices_to_visit.push_front(skipped);
+                            }
+                        }
+                        continue;
+                    }
+                    (wt, from_pool)
+                } else {
+                    if free_ceps.is_empty() {
+                        skipped_for_no_free_cep.push(idx);
+                        continue;
+                    }
+                    let mut remaining_affinity_branches: HashSet<String> = active_branches.clone();
+                    for other_idx in &indices_to_visit {
+                        if affinity_ceps[*other_idx].is_some() {
+                            if let Some(ref b) = known_branches[*other_idx] {
+                                remaining_affinity_branches.insert(b.clone());
+                            }
+                        }
+                    }
+                    let preferred_pos = branch
+                        .and_then(|b| {
+                            free_ceps.iter().position(|wt| {
+                                wt.branch_name() == Some(b)
+                                    && !has_blocking_branch_collision(
+                                        &ctx.git,
+                                        &all_worktrees,
+                                        branch,
+                                        wt,
+                                        &remaining_affinity_branches,
+                                    )
+                            })
+                        })
+                        .or_else(|| {
+                            free_ceps.iter().position(|wt| {
+                                !has_blocking_branch_collision(
+                                    &ctx.git,
+                                    &all_worktrees,
+                                    branch,
+                                    wt,
+                                    &remaining_affinity_branches,
+                                )
+                            })
+                        });
+                    let Some(pos) = preferred_pos else {
+                        continue;
+                    };
+                    (free_ceps.remove(pos), true)
                 };
 
-                let receipt = claim_and_prepare(ctx, &task, &cep, inline, args.model.as_deref())?;
+                let claimed =
+                    match claim_and_prepare_task(ctx, task, &cep, inline, args.model.as_deref()) {
+                        Ok(claimed) => claimed,
+                        Err(err) => {
+                            hold_task_with_error(ctx, task, &err);
+                            all_worktrees = list_worktrees(&ctx.git)?;
+                            if from_free_pool {
+                                return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                                for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                    indices_to_visit.push_front(skipped);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+
                 if !inline {
                     let exe_path = env::current_exe()?;
-                    let spawn_res = if receipt.interactive {
+                    let spawn_res = if claimed.receipt.interactive {
                         tmux::spawn_detached_interactive_exec(
-                            &receipt.tmux_session,
+                            &claimed.receipt.tmux_session,
                             &cep.path,
                             &exe_path,
-                            &receipt.run_id,
+                            &claimed.receipt.run_id,
                             None,
                         )
                     } else {
                         tmux::spawn_detached_exec(
-                            &receipt.tmux_session,
+                            &claimed.receipt.tmux_session,
                             &cep.path,
                             &exe_path,
-                            &receipt.run_id,
+                            &claimed.receipt.run_id,
                         )
                     };
                     if let Err(err) = spawn_res {
-                        let mut failed = receipt.clone();
-                        failed.status = RunStatus::Failed;
-                        failed.finished_at = Some(now_iso8601_utc());
-                        failed.summary = Some(format!("Failed to start tmux session: {}", err));
-                        let _ = ctx.store.write_receipt(&failed);
-                        if let Some(ref prev_lock) = cep.locked {
-                            let _ = unlock_worktree(&ctx.git, &cep.path);
-                            let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));
-                        } else {
-                            let _ = release_worktree_to_pool(
-                                &ctx.git,
-                                &cep.path,
-                                &cep.short_name,
-                                false,
-                            );
+                        rollback_claimed_worktree(
+                            ctx,
+                            &cep,
+                            &claimed.receipt.run_id,
+                            claimed.prior_lock.as_deref(),
+                            claimed.applied_stash,
+                        );
+                        hold_task_with_error(ctx, task, &err);
+                        all_worktrees = list_worktrees(&ctx.git)?;
+                        if from_free_pool {
+                            return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                            for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                                indices_to_visit.push_front(skipped);
+                            }
                         }
-                        return Err(err);
+                        continue;
                     }
                 }
-                started.push(receipt.run_id);
+
+                if let Err(err) = commit_claimed_task(ctx, &claimed) {
+                    rollback_claimed_worktree(
+                        ctx,
+                        &cep,
+                        &claimed.receipt.run_id,
+                        claimed.prior_lock.as_deref(),
+                        claimed.applied_stash,
+                    );
+                    hold_task_with_error(ctx, task, &err);
+                    all_worktrees = list_worktrees(&ctx.git)?;
+                    if from_free_pool {
+                        return_cep_to_free_pool(&ctx.git, &mut free_ceps, cep);
+                        for skipped in skipped_for_no_free_cep.drain(..).rev() {
+                            indices_to_visit.push_front(skipped);
+                        }
+                    }
+                    continue;
+                }
+
+                active_branches.insert(claimed.receipt.branch.clone());
+                all_worktrees = list_worktrees(&ctx.git)?;
+                sync_free_ceps_with_worktrees(&mut free_ceps, &all_worktrees);
+                started.push(claimed.receipt.run_id);
                 if inline {
                     break;
                 }
@@ -300,6 +390,139 @@ pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>
     Ok(detached)
 }
 
+pub(crate) fn has_blocking_branch_collision(
+    git: &git_core::GitRunner,
+    worktrees: &[WorktreeInfo],
+    branch: Option<&str>,
+    candidate_cep: &WorktreeInfo,
+    reserved: &HashSet<String>,
+) -> bool {
+    let Some(b) = branch else {
+        return false;
+    };
+    if reserved.contains(b) {
+        return true;
+    }
+    for wt in worktrees {
+        if wt.path == candidate_cep.path || wt.short_name == candidate_cep.short_name {
+            continue;
+        }
+        if wt.branch_name() != Some(b) {
+            continue;
+        }
+        let can_auto_detach =
+            !wt.is_main && wt.locked.is_none() && !is_worktree_dirty(git, &wt.path).unwrap_or(true);
+        if !can_auto_detach {
+            return true;
+        }
+    }
+    false
+}
+
+fn hold_task_with_error(ctx: &ExecutionContext, task: &QueuedTask, err: &anyhow::Error) {
+    let mut held_task = task.clone();
+    held_task.hold = true;
+    held_task.last_error = Some(err.to_string());
+    if let Err(write_err) = ctx.store.write_task(&held_task) {
+        eprintln!(
+            "Warning: failed to persist error hold state for task '{}': {}",
+            task.task_id, write_err
+        );
+    }
+    eprintln!(
+        "Warning: task '{}' placed on hold due to error: {}",
+        task.task_id, err
+    );
+}
+
+fn return_cep_to_free_pool(
+    git: &git_core::GitRunner,
+    free_ceps: &mut Vec<WorktreeInfo>,
+    mut cep: WorktreeInfo,
+) {
+    if cep.locked.is_none() && !is_worktree_dirty(git, &cep.path).unwrap_or(true) {
+        if let Ok(worktrees) = list_worktrees(git) {
+            if let Some(updated) = worktrees.into_iter().find(|wt| wt.path == cep.path) {
+                if updated.locked.is_none() {
+                    free_ceps.insert(0, updated);
+                    return;
+                }
+            }
+        }
+        cep.head = WorktreeHead::Detached;
+        free_ceps.insert(0, cep);
+    }
+}
+
+fn sync_free_ceps_with_worktrees(free_ceps: &mut [WorktreeInfo], worktrees: &[WorktreeInfo]) {
+    for cep in free_ceps.iter_mut() {
+        if let Some(updated) = worktrees.iter().find(|wt| wt.path == cep.path) {
+            *cep = updated.clone();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimedTask {
+    pub receipt: RunReceipt,
+    pub task_id: String,
+    pub parent_id: Option<String>,
+    pub applied_stash: bool,
+    pub clear_parent_stash: bool,
+    pub prior_lock: Option<String>,
+}
+
+pub(crate) fn commit_claimed_task(ctx: &ExecutionContext, claimed: &ClaimedTask) -> Result<()> {
+    if claimed.clear_parent_stash {
+        if let Some(ref parent_id) = claimed.parent_id {
+            delete_paused_worktree_ref(&ctx.git, parent_id);
+            if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
+                if parent.paused_stash_sha.take().is_some() {
+                    let _ = ctx.store.write_receipt(&parent);
+                }
+            }
+        }
+    }
+    ctx.store.remove_task(&claimed.task_id)?;
+    Ok(())
+}
+
+pub(crate) fn rollback_claimed_worktree(
+    ctx: &ExecutionContext,
+    cep: &WorktreeInfo,
+    run_id: &str,
+    prior_lock: Option<&str>,
+    applied_stash: bool,
+) {
+    let _ = ctx.store.remove_receipt(run_id);
+    let wt_str = cep.path.to_string_lossy();
+    if let Some(prev_lock) = prior_lock {
+        if applied_stash {
+            let _ = ctx
+                .git
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = ctx.git.git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
+        }
+        if let Some(prev_branch) = cep.branch_name() {
+            let _ = checkout_branch_in_worktree(&ctx.git, &cep.path, prev_branch, false, None);
+        }
+        let _ = unlock_worktree(&ctx.git, &cep.path);
+        let _ = lock_worktree(&ctx.git, &cep.path, Some(prev_lock));
+        if is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(false) {
+            let _ = set_agent_marker(&ctx.git, &cep.short_name, AGENT_WARNING_SYMBOL);
+        }
+    } else {
+        if applied_stash || is_worktree_dirty(&ctx.git, &cep.path).unwrap_or(false) {
+            let _ = ctx
+                .git
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = ctx.git.git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
+        }
+        let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
+        let _ = clear_agent_marker(&ctx.git, &cep.short_name);
+    }
+}
+
 pub(crate) fn claim_and_prepare(
     ctx: &ExecutionContext,
     task: &QueuedTask,
@@ -307,6 +530,18 @@ pub(crate) fn claim_and_prepare(
     inline: bool,
     cli_model: Option<&str>,
 ) -> Result<RunReceipt> {
+    let claimed = claim_and_prepare_task(ctx, task, cep, inline, cli_model)?;
+    commit_claimed_task(ctx, &claimed)?;
+    Ok(claimed.receipt)
+}
+
+pub(crate) fn claim_and_prepare_task(
+    ctx: &ExecutionContext,
+    task: &QueuedTask,
+    cep: &WorktreeInfo,
+    inline: bool,
+    cli_model: Option<&str>,
+) -> Result<ClaimedTask> {
     let profile_name = match task
         .profile
         .as_deref()
@@ -338,7 +573,7 @@ pub(crate) fn claim_and_prepare(
         );
     }
 
-    let mut parent_receipt = task
+    let parent_receipt = task
         .continue_from
         .as_deref()
         .or(task.paused_from_run.as_deref())
@@ -382,49 +617,104 @@ pub(crate) fn claim_and_prepare(
     };
 
     let prior_lock = cep.locked.clone();
+    let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
+    let branch_exists = ctx.git.branch_exists(&branch, None);
+    let start_point = match parent_receipt.as_ref() {
+        Some(parent) if task.base.is_none() || task.base == parent.base => {
+            Some(resume::resolve_resume_commit_ref(&ctx.git, parent))
+        }
+        _ => base.clone(),
+    };
+
+    if !already_on_branch && !branch_exists {
+        if let Some(ref start_ref) = start_point {
+            let commit_spec = format!("{start_ref}^{{commit}}");
+            if ctx
+                .git
+                .git(&["rev-parse", "--verify", "--quiet", &commit_spec])
+                .is_err()
+            {
+                bail!(
+                    "Base ref '{}' does not resolve to a valid commit.",
+                    start_ref
+                );
+            }
+        }
+    }
+
+    let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
+    let log_path = ctx.store.log_path(&run_id);
+    let session_path = ctx.store.session_path(&run_id);
+    if let Some(ref parent) = parent_receipt {
+        if let Err(err) = crate::agent::copy_or_migrate_session_for_continuation(
+            &ctx.config,
+            parent,
+            &session_path,
+            &cep.path,
+        )
+        .with_context(|| {
+            format!(
+                "Failed to copy or migrate parent session for '{}' to {}",
+                parent.run_id,
+                session_path.display()
+            )
+        }) {
+            let _ = ctx.store.remove_receipt(&run_id);
+            return Err(err);
+        }
+    }
+
     let lock_reason = format!("saisonnier:{} ({})", run_id, branch);
     if prior_lock.is_some() {
-        unlock_worktree(&ctx.git, &cep.path)?;
+        if let Err(err) = unlock_worktree(&ctx.git, &cep.path) {
+            let _ = ctx.store.remove_receipt(&run_id);
+            return Err(err.into());
+        }
     }
     if let Err(err) = lock_worktree(&ctx.git, &cep.path, Some(&lock_reason)) {
         if let Some(ref prev) = prior_lock {
             let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
         }
+        let _ = ctx.store.remove_receipt(&run_id);
         return Err(err.into());
     }
 
+    let mut applied_stash = false;
+    let mut clear_parent_stash = false;
+    let stash_parent_id = task
+        .paused_from_run
+        .as_deref()
+        .or(task.continue_from.as_deref())
+        .or_else(|| parent_receipt.as_ref().map(|p| p.run_id.as_str()))
+        .map(str::to_string);
+
     let prep_result: Result<RunReceipt> = (|| {
-        let already_on_branch = prior_lock.is_some() && cep.branch_name() == Some(branch.as_str());
         if !already_on_branch {
-            let branch_exists = ctx.git.branch_exists(&branch, None);
+            if branch_exists {
+                if let Ok(worktrees) = list_worktrees(&ctx.git) {
+                    for holder in worktrees {
+                        if holder.path != cep.path
+                            && holder.short_name != cep.short_name
+                            && holder.branch_name() == Some(branch.as_str())
+                            && !holder.is_main
+                            && holder.locked.is_none()
+                            && !is_worktree_dirty(&ctx.git, &holder.path).unwrap_or(true)
+                        {
+                            detach_worktree_head(&ctx.git, &holder.path)?;
+                        }
+                    }
+                }
+            }
             checkout_branch_in_worktree(
                 &ctx.git,
                 &cep.path,
                 &branch,
                 !branch_exists,
-                base.as_deref(),
+                start_point.as_deref(),
             )?;
         }
 
         let start_sha = worktree_head_sha(&ctx.git, &cep.path)?;
-        let prompt_file = ctx.store.write_prompt(&run_id, &task.prompt)?;
-        let log_path = ctx.store.log_path(&run_id);
-        let session_path = ctx.store.session_path(&run_id);
-        if let Some(ref parent) = parent_receipt {
-            crate::agent::copy_or_migrate_session_for_continuation(
-                &ctx.config,
-                parent,
-                &session_path,
-                &cep.path,
-            )
-            .with_context(|| {
-                format!(
-                    "Failed to copy or migrate parent session for '{}' to {}",
-                    parent.run_id,
-                    session_path.display()
-                )
-            })?;
-        }
 
         if task.paused_stash_sha.is_some()
             || task.paused_from_run.is_some()
@@ -432,28 +722,16 @@ pub(crate) fn claim_and_prepare(
                 .as_ref()
                 .is_some_and(|p| p.paused_stash_sha.is_some())
         {
-            if let Some(parent_id) = task
-                .paused_from_run
-                .as_deref()
-                .or(task.continue_from.as_deref())
-                .or_else(|| parent_receipt.as_ref().map(|p| p.run_id.as_str()))
-            {
+            if let Some(ref parent_id) = stash_parent_id {
                 let stash_sha = task.paused_stash_sha.as_deref().or_else(|| {
                     parent_receipt
                         .as_ref()
                         .and_then(|p| p.paused_stash_sha.as_deref())
                 });
-                match restore_paused_worktree_snapshot(&ctx.git, &cep.path, parent_id, stash_sha) {
-                    Ok(_) => {
-                        if let Some(ref mut parent) = parent_receipt {
-                            if parent.paused_stash_sha.take().is_some() {
-                                let _ = ctx.store.write_receipt(parent);
-                            }
-                        } else if let Ok(mut parent) = ctx.store.read_receipt(parent_id) {
-                            if parent.paused_stash_sha.take().is_some() {
-                                let _ = ctx.store.write_receipt(&parent);
-                            }
-                        }
+                match apply_paused_worktree_snapshot(&ctx.git, &cep.path, parent_id, stash_sha) {
+                    Ok(applied) => {
+                        applied_stash = applied;
+                        clear_parent_stash = true;
                     }
                     Err(err) => {
                         eprintln!(
@@ -508,22 +786,26 @@ pub(crate) fn claim_and_prepare(
         };
 
         ctx.store.write_receipt(&receipt)?;
-        ctx.store.remove_task(&task.task_id)?;
 
         Ok(receipt)
     })();
 
-    if let Err(err) = prep_result {
-        if let Some(ref prev) = prior_lock {
-            let _ = unlock_worktree(&ctx.git, &cep.path);
-            let _ = lock_worktree(&ctx.git, &cep.path, Some(prev));
-        } else {
-            let _ = release_worktree_to_pool(&ctx.git, &cep.path, &cep.short_name, false);
+    let receipt = match prep_result {
+        Ok(receipt) => receipt,
+        Err(err) => {
+            rollback_claimed_worktree(ctx, cep, &run_id, prior_lock.as_deref(), applied_stash);
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
-    prep_result
+    Ok(ClaimedTask {
+        receipt,
+        task_id: task.task_id.clone(),
+        parent_id: stash_parent_id,
+        applied_stash,
+        clear_parent_stash,
+        prior_lock,
+    })
 }
 
 /// If a branch prefix `a/b` already exists as a local branch ref (`refs/heads/a/b`),
@@ -547,5 +829,454 @@ fn avoid_git_ref_prefix_collision(git: &git_core::GitRunner, candidate: &str) ->
             }
             None => return current,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CommandSpec, EffectiveConfig, ProfileConfig};
+    use crate::store::VignobleStore;
+    use git_core::worktree::{
+        add_worktree_branch, add_worktree_detached, snapshot_and_clean_worktree,
+    };
+    use git_core::GitRunner;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn setup_test_context() -> (tempfile::TempDir, PathBuf, ExecutionContext) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+        git.git(&["config", "user.email", "test@example.com"])
+            .unwrap();
+        git.git(&["config", "user.name", "Test User"]).unwrap();
+        git.git(&["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(repo_dir.join("README.md"), "initial\n").unwrap();
+        git.git(&["add", "README.md"]).unwrap();
+        git.git(&["commit", "-m", "initial"]).unwrap();
+
+        let store = VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut config = EffectiveConfig {
+            default_profile: Some("test-fast".to_string()),
+            ..EffectiveConfig::default()
+        };
+        config.profiles.insert(
+            "test-fast".to_string(),
+            ProfileConfig {
+                run: Some(CommandSpec::Shell("echo ok".to_string())),
+                ..ProfileConfig::default()
+            },
+        );
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root: repo_dir.clone(),
+            repo_name: "my-repo".to_string(),
+            store,
+            config,
+        };
+        (tmp, repo_dir, ctx)
+    }
+
+    fn make_receipt(
+        store: &VignobleStore,
+        run_id: &str,
+        cep: &str,
+        branch: &str,
+        status: RunStatus,
+    ) -> RunReceipt {
+        RunReceipt {
+            prompt_file: store.prompt_path(run_id),
+            log_path: store.log_path(run_id),
+            session_path: store.session_path(run_id),
+            ..RunReceipt::sample_for_test(run_id, cep, branch, status)
+        }
+    }
+
+    #[test]
+    fn test_tick_defers_transient_branch_collisions_and_runs_subsequent_ready_tasks() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_detached(&ctx.git, &syrah_dir, Some("main")).unwrap();
+
+        let merlot_dir = tmp.path().join("merlot");
+        add_worktree_branch(&ctx.git, &merlot_dir, "feat/locked", true, Some("main")).unwrap();
+        lock_worktree(&ctx.git, &merlot_dir, Some("manual-lock")).unwrap();
+
+        let pinot_dir = tmp.path().join("pinot");
+        add_worktree_branch(&ctx.git, &pinot_dir, "feat/dirty", true, Some("main")).unwrap();
+        fs::write(pinot_dir.join("dirty.txt"), "dirty\n").unwrap();
+
+        let t_locked = QueuedTask {
+            branch: Some("feat/locked".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0001-locked", "Task on locked branch")
+        };
+        let t_dirty = QueuedTask {
+            branch: Some("feat/dirty".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-dirty", "Task on dirty branch")
+        };
+        let t_main = QueuedTask {
+            branch: Some("main".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0003-main", "Task on main branch")
+        };
+        let t_ready = QueuedTask {
+            branch: Some("feat/ready".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0004-ready", "Task on free branch")
+        };
+        for task in [&t_locked, &t_dirty, &t_main, &t_ready] {
+            ctx.store.write_task(task).unwrap();
+        }
+
+        execute(
+            &ctx,
+            &TickArgs {
+                inline: true,
+                ..TickArgs::default()
+            },
+        )
+        .unwrap();
+
+        for deferred_id in [&t_locked.task_id, &t_dirty.task_id, &t_main.task_id] {
+            let task = ctx.store.find_task(deferred_id).unwrap().unwrap();
+            assert!(!task.hold);
+            assert_eq!(task.last_error, None);
+        }
+        assert!(ctx.store.find_task(&t_ready.task_id).unwrap().is_none());
+        let receipt = ctx
+            .store
+            .find_receipt_by_task_id(&t_ready.task_id)
+            .unwrap()
+            .expect("expected receipt for ready task");
+        assert_eq!(receipt.branch, "feat/ready");
+    }
+
+    #[test]
+    fn test_tick_auto_detaches_clean_unlocked_linked_cep_holding_target_branch() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_detached(&ctx.git, &syrah_dir, Some("main")).unwrap();
+
+        let merlot_dir = tmp.path().join("merlot");
+        add_worktree_branch(&ctx.git, &merlot_dir, "feat/shared", true, Some("main")).unwrap();
+
+        let worktrees = list_worktrees(&ctx.git).unwrap();
+        let syrah_wt = worktrees
+            .iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap()
+            .clone();
+        assert!(!has_blocking_branch_collision(
+            &ctx.git,
+            &worktrees,
+            Some("feat/shared"),
+            &syrah_wt,
+            &HashSet::new(),
+        ));
+
+        let task = QueuedTask {
+            branch: Some("feat/shared".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0001-shared", "Claim shared branch")
+        };
+        ctx.store.write_task(&task).unwrap();
+
+        let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
+        commit_claimed_task(&ctx, &claimed).unwrap();
+
+        let after_worktrees = list_worktrees(&ctx.git).unwrap();
+        let merlot_after = after_worktrees
+            .iter()
+            .find(|wt| wt.short_name == "merlot")
+            .unwrap();
+        let syrah_after = after_worktrees
+            .iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        assert_eq!(merlot_after.head, WorktreeHead::Detached);
+        assert_eq!(syrah_after.branch_name(), Some("feat/shared"));
+    }
+
+    #[test]
+    fn test_claim_and_prepare_recreates_deleted_continuation_branch_at_parent_end_sha() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+        let base_sha = ctx.git.git(&["rev-parse", "main"]).unwrap();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/cont", true, Some("main")).unwrap();
+        fs::write(syrah_dir.join("feature.txt"), "parent commit work\n").unwrap();
+        let syrah_str = syrah_dir.to_string_lossy();
+        ctx.git
+            .git(&["-C", syrah_str.as_ref(), "add", "feature.txt"])
+            .unwrap();
+        ctx.git
+            .git(&["-C", syrah_str.as_ref(), "commit", "-m", "parent commit"])
+            .unwrap();
+        let end_sha = worktree_head_sha(&ctx.git, &syrah_dir).unwrap();
+        assert_ne!(end_sha, base_sha);
+
+        detach_worktree_head(&ctx.git, &syrah_dir).unwrap();
+        ctx.git.git(&["branch", "-D", "feat/cont"]).unwrap();
+        assert!(!ctx.git.branch_exists("feat/cont", None));
+
+        let parent_id = "20261202-0001-parent";
+        let mut parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/cont",
+            RunStatus::Completed,
+        );
+        parent_receipt.base = Some("main".to_string());
+        parent_receipt.start_sha = base_sha;
+        parent_receipt.end_sha = Some(end_sha.clone());
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let cont_task = QueuedTask {
+            branch: Some("feat/cont".to_string()),
+            base: Some("main".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-cont", "Continue parent work")
+        };
+        ctx.store.write_task(&cont_task).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        let claimed = claim_and_prepare_task(&ctx, &cont_task, &syrah_wt, true, None).unwrap();
+        assert_eq!(claimed.receipt.branch, "feat/cont");
+        assert_eq!(claimed.receipt.start_sha, end_sha);
+        assert_eq!(ctx.git.git(&["rev-parse", "feat/cont"]).unwrap(), end_sha);
+    }
+
+    #[test]
+    fn test_tick_holds_failing_task_preserves_paused_stash_and_continues_loop() {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/paused", true, Some("main")).unwrap();
+        fs::write(syrah_dir.join("README.md"), "paused tracked edit\n").unwrap();
+        fs::write(syrah_dir.join("wip.txt"), "paused untracked file\n").unwrap();
+
+        let parent_id = "20261202-0001-paused";
+        let stash_sha = snapshot_and_clean_worktree(&ctx.git, &syrah_dir, parent_id)
+            .unwrap()
+            .expect("expected paused stash sha");
+        detach_worktree_head(&ctx.git, &syrah_dir).unwrap();
+
+        let mut parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/paused",
+            RunStatus::Paused,
+        );
+        parent_receipt.paused_stash_sha = Some(stash_sha.clone());
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+
+        let rollback_task = QueuedTask {
+            branch: Some("feat/paused".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            paused_from_run: Some(parent_id.to_string()),
+            paused_stash_sha: Some(stash_sha.clone()),
+            ..QueuedTask::sample_for_test("20261202-0002-rollback", "Resume paused work")
+        };
+        ctx.store.write_task(&rollback_task).unwrap();
+
+        let claimed = claim_and_prepare_task(&ctx, &rollback_task, &syrah_wt, true, None).unwrap();
+        assert!(claimed.applied_stash);
+        assert!(is_worktree_dirty(&ctx.git, &syrah_dir).unwrap());
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+
+        rollback_claimed_worktree(
+            &ctx,
+            &syrah_wt,
+            &claimed.receipt.run_id,
+            claimed.prior_lock.as_deref(),
+            claimed.applied_stash,
+        );
+        assert!(!is_worktree_dirty(&ctx.git, &syrah_dir).unwrap());
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+        assert_eq!(
+            ctx.store
+                .read_receipt(parent_id)
+                .unwrap()
+                .paused_stash_sha
+                .as_deref(),
+            Some(stash_sha.as_str())
+        );
+        ctx.store.remove_task(&rollback_task.task_id).unwrap();
+
+        let t_bad_profile = QueuedTask {
+            branch: Some("feat/paused".to_string()),
+            profile: Some("unknown-profile".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            paused_from_run: Some(parent_id.to_string()),
+            paused_stash_sha: Some(stash_sha.clone()),
+            ..QueuedTask::sample_for_test("20261202-0003-bad-profile", "Fail on unknown profile")
+        };
+        let t_bad_base = QueuedTask {
+            branch: Some("feat/new-branch".to_string()),
+            base: Some("refs/heads/nonexistent-base".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0004-bad-base", "Fail on missing base")
+        };
+        let t_good = QueuedTask {
+            branch: Some("feat/good".to_string()),
+            ..QueuedTask::sample_for_test("20261202-0005-good", "Succeed after failures")
+        };
+        for task in [&t_bad_profile, &t_bad_base, &t_good] {
+            ctx.store.write_task(task).unwrap();
+        }
+
+        execute(
+            &ctx,
+            &TickArgs {
+                inline: true,
+                ..TickArgs::default()
+            },
+        )
+        .unwrap();
+
+        let held_profile = ctx
+            .store
+            .find_task(&t_bad_profile.task_id)
+            .unwrap()
+            .unwrap();
+        assert!(held_profile.hold);
+        assert!(held_profile
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Unknown profile 'unknown-profile'")));
+
+        let held_base = ctx.store.find_task(&t_bad_base.task_id).unwrap().unwrap();
+        assert!(held_base.hold);
+        assert!(held_base
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("does not resolve to a valid commit")));
+
+        assert_eq!(
+            ctx.git
+                .git(&[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/vignoble/paused/{}", parent_id)
+                ])
+                .unwrap(),
+            stash_sha
+        );
+        assert!(ctx.store.find_task(&t_good.task_id).unwrap().is_none());
+        let good_receipt = ctx
+            .store
+            .find_receipt_by_task_id(&t_good.task_id)
+            .unwrap()
+            .expect("expected receipt for good task");
+        assert_eq!(good_receipt.status, RunStatus::NoChanges);
+    }
+
+    #[test]
+    fn test_rollback_claimed_worktree_in_place_handoff_restores_prior_lock_and_preserves_dirty_files(
+    ) {
+        let (tmp, _repo_dir, ctx) = setup_test_context();
+
+        let syrah_dir = tmp.path().join("syrah");
+        add_worktree_branch(&ctx.git, &syrah_dir, "feat/in-place", true, Some("main")).unwrap();
+        let parent_id = "20261202-0001-inplace";
+        let prior_lock_reason = format!("saisonnier:{} (feat/in-place)", parent_id);
+        lock_worktree(&ctx.git, &syrah_dir, Some(&prior_lock_reason)).unwrap();
+
+        fs::write(syrah_dir.join("README.md"), "parent dirty tracked\n").unwrap();
+        fs::write(syrah_dir.join("untracked.txt"), "parent dirty untracked\n").unwrap();
+
+        let parent_receipt = make_receipt(
+            &ctx.store,
+            parent_id,
+            "syrah",
+            "feat/in-place",
+            RunStatus::Dirty,
+        );
+        ctx.store.write_receipt(&parent_receipt).unwrap();
+
+        let task = QueuedTask {
+            branch: Some("feat/in-place".to_string()),
+            continue_from: Some(parent_id.to_string()),
+            ..QueuedTask::sample_for_test("20261202-0002-child", "Continue in-place")
+        };
+        ctx.store.write_task(&task).unwrap();
+
+        let syrah_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
+        assert!(!claimed.applied_stash);
+        assert_eq!(
+            claimed.prior_lock.as_deref(),
+            Some(prior_lock_reason.as_str())
+        );
+
+        rollback_claimed_worktree(
+            &ctx,
+            &syrah_wt,
+            &claimed.receipt.run_id,
+            claimed.prior_lock.as_deref(),
+            claimed.applied_stash,
+        );
+
+        let after_wt = list_worktrees(&ctx.git)
+            .unwrap()
+            .into_iter()
+            .find(|wt| wt.short_name == "syrah")
+            .unwrap();
+        assert_eq!(after_wt.locked.as_deref(), Some(prior_lock_reason.as_str()));
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join("README.md")).unwrap(),
+            "parent dirty tracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(syrah_dir.join("untracked.txt")).unwrap(),
+            "parent dirty untracked\n"
+        );
+        assert_eq!(
+            get_agent_marker(&ctx.git, "syrah").as_deref(),
+            Some(AGENT_WARNING_SYMBOL)
+        );
+        assert!(ctx
+            .store
+            .find_receipt(&claimed.receipt.run_id)
+            .unwrap()
+            .is_none());
     }
 }

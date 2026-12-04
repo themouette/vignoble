@@ -302,6 +302,7 @@ pub fn execute(ctx: &ExecutionContext, args: &EditArgs) -> Result<()> {
                 } else if args.unhold {
                     task.hold = false;
                 }
+                task.last_error = None;
 
                 ctx.store.write_task(&task)?;
                 println!(
@@ -549,6 +550,7 @@ pub fn parse_editor_buffer(task: &mut QueuedTask, content: &str) -> Result<()> {
     }
 
     task.prompt = prompt_body.to_string();
+    task.last_error = None;
     Ok(())
 }
 
@@ -668,5 +670,55 @@ Updated body line
             task.prompt,
             "# Markdown Heading Preserved\nUpdated body line\n"
         );
+    }
+
+    #[test]
+    fn test_edit_clears_last_error_on_editor_parse_and_flag_execute() {
+        let mut task = sample_task();
+        task.hold = true;
+        task.last_error =
+            Some("Base ref 'missing' does not resolve to a valid commit.".to_string());
+        let rendered = render_editor_buffer(&task);
+        parse_editor_buffer(&mut task, &rendered).unwrap();
+        assert_eq!(task.last_error, None);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let store =
+            crate::store::VignobleStore::from_git_common_dir(&git.git_common_dir().unwrap());
+        store.ensure_dirs().unwrap();
+
+        let mut stored_task = sample_task();
+        stored_task.hold = true;
+        stored_task.last_error = Some("Unknown profile 'bogus'".to_string());
+        store.write_task(&stored_task).unwrap();
+
+        let ctx = ExecutionContext {
+            git,
+            main_repo_root: repo_dir,
+            repo_name: "my-repo".to_string(),
+            store: store.clone(),
+            config: crate::config::EffectiveConfig::default(),
+        };
+
+        execute(
+            &ctx,
+            &EditArgs {
+                id: Some(stored_task.task_id.clone()),
+                base: Some("main".to_string()),
+                no_tick: true,
+                ..EditArgs::default()
+            },
+        )
+        .unwrap();
+
+        let updated = store.find_task(&stored_task.task_id).unwrap().unwrap();
+        assert_eq!(updated.base.as_deref(), Some("main"));
+        assert!(updated.hold);
+        assert_eq!(updated.last_error, None);
     }
 }

@@ -257,6 +257,7 @@ pub fn execute_with_options(
         interactive: false,
         paused_stash_sha,
         paused_from_run: None,
+        last_error: None,
     };
 
     {

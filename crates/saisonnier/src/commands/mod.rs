@@ -2074,15 +2074,43 @@ mod tests {
         );
 
         // syrah is still locked by rebase_run_id, so resume must fall back to merlot.
+        let prev_paused_snapshot = paused_for_resume.clone();
         let worktrees = list_worktrees(&git).unwrap();
-        let claimed_cep = resume::select_or_claim_cep_for_resume(
+        let claimed = resume::select_or_claim_cep_for_resume(
             &ctx,
             &worktrees,
             &mut paused_for_resume,
             &resume::ResumeBranchOptions::default(),
         )
         .unwrap();
-        assert_eq!(claimed_cep.short_name, "merlot");
+        assert_eq!(claimed.cep.short_name, "merlot");
+        assert!(claimed.applied_stash);
+        assert!(paused_for_resume.paused_stash_sha.is_some());
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+
+        // Rolling back a failed resume spawn cleans the applied stash on merlot, releases merlot,
+        // and preserves the paused stash ref and held QueuedTask.
+        resume::rollback_failed_resume_spawn(&ctx, &prev_paused_snapshot, &claimed);
+        assert!(!git_core::worktree::is_worktree_dirty(&git, &merlot_dir).unwrap());
+        assert!(!merlot_dir.join("untracked.txt").exists());
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        assert!(store
+            .read_receipt(run_id)
+            .unwrap()
+            .paused_stash_sha
+            .is_some());
+
+        let worktrees = list_worktrees(&git).unwrap();
+        let claimed = resume::select_or_claim_cep_for_resume(
+            &ctx,
+            &worktrees,
+            &mut paused_for_resume,
+            &resume::ResumeBranchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(claimed.cep.short_name, "merlot");
+        assert!(claimed.applied_stash);
+        resume::commit_resume_claim(&ctx, &mut paused_for_resume, &claimed).unwrap();
         assert_eq!(paused_for_resume.paused_stash_sha, None);
         assert_eq!(
             fs::read_to_string(merlot_dir.join("README.md")).unwrap(),
