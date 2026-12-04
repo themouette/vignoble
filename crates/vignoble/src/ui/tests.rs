@@ -192,6 +192,17 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("log-subagent-block"));
     assert!(js_bundle.contains("log-subagent-summary"));
     assert!(js_bundle.contains("log-subagent-body"));
+    assert!(js_bundle.contains("All Turns (Cumulative)"));
+    assert!(js_bundle.contains("Queued Follow-up"));
+    assert!(js_bundle.contains("turn-selector-bar"));
+    assert!(js_bundle.contains("turn-selector-pill"));
+    assert!(js_bundle.contains("turn-count-badge"));
+    assert!(js_bundle.contains("followup-badge"));
+    assert!(js_bundle.contains("pending-followup-banner"));
+    assert!(js_bundle.contains("Follow-up needs fix"));
+    assert!(js_bundle.contains("Follow-up held"));
+    assert!(js_bundle.contains("Follow-up queued"));
+    assert!(js_bundle.contains("--turn "));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -208,6 +219,11 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".log-subagent-block"));
     assert!(css_bundle.contains(".log-subagent-summary"));
     assert!(css_bundle.contains(".log-subagent-body"));
+    assert!(css_bundle.contains(".turn-selector-bar"));
+    assert!(css_bundle.contains(".turn-selector-pill"));
+    assert!(css_bundle.contains(".turn-count-badge"));
+    assert!(css_bundle.contains(".followup-badge"));
+    assert!(css_bundle.contains(".pending-followup-banner"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
@@ -402,6 +418,16 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     );
     assert_eq!(detail_json["commits"].as_array().unwrap().len(), 1);
     assert!(detail_json["diff"]
+        .as_str()
+        .unwrap()
+        .contains("ran Edited prompt from UI"));
+    assert!(detail_json["pending_task"].is_null());
+    let detail_turns = detail_json["turns"].as_array().unwrap();
+    assert_eq!(detail_turns.len(), 1);
+    assert_eq!(detail_turns[0]["index"], 1);
+    assert_eq!(detail_turns[0]["prompt"], "Edited prompt from UI");
+    assert_eq!(detail_turns[0]["commits"].as_array().unwrap().len(), 1);
+    assert!(detail_turns[0]["diff"]
         .as_str()
         .unwrap()
         .contains("ran Edited prompt from UI"));
@@ -620,6 +646,12 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         })),
     );
     assert_eq!(fu_code, 200, "followup resume failed: {}", fu_body);
+    let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
+    assert!(fu_json["state"]["queued"].as_array().unwrap().is_empty());
+    assert_eq!(
+        fu_json["state"]["recent"][0]["pending_task"]["prompt"],
+        "Follow up on branch"
+    );
 
     // Because syrah is claimed by the earlier resume, enqueueing while busy keeps the follow-up in queue
     // if no free cep exists, or starts it if syrah was released. Ensure queue is drained cleanly.
@@ -640,6 +672,26 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
         Some(&json!({ "inline": true })),
     );
     assert_eq!(drain_code, 200);
+
+    let (multi_detail_code, multi_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("test-secret-token"),
+        None,
+    );
+    assert_eq!(multi_detail_code, 200);
+    let multi_detail_json: Value = serde_json::from_str(&multi_detail_body).unwrap();
+    assert!(multi_detail_json["pending_task"].is_null());
+    let multi_turns = multi_detail_json["turns"].as_array().unwrap();
+    assert!(multi_turns.len() >= 2);
+    let last_turn = multi_turns.last().unwrap();
+    assert_eq!(last_turn["prompt"], "Follow up on branch");
+    assert_eq!(last_turn["commits"].as_array().unwrap().len(), 1);
+    assert!(last_turn["diff"]
+        .as_str()
+        .unwrap()
+        .contains("ran Follow up on branch"));
 
     // 8. Clean finished runs.
     let (clean_code, clean_body) = http_call(
@@ -876,7 +928,9 @@ git commit -m "Labeled worker commit"
     );
     assert_eq!(fu_code, 200, "followup failed: {}", fu_body);
     let fu_json: Value = serde_json::from_str(&fu_body).unwrap();
-    let followup_task = &fu_json["state"]["queued"][0];
+    assert!(fu_json["state"]["queued"].as_array().unwrap().is_empty());
+    assert_eq!(fu_json["state"]["recent"][0]["turn_count"], 1);
+    let followup_task = &fu_json["state"]["recent"][0]["pending_task"];
     assert_eq!(followup_task["branch"], "feat/auth");
     assert_eq!(followup_task["title"], "OAuth PKCE Flow");
     assert_eq!(followup_task["continue_from"], json!(run_id));
@@ -888,6 +942,25 @@ git commit -m "Labeled worker commit"
             "stage": ["review"]
         })
     );
+
+    let (pending_detail_code, pending_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("label-test-token"),
+        None,
+    );
+    assert_eq!(pending_detail_code, 200);
+    let pending_detail_json: Value = serde_json::from_str(&pending_detail_body).unwrap();
+    assert_eq!(
+        pending_detail_json["pending_task"]["task_id"],
+        followup_task["task_id"]
+    );
+    assert_eq!(
+        pending_detail_json["pending_task"]["prompt"],
+        "Add OAuth PKCE test coverage"
+    );
+    assert_eq!(pending_detail_json["turns"].as_array().unwrap().len(), 1);
 
     // 6. Execute tick inline for the same-branch follow-up task and verify it reopens the parent run in place.
     let (fu_tick_code, fu_tick_body) = http_call(
@@ -903,7 +976,37 @@ git commit -m "Labeled worker commit"
     assert_eq!(recent_runs.len(), 1);
     let parent_run = &recent_runs[0];
     assert_eq!(parent_run["run_id"], json!(run_id));
+    assert_eq!(parent_run["turn_count"], 2);
+    assert!(parent_run["pending_task"].is_null());
     assert_eq!(parent_run["turns"].as_array().unwrap().len(), 2);
+
+    let (turn2_detail_code, turn2_detail_body) = http_call(
+        port,
+        "GET",
+        &format!("/api/runs/{}", run_id),
+        Some("label-test-token"),
+        None,
+    );
+    assert_eq!(turn2_detail_code, 200);
+    let turn2_detail_json: Value = serde_json::from_str(&turn2_detail_body).unwrap();
+    assert!(turn2_detail_json["pending_task"].is_null());
+    assert_eq!(turn2_detail_json["commits"].as_array().unwrap().len(), 2);
+    let turns_detail = turn2_detail_json["turns"].as_array().unwrap();
+    assert_eq!(turns_detail.len(), 2);
+    assert_eq!(turns_detail[0]["index"], 1);
+    assert_eq!(turns_detail[0]["prompt"], "Build auth feature");
+    assert_eq!(turns_detail[0]["commits"].as_array().unwrap().len(), 1);
+    assert!(turns_detail[0]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("feature:auth"));
+    assert_eq!(turns_detail[1]["index"], 2);
+    assert_eq!(turns_detail[1]["prompt"], "Add OAuth PKCE test coverage");
+    assert_eq!(turns_detail[1]["commits"].as_array().unwrap().len(), 1);
+    assert!(turns_detail[1]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("stage:review"));
 
     let parent_session_path = PathBuf::from(parent_run["session_path"].as_str().unwrap());
     let parent_session = fs::read_to_string(&parent_session_path).unwrap();
@@ -929,7 +1032,11 @@ git commit -m "Labeled worker commit"
         fork_enq_body
     );
     let fork_enq_json: Value = serde_json::from_str(&fork_enq_body).unwrap();
-    let fork_task_id = fork_enq_json["state"]["queued"][0]["task_id"]
+    assert!(fork_enq_json["state"]["queued"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let fork_task_id = fork_enq_json["state"]["recent"][0]["pending_task"]["task_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -944,6 +1051,16 @@ git commit -m "Labeled worker commit"
         fork_patch_code, 200,
         "cross-branch task patch failed: {}",
         fork_patch_body
+    );
+    let fork_patch_json: Value = serde_json::from_str(&fork_patch_body).unwrap();
+    assert!(fork_patch_json["state"]["recent"][0]["pending_task"].is_null());
+    assert_eq!(
+        fork_patch_json["state"]["queued"][0]["task_id"],
+        json!(fork_task_id)
+    );
+    assert_eq!(
+        fork_patch_json["state"]["queued"][0]["branch"],
+        "feat/auth-mobile"
     );
     let (fork_code, fork_body) = http_call(
         port,
@@ -2224,6 +2341,10 @@ echo "uncommitted worker edit" >> README.md
         .as_str()
         .unwrap()
         .contains("uncommitted worker edit"));
+    assert!(detail_json["turns"][0]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("uncommitted worker edit"));
     assert_eq!(fs::read(&index_lock).unwrap(), b"active-index-lock");
 }
 
@@ -2397,11 +2518,12 @@ git commit -q -m "Worker commit"
         .is_some());
 
     let queued = hold_json["state"]["queued"].as_array().unwrap();
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0]["hold"], json!(true));
-    assert_eq!(queued[0]["paused_from_run"], json!(run_id));
-    assert_eq!(queued[0]["continue_from"], json!(run_id));
-    assert_eq!(queued[0]["branch"], json!("feat/pause-ui"));
+    assert_eq!(queued.len(), 0);
+    let held_pending = &hold_json["state"]["recent"][0]["pending_task"];
+    assert_eq!(held_pending["hold"], json!(true));
+    assert_eq!(held_pending["paused_from_run"], json!(run_id));
+    assert_eq!(held_pending["continue_from"], json!(run_id));
+    assert_eq!(held_pending["branch"], json!("feat/pause-ui"));
 
     let (fup_code, fup_body) = http_call(
         port,
@@ -2417,10 +2539,11 @@ git commit -q -m "Worker commit"
     assert_eq!(fup_code, 200, "followup failed: {}", fup_body);
     let fup_json: Value = serde_json::from_str(&fup_body).unwrap();
     let fup_queued = fup_json["state"]["queued"].as_array().unwrap();
-    assert_eq!(fup_queued.len(), 1);
-    assert_eq!(fup_queued[0]["hold"], json!(false));
-    assert_eq!(fup_queued[0]["continue_from"], json!(run_id));
-    assert!(fup_queued[0]["paused_from_run"].is_null());
+    assert_eq!(fup_queued.len(), 0);
+    let fup_pending = &fup_json["state"]["recent"][0]["pending_task"];
+    assert_eq!(fup_pending["hold"], json!(false));
+    assert_eq!(fup_pending["continue_from"], json!(run_id));
+    assert!(fup_pending["paused_from_run"].is_null());
 
     let run_id_2 = "20261202-120100000-hold02";
     git_core::worktree::lock_worktree(
