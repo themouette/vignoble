@@ -10,6 +10,75 @@ use std::process::{Command, Stdio};
 pub const DETACH_KEYBINDING: &str = r"C-\";
 pub const TERMINAL_FEATURES_APPEND: &str =
     ",*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys";
+pub const COMPATIBLE_TERM_FALLBACKS: &[&str] = &[
+    "xterm-256color",
+    "tmux-256color",
+    "screen-256color",
+    "xterm",
+];
+
+/// Return true when `term` contains only ASCII `[A-Za-z0-9._+-]` characters and does not start with `-`.
+pub fn is_valid_term_name(term: &str) -> bool {
+    !term.is_empty()
+        && !term.starts_with('-')
+        && term
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn infocmp_supports_term(infocmp_program: &OsStr, term: &str) -> Option<bool> {
+    if !is_valid_term_name(term) {
+        return Some(false);
+    }
+    Command::new(infocmp_program)
+        .args(["--", term])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .map(|status| status.success())
+}
+
+/// Resolve a terminfo entry supported by `infocmp_program`, falling back to `COMPATIBLE_TERM_FALLBACKS`.
+pub fn resolve_compatible_term_for(raw_term: Option<&str>, infocmp_program: &OsStr) -> String {
+    let candidate = raw_term
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "dumb" && is_valid_term_name(t))
+        .unwrap_or("xterm-256color");
+
+    match infocmp_supports_term(infocmp_program, candidate) {
+        Some(true) => return candidate.to_string(),
+        None => return "xterm-256color".to_string(),
+        Some(false) => {}
+    }
+
+    for &fallback in COMPATIBLE_TERM_FALLBACKS {
+        if fallback == candidate {
+            continue;
+        }
+        match infocmp_supports_term(infocmp_program, fallback) {
+            Some(true) => return fallback.to_string(),
+            None => return "xterm-256color".to_string(),
+            Some(false) => {}
+        }
+    }
+
+    "xterm-256color".to_string()
+}
+
+pub fn resolve_compatible_term_with_program(infocmp_program: &OsStr) -> String {
+    let raw_term = std::env::var("TERM").ok();
+    resolve_compatible_term_for(raw_term.as_deref(), infocmp_program)
+}
+
+pub fn resolve_compatible_term() -> String {
+    resolve_compatible_term_with_program(OsStr::new("infocmp"))
+}
+
+pub fn apply_compatible_term(cmd: &mut Command) {
+    cmd.env("TERM", resolve_compatible_term());
+}
 
 pub fn socket_name() -> String {
     cli_core::tmux_socket_name()
@@ -341,8 +410,9 @@ fn spawn_detached_exec_command_with_program(
     let socket = socket_name();
     let args = tmux_spawn_or_reuse_args(session, false, workdir, exec_cmd);
     let run_new_session = || {
-        Command::new(program)
-            .current_dir(workdir)
+        let mut cmd = Command::new(program);
+        apply_compatible_term(&mut cmd);
+        cmd.current_dir(workdir)
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .args(["-L", &socket])
@@ -676,6 +746,7 @@ pub fn detach_current_client_with_program(program: &OsStr) -> Result<()> {
     }
 
     let mut cmd = Command::new(program);
+    apply_compatible_term(&mut cmd);
     if !is_inside_socket_tmux(tmux_env.as_deref(), &socket) {
         cmd.env_remove("TMUX");
     }
@@ -718,6 +789,7 @@ pub fn attach_or_switch_session(session: &str) -> Result<()> {
     };
 
     let mut cmd = Command::new("tmux");
+    apply_compatible_term(&mut cmd);
     if !inside_target_tmux {
         cmd.env_remove("TMUX");
     }
@@ -943,5 +1015,98 @@ mod tests {
                 logged
             );
         }
+
+        // Table-driven terminfo fallback and input validation checks for `resolve_compatible_term_for`.
+        assert!(is_valid_term_name("xterm-256color"));
+        assert!(is_valid_term_name("rxvt-unicode+256color.1_2"));
+        assert!(!is_valid_term_name(""));
+        assert!(!is_valid_term_name("-V"));
+        assert!(!is_valid_term_name("xterm;rm"));
+        assert!(!is_valid_term_name("xterm bad"));
+
+        let infocmp_log = tmp.path().join("infocmp.log");
+        let supported_file = tmp.path().join("supported-terms.txt");
+        let fake_infocmp = tmp.path().join("fake-infocmp.sh");
+        std::fs::write(
+            &fake_infocmp,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"--\" ]; then shift; fi\ngrep -qxF \"$1\" '{}'\n",
+                infocmp_log.display(),
+                supported_file.display()
+            ),
+        )
+        .unwrap();
+        let mut infocmp_perms = std::fs::metadata(&fake_infocmp).unwrap().permissions();
+        infocmp_perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_infocmp, infocmp_perms).unwrap();
+
+        for (raw_term, supported, expected, forbidden_probe) in [
+            (
+                Some("xterm-kitty"),
+                "xterm-kitty\nxterm-256color\n",
+                "xterm-kitty",
+                None,
+            ),
+            (
+                Some("xterm-kitty"),
+                "xterm-256color\ntmux-256color\n",
+                "xterm-256color",
+                None,
+            ),
+            (
+                Some("xterm-ghostty"),
+                "tmux-256color\nscreen-256color\n",
+                "tmux-256color",
+                None,
+            ),
+            (
+                Some("xterm-ghostty"),
+                "screen-256color\nxterm\n",
+                "screen-256color",
+                None,
+            ),
+            (Some("wezterm"), "xterm\n", "xterm", None),
+            (Some("wezterm"), "", "xterm-256color", None),
+            (None, "tmux-256color\n", "tmux-256color", None),
+            (Some(""), "xterm-256color\n", "xterm-256color", None),
+            (
+                Some("dumb"),
+                "xterm-256color\n",
+                "xterm-256color",
+                Some("dumb"),
+            ),
+            (
+                Some("-bad-flag"),
+                "xterm-256color\n",
+                "xterm-256color",
+                Some("-bad-flag"),
+            ),
+            (
+                Some("bad;term"),
+                "xterm-256color\n",
+                "xterm-256color",
+                Some("bad;term"),
+            ),
+        ] {
+            let _ = std::fs::remove_file(&infocmp_log);
+            std::fs::write(&supported_file, supported).unwrap();
+            let resolved = resolve_compatible_term_for(raw_term, fake_infocmp.as_os_str());
+            assert_eq!(resolved, expected, "unexpected term for {:?}", raw_term);
+            if let Some(forbidden) = forbidden_probe {
+                let logged = std::fs::read_to_string(&infocmp_log).unwrap_or_default();
+                assert!(
+                    !logged.contains(forbidden),
+                    "expected infocmp not to be probed with {:?}, got:\n{}",
+                    forbidden,
+                    logged
+                );
+            }
+        }
+
+        let missing_infocmp = tmp.path().join("nonexistent-infocmp");
+        assert_eq!(
+            resolve_compatible_term_for(Some("xterm-kitty"), missing_infocmp.as_os_str()),
+            "xterm-256color"
+        );
     }
 }

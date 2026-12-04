@@ -266,7 +266,7 @@ pub fn build_remote_tmux_attach_script(dir_expr: &str, session_expr: &str, socke
     let quoted_socket = shell_quote(socket);
     let sanitized_session = session_expr.replace(['.', ':'], "_");
     format!(
-        "if command -v tmux >/dev/null 2>&1; then exec tmux -L {quoted_socket} new-session -A -s {sanitized_session} -c {dir_expr}; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- {dir_expr} && exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+        "if command -v tmux >/dev/null 2>&1; then case \"${{TERM:-}}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || {{ command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }}; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L {quoted_socket} new-session -A -s {sanitized_session} -c {dir_expr}; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- {dir_expr} && exec \"${{SHELL:-/bin/sh}}\" -l; fi"
     )
 }
 
@@ -751,8 +751,124 @@ mod tests {
         );
         assert_eq!(
             attach_script,
-            "if command -v tmux >/dev/null 2>&1; then exec tmux -L 'vignoble' new-session -A -s 'api_v2_prod/syrah_1' -c '/srv/worktrees/api/syrah'; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- '/srv/worktrees/api/syrah' && exec \"${SHELL:-/bin/sh}\" -l; fi"
+            "if command -v tmux >/dev/null 2>&1; then case \"${TERM:-}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || { command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L 'vignoble' new-session -A -s 'api_v2_prod/syrah_1' -c '/srv/worktrees/api/syrah'; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- '/srv/worktrees/api/syrah' && exec \"${SHELL:-/bin/sh}\" -l; fi"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let bin_dir = tmp.path().join("bin");
+            let work_dir = tmp.path().join("work");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&work_dir).unwrap();
+
+            let infocmp_log = tmp.path().join("infocmp.log");
+            let tmux_term_out = tmp.path().join("tmux-term.txt");
+            let supported_file = tmp.path().join("supported-terms.txt");
+
+            let fake_infocmp = bin_dir.join("infocmp");
+            fs::write(
+                &fake_infocmp,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"--\" ]; then shift; fi\ngrep -qxF \"$1\" '{}'\n",
+                    infocmp_log.display(),
+                    supported_file.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_infocmp).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_infocmp, perms).unwrap();
+
+            let fake_tmux = bin_dir.join("tmux");
+            fs::write(
+                &fake_tmux,
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"${{TERM:-}}\" > '{}'\nexit 0\n",
+                    tmux_term_out.display()
+                ),
+            )
+            .unwrap();
+            let mut tmux_perms = fs::metadata(&fake_tmux).unwrap().permissions();
+            tmux_perms.set_mode(0o755);
+            fs::set_permissions(&fake_tmux, tmux_perms).unwrap();
+
+            let script =
+                build_remote_tmux_attach_script(&shell_quote(&work_dir.to_string_lossy()), "'s'", "vignoble");
+            let orig_path = std::env::var_os("PATH").unwrap_or_default();
+            let mut path_env = std::ffi::OsString::from(&bin_dir);
+            path_env.push(":");
+            path_env.push(&orig_path);
+
+            for (raw_term, supported, expected_term, must_not_probe) in [
+                (
+                    Some("xterm-256color"),
+                    "xterm-256color\n",
+                    "xterm-256color",
+                    None,
+                ),
+                (
+                    Some("xterm-kitty"),
+                    "xterm-256color\ntmux-256color\n",
+                    "xterm-256color",
+                    None,
+                ),
+                (
+                    Some("xterm-ghostty"),
+                    "tmux-256color\nscreen-256color\n",
+                    "tmux-256color",
+                    None,
+                ),
+                (None, "screen-256color\n", "screen-256color", None),
+                (Some("dumb"), "xterm-256color\n", "xterm-256color", Some("dumb")),
+                (
+                    Some("-bad-flag"),
+                    "xterm-256color\n",
+                    "xterm-256color",
+                    Some("-bad-flag"),
+                ),
+                (
+                    Some("bad;term"),
+                    "xterm-256color\n",
+                    "xterm-256color",
+                    Some("bad;term"),
+                ),
+            ] {
+                let _ = fs::remove_file(&infocmp_log);
+                let _ = fs::remove_file(&tmux_term_out);
+                fs::write(&supported_file, supported).unwrap();
+
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", &script]).env("PATH", &path_env);
+                match raw_term {
+                    Some(t) => {
+                        cmd.env("TERM", t);
+                    }
+                    None => {
+                        cmd.env_remove("TERM");
+                    }
+                }
+                let status = cmd.status().unwrap();
+                assert!(status.success());
+                assert_eq!(
+                    fs::read_to_string(&tmux_term_out).unwrap(),
+                    expected_term,
+                    "unexpected TERM for input {:?}",
+                    raw_term
+                );
+                if let Some(forbidden) = must_not_probe {
+                    let logged = fs::read_to_string(&infocmp_log).unwrap_or_default();
+                    assert!(
+                        !logged.contains(forbidden),
+                        "expected infocmp not to be probed with {:?}, got:\n{}",
+                        forbidden,
+                        logged
+                    );
+                }
+            }
+        }
     }
 
     #[test]
