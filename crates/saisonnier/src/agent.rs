@@ -4,8 +4,9 @@ use crate::{
 };
 use cli_core::config::PathExpandContext;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 pub fn is_safe_session_id(raw: &str) -> bool {
@@ -349,7 +350,7 @@ fn copy_companion_dir_recursive(
     dst_dir: &Path,
     replacements: &[(String, String)],
 ) -> anyhow::Result<()> {
-    if src_dir == dst_dir || !src_dir.is_dir() {
+    if !src_dir.is_dir() || (src_dir == dst_dir && replacements.is_empty()) {
         return Ok(());
     }
     fs::create_dir_all(dst_dir)?;
@@ -404,6 +405,21 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
             fs::create_dir_all(parent_dir)?;
         }
         fs::copy(&source_path, new_session_path)?;
+    }
+
+    if let (Some(src_parent), Some(src_stem), Some(dst_parent), Some(dst_stem)) = (
+        source_path.parent(),
+        source_path.file_stem().and_then(|s| s.to_str()),
+        new_session_path.parent(),
+        new_session_path.file_stem().and_then(|s| s.to_str()),
+    ) {
+        if src_stem.ends_with(".session") && dst_stem.ends_with(".session") {
+            let src_companion = src_parent.join(src_stem);
+            let dst_companion = dst_parent.join(dst_stem);
+            if src_companion.is_dir() {
+                copy_companion_dir_recursive(&src_companion, &dst_companion, &replacements)?;
+            }
+        }
     }
 
     let session_file_pattern = config
@@ -844,8 +860,29 @@ const IGNORED_FALLBACK_KEYS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SessionChunk {
     Boundary,
-    ToolCall(String),
+    ToolCall {
+        formatted: String,
+        tool_call_id: Option<String>,
+    },
     AssistantText(String),
+}
+
+pub fn is_subagent_launch_line(line: &str) -> bool {
+    line.trim_start().starts_with("[subagent:")
+}
+
+pub fn indent_formatted_session_lines(formatted: &str) -> String {
+    let mut out = String::new();
+    for line in formatted.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 pub fn format_session_jsonl(content: &str) -> String {
@@ -862,6 +899,606 @@ pub fn format_session_jsonl(content: &str) -> String {
 
 pub fn format_session_jsonl_line(line: &str) -> String {
     format_session_jsonl_line_dedup(line, None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompanionSubagentFile {
+    pub path: PathBuf,
+    pub rel_suffix: String,
+    pub subagent_id: String,
+    pub run_index: u32,
+    pub first_timestamp: Option<String>,
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+fn is_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn read_first_event_timestamp(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(8).flatten() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(ts) = val
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ts.to_string());
+        }
+    }
+    None
+}
+
+// Discover child subagent JSONL files in validated companion directories.
+// Skip symlinks and unsafe path segments.
+pub fn discover_companion_subagent_files(
+    parent_session_path: &Path,
+    session_id: &str,
+) -> Vec<CompanionSubagentFile> {
+    let Some(parent_dir) = parent_session_path.parent() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+
+    if let Some(stem_str) = parent_session_path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(run_prefix) = stem_str.strip_suffix(".session") {
+            if is_safe_session_id(run_prefix) {
+                let pi_companion_dir = parent_dir.join(stem_str);
+                if is_non_symlink_dir(&pi_companion_dir) {
+                    if let Ok(sub_entries) = fs::read_dir(&pi_companion_dir) {
+                        for sub_entry in sub_entries.flatten() {
+                            let Ok(sub_ft) = sub_entry.file_type() else {
+                                continue;
+                            };
+                            if sub_ft.is_symlink() || !sub_ft.is_dir() {
+                                continue;
+                            }
+                            let sub_name = sub_entry.file_name();
+                            let Some(subagent_id) = sub_name.to_str() else {
+                                continue;
+                            };
+                            if !is_safe_session_id(subagent_id) {
+                                continue;
+                            }
+                            let Ok(run_entries) = fs::read_dir(sub_entry.path()) else {
+                                continue;
+                            };
+                            for run_entry in run_entries.flatten() {
+                                let Ok(run_ft) = run_entry.file_type() else {
+                                    continue;
+                                };
+                                if run_ft.is_symlink() || !run_ft.is_dir() {
+                                    continue;
+                                }
+                                let run_os = run_entry.file_name();
+                                let Some(run_name) = run_os.to_str() else {
+                                    continue;
+                                };
+                                if !run_name.starts_with("run-") || !is_safe_session_id(run_name) {
+                                    continue;
+                                }
+                                let run_index = run_name
+                                    .strip_prefix("run-")
+                                    .and_then(|n| n.parse::<u32>().ok())
+                                    .unwrap_or(u32::MAX);
+                                let jsonl_path = run_entry.path().join("session.jsonl");
+                                if !is_non_symlink_file(&jsonl_path) {
+                                    continue;
+                                }
+                                let first_timestamp = read_first_event_timestamp(&jsonl_path);
+                                files.push(CompanionSubagentFile {
+                                    path: jsonl_path,
+                                    rel_suffix: format!(
+                                        "{}/{}/session.jsonl",
+                                        subagent_id, run_name
+                                    ),
+                                    subagent_id: subagent_id.to_string(),
+                                    run_index,
+                                    first_timestamp,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidate_session_ids = Vec::new();
+    let trimmed_sid = session_id.trim();
+    if is_safe_session_id(trimmed_sid) {
+        candidate_session_ids.push(trimmed_sid.to_string());
+    }
+    if let Some(stem_str) = parent_session_path.file_stem().and_then(|s| s.to_str()) {
+        if !stem_str.ends_with(".session")
+            && is_safe_session_id(stem_str)
+            && !candidate_session_ids.iter().any(|s| s == stem_str)
+        {
+            candidate_session_ids.push(stem_str.to_string());
+        }
+    }
+
+    for sid in candidate_session_ids {
+        let claude_companion_dir = parent_dir.join(&sid);
+        if !is_non_symlink_dir(&claude_companion_dir) {
+            continue;
+        }
+        let subagents_dir = claude_companion_dir.join("subagents");
+        if !is_non_symlink_dir(&subagents_dir) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&subagents_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let file_os = entry.file_name();
+            let Some(file_name) = file_os.to_str() else {
+                continue;
+            };
+            let Some(agent_stem) = file_name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            if !is_safe_session_id(agent_stem) {
+                continue;
+            }
+            let jsonl_path = entry.path();
+            if !is_non_symlink_file(&jsonl_path) {
+                continue;
+            }
+            let first_timestamp = read_first_event_timestamp(&jsonl_path);
+            files.push(CompanionSubagentFile {
+                path: jsonl_path,
+                rel_suffix: format!("subagents/{}", file_name),
+                subagent_id: agent_stem.to_string(),
+                run_index: 0,
+                first_timestamp,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| {
+        let ts_cmp = match (&a.first_timestamp, &b.first_timestamp) {
+            (Some(ta), Some(tb)) => ta.cmp(tb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        ts_cmp
+            .then_with(|| a.run_index.cmp(&b.run_index))
+            .then_with(|| a.rel_suffix.cmp(&b.rel_suffix))
+    });
+    files
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CompanionFileCursor {
+    pub offset: u64,
+    pub line_buf: String,
+    seen_codex_items: HashSet<String>,
+}
+
+impl CompanionFileCursor {
+    fn read_and_drain(&mut self, path: &Path, complete_lines_only: bool) -> String {
+        if let Ok(mut file) = File::open(path) {
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() {
+                let mut buf = Vec::new();
+                if file.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    self.offset += buf.len() as u64;
+                    self.line_buf.push_str(&String::from_utf8_lossy(&buf));
+                }
+            }
+        }
+        let raw_chunk = if complete_lines_only {
+            let Some(last_newline) = self.line_buf.rfind('\n') else {
+                return String::new();
+            };
+            self.line_buf.drain(..=last_newline).collect::<String>()
+        } else {
+            if self.line_buf.is_empty() {
+                return String::new();
+            }
+            std::mem::take(&mut self.line_buf)
+        };
+        let mut formatted = String::new();
+        for line in raw_chunk.lines() {
+            formatted.push_str(&format_session_jsonl_line_dedup(
+                line,
+                Some(&mut self.seen_codex_items),
+            ));
+        }
+        indent_formatted_session_lines(&formatted)
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct CompanionStreamState {
+    pub cursors: BTreeMap<PathBuf, CompanionFileCursor>,
+    pub parent_seen_codex_items: HashSet<String>,
+    pub has_launched_subagent: bool,
+}
+
+impl CompanionStreamState {
+    pub fn drain_companion_updates(
+        &mut self,
+        parent_session_path: &Path,
+        session_id: &str,
+        complete_lines_only: bool,
+    ) -> String {
+        if !self.has_launched_subagent {
+            return String::new();
+        }
+        let companions = discover_companion_subagent_files(parent_session_path, session_id);
+        let mut out = String::new();
+        for comp in companions {
+            let cursor = self.cursors.entry(comp.path.clone()).or_default();
+            out.push_str(&cursor.read_and_drain(&comp.path, complete_lines_only));
+        }
+        out
+    }
+
+    pub fn format_parent_chunk_with_companions(
+        &mut self,
+        parent_chunk: &str,
+        parent_session_path: &Path,
+        session_id: &str,
+        complete_lines_only: bool,
+    ) -> String {
+        let mut out = String::new();
+        if self.has_launched_subagent {
+            out.push_str(&self.drain_companion_updates(
+                parent_session_path,
+                session_id,
+                complete_lines_only,
+            ));
+        }
+        for line in parent_chunk.lines() {
+            let formatted =
+                format_session_jsonl_line_dedup(line, Some(&mut self.parent_seen_codex_items));
+            for fline in formatted.lines() {
+                out.push_str(fline);
+                out.push('\n');
+                if is_subagent_launch_line(fline) {
+                    self.has_launched_subagent = true;
+                    out.push_str(&self.drain_companion_updates(
+                        parent_session_path,
+                        session_id,
+                        complete_lines_only,
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+enum ParentRenderItem {
+    Line(String),
+    SubagentLaunch {
+        slot_idx: usize,
+        header_line: String,
+    },
+}
+
+struct SubagentLaunchSlot {
+    tool_call_id: Option<String>,
+    assigned_companions: Vec<usize>,
+}
+
+struct SubagentResultRef {
+    tool_call_id: Option<String>,
+    raw_text: String,
+    preceding_slot_count: usize,
+}
+
+fn contains_companion_rel_suffix(haystack: &str, rel_suffix: &str) -> bool {
+    let normalized;
+    let text = if haystack.contains("\\/") {
+        normalized = haystack.replace("\\/", "/");
+        normalized.as_str()
+    } else {
+        haystack
+    };
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(rel_suffix) {
+        let abs_pos = start + pos;
+        let boundary_before = match text[..abs_pos].chars().next_back() {
+            None => true,
+            Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'),
+        };
+        let after_idx = abs_pos + rel_suffix.len();
+        let boundary_after = match text[after_idx..].chars().next() {
+            None => true,
+            Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/'),
+        };
+        if boundary_before && boundary_after {
+            return true;
+        }
+        start = abs_pos + 1;
+    }
+    false
+}
+
+fn contains_companion_subagent_id(haystack: &str, subagent_id: &str) -> bool {
+    if subagent_id.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(subagent_id) {
+        let abs_pos = start + pos;
+        let boundary_before = match haystack[..abs_pos].chars().next_back() {
+            None => true,
+            Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'),
+        };
+        let after_idx = abs_pos + subagent_id.len();
+        let boundary_after = match haystack[after_idx..].chars().next() {
+            None => true,
+            Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'),
+        };
+        if boundary_before && boundary_after {
+            return true;
+        }
+        start = abs_pos + 1;
+    }
+    false
+}
+
+fn collect_subagent_result_refs(
+    val: &Value,
+    raw_line: &str,
+    preceding_slot_count: usize,
+    out: &mut Vec<SubagentResultRef>,
+) {
+    if preceding_slot_count == 0 {
+        return;
+    }
+    let event_type = val.get("type").and_then(Value::as_str);
+    if matches!(event_type, Some("custom_message" | "custom")) {
+        out.push(SubagentResultRef {
+            tool_call_id: extract_tool_call_id(val),
+            raw_text: raw_line.to_string(),
+            preceding_slot_count,
+        });
+        return;
+    }
+    if matches!(
+        event_type,
+        Some("toolResult" | "tool_result" | "function_call_output")
+    ) {
+        let id = val
+            .get("part")
+            .and_then(extract_tool_call_id)
+            .or_else(|| extract_tool_call_id(val));
+        out.push(SubagentResultRef {
+            tool_call_id: id,
+            raw_text: raw_line.to_string(),
+            preceding_slot_count,
+        });
+        return;
+    }
+
+    let msg = val.get("message").unwrap_or(val);
+    let role = msg.get("role").and_then(Value::as_str).or(event_type);
+    if matches!(role, Some("toolResult" | "tool" | "tool_result")) {
+        let id = extract_tool_call_id(msg).or_else(|| extract_tool_call_id(val));
+        out.push(SubagentResultRef {
+            tool_call_id: id,
+            raw_text: raw_line.to_string(),
+            preceding_slot_count,
+        });
+        return;
+    }
+
+    if role == Some("user") {
+        if let Some(Value::Array(items)) = msg.get("content") {
+            for item in items {
+                if matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("tool_result" | "toolResult")
+                ) {
+                    out.push(SubagentResultRef {
+                        tool_call_id: extract_tool_call_id(item),
+                        raw_text: item.to_string(),
+                        preceding_slot_count,
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn format_session_jsonl_with_companion(
+    parent_raw: &str,
+    parent_session_path: &Path,
+    session_id: &str,
+) -> String {
+    let mut state = CompanionStreamState::default();
+    format_session_jsonl_with_companion_state(
+        parent_raw,
+        parent_session_path,
+        session_id,
+        false,
+        &mut state,
+    )
+}
+
+// Match referenced run IDs and relative suffixes against the discovered companion allowlist only.
+// Never open a raw path string from the parent transcript directly.
+pub fn format_session_jsonl_with_companion_state(
+    parent_raw: &str,
+    parent_session_path: &Path,
+    session_id: &str,
+    complete_lines_only: bool,
+    state: &mut CompanionStreamState,
+) -> String {
+    let mut items = Vec::new();
+    let mut launch_slots: Vec<SubagentLaunchSlot> = Vec::new();
+    let mut result_refs = Vec::new();
+
+    for line in parent_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let mut chunks = Vec::new();
+        collect_session_event_chunks(&val, Some(&mut state.parent_seen_codex_items), &mut chunks);
+        for chunk in chunks {
+            match chunk {
+                SessionChunk::ToolCall {
+                    formatted,
+                    tool_call_id,
+                } => {
+                    if is_subagent_launch_line(&formatted) {
+                        let slot_idx = launch_slots.len();
+                        launch_slots.push(SubagentLaunchSlot {
+                            tool_call_id,
+                            assigned_companions: Vec::new(),
+                        });
+                        items.push(ParentRenderItem::SubagentLaunch {
+                            slot_idx,
+                            header_line: formatted,
+                        });
+                    } else {
+                        items.push(ParentRenderItem::Line(formatted));
+                    }
+                }
+                SessionChunk::AssistantText(text) => {
+                    items.push(ParentRenderItem::Line(text));
+                }
+                SessionChunk::Boundary => {}
+            }
+        }
+        collect_subagent_result_refs(&val, trimmed, launch_slots.len(), &mut result_refs);
+    }
+
+    if launch_slots.is_empty() {
+        let mut out = String::new();
+        for item in items {
+            if let ParentRenderItem::Line(line) = item {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        return out;
+    }
+
+    state.has_launched_subagent = true;
+    let companions = discover_companion_subagent_files(parent_session_path, session_id);
+    let mut assigned = vec![false; companions.len()];
+
+    for rref in &result_refs {
+        let mut matched_indices: Vec<usize> = (0..companions.len())
+            .filter(|&idx| {
+                !assigned[idx]
+                    && contains_companion_rel_suffix(&rref.raw_text, &companions[idx].rel_suffix)
+            })
+            .collect();
+        if matched_indices.is_empty() {
+            matched_indices = (0..companions.len())
+                .filter(|&idx| {
+                    !assigned[idx]
+                        && contains_companion_subagent_id(
+                            &rref.raw_text,
+                            &companions[idx].subagent_id,
+                        )
+                })
+                .collect();
+        }
+        if matched_indices.is_empty() {
+            continue;
+        }
+
+        let target_slot_idx = rref
+            .tool_call_id
+            .as_deref()
+            .and_then(|tc_id| {
+                launch_slots[..rref.preceding_slot_count]
+                    .iter()
+                    .position(|s| s.tool_call_id.as_deref() == Some(tc_id))
+            })
+            .or_else(|| {
+                launch_slots[..rref.preceding_slot_count]
+                    .iter()
+                    .position(|s| s.assigned_companions.is_empty())
+            })
+            .unwrap_or_else(|| rref.preceding_slot_count.saturating_sub(1));
+
+        for comp_idx in matched_indices {
+            assigned[comp_idx] = true;
+            launch_slots[target_slot_idx]
+                .assigned_companions
+                .push(comp_idx);
+        }
+    }
+
+    for (comp_idx, is_assigned) in assigned.iter_mut().enumerate() {
+        if *is_assigned {
+            continue;
+        }
+        let target_slot_idx = launch_slots
+            .iter()
+            .position(|s| s.assigned_companions.is_empty())
+            .or_else(|| {
+                launch_slots.iter().position(|s| {
+                    s.assigned_companions.iter().any(|&existing| {
+                        companions[existing].subagent_id == companions[comp_idx].subagent_id
+                    })
+                })
+            })
+            .unwrap_or_else(|| launch_slots.len() - 1);
+        *is_assigned = true;
+        launch_slots[target_slot_idx]
+            .assigned_companions
+            .push(comp_idx);
+    }
+
+    let mut out = String::new();
+    for item in items {
+        match item {
+            ParentRenderItem::Line(line) => {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            ParentRenderItem::SubagentLaunch {
+                slot_idx,
+                header_line,
+            } => {
+                out.push_str(&header_line);
+                out.push('\n');
+                for &comp_idx in &launch_slots[slot_idx].assigned_companions {
+                    let comp_path = &companions[comp_idx].path;
+                    let cursor = state.cursors.entry(comp_path.clone()).or_default();
+                    out.push_str(&cursor.read_and_drain(comp_path, complete_lines_only));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn collect_session_jsonl_chunks(content: &str) -> Vec<SessionChunk> {
@@ -883,7 +1520,7 @@ fn collect_session_jsonl_chunks(content: &str) -> Vec<SessionChunk> {
 fn extract_trailing_assistant_summary_from_chunks(chunks: &[SessionChunk]) -> Option<String> {
     let last_non_text_idx = chunks
         .iter()
-        .rposition(|c| matches!(c, SessionChunk::Boundary | SessionChunk::ToolCall(_)));
+        .rposition(|c| matches!(c, SessionChunk::Boundary | SessionChunk::ToolCall { .. }));
     let trailing_slice = match last_non_text_idx {
         Some(idx) => &chunks[idx + 1..],
         None => chunks,
@@ -918,7 +1555,10 @@ pub fn extract_summary_from_session_jsonl(content: &str) -> Option<String> {
     }
 
     chunks.iter().rev().find_map(|c| match c {
-        SessionChunk::AssistantText(text) | SessionChunk::ToolCall(text) => {
+        SessionChunk::AssistantText(text)
+        | SessionChunk::ToolCall {
+            formatted: text, ..
+        } => {
             let trimmed = text.trim();
             (!trimmed.is_empty()).then(|| crate::commands::exec::truncate_summary(trimmed))
         }
@@ -949,7 +1589,10 @@ fn format_session_event_value(
     let mut out = String::new();
     for chunk in chunks {
         match chunk {
-            SessionChunk::ToolCall(line) | SessionChunk::AssistantText(line) => {
+            SessionChunk::ToolCall {
+                formatted: line, ..
+            }
+            | SessionChunk::AssistantText(line) => {
                 out.push_str(&line);
                 out.push('\n');
             }
@@ -1018,7 +1661,10 @@ fn collect_session_event_chunks(
             if let Some(formatted) =
                 format_tool_call_block(part).or_else(|| format_tool_call_block(val))
             {
-                out.push(SessionChunk::ToolCall(formatted));
+                out.push(SessionChunk::ToolCall {
+                    formatted,
+                    tool_call_id: extract_tool_call_id(part).or_else(|| extract_tool_call_id(val)),
+                });
             }
             return;
         }
@@ -1034,7 +1680,10 @@ fn collect_session_event_chunks(
         Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call")
     ) {
         if let Some(formatted) = format_tool_call_block(val) {
-            out.push(SessionChunk::ToolCall(formatted));
+            out.push(SessionChunk::ToolCall {
+                formatted,
+                tool_call_id: extract_tool_call_id(val),
+            });
         }
         return;
     }
@@ -1063,7 +1712,10 @@ fn collect_session_event_chunks(
                     }
                     Some("toolCall" | "tool_use" | "tool" | "tool_call" | "function_call") => {
                         if let Some(formatted) = format_tool_call_block(item) {
-                            out.push(SessionChunk::ToolCall(formatted));
+                            out.push(SessionChunk::ToolCall {
+                                formatted,
+                                tool_call_id: extract_tool_call_id(item),
+                            });
                         }
                     }
                     _ => {}
@@ -1077,7 +1729,10 @@ fn collect_session_event_chunks(
         for tc in tool_calls {
             let target = tc.get("function").unwrap_or(tc);
             if let Some(formatted) = format_tool_call_block(target) {
-                out.push(SessionChunk::ToolCall(formatted));
+                out.push(SessionChunk::ToolCall {
+                    formatted,
+                    tool_call_id: extract_tool_call_id(tc).or_else(|| extract_tool_call_id(target)),
+                });
             }
         }
     }
@@ -1107,10 +1762,16 @@ fn parse_codex_item_chunk(item: &Value) -> Option<SessionChunk> {
                 Some(cmd) if !cmd.is_empty() => format!("[bash] {}", cmd),
                 _ => "[bash]".to_string(),
             };
-            Some(SessionChunk::ToolCall(line))
+            Some(SessionChunk::ToolCall {
+                formatted: line,
+                tool_call_id: extract_tool_call_id(item),
+            })
         }
         Some("mcp_tool_call" | "tool_call" | "tool_use" | "function_call") => {
-            format_tool_call_block(item).map(SessionChunk::ToolCall)
+            format_tool_call_block(item).map(|formatted| SessionChunk::ToolCall {
+                formatted,
+                tool_call_id: extract_tool_call_id(item),
+            })
         }
         _ => None,
     }
@@ -1125,6 +1786,76 @@ fn push_assistant_text_chunk(out: &mut Vec<SessionChunk>, text: &str) {
     if let Some(cleaned) = clean_assistant_text(text) {
         out.push(SessionChunk::AssistantText(cleaned));
     }
+}
+
+fn format_subagent_tool_call(name: &str, args_val: Option<&Value>) -> Option<String> {
+    let is_subagent_tool = name.eq_ignore_ascii_case("subagent");
+    let is_claude_task_tool = matches!(name, "Task" | "Agent" | "task" | "agent");
+    if !is_subagent_tool && !is_claude_task_tool {
+        return None;
+    }
+
+    let parsed_str;
+    let map = match args_val {
+        Some(Value::Object(m)) => Some(m),
+        Some(Value::String(s)) => {
+            parsed_str = serde_json::from_str::<Value>(s).ok();
+            parsed_str.as_ref().and_then(Value::as_object)
+        }
+        _ => None,
+    };
+
+    let Some(map) = map else {
+        return is_subagent_tool.then(|| "[subagent]".to_string());
+    };
+
+    let action = map
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let agent = map
+        .get("agent")
+        .or_else(|| map.get("subagent_type"))
+        .or_else(|| map.get("subagent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if is_subagent_tool {
+        if let Some(act) = action {
+            let is_launch_action =
+                matches!(act.to_ascii_lowercase().as_str(), "run" | "start") && agent.is_some();
+            if !is_launch_action {
+                let target_id = ["id", "runId", "run_id", "sessionId", "session_id", "agent"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(value_to_arg_summary));
+                return match target_id {
+                    Some(id) if !id.is_empty() => Some(format!("[subagent] {} {}", act, id)),
+                    _ => Some(format!("[subagent] {}", act)),
+                };
+            }
+        }
+    }
+
+    let summary = ["label", "description", "title", "task", "prompt", "message"]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(value_to_arg_summary));
+
+    if let Some(agent_name) = agent {
+        return match summary {
+            Some(s) if !s.is_empty() => Some(format!("[subagent:{}] {}", agent_name, s)),
+            _ => Some(format!("[subagent:{}]", agent_name)),
+        };
+    }
+
+    if is_claude_task_tool {
+        if let Some(s) = summary.filter(|s| !s.is_empty()) {
+            return Some(format!("[subagent:{}] {}", name.to_ascii_lowercase(), s));
+        }
+    }
+
+    None
 }
 
 fn format_tool_call_block(block: &Value) -> Option<String> {
@@ -1148,6 +1879,10 @@ fn format_tool_call_block(block: &Value) -> Option<String> {
                     .or_else(|| s.get("args"))
             })
         });
+
+    if let Some(subagent_line) = format_subagent_tool_call(name, args_val) {
+        return Some(subagent_line);
+    }
 
     match extract_tool_key_arg(args_val) {
         Some(arg) if !arg.is_empty() => Some(format!("[{}] {}", name, arg)),
@@ -2319,6 +3054,204 @@ mod tests {
             extract_summary_from_session_jsonl(trailing_boundary_jsonl).as_deref(),
             Some("Earlier assistant message")
         );
+
+        let subagent_completed_jsonl = concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"subagent","arguments":{"agent":"worker","label":"Implement feature","task":"Detailed prompt..."}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"subagent","content":[{"type":"text","text":"Subagent finished"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Parent conclusion:\nAll subagent tasks verified."}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(subagent_completed_jsonl)
+                .as_deref(),
+            Some("Parent conclusion:\nAll subagent tasks verified.")
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(subagent_completed_jsonl).as_deref(),
+            Some("Parent conclusion:\nAll subagent tasks verified.")
+        );
+
+        let subagent_in_flight_jsonl = concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Delegating to worker..."}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"subagent","arguments":{"agent":"worker","label":"Implement SSH SIGINT & log detach","task":"Full instructions..."}}]}}"#,
+            "\n",
+        );
+        assert_eq!(
+            extract_trailing_assistant_summary_from_session_jsonl(subagent_in_flight_jsonl),
+            None
+        );
+        assert_eq!(
+            extract_summary_from_session_jsonl(subagent_in_flight_jsonl).as_deref(),
+            Some("[subagent:worker] Implement SSH SIGINT & log detach")
+        );
+    }
+
+    #[test]
+    fn test_format_session_jsonl_with_companion_interleaves_pi_and_claude_subagents() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Pi session with two subagent launches, a management status call, out-of-order IDs correlated by suffix,
+        //    an in-flight subagent correlated chronologically, and unsafe/symlink entries ignored.
+        let pi_runs_dir = tmp.path().join("runs");
+        fs::create_dir_all(&pi_runs_dir).unwrap();
+        let pi_run_id = "20261204-0001-pi";
+        let pi_session_path = pi_runs_dir.join(format!("{}.session.jsonl", pi_run_id));
+        let pi_companion_dir = pi_runs_dir.join(format!("{}.session", pi_run_id));
+
+        let sub_worker_dir = pi_companion_dir.join("worker-b/run-0");
+        let sub_explorer_dir = pi_companion_dir.join("explorer-a/run-0");
+        let sub_inflight_dir = pi_companion_dir.join("reviewer-c/run-0");
+        fs::create_dir_all(&sub_worker_dir).unwrap();
+        fs::create_dir_all(&sub_explorer_dir).unwrap();
+        fs::create_dir_all(&sub_inflight_dir).unwrap();
+
+        fs::write(
+            sub_explorer_dir.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"exp1","timestamp":"2026-12-04T10:00:01Z"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"grep","arguments":{"pattern":"format_session_jsonl"}}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Found target in agent.rs\n\nReady for worker."}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            sub_worker_dir.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"wrk1","timestamp":"2026-12-04T10:00:02Z"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"edit","arguments":{"path":"crates/saisonnier/src/agent.rs"}}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cargo test"}}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            sub_inflight_dir.join("session.jsonl"),
+            concat!(
+                r#"{"type":"session","id":"rev1","timestamp":"2026-12-04T10:00:03Z"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"read","arguments":{"path":"CHANGELOG.md"}}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        // Unsafe directory names and symlinks must be skipped.
+        let unsafe_dir = pi_companion_dir.join("bad.name/run-0");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        fs::write(
+            unsafe_dir.join("session.jsonl"),
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"echo should_not_appear"}}]}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            let outside_target = tmp.path().join("outside.jsonl");
+            fs::write(
+                &outside_target,
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"echo symlink_leak"}}]}}"#,
+            )
+            .unwrap();
+            let symlink_run_dir = pi_companion_dir.join("symlink-sub/run-0");
+            fs::create_dir_all(&symlink_run_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_target, symlink_run_dir.join("session.jsonl"))
+                .unwrap();
+        }
+
+        let pi_parent_raw = concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"subagent","arguments":{"agent":"explorer","label":"Locate log formatting","task":"Long explorer task..."}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_1","toolName":"subagent","content":[{"type":"text","text":"Transcript saved to /old/path/20261204-0001-pi.session/explorer-a/run-0/session.jsonl"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_status","name":"subagent","arguments":{"action":"status","id":"explorer-a"}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_status","toolName":"subagent","content":[{"type":"text","text":"status for /etc/passwd and explorer-a/run-0/session.jsonl"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_2","name":"subagent","arguments":{"action":"run","agent":"worker","label":"Implement subagent interleaving","task":"Long worker task..."}}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"call_2","toolName":"subagent","content":[{"type":"text","text":"Completed run worker-b/run-0/session.jsonl"}]}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_3","name":"subagent","arguments":{"agent":"reviewer","label":"Verify changes"}}]}}"#,
+            "\n",
+        );
+        fs::write(&pi_session_path, pi_parent_raw).unwrap();
+
+        let formatted_pi =
+            format_session_jsonl_with_companion(pi_parent_raw, &pi_session_path, "pi-session-1");
+        assert_eq!(
+            formatted_pi,
+            concat!(
+                "[subagent:explorer] Locate log formatting\n",
+                "  [grep] format_session_jsonl\n",
+                "  Found target in agent.rs\n",
+                "\n",
+                "  Ready for worker.\n",
+                "[subagent] status explorer-a\n",
+                "[subagent:worker] Implement subagent interleaving\n",
+                "  [edit] crates/saisonnier/src/agent.rs\n",
+                "  [bash] cargo test\n",
+                "[subagent:reviewer] Verify changes\n",
+                "  [read] CHANGELOG.md\n",
+            )
+        );
+
+        // 2. Claude Code session with `<session_id>/subagents/*.jsonl`.
+        let claude_dir = tmp.path().join("claude-project");
+        let claude_sid = "00000000-0000-4000-8000-000000000777";
+        let claude_session_path = claude_dir.join(format!("{}.jsonl", claude_sid));
+        let claude_subagents_dir = claude_dir.join(claude_sid).join("subagents");
+        fs::create_dir_all(&claude_subagents_dir).unwrap();
+
+        fs::write(
+            claude_subagents_dir.join("agent-1.jsonl"),
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-12-04T11:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/main.rs"}}]}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-04T11:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"Inspected main.rs."}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let claude_parent_raw = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Task","input":{"subagent_type":"Explore","description":"Inspect main.rs","prompt":"Read src/main.rs and summarize"}}]}}"#,
+            "\n",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Inspected main.rs."}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"All done."}]}}"#,
+            "\n",
+        );
+        fs::write(&claude_session_path, claude_parent_raw).unwrap();
+
+        let formatted_claude = format_session_jsonl_with_companion(
+            claude_parent_raw,
+            &claude_session_path,
+            claude_sid,
+        );
+        assert_eq!(
+            formatted_claude,
+            concat!(
+                "[subagent:Explore] Inspect main.rs\n",
+                "  [Read] src/main.rs\n",
+                "  Inspected main.rs.\n",
+                "All done.\n",
+            )
+        );
+
+        // Unsafe session_id is rejected before traversing `<parent_dir>/<session_id>/subagents`.
+        assert_eq!(
+            discover_companion_subagent_files(&claude_dir.join("other.jsonl"), "../evil"),
+            Vec::new()
+        );
     }
 
     #[test]
@@ -3102,6 +4035,17 @@ mod tests {
             )
         };
         let from_main_child = runs_dir.join("20261201-0021-from-main.session.jsonl");
+        let main_pi_companion =
+            runs_dir.join("20261201-0020-main.session/sub-worker/run-0/session.jsonl");
+        fs::create_dir_all(main_pi_companion.parent().unwrap()).unwrap();
+        fs::write(
+            &main_pi_companion,
+            format!(
+                "{{\"type\":\"message\",\"cwd\":\"{main}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{{\"path\":\"{main}/crates/saisonnier/src/lib.rs\"}}}}]}}}}\n",
+                main = main_root_str
+            ),
+        )
+        .unwrap();
         copy_or_migrate_session_for_continuation_with_context(
             &config,
             &main_parent,
@@ -3114,6 +4058,15 @@ mod tests {
             fs::read_to_string(&from_main_child).unwrap(),
             format!(
                 "{{\"type\":\"session\",\"cwd\":\"{syrah}\"}}\n{{\"type\":\"tool\",\"cwd\":\"{syrah}/crates/saisonnier\",\"path\":\"{syrah}/crates/saisonnier/src/lib.rs\"}}\n",
+                syrah = new_wt_str
+            )
+        );
+        let copied_pi_companion =
+            runs_dir.join("20261201-0021-from-main.session/sub-worker/run-0/session.jsonl");
+        assert_eq!(
+            fs::read_to_string(&copied_pi_companion).unwrap(),
+            format!(
+                "{{\"type\":\"message\",\"cwd\":\"{syrah}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"toolCall\",\"name\":\"read\",\"arguments\":{{\"path\":\"{syrah}/crates/saisonnier/src/lib.rs\"}}}}]}}}}\n",
                 syrah = new_wt_str
             )
         );

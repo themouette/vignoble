@@ -833,6 +833,10 @@ impl VignobleStore {
         self.runs_dir().join(format!("{}.session.jsonl", run_id))
     }
 
+    pub fn session_companion_dir(&self, run_id: &str) -> PathBuf {
+        self.runs_dir().join(format!("{}.session", run_id))
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(self.queue_dir())?;
         fs::create_dir_all(self.runs_dir())?;
@@ -1027,6 +1031,10 @@ impl VignobleStore {
             if path.is_file() {
                 let _ = fs::remove_file(path);
             }
+        }
+        let companion_dir = self.session_companion_dir(run_id);
+        if companion_dir.is_dir() {
+            let _ = fs::remove_dir_all(companion_dir);
         }
         Ok(existed)
     }
@@ -2093,11 +2101,23 @@ mod tests {
             .unwrap()
             .is_none());
 
+        let companion_subagent = store
+            .session_companion_dir(&exact_run_collision.run_id)
+            .join("sub-1/run-0/session.jsonl");
+        fs::create_dir_all(companion_subagent.parent().unwrap()).unwrap();
+        fs::write(&companion_subagent, "{}\n").unwrap();
+        assert!(store
+            .session_companion_dir(&exact_run_collision.run_id)
+            .is_dir());
+
         // Tier 1: Exact run_id match wins over exact task_id match.
         let by_exact_run = store.find_receipt(shared_task_id).unwrap().unwrap();
         assert_eq!(by_exact_run.run_id, exact_run_collision.run_id);
 
         store.remove_receipt(&exact_run_collision.run_id).unwrap();
+        assert!(!store
+            .session_companion_dir(&exact_run_collision.run_id)
+            .exists());
 
         // Tier 2: Exact task_id match returns the newest receipt across shared task_id runs.
         let by_exact_task = store.find_receipt(shared_task_id).unwrap().unwrap();
