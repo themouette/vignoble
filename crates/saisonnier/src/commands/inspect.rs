@@ -1,10 +1,14 @@
 use crate::{
     commands::{
-        logs, reconcile_running_receipts, resolve_target, ExecutionContext, ResolvedTarget,
+        is_same_session_continuation, logs, reconcile_running_receipts, resolve_target,
+        ExecutionContext, ResolvedTarget,
     },
     config::EffectiveConfig,
     parcelle,
-    store::{format_labels_display, short_sha_len, QueuedTask, RunReceipt},
+    store::{
+        first_line_preview, format_labels_display, now_unix_secs, short_sha, short_sha_len,
+        QueuedTask, RunReceipt, RunTurn,
+    },
 };
 use anyhow::{bail, Result};
 use clap::Args;
@@ -35,6 +39,8 @@ pub struct InspectArgs {
 enum InspectOutput {
     Run {
         receipt: Box<RunReceipt>,
+        turns: Vec<RunTurn>,
+        pending_tasks: Vec<QueuedTask>,
         prompt: Option<String>,
         log_tail: Option<String>,
     },
@@ -66,13 +72,23 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
     match resolved {
         Some(ResolvedTarget::Run(mut receipt)) => {
             let was_unseen = receipt.status != crate::store::RunStatus::Running && !receipt.seen;
+            receipt.ensure_initial_turn_recorded();
             ctx.store.mark_receipt_seen(&mut receipt);
+            let turns = receipt.effective_turns();
+            let pending_tasks: Vec<QueuedTask> = ctx
+                .store
+                .list_tasks()?
+                .into_iter()
+                .filter(|t| is_same_session_continuation(t, &receipt))
+                .collect();
             let prompt = fs::read_to_string(&receipt.prompt_file).ok();
             let log_tail = logs::read_inspect_log_tail(&ctx.config, &receipt, args.lines);
 
             if args.json {
                 let output = InspectOutput::Run {
                     receipt,
+                    turns,
+                    pending_tasks,
                     prompt,
                     log_tail,
                 };
@@ -143,6 +159,12 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 display_session_path.display(),
                 receipt.session_id
             );
+
+            println!("{}", format_run_turns_section(&turns, now_unix_secs()));
+
+            if !pending_tasks.is_empty() {
+                println!("{}", format_pending_followups_section(&pending_tasks));
+            }
 
             if let Some(ref text) = prompt {
                 println!("\n{}", color_str("Prompt:", "bold"));
@@ -253,6 +275,85 @@ fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> St
     }
     lines.push(format!("\n{}", color_str("Prompt:", "bold")));
     lines.push(render_markdown(task.prompt.trim_end()));
+    lines.join("\n")
+}
+
+fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
+    let mut lines = vec![format!(
+        "\n{}",
+        color_str(&format!("Turns ({}):", turns.len()), "bold")
+    )];
+    for (idx, turn) in turns.iter().enumerate() {
+        let badge = color_str(turn.status.badge(), turn.status.color());
+        let status_str = color_str(turn.status.as_str(), turn.status.color());
+        let commit_range = match turn.end_sha.as_deref() {
+            Some(end) => format!("{}..{}", short_sha(&turn.start_sha), short_sha(end)),
+            None => format!("{}..(in progress)", short_sha(&turn.start_sha)),
+        };
+        let duration = color_str(&turn.duration_label(now_unix_secs), "grey");
+        let prompt_preview = fs::read_to_string(&turn.prompt_file)
+            .ok()
+            .map(|text| first_line_preview(&text, 60))
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("  \"{}\"", p))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  #{} {} {}  [{}]  {}  {}  ({})  {}{}",
+            idx + 1,
+            badge,
+            color_str(&turn.turn_id, "cyan"),
+            turn.kind.as_str(),
+            status_str,
+            color_str(&turn.cep, "green"),
+            commit_range,
+            duration,
+            prompt_preview
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_pending_followups_section(pending_tasks: &[QueuedTask]) -> String {
+    if pending_tasks.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!("\n{}", color_str("Pending follow-up:", "bold"))];
+    for task in pending_tasks {
+        let last_error = task
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let badge = if last_error.is_some() {
+            color_str("⚠ [needs fix]", "orange")
+        } else if task.hold {
+            color_str("⏸", "yellow")
+        } else {
+            "•".to_string()
+        };
+        let status_label = if task.hold {
+            color_str("queued (on hold)", "yellow")
+        } else {
+            "queued".to_string()
+        };
+        let preview_source = task
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&task.prompt);
+        let preview = first_line_preview(preview_source, 60);
+        lines.push(format!(
+            "  {} {}  {}  \"{}\"",
+            badge,
+            color_str(&task.task_id, "cyan"),
+            status_label,
+            preview
+        ));
+        if let Some(err) = last_error {
+            lines.push(format!("    {}", color_str(&format!("↳ {}", err), "red")));
+        }
+    }
     lines.join("\n")
 }
 
