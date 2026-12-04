@@ -327,21 +327,10 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            let code = match cmd.status() {
+            match cmd.status() {
                 Ok(status) => status.code().unwrap_or(-1),
                 Err(_) => 127,
-            };
-            if !receipt.tmux_session.is_empty() {
-                if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
-                    persist_captured_session_log(
-                        &receipt.log_path,
-                        &captured,
-                        args.resume,
-                        is_interactive,
-                    );
-                }
             }
-            code
         } else {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -407,27 +396,45 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
     }
 
     let session_updated = session_raw != pre_run_session_raw;
+    let has_formatted_session = session_raw
+        .as_deref()
+        .map(|raw| !crate::agent::format_session_jsonl(raw).trim().is_empty())
+        .unwrap_or(false);
+
+    if pre_run_failed_code.is_none()
+        && (args.resume || is_interactive)
+        && !receipt.tmux_session.is_empty()
+        && (!has_formatted_session || (exit_code != 0 && !session_updated))
+    {
+        if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+            persist_captured_session_log(
+                &receipt.log_path,
+                &captured,
+                args.resume,
+                is_interactive,
+                has_formatted_session,
+                exit_code,
+                session_updated,
+            );
+        }
+    }
+
     let trailing_session_summary = session_raw
         .as_deref()
-        .filter(|_| session_updated)
         .and_then(crate::agent::extract_trailing_assistant_summary_from_session_jsonl);
     let fallback_session_summary = session_raw
         .as_deref()
-        .filter(|_| session_updated)
         .and_then(crate::agent::extract_summary_from_session_jsonl);
     let log_summary = extract_log_summary(&receipt.log_path);
 
-    let summary = if exit_code != 0 || !session_updated {
-        log_summary
-            .or(trailing_session_summary)
-            .or(fallback_session_summary)
-            .or_else(|| receipt.summary.take())
-    } else {
-        trailing_session_summary
-            .or(log_summary)
-            .or(fallback_session_summary)
-            .or_else(|| receipt.summary.take())
-    };
+    let summary = select_run_summary(
+        exit_code,
+        session_updated,
+        trailing_session_summary,
+        fallback_session_summary,
+        log_summary,
+        receipt.summary.take(),
+    );
 
     {
         let _lock = ctx.store.acquire_tick_lock()?;
@@ -685,13 +692,45 @@ pub(crate) fn resolve_continue_from_env(
     }
 }
 
+pub(crate) fn select_run_summary(
+    exit_code: i32,
+    session_updated: bool,
+    trailing_session_summary: Option<String>,
+    fallback_session_summary: Option<String>,
+    log_summary: Option<String>,
+    prior_summary: Option<String>,
+) -> Option<String> {
+    if exit_code != 0 && !session_updated {
+        log_summary
+            .or(prior_summary)
+            .or(trailing_session_summary)
+            .or(fallback_session_summary)
+    } else if session_updated {
+        trailing_session_summary
+            .or(fallback_session_summary)
+            .or(log_summary)
+            .or(prior_summary)
+    } else {
+        prior_summary
+            .or(trailing_session_summary)
+            .or(fallback_session_summary)
+            .or(log_summary)
+    }
+}
+
 pub(crate) fn persist_captured_session_log(
     log_path: &Path,
     captured: &str,
     is_resume: bool,
     is_interactive: bool,
+    has_formatted_session: bool,
+    exit_code: i32,
+    session_updated: bool,
 ) {
     if captured.trim().is_empty() {
+        return;
+    }
+    if has_formatted_session && (exit_code == 0 || session_updated) {
         return;
     }
     let existing = fs::read_to_string(log_path).ok().unwrap_or_default();
@@ -1405,18 +1444,139 @@ mod tests {
         fs::write(&log_path, "Initial print output line 1\n").unwrap();
 
         // A non-resume, non-interactive run does not overwrite an existing print log.
-        persist_captured_session_log(&log_path, "Ignored capture\n", false, false);
+        persist_captured_session_log(
+            &log_path,
+            "Ignored capture\n",
+            false,
+            false,
+            false,
+            0,
+            false,
+        );
         assert_eq!(
             fs::read_to_string(&log_path).unwrap(),
             "Initial print output line 1\n"
         );
 
-        // Resuming the run appends a separator header and the captured tmux scrollback.
-        persist_captured_session_log(&log_path, "Resumed session output line 2\n", true, false);
+        // When `.session.jsonl` has formatted turns and exit_code == 0 (or session_updated == true),
+        // raw tmux capture-pane output is skipped so TUI chrome does not clobber `.log`.
+        persist_captured_session_log(
+            &log_path,
+            "Raw TUI footer line\n",
+            true,
+            true,
+            true,
+            0,
+            true,
+        );
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "Initial print output line 1\n"
+        );
+        persist_captured_session_log(
+            &log_path,
+            "Raw TUI footer after Ctrl-C\n",
+            false,
+            true,
+            true,
+            130,
+            true,
+        );
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "Initial print output line 1\n"
+        );
+
+        // Resuming a run without formatted `.session.jsonl` appends a separator header and captured scrollback.
+        persist_captured_session_log(
+            &log_path,
+            "Resumed session output line 2\n",
+            true,
+            false,
+            false,
+            0,
+            false,
+        );
         let combined = fs::read_to_string(&log_path).unwrap();
         assert!(combined.starts_with("Initial print output line 1\n"));
         assert!(combined.contains("\n--- Resumed session ---\n"));
         assert!(combined.ends_with("Resumed session output line 2\n"));
+
+        // Pre-turn startup crash (`exit_code != 0 && !session_updated`) still captures scrollback
+        // even when prior formatted session turns exist.
+        persist_captured_session_log(
+            &log_path,
+            "Startup auth failure before first turn\n",
+            true,
+            false,
+            true,
+            1,
+            false,
+        );
+        let with_crash = fs::read_to_string(&log_path).unwrap();
+        assert!(with_crash.ends_with("Startup auth failure before first turn\n"));
+
+        // Summary priority checks across `(exit_code, session_updated)` combinations.
+        assert_eq!(
+            select_run_summary(
+                0,
+                true,
+                Some("Assistant trailing turn".to_string()),
+                Some("Assistant fallback turn".to_string()),
+                Some("TUI status bar".to_string()),
+                Some("Prior summary".to_string()),
+            )
+            .as_deref(),
+            Some("Assistant trailing turn")
+        );
+        assert_eq!(
+            select_run_summary(
+                130,
+                true,
+                None,
+                Some("Assistant fallback turn".to_string()),
+                Some("TUI status bar".to_string()),
+                Some("Prior summary".to_string()),
+            )
+            .as_deref(),
+            Some("Assistant fallback turn")
+        );
+        assert_eq!(
+            select_run_summary(
+                0,
+                false,
+                Some("Assistant trailing turn".to_string()),
+                None,
+                Some("TUI status bar".to_string()),
+                Some("Prior summary".to_string()),
+            )
+            .as_deref(),
+            Some("Prior summary")
+        );
+        assert_eq!(
+            select_run_summary(
+                0,
+                false,
+                Some("Assistant trailing turn".to_string()),
+                None,
+                Some("TUI status bar".to_string()),
+                None,
+            )
+            .as_deref(),
+            Some("Assistant trailing turn")
+        );
+        assert_eq!(
+            select_run_summary(
+                1,
+                false,
+                Some("Assistant trailing turn".to_string()),
+                None,
+                Some("Startup auth failure".to_string()),
+                Some("Prior summary".to_string()),
+            )
+            .as_deref(),
+            Some("Startup auth failure")
+        );
     }
 
     #[test]

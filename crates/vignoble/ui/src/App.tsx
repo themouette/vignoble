@@ -4716,7 +4716,7 @@ function RunInspector({
               </div>
               <p className="muted-text">
                 Claims or reuses original worktree <code>{receipt.cep}</code>{" "}
-                (required for session history), prepares branch{" "}
+                (or any free pool cep), prepares branch{" "}
                 <code>{receipt.branch}</code>, and launches the configured{" "}
                 <code>{receipt.profile}</code> resume command (in a{" "}
                 {state?.config.tmux_available ? "tmux session" : "process"}{" "}

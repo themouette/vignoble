@@ -156,9 +156,11 @@ pub fn stream_run_logs_with_context<W: Write>(
     let mut session_offset = 0u64;
     let mut session_line_buf = String::new();
     let mut session_id_synced = false;
-    let allow_session = log_content.trim().is_empty()
+    let allow_session = receipt.interactive
+        || log_content.trim().is_empty()
         || receipt.status == RunStatus::Running
-        || profile_redirects_stdout_to_session(config, &receipt.profile);
+        || profile_redirects_stdout_to_session(config, &receipt.profile)
+        || read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_some();
     let mut resolved_session_path = if allow_session {
         resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
     } else {
@@ -343,6 +345,21 @@ fn sync_session_id_from_chunk(store: &VignobleStore, run_id: &str, chunk: &str) 
     true
 }
 
+pub fn read_formatted_session_jsonl_with_context(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    expand_ctx: &PathExpandContext,
+) -> Option<String> {
+    let session_path = resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)?;
+    let session_raw = fs::read_to_string(&session_path).ok()?;
+    let formatted = format_session_jsonl(&session_raw);
+    if formatted.trim().is_empty() {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
 pub fn read_effective_log_content(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
@@ -364,38 +381,18 @@ pub fn read_effective_log_content_with_context(
         String::new()
     };
 
-    if log_content.trim().is_empty()
-        || receipt.status == RunStatus::Running
-        || profile_redirects_stdout_to_session(config, &receipt.profile)
+    if let Some(formatted) = read_formatted_session_jsonl_with_context(config, receipt, expand_ctx)
     {
-        if let Some(session_path) =
-            resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
-        {
-            if let Ok(session_raw) = fs::read_to_string(&session_path) {
-                let formatted = format_session_jsonl(&session_raw);
-                if !formatted.trim().is_empty() {
-                    return Ok(formatted);
-                }
-                if receipt.status == RunStatus::Running && !receipt.tmux_session.is_empty() {
-                    if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
-                        if !captured.trim().is_empty() {
-                            return Ok(captured);
-                        }
-                    }
-                }
-                if log_content.trim().is_empty() {
-                    return Ok(formatted);
-                }
-            }
-        }
-        if log_content.trim().is_empty()
-            && receipt.status == RunStatus::Running
-            && !receipt.tmux_session.is_empty()
-        {
-            if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
-                if !captured.trim().is_empty() {
-                    return Ok(captured);
-                }
+        return Ok(formatted);
+    }
+
+    if log_content.trim().is_empty()
+        && receipt.status == RunStatus::Running
+        && !receipt.tmux_session.is_empty()
+    {
+        if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+            if !captured.trim().is_empty() {
+                return Ok(captured);
             }
         }
     }
@@ -739,13 +736,57 @@ not valid json line
             "[read] src/lib.rs\n[edit] src/lib.rs\nFinished editing src/lib.rs"
         );
 
-        // Once the run completes and `.log` is populated, `read_effective_log_content` uses `.log`.
+        // Once the run completes and `.log` is populated (e.g. raw tmux TUI capture or hook stdout),
+        // non-empty formatted `.session.jsonl` turns still take precedence over `.log`.
         let mut completed = receipt.clone();
         completed.status = RunStatus::Completed;
-        fs::write(&completed.log_path, "Final stdout summary\n").unwrap();
+        fs::write(&completed.log_path, "Raw tmux TUI footer line\n").unwrap();
         assert_eq!(
             read_effective_log_content(&config, &completed).unwrap(),
-            "Final stdout summary\n"
+            concat!(
+                "[bash] cargo check\n",
+                "[read] src/lib.rs\n",
+                "[edit] src/lib.rs\n",
+                "Finished editing src/lib.rs\n",
+            )
+        );
+        let mut completed_out = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &completed,
+            &args,
+            &mut completed_out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(completed_out).unwrap(),
+            "[edit] src/lib.rs\nFinished editing src/lib.rs\n"
+        );
+
+        // When `.session.jsonl` is absent or produces no formatted turns, `.log` is used as fallback.
+        fs::write(&completed.session_path, r#"{"type":"session","id":"s1"}"#).unwrap();
+        assert_eq!(
+            read_effective_log_content(&config, &completed).unwrap(),
+            "Raw tmux TUI footer line\n"
+        );
+        let mut fallback_out = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &completed,
+            &LogsArgs {
+                lines: None,
+                ..args
+            },
+            &mut fallback_out,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(fallback_out).unwrap(),
+            "Raw tmux TUI footer line\n"
         );
     }
 
