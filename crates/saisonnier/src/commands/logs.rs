@@ -104,10 +104,11 @@ pub fn execute_resolved_with_sigint(
                     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
                     let needs_hooks = updated.end_sha.is_none();
                     if needs_hooks {
-                        updated.end_sha = resolve_crashed_end_sha(ctx, &worktrees, &updated);
+                        let crashed_end_sha = resolve_crashed_end_sha(ctx, &worktrees, &updated);
+                        updated.end_sha = crashed_end_sha.clone();
                         if let Some(turn) = updated.active_turn_mut() {
                             if turn.end_sha.is_none() {
-                                turn.end_sha = updated.end_sha.clone();
+                                turn.end_sha = crashed_end_sha;
                             }
                         }
                         let _ = ctx.store.write_receipt(&updated);

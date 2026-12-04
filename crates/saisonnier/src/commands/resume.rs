@@ -4,7 +4,7 @@ use crate::{
         resolve_run_target, ExecutionContext,
     },
     parcelle,
-    store::{RunReceipt, RunStatus},
+    store::{generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind},
     tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -189,6 +189,11 @@ pub fn execute_with_options_and_program(
             receipt.finished_at = None;
             receipt.exit_code = None;
             receipt.seen = true;
+            if let Some(turn) = receipt.active_turn_mut() {
+                turn.status = RunStatus::Running;
+                turn.finished_at = None;
+                turn.exit_code = None;
+            }
             reconcile_live_session_worktree(ctx, &receipt, true);
             ctx.store.write_receipt(&receipt)?;
             let session = receipt.tmux_session.clone();
@@ -231,13 +236,13 @@ pub fn execute_with_options_and_program(
 
             let worktrees = list_worktrees(&ctx.git)?;
             let prev_receipt = receipt.clone();
-            let effective_resume_model = if args
+            let cli_resume_model = args
                 .model
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
-            {
+                .map(str::to_string);
+            let effective_resume_model = if cli_resume_model.is_none() {
                 crate::agent::resolve_effective_receipt_model(&ctx.config, &receipt)
             } else {
                 None
@@ -247,10 +252,46 @@ pub fn execute_with_options_and_program(
 
             // Resume mutates the receipt in place and retains start_sha from the initial run.
             // Post-resume status classification compares final end_sha against that original start_sha.
+            receipt.ensure_initial_turn_recorded();
             if let Some(effective_model) = effective_resume_model {
                 receipt.model = Some(effective_model);
             }
+            let turn_model = cli_resume_model.or_else(|| receipt.model.clone());
+            let turn_id = generate_sortable_id();
+            let turn_log_path = ctx.store.log_path(&turn_id);
+            let has_formatted_session = prev_receipt.session_path.is_file()
+                && std::fs::read_to_string(&prev_receipt.session_path)
+                    .ok()
+                    .is_some_and(|raw| !crate::agent::format_session_jsonl(&raw).trim().is_empty());
+            if !has_formatted_session
+                && prev_receipt.log_path.is_file()
+                && prev_receipt.log_path != turn_log_path
+            {
+                if let Some(parent_dir) = turn_log_path.parent() {
+                    let _ = std::fs::create_dir_all(parent_dir);
+                }
+                let _ = std::fs::copy(&prev_receipt.log_path, &turn_log_path);
+            }
+            let turn_start_sha = git_core::worktree::worktree_head_sha(&ctx.git, &claimed.cep.path)
+                .unwrap_or_else(|_| resolve_resume_commit_ref(&ctx.git, &prev_receipt));
+            receipt.turns.push(RunTurn {
+                turn_id,
+                task_id: receipt.task_id.clone(),
+                kind: TurnKind::Resume,
+                cep: claimed.cep.short_name.clone(),
+                model: turn_model,
+                prompt_file: receipt.prompt_file.clone(),
+                log_path: turn_log_path.clone(),
+                start_sha: turn_start_sha,
+                end_sha: None,
+                started_at: now_iso8601_utc(),
+                finished_at: None,
+                exit_code: None,
+                status: RunStatus::Running,
+                summary: None,
+            });
             receipt.cep = claimed.cep.short_name.clone();
+            receipt.log_path = turn_log_path;
             receipt.seen = true;
             receipt.status = RunStatus::Running;
             receipt.finished_at = None;
@@ -263,6 +304,9 @@ pub fn execute_with_options_and_program(
                 receipt.pid = Some(std::process::id());
             }
             if let Err(err) = ctx.store.write_receipt(&receipt) {
+                if receipt.log_path != prev_receipt.log_path && receipt.log_path.is_file() {
+                    let _ = std::fs::remove_file(&receipt.log_path);
+                }
                 rollback_failed_resume_spawn(ctx, &prev_receipt, &claimed);
                 return Err(err);
             }
@@ -415,6 +459,11 @@ pub fn rollback_failed_resume_spawn(
     prev_receipt: &RunReceipt,
     claimed: &ClaimedResumeWorktree,
 ) {
+    if let Ok(current) = ctx.store.read_receipt(&prev_receipt.run_id) {
+        if current.log_path != prev_receipt.log_path && current.log_path.is_file() {
+            let _ = std::fs::remove_file(&current.log_path);
+        }
+    }
     let _ = ctx.store.write_receipt(prev_receipt);
     if claimed.applied_stash {
         let wt_str = claimed.cep.path.to_string_lossy();

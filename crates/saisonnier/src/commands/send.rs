@@ -7,7 +7,7 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{RunReceipt, RunStatus},
+    store::{generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind},
     tmux,
 };
 use anyhow::{bail, Result};
@@ -151,7 +151,7 @@ pub fn execute_with_program(
 
     if receipt.status != RunStatus::Running || !is_receipt_process_alive(&receipt) {
         let quiet = args.wait && args.json;
-        let task_id = enqueue::execute_with_options(
+        let _task_id = enqueue::execute_with_options(
             ctx,
             &EnqueueArgs {
                 prompt_arg: None,
@@ -177,11 +177,10 @@ pub fn execute_with_program(
             return Ok(());
         }
 
-        let wait_target = task_id.unwrap_or(receipt.branch);
         return wait::execute(
             ctx,
             &WaitArgs {
-                targets: vec![wait_target],
+                targets: vec![receipt.run_id],
                 filter: Vec::new(),
                 until: args.until.clone(),
                 first: false,
@@ -219,6 +218,67 @@ pub fn execute_with_program(
             }
         }
         return Err(err);
+    }
+
+    {
+        let _lock = ctx.store.acquire_tick_lock()?;
+        let mut latest = ctx
+            .store
+            .read_receipt(&receipt.run_id)
+            .unwrap_or_else(|_| receipt.clone());
+        latest.ensure_initial_turn_recorded();
+        let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+        let wt_path = crate::commands::resolve_receipt_worktree_path(ctx, &worktrees, &latest);
+        let head_sha = git_core::worktree::worktree_head_sha(&ctx.git, &wt_path).unwrap_or_else(
+            |_| {
+                latest
+                    .turns
+                    .last()
+                    .map(|t| t.start_sha.clone())
+                    .unwrap_or_else(|| latest.start_sha.clone())
+            },
+        );
+        let now = now_iso8601_utc();
+        let prev_status = latest
+            .active_turn_mut()
+            .map(|prev_turn| {
+                if head_sha == prev_turn.start_sha {
+                    RunStatus::NoChanges
+                } else {
+                    RunStatus::Completed
+                }
+            })
+            .unwrap_or(RunStatus::NoChanges);
+        latest.finalize_active_turn(
+            prev_status,
+            Some(head_sha.clone()),
+            Some(now.clone()),
+            Some(0),
+            None,
+        );
+        let turn_id = generate_sortable_id();
+        let prompt_file = ctx.store.write_prompt(&turn_id, &prompt)?;
+        latest.turns.push(RunTurn {
+            turn_id,
+            task_id: latest.task_id.clone(),
+            kind: TurnKind::Send,
+            cep: target_cep.clone(),
+            model: latest.model.clone(),
+            prompt_file: prompt_file.clone(),
+            log_path: latest.log_path.clone(),
+            start_sha: head_sha,
+            end_sha: None,
+            started_at: now,
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        latest.prompt_file = prompt_file.clone();
+        if let Err(err) = ctx.store.write_receipt(&latest) {
+            let _ = std::fs::remove_file(&prompt_file);
+            return Err(err);
+        }
     }
 
     if !args.wait {
