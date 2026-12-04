@@ -41,6 +41,7 @@ import type {
   RunStatus,
   RunView,
   SelectionTarget,
+  TurnDetailView,
   WorktreeView,
 } from "./types";
 
@@ -415,6 +416,34 @@ function parseLogSegments(log: string): LogSegment[] {
   return segments;
 }
 
+function renderPendingFollowupBadge(
+  pendingTask: QueuedTask | null | undefined
+) {
+  if (!pendingTask) return null;
+  if (pendingTask.last_error) {
+    return (
+      <span
+        className="status-badge followup-badge badge-red"
+        title={pendingTask.last_error}
+      >
+        ⚠ Follow-up needs fix
+      </span>
+    );
+  }
+  if (pendingTask.hold) {
+    return (
+      <span className="status-badge followup-badge badge-orange">
+        ⏸ Follow-up held
+      </span>
+    );
+  }
+  return (
+    <span className="status-badge followup-badge badge-yellow">
+      • Follow-up queued
+    </span>
+  );
+}
+
 function formatParcelleCliCommand(
   command: string,
   activeParcelle: ParcelleEntry | null
@@ -511,9 +540,11 @@ function collectExistingLabels(
   }
   for (const r of state?.active ?? []) {
     addLabelsToCatalog(byKey, r.labels);
+    addLabelsToCatalog(byKey, r.pending_task?.labels);
   }
   for (const r of state?.recent ?? []) {
     addLabelsToCatalog(byKey, r.labels);
+    addLabelsToCatalog(byKey, r.pending_task?.labels);
   }
   addLabelsToCatalog(byKey, extraLabels);
   return finalizeLabelCatalog(byKey);
@@ -1380,7 +1411,15 @@ export function App(): React.ReactElement {
 
   const selectedTask: QueuedTask | null = useMemo(() => {
     if (!state || !selection || selection.kind !== "task") return null;
-    return state.queued.find((t) => t.task_id === selection.id) ?? null;
+    const fromQueued = state.queued.find((t) => t.task_id === selection.id);
+    if (fromQueued) return fromQueued;
+    for (const r of state.active) {
+      if (r.pending_task?.task_id === selection.id) return r.pending_task;
+    }
+    for (const r of state.recent) {
+      if (r.pending_task?.task_id === selection.id) return r.pending_task;
+    }
+    return null;
   }, [state, selection]);
 
   const existingLabels = useMemo(() => collectExistingLabels(state), [state]);
@@ -1463,6 +1502,12 @@ export function App(): React.ReactElement {
           r.prompt_preview,
           r.profile,
           r.model,
+          r.pending_task?.task_id,
+          r.pending_task?.title,
+          r.pending_task?.prompt,
+          r.pending_task ? (r.pending_task.hold ? "held" : "queued") : null,
+          r.pending_task?.last_error ? "needs fixing" : null,
+          r.pending_task?.last_error,
           ...(r.pr_urls ?? []),
         ],
         r.labels,
@@ -1493,6 +1538,12 @@ export function App(): React.ReactElement {
           r.summary,
           r.profile,
           r.model,
+          r.pending_task?.task_id,
+          r.pending_task?.title,
+          r.pending_task?.prompt,
+          r.pending_task ? (r.pending_task.hold ? "held" : "queued") : null,
+          r.pending_task?.last_error ? "needs fixing" : null,
+          r.pending_task?.last_error,
           ...(r.pr_urls ?? []),
         ],
         r.labels,
@@ -1729,6 +1780,7 @@ export function App(): React.ReactElement {
     const isSelected =
       selection?.kind === "run" && selection.id === run.run_id;
     const prs = parsePrEntries(run.pr_urls);
+    const turnCount = run.turn_count ?? run.turns?.length ?? 1;
     return (
       <div
         key={run.run_id}
@@ -1761,6 +1813,12 @@ export function App(): React.ReactElement {
             🌿 {run.cep}
             {run.attached ? " 👀 attached" : " (detached)"}
           </span>
+          {turnCount > 1 && (
+            <span className="count-pill turn-count-pill turn-count-badge">
+              {turnCount} turns
+            </span>
+          )}
+          {renderPendingFollowupBadge(run.pending_task)}
           {prs.map((pr) => (
             <PrTagPill
               key={pr.url}
@@ -1851,6 +1909,7 @@ export function App(): React.ReactElement {
       selection?.kind === "run" && selection.id === run.run_id;
     const meta = statusMeta(run.status);
     const prs = parsePrEntries(run.pr_urls);
+    const turnCount = run.turn_count ?? run.turns?.length ?? 1;
     return (
       <div
         key={run.run_id}
@@ -1883,6 +1942,12 @@ export function App(): React.ReactElement {
             🌿 {run.cep}
             {run.cep_held ? " 🔒" : ""}
           </span>
+          {turnCount > 1 && (
+            <span className="count-pill turn-count-pill turn-count-badge">
+              {turnCount} turns
+            </span>
+          )}
+          {renderPendingFollowupBadge(run.pending_task)}
           {prs.map((pr) => (
             <PrTagPill
               key={pr.url}
@@ -2698,7 +2763,9 @@ export function App(): React.ReactElement {
                 setState(next);
                 const started =
                   next.active.find((r) => r.task_id === taskId) ??
-                  next.recent.find((r) => r.task_id === taskId);
+                  next.recent.find((r) => r.task_id === taskId) ??
+                  next.active.find((r) => r.pending_task?.task_id === taskId) ??
+                  next.recent.find((r) => r.pending_task?.task_id === taskId);
                 if (started) {
                   setSelection({ kind: "run", id: started.run_id });
                   setMobilePane("detail");
@@ -3862,20 +3929,40 @@ function RunInspector({
   const [subagentOpenOverrides, setSubagentOpenOverrides] = useState<
     Record<string, boolean>
   >({});
+  const [selectedTurn, setSelectedTurn] = useState<
+    "all" | "followup" | number
+  >("all");
   const [lastResumeResult, setLastResumeResult] =
     useState<ResumeResultData | null>(null);
   const mergedExistingLabels = useMemo(
     () => mergeExistingLabels(existingLabels, detail?.receipt.labels),
     [existingLabels, detail?.receipt.labels]
   );
-  const logSegments = useMemo(
-    () => parseLogSegments(detail?.log ?? ""),
-    [detail?.log]
-  );
+  const logSegments = useMemo(() => {
+    const activeTurn =
+      typeof selectedTurn === "number"
+        ? (detail?.turns ?? []).find((t) => t.index === selectedTurn) ?? null
+        : null;
+    const log = activeTurn ? activeTurn.log : detail?.log ?? "";
+    return parseLogSegments(log);
+  }, [detail?.log, detail?.turns, selectedTurn]);
 
   useEffect(() => {
     setSummaryExpanded(true);
+    setSelectedTurn("all");
   }, [runId]);
+
+  useEffect(() => {
+    if (!detail) return;
+    if (selectedTurn === "followup" && !detail.pending_task) {
+      setSelectedTurn("all");
+    } else if (
+      typeof selectedTurn === "number" &&
+      !(detail.turns ?? []).some((t) => t.index === selectedTurn)
+    ) {
+      setSelectedTurn("all");
+    }
+  }, [detail, selectedTurn]);
 
   useEffect(() => {
     setEditingTitle(false);
@@ -3953,6 +4040,32 @@ function RunInspector({
   const isRunning = receipt.status === "running";
   const labelEntries = sortedLabelEntries(receipt.labels);
   const prEntries = parsePrEntries(receipt.pr_urls);
+  const turns: TurnDetailView[] = detail.turns ?? [];
+  const pendingTask: QueuedTask | null = detail.pending_task ?? null;
+  const activeTurnDetail: TurnDetailView | null =
+    typeof selectedTurn === "number"
+      ? turns.find((t) => t.index === selectedTurn) ?? null
+      : null;
+  const displayedCommits = activeTurnDetail
+    ? activeTurnDetail.commits
+    : detail.commits;
+  const displayedDiffStat = activeTurnDetail
+    ? activeTurnDetail.diff_stat
+    : detail.diff_stat;
+  const displayedDiff = activeTurnDetail ? activeTurnDetail.diff : detail.diff;
+  const displayedLog = activeTurnDetail ? activeTurnDetail.log : detail.log;
+  const displayedLogPath = activeTurnDetail
+    ? activeTurnDetail.turn.log_path
+    : receipt.log_path;
+  const displayedStartSha = activeTurnDetail
+    ? activeTurnDetail.turn.start_sha
+    : receipt.start_sha;
+  const displayedEndSha = activeTurnDetail
+    ? activeTurnDetail.turn.end_sha
+    : receipt.end_sha;
+  const displayedSummary = activeTurnDetail
+    ? activeTurnDetail.turn.summary
+    : receipt.summary;
 
   const handleSaveRunTitle = async (
     e?: React.FormEvent,
@@ -4044,6 +4157,59 @@ function RunInspector({
     }
   };
 
+  const handleTogglePendingTaskHold = async () => {
+    if (!pendingTask) return;
+    const nextHold = !pendingTask.hold;
+    setBusy(true);
+    try {
+      const res = nextHold
+        ? await holdTask(pendingTask.task_id)
+        : await unholdTask(pendingTask.task_id);
+      onStateUpdate(res.state);
+      onRefreshDetail();
+      notify(
+        nextHold
+          ? `Held follow-up task ${pendingTask.task_id}`
+          : `Unheld follow-up task ${pendingTask.task_id}`,
+        "info"
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunPendingTaskNow = async () => {
+    if (!pendingTask) return;
+    setBusy(true);
+    try {
+      const res = await runTaskNow(pendingTask.task_id);
+      onStateUpdate(res.state);
+      onRefreshDetail();
+      notify(res.message, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelPendingTask = async () => {
+    if (!pendingTask) return;
+    setBusy(true);
+    try {
+      const res = await deleteTask(pendingTask.task_id);
+      onStateUpdate(res.state);
+      onRefreshDetail();
+      notify(res.message, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleStopRun = async (release: boolean) => {
     setBusy(true);
     try {
@@ -4116,8 +4282,16 @@ function RunInspector({
     `${detail.resume_cli_command}${cliBranchFlags}${cliModelFlag}`,
     activeParcelle
   );
+  const logsTurnFlag = activeTurnDetail
+    ? `--turn ${activeTurnDetail.index} `
+    : "";
+  const logsFollowFlag =
+    isRunning &&
+    (!activeTurnDetail || activeTurnDetail.index === turns.length)
+      ? "-f "
+      : "";
   const logsCliCommand = formatParcelleCliCommand(
-    `saisonnier logs ${isRunning ? "-f " : ""}${receipt.cep}`,
+    `saisonnier logs ${logsFollowFlag}${logsTurnFlag}${receipt.cep}`,
     activeParcelle
   );
 
@@ -4226,6 +4400,12 @@ function RunInspector({
               {detail.cep_held ? " (held 🔒)" : ""}
             </span>
             <code className="branch-pill">{receipt.branch}</code>
+            {turns.length > 1 && (
+              <span className="count-pill turn-count-pill turn-count-badge">
+                {turns.length} turns
+              </span>
+            )}
+            {renderPendingFollowupBadge(pendingTask)}
             {prEntries.map(({ url: prUrl, number }) => (
               <PrTagPill
                 key={prUrl}
@@ -4496,6 +4676,144 @@ function RunInspector({
         </div>
       </div>
 
+      {/* Turn Selector Bar & Pending Follow-up Banner */}
+      {(turns.length > 1 || Boolean(pendingTask)) && (
+        <div
+          className="turn-selector-bar"
+          role="group"
+          aria-label="Session turns"
+        >
+          <span className="turn-selector-label">Turns:</span>
+          <button
+            type="button"
+            className={`turn-selector-pill ${
+              selectedTurn === "all" ? "turn-selector-pill-active" : ""
+            }`}
+            aria-pressed={selectedTurn === "all"}
+            onClick={() => setSelectedTurn("all")}
+          >
+            All Turns (Cumulative)
+          </button>
+          {turns.map((t) => {
+            const turnMeta = statusMeta(t.turn.status);
+            const isActive = selectedTurn === t.index;
+            return (
+              <button
+                key={t.turn.turn_id}
+                type="button"
+                className={`turn-selector-pill ${
+                  isActive ? "turn-selector-pill-active" : ""
+                }`}
+                aria-pressed={isActive}
+                title={`Turn ${t.index} (${t.turn.kind} • ${turnMeta.label} • ${t.duration_label})`}
+                onClick={() => setSelectedTurn(t.index)}
+              >
+                <span>{turnMeta.badge}</span>
+                <span>Turn {t.index}</span>
+                <span className="turn-pill-meta">
+                  ({t.commits.length}c • {t.duration_label})
+                </span>
+              </button>
+            );
+          })}
+          {pendingTask && (
+            <button
+              type="button"
+              className={`turn-selector-pill turn-selector-pill-followup ${
+                selectedTurn === "followup" ? "turn-selector-pill-active" : ""
+              }`}
+              aria-pressed={selectedTurn === "followup"}
+              onClick={() => setSelectedTurn("followup")}
+            >
+              <span>
+                {pendingTask.last_error
+                  ? "⚠"
+                  : pendingTask.hold
+                  ? "⏸"
+                  : "•"}
+              </span>
+              <span>Queued Follow-up</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {pendingTask && (
+        <div
+          className={`pending-followup-banner ${
+            selectedTurn === "followup"
+              ? "pending-followup-banner-focused"
+              : ""
+          }`}
+        >
+          <div className="pending-followup-main">
+            <div className="pending-followup-header">
+              {renderPendingFollowupBadge(pendingTask)}
+              <code className="mono-id">{pendingTask.task_id}</code>
+              {pendingTask.paused_from_run && (
+                <span className="badge badge-grey">held checkpoint</span>
+              )}
+            </div>
+            {pendingTask.last_error && (
+              <pre className="pending-followup-error">
+                {pendingTask.last_error}
+              </pre>
+            )}
+            {selectedTurn === "followup" ? (
+              <pre className="code-block pending-followup-prompt">
+                {renderLinkedText(pendingTask.prompt)}
+              </pre>
+            ) : (
+              <p className="pending-followup-preview">
+                {firstLine(pendingTask.prompt, 120)}
+              </p>
+            )}
+          </div>
+          <div className="pending-followup-actions">
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              disabled={busy}
+              onClick={() => onSelectTask(pendingTask.task_id)}
+              title="Open follow-up task editor"
+            >
+              ✎ Edit
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              disabled={busy}
+              onClick={() => void handleTogglePendingTaskHold()}
+              title={
+                pendingTask.hold
+                  ? "Release hold so saisonnier tick can claim this follow-up"
+                  : "Put this follow-up on hold"
+              }
+            >
+              {pendingTask.hold ? "▶ Unhold" : "⏸ Hold"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={busy}
+              onClick={() => void handleRunPendingTaskNow()}
+              title="Prioritize this follow-up and run saisonnier tick immediately"
+            >
+              ▶ Run Now
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-danger"
+              disabled={busy}
+              onClick={() => void handleCancelPendingTask()}
+              title="Cancel this queued follow-up task"
+            >
+              ✖ Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Navigation Tabs */}
       <div className="tabs-bar" role="tablist">
         <button
@@ -4505,8 +4823,8 @@ function RunInspector({
           className={`tab-btn ${activeTab === "review" ? "tab-active" : ""}`}
           onClick={() => setActiveTab("review")}
         >
-          🔍 Review &amp; Diff ({detail.commits.length} commit
-          {detail.commits.length === 1 ? "" : "s"})
+          🔍 Review &amp; Diff ({displayedCommits.length} commit
+          {displayedCommits.length === 1 ? "" : "s"})
         </button>
         <button
           type="button"
@@ -4543,7 +4861,7 @@ function RunInspector({
       <div className="tab-content" role="tabpanel">
         {activeTab === "review" && (
           <div className="review-tab">
-            {receipt.summary && (
+            {displayedSummary && (
               <div
                 className={`summary-card ${
                   summaryExpanded ? "summary-expanded" : "summary-collapsed"
@@ -4558,16 +4876,20 @@ function RunInspector({
                   <span className="summary-chevron" aria-hidden="true">
                     {summaryExpanded ? "▾" : "▸"}
                   </span>
-                  <span className="summary-label">Worker Summary</span>
+                  <span className="summary-label">
+                    {activeTurnDetail
+                      ? `Turn ${activeTurnDetail.index} Summary`
+                      : "Worker Summary"}
+                  </span>
                   {!summaryExpanded && (
                     <span className="summary-preview">
-                      {firstLine(receipt.summary, 90)}
+                      {firstLine(displayedSummary, 90)}
                     </span>
                   )}
                 </button>
                 {summaryExpanded && (
                   <p className="summary-body">
-                    {renderLinkedText(receipt.summary)}
+                    {renderLinkedText(displayedSummary)}
                   </p>
                 )}
               </div>
@@ -4706,18 +5028,30 @@ function RunInspector({
             <div className="panel-card">
               <div className="panel-card-header">
                 <h3>
-                  Commits ({shortSha(receipt.start_sha)}..
-                  {shortSha(receipt.end_sha ?? receipt.branch)})
+                  {activeTurnDetail
+                    ? `Turn ${activeTurnDetail.index} Commits`
+                    : "Commits"}{" "}
+                  ({shortSha(displayedStartSha)}..
+                  {shortSha(displayedEndSha ?? receipt.branch)})
                 </h3>
               </div>
-              {detail.commits.length === 0 ? (
+              {displayedCommits.length === 0 ? (
                 <div className="empty-inline">
-                  No new commits recorded on branch <code>{receipt.branch}</code>
-                  .
+                  {activeTurnDetail ? (
+                    <>
+                      No new commits recorded in Turn {activeTurnDetail.index}{" "}
+                      on branch <code>{receipt.branch}</code>.
+                    </>
+                  ) : (
+                    <>
+                      No new commits recorded on branch{" "}
+                      <code>{receipt.branch}</code>.
+                    </>
+                  )}
                 </div>
               ) : (
                 <div className="commits-list">
-                  {detail.commits.map((c) => (
+                  {displayedCommits.map((c) => (
                     <div key={c.sha} className="commit-row">
                       <code className="commit-sha">{c.short_sha}</code>
                       <span className="commit-subject">
@@ -4735,20 +5069,24 @@ function RunInspector({
             {/* Diff Stat & Patch */}
             <div className="panel-card">
               <div className="panel-card-header">
-                <h3>Changes Diff</h3>
-                {detail.diff_stat && (
+                <h3>
+                  {activeTurnDetail
+                    ? `Turn ${activeTurnDetail.index} Changes Diff`
+                    : "Changes Diff"}
+                </h3>
+                {displayedDiffStat && (
                   <span className="muted-text">
-                    Against start commit {shortSha(receipt.start_sha)}
+                    Against start commit {shortSha(displayedStartSha)}
                   </span>
                 )}
               </div>
-              {detail.diff_stat && (
+              {displayedDiffStat && (
                 <pre className="code-block diff-stat-block">
-                  {detail.diff_stat}
+                  {displayedDiffStat}
                 </pre>
               )}
-              {detail.diff ? (
-                <DiffViewer diff={detail.diff} />
+              {displayedDiff ? (
+                <DiffViewer diff={displayedDiff} />
               ) : (
                 <div className="empty-inline">No diff changes to display.</div>
               )}
@@ -4760,7 +5098,7 @@ function RunInspector({
           <div className="logs-tab">
             <div className="logs-toolbar">
               <span className="muted-text">
-                {receipt.log_path} • <code>{logsCliCommand}</code>
+                {displayedLogPath} • <code>{logsCliCommand}</code>
               </span>
               <div className="logs-toolbar-actions">
                 <button
@@ -4780,7 +5118,7 @@ function RunInspector({
                 <button
                   type="button"
                   className="btn btn-xs btn-secondary"
-                  onClick={() => copyText(detail.log, "run logs")}
+                  onClick={() => copyText(displayedLog, "run logs")}
                 >
                   Copy Logs
                 </button>
@@ -4797,7 +5135,7 @@ function RunInspector({
                         </React.Fragment>
                       );
                     }
-                    const overrideKey = `${receipt.run_id}:${seg.id}`;
+                    const overrideKey = `${receipt.run_id}:${String(selectedTurn)}:${seg.id}`;
                     const defaultOpen = isRunning && seg.isTrailing;
                     const isOpen =
                       overrideKey in subagentOpenOverrides
@@ -4842,42 +5180,113 @@ function RunInspector({
 
         {activeTab === "prompt" && (
           <div className="prompt-tab">
-            <div className="panel-card">
-              <div className="panel-card-header">
-                <h3>Task Prompt</h3>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-secondary"
-                  onClick={() => copyText(detail.prompt, "prompt")}
-                >
-                  Copy Prompt
-                </button>
+            {activeTurnDetail ? (
+              <div className="panel-card">
+                <div className="panel-card-header">
+                  <h3>
+                    Turn {activeTurnDetail.index} Prompt (
+                    {activeTurnDetail.turn.kind} •{" "}
+                    {activeTurnDetail.duration_label})
+                  </h3>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-secondary"
+                    onClick={() =>
+                      copyText(
+                        activeTurnDetail.prompt,
+                        `Turn ${activeTurnDetail.index} prompt`
+                      )
+                    }
+                  >
+                    Copy Prompt
+                  </button>
+                </div>
+                <pre className="code-block prompt-block">
+                  {renderLinkedText(activeTurnDetail.prompt)}
+                </pre>
               </div>
-              <pre className="code-block prompt-block">
-                {renderLinkedText(detail.prompt)}
-              </pre>
-            </div>
+            ) : turns.length > 1 ? (
+              turns.map((t) => (
+                <div key={t.turn.turn_id} className="panel-card">
+                  <div className="panel-card-header">
+                    <h3>
+                      Turn {t.index} Prompt ({t.turn.kind} • {t.duration_label})
+                    </h3>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-secondary"
+                      onClick={() =>
+                        copyText(t.prompt, `Turn ${t.index} prompt`)
+                      }
+                    >
+                      Copy Prompt
+                    </button>
+                  </div>
+                  <pre className="code-block prompt-block">
+                    {renderLinkedText(t.prompt)}
+                  </pre>
+                </div>
+              ))
+            ) : (
+              <div className="panel-card">
+                <div className="panel-card-header">
+                  <h3>Task Prompt</h3>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-secondary"
+                    onClick={() => copyText(detail.prompt, "prompt")}
+                  >
+                    Copy Prompt
+                  </button>
+                </div>
+                <pre className="code-block prompt-block">
+                  {renderLinkedText(detail.prompt)}
+                </pre>
+              </div>
+            )}
 
             <div className="panel-card">
               <div className="panel-card-header">
-                <h3>Receipt Metadata</h3>
+                <h3>
+                  {activeTurnDetail
+                    ? `Turn ${activeTurnDetail.index} & Receipt Metadata`
+                    : "Receipt Metadata"}
+                </h3>
               </div>
               <div className="kv-grid">
                 <div>
                   <span className="kv-key">Run ID</span>
                   <code>{receipt.run_id}</code>
                 </div>
+                {activeTurnDetail && (
+                  <div>
+                    <span className="kv-key">Turn ID</span>
+                    <code>{activeTurnDetail.turn.turn_id}</code>
+                  </div>
+                )}
                 <div>
                   <span className="kv-key">Task ID</span>
-                  <code>{receipt.task_id}</code>
+                  <code>
+                    {activeTurnDetail
+                      ? activeTurnDetail.turn.task_id
+                      : receipt.task_id}
+                  </code>
                 </div>
+                {activeTurnDetail && (
+                  <div>
+                    <span className="kv-key">Turn Kind</span>
+                    <code>{activeTurnDetail.turn.kind}</code>
+                  </div>
+                )}
                 <div>
                   <span className="kv-key">Title</span>
                   <code>{receipt.title ?? "(prompt fallback)"}</code>
                 </div>
                 <div>
                   <span className="kv-key">Worktree (Cep)</span>
-                  <code>{receipt.cep}</code>
+                  <code>
+                    {activeTurnDetail ? activeTurnDetail.turn.cep : receipt.cep}
+                  </code>
                 </div>
                 <div>
                   <span className="kv-key">Branch</span>
@@ -4889,11 +5298,11 @@ function RunInspector({
                 </div>
                 <div>
                   <span className="kv-key">Start SHA</span>
-                  <code>{receipt.start_sha}</code>
+                  <code>{displayedStartSha}</code>
                 </div>
                 <div>
                   <span className="kv-key">End SHA</span>
-                  <code>{receipt.end_sha ?? "-"}</code>
+                  <code>{displayedEndSha ?? "-"}</code>
                 </div>
                 <div>
                   <span className="kv-key">Session ID</span>
