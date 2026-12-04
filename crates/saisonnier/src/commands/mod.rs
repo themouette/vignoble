@@ -277,7 +277,7 @@ pub fn reconcile_running_receipts_with_inline(
         }
 
         let origin_repo = cached_origin_repo
-            .get_or_insert_with(|| crate::agent::resolve_origin_github_repo(&ctx.git))
+            .get_or_insert_with(|| cli_core::repo_url::resolve_origin_github_repo(&ctx.git))
             .as_ref()
             .map(|(owner, repo)| (owner.as_str(), repo.as_str()));
         let pr_urls_updated =
@@ -365,7 +365,7 @@ pub fn reconcile_running_receipts_with_inline(
             exec::refresh_receipt_metadata(ctx, &mut receipt);
         }
         let origin_repo = cached_origin_repo
-            .get_or_insert_with(|| crate::agent::resolve_origin_github_repo(&ctx.git))
+            .get_or_insert_with(|| cli_core::repo_url::resolve_origin_github_repo(&ctx.git))
             .as_ref()
             .map(|(owner, repo)| (owner.as_str(), repo.as_str()));
         if crate::agent::sync_receipt_pr_urls_with_origin(&ctx.config, origin_repo, &mut receipt) {

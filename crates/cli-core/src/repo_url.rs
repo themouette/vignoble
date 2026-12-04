@@ -158,3 +158,56 @@ pub fn resolve_origin_repo_key(git: &GitRunner, repo_root: &Path) -> RepoKey {
         .and_then(|url| normalize_repo_url(&url))
         .unwrap_or_else(|| RepoKey::dirname_fallback(repo_root))
 }
+
+/// Return true when `segment` is a valid GitHub owner or repository name.
+pub fn is_valid_github_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+/// Parse a GitHub remote URL into its `(owner, repo)` segments.
+pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
+    let key = normalize_repo_url(remote_url)?;
+    let rest = key.as_str().strip_prefix("github.com/")?;
+    let (owner, repo) = rest.split_once('/')?;
+    if repo.contains('/') || !is_valid_github_segment(owner) || !is_valid_github_segment(repo) {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// Resolve the GitHub `(owner, repo)` tuple from the `origin` remote URL.
+pub fn resolve_origin_github_repo(git: &GitRunner) -> Option<(String, String)> {
+    let url = git.git(&["remote", "get-url", "origin"]).ok()?;
+    parse_github_owner_repo(&url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_github_owner_repo() {
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:TheMouette/Vignoble.git"),
+            Some(("TheMouette".to_string(), "Vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/themouette/vignoble.git/"),
+            Some(("themouette".to_string(), "vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("ssh://git@github.com/themouette/vignoble"),
+            Some(("themouette".to_string(), "vignoble".to_string()))
+        );
+        assert_eq!(
+            parse_github_owner_repo("https://gitlab.com/themouette/vignoble.git"),
+            None
+        );
+        assert_eq!(parse_github_owner_repo("/tmp/local/repo.git"), None);
+    }
+}
