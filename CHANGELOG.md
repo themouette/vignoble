@@ -7,19 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `vignoble`: Swap the two lines on the right side of the `vignoble ui` top header so action controls (`Worktree Pool`, `Tick Queue`, `Clean Completed`, `+ Enqueue Task`) appear above the status pills (`Active`, `Queued`, `Free Ceps`), and show a hover tooltip on the `🌱 Plant` button explaining parcelle enrollment (`Enroll this parcelle (repository + machine) so you can see its status from anywhere on this host.`).
+
+### Fixed
+
+- `vignoble`: Add a hover-intent close delay and unclipped hover bridge to GitHub PR pill tooltips in `vignoble ui` so moving the pointer from a `#<number>` PR pill into its tooltip keeps the tooltip open while hovered.
+
 ## [0.6.2] - 2026-12-04
 
 ### Added
+
 - `saisonnier` / `vignoble`: Format subagent launch tool calls (`subagent`, `Task`, `Agent`) as `[subagent:<agent>] <label>` (and management actions as `[subagent] <action> <id>`), interleave and live-stream companion subagent `.jsonl` transcripts (`<run-id>.session/*/run-*/session.jsonl` and `<session_id>/subagents/*.jsonl`) indented beneath their parent launch line across `saisonnier logs [-f]`, `saisonnier inspect`, and `vignoble ui`, copy and clean `.session` companion directories on continuation and receipt removal, and render subagent log sections as collapsible `<details>` blocks in the `vignoble ui` Logs tab.
 
 ## [0.6.1] - 2026-12-04
 
 ### Fixed
+
 - `git-core` / `sarment`: Require exact ref verification (`git show-ref --verify --quiet`) in `GitRunner::branch_exists` and pass `--verify --quiet` to `git rev-parse --symbolic-full-name` in `guess_upstream` so nested refs ending in `/<stage>` (such as `refs/remotes/origin/<service>/staging`) and matching working-tree paths are not mistaken for top-level stage branches.
 
 ## [0.6.0] - 2026-12-04
 
 ### Added
+
 - `saisonnier`: Add `-c` / `--continue-from <TARGET>` to `saisonnier run` (including `--print` delegation and `-P` / `--parcelle` SSH relay) to start or queue an interactive continuation inheriting the parent run's branch, base, profile, model, labels, title, session, and paused stash, and forward `${SAISONNIER_PROMPT:+"$SAISONNIER_PROMPT"}` in built-in `resume` templates.
 - `saisonnier` / `vignoble`: Surface `QueuedTask.last_error` (`⚠ [needs fix]`) across `saisonnier list`, `saisonnier inspect`, and `vignoble ui` (card badge and task error banner), clear `last_error` on `edit`, `unhold`, and Web UI run-now actions, and default Web UI resume `branchAction` to `"detach_holder"` when `branch_holder_can_detach` is true so resumed sessions stay on the original branch.
 - `saisonnier` / `vignoble`: Auto-snapshot uncommitted tracked, staged, and untracked changes to `refs/vignoble/paused/<run_id>` and release the `cep` worktree when a run finishes as `dirty`, `failed`, or `crashed` (and auto-release clean `failed` / `crashed` worktrees), support in-place `cep` handoff and stash restoration on any `continue_from` or `resume` run, fall back to the latest run receipt when targeting an unlocked `<cep>`, allow `saisonnier send <target> "<prompt>" [-w]` to automatically enqueue and tick a continuation run when the target run is not currently running, and add a direct **"Continue / Retry on `<branch>`"** composer with a **"🔁 Retry failed turn"** button on the Overview tab in `vignoble ui`.
@@ -27,11 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `saisonnier` / `vignoble`: Support pausing active workers with `saisonnier hold` (alias `saisonnier pause`, `--now` / `--immediate`, `--timeout <secs>`, `--no-tick`), snapshotting uncommitted staged, unstaged, and untracked changes to `refs/vignoble/paused/<run_id>`, releasing the `cep` worktree back to the pool, re-queuing a held continuation task, and restoring the worktree snapshot and agent session across `cep` worktrees on `saisonnier unhold` or `saisonnier resume`.
 
 ### Changed
+
 - `git-core` / `saisonnier` / `vignoble`: Snapshot paused and released `saisonnier` worktrees into 1-parent commits under `refs/vignoble/paused/<run_id>` using a throwaway `GIT_INDEX_FILE` and `git commit-tree` without touching `refs/stash` or acquiring `stash.lock`, restore 1-parent snapshot commits via `git restore --source=<sha> --worktree -- .` (with 3-way `git cherry-pick --no-commit` fallback when `HEAD` moved and `<sha>^2` fallback to `git stash apply` for legacy stash commits), and render both 1-parent snapshot diffs and legacy stash diffs in `vignoble ui`.
 - `saisonnier`: Recreate deleted local branches at `resolve_resume_commit_ref` (`end_sha`) by default on `saisonnier resume`, automatically detach clean unlocked linked `cep` worktrees holding the target branch, add `--detach-holder`, and make detaching a clean `main` worktree the default interactive prompt option instead of detached `HEAD`.
 - `saisonnier` / `git-core`: Make `saisonnier cancel` auto-stash uncommitted changes to `refs/vignoble/paused/<run_id>` and release the `cep` worktree back to the pool by default (capturing `tmux` scrollback and waiting with `tick.lock` released for process exit), add `--no-release` (`--keep-cep`) using a `saisonnier:keep:<run_id>` lock reason and `--no-tick`, keep `--release` as a hidden backwards-compatible flag, and reconcile orphaned `cancelled` worktree locks while respecting `saisonnier:keep:` locks.
 
 ### Fixed
+
 - `cli-core` / `saisonnier` / `cep` / `vignoble`: Trap `INT` (`trap : INT;`) in the outer `/bin/sh -c` SSH command wrapper so remote `SIGINT` termination reports exit status `0` or `130` instead of OpenSSH `255`, treat interactive TTY relay exit status `130` (`SIGINT`) as a clean user cancellation, catch `SIGINT` via `SigintGuard` in `saisonnier logs -f`, `saisonnier attach`, and `saisonnier resume` (when following an active one-shot run) to flush pending output and print the detach notice without stopping the worker, and allocate a remote PTY when `saisonnier wait -P` runs in a terminal so `Ctrl-C` stops the `wait` poller cleanly while leaving workers running.
 - `cli-core` / `vignoble` / `cep` / `saisonnier`: Share and apply `tmux -L <socket>` server options (`@continuum-restore off`, `@continuum-save-interval 0`, `@workspaces-restore-state ready`, `@resurrect-dir /dev/null`, `extended-keys on`, `extended-keys-format csi-u`, `set-clipboard on`, `allow-passthrough on`, and `terminal-features`) when starting or attaching to remote sessions via `vignoble visit` or `cep cd` / `claim` so `tmux-continuum` and `tmux-resurrect` cannot hijack remote visit sessions.
 - `saisonnier` / `vignoble` / `cep`: Probe `infocmp` before local and remote `tmux` invocations and replace unsupported or invalid `$TERM` values with the first available terminfo entry in `xterm-256color`, `tmux-256color`, `screen-256color`, or `xterm`.
@@ -49,46 +62,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.5.4] - 2026-12-03
 
 ### Added
+
 - `vignoble` / `cep` / `saisonnier`: add two-stage shell tab completion (`key:`, then `key:value`) for existing queued-task and run-receipt labels across all `saisonnier` `-f` / `--filter` and `-l` / `--label` flags (including top-level `saisonnier -f` / `--filter`) and `saisonnier label` positional arguments, add registered parcelle completion across `-P` / `--parcelle` and `vignoble list|uproot|visit` (including `<local-parcelle>:<cep>`), and bind completions to `-dev` and `-debug` suite binaries in Bash, Zsh, and Fish (`vignoble shell-init --with-completion`).
 
 ### Changed
+
 - `vignoble`: make the run ID in `vignoble ui` Cep Worktree Pool lock reasons (`saisonnier:<run_id>` and `saisonnier:resume:<run_id>`) clickable to open that run in the main inspector.
 
 ### Fixed
+
 - `vignoble`: show a loading spinner and status message in the `vignoble ui` left sidebar (and placeholder `…` counts in the topbar) while parcelle state data is not yet available instead of rendering misleading empty sections.
 
 ## [0.5.3] - 2026-12-02
 
 ### Added
+
 - `vignoble`: add a per-group `🧹` clean icon button to `vignoble ui` sidebar label group headers to remove `completed` and `no_changes` runs in that group.
 - `vignoble`: add two-stage key and value autocomplete for existing labels across all label input fields in `vignoble ui`.
 - `vignoble` / `saisonnier`: add a post-install onboarding walkthrough to the `Quick Start` sections in `README.md` and `crates/saisonnier/README.md`.
 
 ### Changed
+
 - `vignoble`: make `vignoble ui` responsive across narrow and mobile viewports with master-detail queue/inspector pane navigation (`← Queue & Runs`), wrapping header/toolbar/card controls, horizontally scrollable inspector tabs, single-column form and metadata grids, and viewport-constrained modals.
 - `saisonnier`: configure `extended-keys on` (`extended-keys-format csi-u`), `set-clipboard on`, `allow-passthrough on`, and `terminal-features` (`*:clipboard`, `xterm-kitty:extkeys`, `screen*:extkeys`, `tmux*:extkeys`) on the managed `tmux -L vignoble` server, and set `PI_CLIPBOARD_OSC52 = "1"` by default in `[saisonnier.profiles.pi.env]`.
 
 ### Fixed
+
 - `vignoble`: make `#<number>` PR badges in `vignoble ui` sidebar run cards and the run inspector header clickable `<a>` links that open the GitHub PR in a new tab without intercepting sidebar card selection, and render Markdown links and raw `http(s)://` URLs in worker summaries, task prompts, and commit subjects as clickable links.
 - `vignoble` / `saisonnier`: decouple `/api/parcelles` discovery from `/api/state` polling and parcelle switching in `vignoble ui`, skip redundant state reloads when inspecting already-seen runs, reuse canonicalized local parcelle paths during discovery and routing, and skip `.jsonl` / `.log` transcript rescans and `tmux has-session` checks for terminal receipts during `saisonnier` reconciliation.
 
 ## [0.5.2] - 2026-12-02
 
 ### Changed
+
 - `saisonnier`: support queued and on-hold task targets, multiple `<target>...` arguments, `-f` / `--filter` (`-l` / `--label`) label filtering, and `--first` (`--any`) in `saisonnier wait`.
 
 ## [0.5.1] - 2026-12-01
 
 ### Changed
+
 - `saisonnier`: make `saisonnier attach` and `saisonnier resume` automatically stream live logs (`logs -f`) when targeting an active non-interactive one-shot (`enqueue` / `run -p`) run instead of attaching to a blank `tmux` pane.
 
 ### Fixed
+
 - `saisonnier` / `cep`: disable `tmux-continuum` / `tmux-resurrect` auto-restore on the `vignoble` tmux socket, replace stale duplicate tmux sessions when resuming finished runs, and ignore dead or resurrected panes when checking session liveness.
 - `vignoble` / `cep` / `saisonnier`: pass `--no-optional-locks` to read-only `git status` and working-tree `git diff` queries, retry transient `index.lock` contention during worktree branch and detached checkouts, and wait for in-flight `vignoble ui` polls to finish before scheduling the next poll.
 
 ## [0.5.0] - 2026-12-01
 
 ### Added
+
 - `cli-core` / `vignoble` / `cep` / `saisonnier`: Resolve registered parcelles by remote `[user@]host:path` (exact path, relative/`~` path suffix, or derived `<short-host>/<repo>` fallback) and local filesystem path (`.`, `..`, `~/...`, relative, or linked worktree paths) without an SSH round-trip, and default `vignoble uproot` (`rm`) target to `.`.
 - `saisonnier` / `vignoble`: Automatically extract and normalize GitHub Pull Request URLs (`pr_urls`) from session transcripts, worker logs, and lifecycle hook outputs (ignoring `role == "user"` task prompts and filtering by `origin` `<owner>/<repo>` when configured), persist them live during reconciliation and at run/hook completion, display `PRs` in `saisonnier inspect`, and render `#<number>` GitHub PR tags in `vignoble ui` (with a link + copy hover popover in the run inspector).
 - `cep` / `saisonnier` / `vignoble`: Add per-clone `cep.use-main-worktree` Git config storage, `cep main [--enable|--disable] [-P <parcelle>]`, `vignoble plant [--use-main|--no-use-main]` (with a first-time interactive prompt when unset), `POST /api/worktrees/main-pool` and a Worktree Pool drawer toggle in `vignoble ui`, `(main, pooled)` status in `cep list` and `vignoble list`, and atomic `<git-common-dir>/vignoble/main.locked` locking so both `cep claim` and `saisonnier` can claim the main repository checkout after free linked `cep` worktrees when unlocked, clean, and unmarked.
@@ -105,14 +128,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cli-core` / `saisonnier` / `cep`: Load `~/.config/vignoble/parcelles.toml` alongside global configuration, add `-P` (`--parcelle`) with 4-step short-name resolution across all `saisonnier` and `cep` subcommands, execute local parcelles (`host = None`) in-process with isolated target repository configuration, and give `[repos."<parcelle-name>"]` and `repos/<parcelle-name>.toml` precedence over `[repos."<repo-basename>"]`.
 
 ### Changed
+
 - `saisonnier`: Centralize target and label-filter resolution across `list`, `hold`, `unhold`, `cancel`, `clean`, `label`, and `edit`, unify CLI filtering around `-f` / `--filter <FILTER>` (with `-l` / `--label <SPEC>` reserved for label mutations), change `saisonnier edit --file` short flag from `-f` to `-F`, and use `--force` (without `-f`) on `saisonnier clean`.
 
 ### Fixed
+
 - `saisonnier` / `git-core`: Make `unlock_worktree` idempotent, retry `detach_worktree_head` on transient `index.lock` contention, keep `cep` worktrees locked until `on_completed` and `post_run` hooks finish while scoping `tick.lock` out of hook and recursive `--inline` tick execution, self-heal orphaned `saisonnier:<run_id>` locks on `completed` and `no_changes` receipts during reconciliation when clean and at `end_sha`, and restrict released-branch reconciliation strictly to unsuperseded `dirty` runs.
 
 ## [0.4.0] - 2026-11-30
 
 ### Added
+
 - `saisonnier` / `vignoble`: Replace hardcoded agent enums with declarative TOML agent definitions (`defaults.toml`), add built-in support for Codex (`codex`), OpenCode (`opencode`), and Mistral Vibe (`vibe`) alongside Pi (`pi`) and Claude Code (`claude`), enforce strict schema and multi-agent parity tests, and prompt on first interactive run to choose and persist `default_profile` in `~/.config/vignoble/config.toml`.
 - `saisonnier` / `vignoble`: Preserve multi-line worker summaries from session transcripts and final logs across `saisonnier inspect` and `vignoble ui`, with a foldable summary card in the review tab.
 - `saisonnier` / `vignoble`: Continue parent worker sessions on follow-up tasks (`saisonnier enqueue -c` / `--continue-from`, `continue_from:` in `$EDITOR`, and `vignoble ui` follow-up actions), inheriting branch, profile, model, and labels and copying the parent `.session.jsonl` transcript into the new run.
@@ -123,6 +149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.3.2] - 2026-11-30
 
 ### Added
+
 - `saisonnier` / `vignoble`: Wrap `saisonnier resume` inside the `saisonnier exec` lifecycle so resumed sessions automatically update their receipt, release clean worktrees on exit, and drain the queue.
 - `saisonnier` / `cep`: Resolve targets across `resume` (`attach`), `inspect`, `logs`, and `cancel` by `cep` name, branch name, or `run_id`/`task_id` prefix, and support zero-argument `saisonnier attach` / `resume` smart target selection.
 - `saisonnier` / `vignoble`: Host worker PTYs on a dedicated `tmux -L vignoble` socket with `Ctrl-\` prefix-free detach, `saisonnier detach` (`/detach` and `/vignoble:detach` agent commands), and live `👀 attached` / `detached` tracking.
@@ -130,44 +157,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `saisonnier` / `vignoble`: Enforce the same-`cep` session history constraint in `saisonnier resume` (removing `--any-cep`), distinguish missing or busy `cep` errors from Git branch errors, and support interactive and flag-based branch recovery (`--recreate-branch`, `--detach`, `-b <branch>`, and `vignoble ui` branch recovery controls) when a finished run's branch was deleted or is checked out in another worktree.
 
 ### Changed
+
 - `vignoble` / `saisonnier`: Delegate `vignoble ui` task and run mutations (`POST /api/tasks/:id/hold`, `POST /api/tasks/:id/unhold`, `PUT`/`PATCH /api/tasks/:id`, `PATCH /api/tasks/:id/labels`, `PATCH /api/runs/:id/labels`, and `POST /api/runs/:id/resume`) directly to `saisonnier::commands::*` so UI mutations share CLI execution paths (including automatically triggering `tick` when unholding a task).
 
 ## [0.3.1] - 2026-11-30
 
 ### Added
+
 - `saisonnier` / `vignoble`: Add `key:value` labels for tasks and runs (`-l` / `--label` on `enqueue`, `edit`, and `list`, `saisonnier label`, `$EDITOR` directives, `SAISONNIER_LABELS`, and label chips, filtering, and group-by in `vignoble ui`).
 - `saisonnier` / `vignoble`: Add task hold and unhold support (`saisonnier enqueue -H`/`--hold`, `saisonnier hold`, `saisonnier unhold`, `saisonnier edit --hold`/`--unhold`, `saisonnier list --held`/`--ready`, and UI hold controls).
 
 ## [0.3.0] - 2026-11-29
 
 ### Added
+
 - `vignoble`: Launch a local web UI with `vignoble ui` (`--port`, `--no-open`) to manage the `saisonnier` task queue, monitor your `cep` worktree pool, inspect live and finished runs (commits, diffs, and logs), and resume tasks with follow-up prompts.
 - `saisonnier`: Support per-profile environment variable maps via `[saisonnier.profiles.<name>.env]` (with `{run_id}`, `{prompt_file}`, `{branch}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholder expansion) that merge across cascading config files without clearing built-in `run` or `resume` commands.
 - `saisonnier`: Stream live agent activity (assistant responses, tool calls, and results) in `saisonnier logs` and `saisonnier inspect` while a Pi or Claude Code worker is still running, instead of waiting for the run to finish.
 
 ### Fixed
+
 - `saisonnier`: Reconcile crashed workers automatically when viewing or following logs with `saisonnier logs` / `saisonnier logs -f`, releasing the worktree when an unresumable run exits unexpectedly.
 - `saisonnier`: Pass session details and model overrides reliably when resuming a Pi or Claude Code run inside `tmux` (`saisonnier resume --tmux`).
 
 ## [0.2.0] - 2026-11-29
 
 ### Added
+
 - `saisonnier`: Autonomous coding-agent task queue and worker runner across `cep` worktree pools (`list`, `enqueue`, `edit`, `cancel`, `clean`, `logs`, `inspect`, `resume`, `tick`), supporting detached `tmux` or `--inline` execution, configurable agent profiles (`pi`, `claude`), model defaults and `-m` / `--model` CLI overrides, remote SSH `--parcelle` execution, automatic worktree lifecycle management, and attention markers (`✨` unread finished runs, `💬` `no_changes` zero-commit runs, and `❓` blocked on user input/permission).
 - `saisonnier` / `cli-core`: Render Markdown in `saisonnier logs` (with streaming code-fence buffering in `-f` follow mode and `--raw` bypass) and `saisonnier inspect`, automatically adapting to light and dark terminal backgrounds.
 - `vignoble` / `cep`: Add `saisonnier` to multicall dispatch, `postinstall` symlinks (`saisonnier`, `saisonnier-dev`, `saisonnier-debug`), and `shell-init --with-completion` tab completions, and guard `cep claim`, `cep detach`, and `cep release` inside `saisonnier`-managed sessions (`VIGNOBLE_SAISONNIER=1`).
 - `cep` / `sarment`: Accept multiple arguments in `cep rm` (`cep remove`) for batch worktree removal and add `sarment rm` (`sarment remove`) to delete one or more local branches in batch.
 
 ### Fixed
+
 - `git-core` / `sarment` / `cep`: Stop treating a base-ref upstream (such as `origin/main` inherited from `git checkout -b <branch> origin/main`) as a remote branch for `<branch>`, pass `--no-track` when `cep` creates a branch from a base ref, and only prompt to delete `<remote>/<branch>` in `sarment clean` when that remote branch exists.
 
 ## [0.1.3] - 2026-11-27
 
 ### Fixed
+
 - `git-core` / `sarment`: Support stage branches on secondary git remotes (such as `deploy/prod` and `deploy/preprod`), fetch configured secondary stage branches automatically, and protect local reference branches when stage targets use `<remote>/<branch>` names.
 
 ## [0.1.2] - 2026-11-27
 
 ### Changed
+
 - `cep` / `vignoble`: Automatically `cd` into the claimed worktree on interactive `cep claim` (recording `cep cd -` history), add `--no-cd`, and write `cep claim` status messages to `stderr`.
 - `git-core` / `cep` / `sarment`: Avoid scanning all `refs/remotes/origin` refs when collecting local branch sync status and batch `cep list` branch and agent-marker lookups for faster execution in large repositories.
 
@@ -176,6 +211,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.0] - 2026-11-26
 
 ### Added
+
 - `vignoble`: Suite management CLI (`update`, `postinstall`, `shell-init`, `plugin`, and multicall dispatch for `sarment` and `cep`).
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).

@@ -131,6 +131,102 @@ function GitHubMarkIcon(): React.ReactElement {
   );
 }
 
+const PLANT_PARCELLE_TOOLTIP =
+  "Enroll this parcelle (repository + machine) so you can see its status from anywhere on this host.";
+
+function PrTagPill({
+  prUrl,
+  number,
+  onCopy,
+}: {
+  prUrl: string;
+  number: string;
+  onCopy: (text: string, label: string) => void;
+}): React.ReactElement {
+  const [open, setOpen] = useState<boolean>(false);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const handleOpen = useCallback(() => {
+    clearCloseTimer();
+    setOpen(true);
+  }, [clearCloseTimer]);
+
+  const handleDelayedClose = useCallback(() => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setOpen(false);
+    }, 250);
+  }, [clearCloseTimer]);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
+
+  return (
+    <span
+      className={`pr-tag-wrapper ${open ? "pr-tag-wrapper-open" : ""}`}
+      onMouseEnter={handleOpen}
+      onMouseLeave={handleDelayedClose}
+      onFocus={handleOpen}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          handleDelayedClose();
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      <a
+        href={prUrl}
+        target="_blank"
+        rel="noreferrer"
+        className="pr-tag pr-tag-interactive"
+        title={`Open PR #${number} (${prUrl})`}
+      >
+        <GitHubMarkIcon />
+        <span>#{number}</span>
+      </a>
+      <div
+        className="pr-tag-popover"
+        role="tooltip"
+        onMouseEnter={handleOpen}
+        onMouseLeave={handleDelayedClose}
+      >
+        <a
+          href={prUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="pr-popover-link"
+        >
+          {prUrl}
+        </a>
+        <button
+          type="button"
+          className="btn btn-xs btn-secondary pr-popover-copy"
+          onClick={(e) => {
+            e.stopPropagation();
+            onCopy(prUrl, "PR URL");
+          }}
+        >
+          Copy
+        </button>
+      </div>
+    </span>
+  );
+}
+
 function splitUrlTrailingPunctuation(rawUrl: string): {
   url: string;
   trailing: string;
@@ -1621,6 +1717,14 @@ export function App(): React.ReactElement {
     }));
   };
 
+  const copyToClipboard = useCallback(
+    (text: string, label: string) => {
+      void navigator.clipboard.writeText(text);
+      notify(`Copied ${label} to clipboard`, "info");
+    },
+    [notify]
+  );
+
   const renderActiveRunCard = (run: RunView) => {
     const isSelected =
       selection?.kind === "run" && selection.id === run.run_id;
@@ -1658,19 +1762,12 @@ export function App(): React.ReactElement {
             {run.attached ? " 👀 attached" : " (detached)"}
           </span>
           {prs.map((pr) => (
-            <a
+            <PrTagPill
               key={pr.url}
-              href={pr.url}
-              target="_blank"
-              rel="noreferrer"
-              className="pr-tag pr-tag-interactive"
-              title={`Open PR #${pr.number} (${pr.url})`}
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => e.stopPropagation()}
-            >
-              <GitHubMarkIcon />
-              <span>#{pr.number}</span>
-            </a>
+              prUrl={pr.url}
+              number={pr.number}
+              onCopy={copyToClipboard}
+            />
           ))}
           <span className="duration-tag">{run.duration_label}</span>
         </div>
@@ -1787,19 +1884,12 @@ export function App(): React.ReactElement {
             {run.cep_held ? " 🔒" : ""}
           </span>
           {prs.map((pr) => (
-            <a
+            <PrTagPill
               key={pr.url}
-              href={pr.url}
-              target="_blank"
-              rel="noreferrer"
-              className="pr-tag pr-tag-interactive"
-              title={`Open PR #${pr.number} (${pr.url})`}
-              onClick={(e) => e.stopPropagation()}
-              onKeyDown={(e) => e.stopPropagation()}
-            >
-              <GitHubMarkIcon />
-              <span>#{pr.number}</span>
-            </a>
+              prUrl={pr.url}
+              number={pr.number}
+              onCopy={copyToClipboard}
+            />
           ))}
           <span className="duration-tag">{run.duration_label}</span>
         </div>
@@ -1901,17 +1991,27 @@ export function App(): React.ReactElement {
                     })}
                   </select>
                   {activeParcelle?.is_current && !activeParcelle.planted && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-secondary plant-parcelle-btn"
-                      disabled={busyAction === "plant-parcelle"}
-                      onClick={() => void handlePlantCurrentParcelle()}
-                      title="Register this repository in ~/.config/vignoble/parcelles.toml"
-                    >
-                      {busyAction === "plant-parcelle"
-                        ? "Planting…"
-                        : "🌱 Plant"}
-                    </button>
+                    <span className="plant-parcelle-wrapper">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary plant-parcelle-btn"
+                        disabled={busyAction === "plant-parcelle"}
+                        onClick={() => void handlePlantCurrentParcelle()}
+                        title={PLANT_PARCELLE_TOOLTIP}
+                        aria-describedby="plant-parcelle-tooltip"
+                      >
+                        {busyAction === "plant-parcelle"
+                          ? "Planting…"
+                          : "🌱 Plant"}
+                      </button>
+                      <span
+                        id="plant-parcelle-tooltip"
+                        className="plant-parcelle-tooltip"
+                        role="tooltip"
+                      >
+                        {PLANT_PARCELLE_TOOLTIP}
+                      </span>
+                    </span>
                   )}
                   {versionDriftBadge && (
                     <span
@@ -1944,68 +2044,70 @@ export function App(): React.ReactElement {
           </div>
         </div>
 
-        <div className="topbar-stats">
-          <div className="stat-pill">
-            <span className="stat-dot dot-cyan" />
-            <span className="stat-label">Active</span>
-            <strong className="stat-value">
-              {state ? state.active.length : "…"}
-            </strong>
+        <div className="topbar-right">
+          <div className="topbar-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={!state}
+              aria-expanded={showWorktreeDrawer}
+              onClick={() => setShowWorktreeDrawer((v) => !v)}
+            >
+              🌿 Worktree Pool{state ? ` (${poolWorktrees.length})` : ""}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={!state || busyAction === "tick"}
+              onClick={handleTick}
+              title="Claim available ceps for queued tasks and reconcile crashed sessions"
+            >
+              ⚡ Tick Queue
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={!state || isCleaning}
+              onClick={() => void handleCleanCompleted(false)}
+              title="Remove completed & no_changes run receipts and release held ceps"
+            >
+              🧹 Clean Completed
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!state}
+              onClick={() => openEnqueueWithLabels({})}
+            >
+              + Enqueue Task
+            </button>
           </div>
-          <div className="stat-pill">
-            <span className="stat-dot dot-yellow" />
-            <span className="stat-label">Queued</span>
-            <strong className="stat-value">
-              {state ? state.queued.length : "…"}
-            </strong>
-          </div>
-          <div className="stat-pill">
-            <span className="stat-dot dot-green" />
-            <span className="stat-label">Free Ceps</span>
-            <strong className="stat-value">
-              {state
-                ? `${availableCepsCount} / ${poolWorktrees.length}`
-                : "…"}
-            </strong>
-          </div>
-        </div>
 
-        <div className="topbar-actions">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!state}
-            aria-expanded={showWorktreeDrawer}
-            onClick={() => setShowWorktreeDrawer((v) => !v)}
-          >
-            🌿 Worktree Pool{state ? ` (${poolWorktrees.length})` : ""}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!state || busyAction === "tick"}
-            onClick={handleTick}
-            title="Claim available ceps for queued tasks and reconcile crashed sessions"
-          >
-            ⚡ Tick Queue
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={!state || isCleaning}
-            onClick={() => void handleCleanCompleted(false)}
-            title="Remove completed & no_changes run receipts and release held ceps"
-          >
-            🧹 Clean Completed
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!state}
-            onClick={() => openEnqueueWithLabels({})}
-          >
-            + Enqueue Task
-          </button>
+          <div className="topbar-stats">
+            <div className="stat-pill">
+              <span className="stat-dot dot-cyan" />
+              <span className="stat-label">Active</span>
+              <strong className="stat-value">
+                {state ? state.active.length : "…"}
+              </strong>
+            </div>
+            <div className="stat-pill">
+              <span className="stat-dot dot-yellow" />
+              <span className="stat-label">Queued</span>
+              <strong className="stat-value">
+                {state ? state.queued.length : "…"}
+              </strong>
+            </div>
+            <div className="stat-pill">
+              <span className="stat-dot dot-green" />
+              <span className="stat-label">Free Ceps</span>
+              <strong className="stat-value">
+                {state
+                  ? `${availableCepsCount} / ${poolWorktrees.length}`
+                  : "…"}
+              </strong>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -4125,35 +4227,12 @@ function RunInspector({
             </span>
             <code className="branch-pill">{receipt.branch}</code>
             {prEntries.map(({ url: prUrl, number }) => (
-              <span key={prUrl} className="pr-tag-wrapper">
-                <a
-                  href={prUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="pr-tag pr-tag-interactive"
-                  title={`Open PR #${number} (${prUrl})`}
-                >
-                  <GitHubMarkIcon />
-                  <span>#{number}</span>
-                </a>
-                <div className="pr-tag-popover" role="tooltip">
-                  <a
-                    href={prUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="pr-popover-link"
-                  >
-                    {prUrl}
-                  </a>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-secondary pr-popover-copy"
-                    onClick={() => copyText(prUrl, "PR URL")}
-                  >
-                    Copy
-                  </button>
-                </div>
-              </span>
+              <PrTagPill
+                key={prUrl}
+                prUrl={prUrl}
+                number={number}
+                onCopy={copyText}
+              />
             ))}
             <span className="profile-tag">
               {receipt.profile}
