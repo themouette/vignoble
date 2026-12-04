@@ -1,4 +1,5 @@
 use crate::parcelle::has_explicit_local_prefix;
+use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -148,4 +149,12 @@ pub fn normalize_repo_url(remote_url: &str) -> Option<RepoKey> {
     }
 
     Some(RepoKey(format!("{}/{}", host_lower, segments.join("/"))))
+}
+
+/// Resolve the repository key from the `origin` remote URL or the directory name of `repo_root`.
+pub fn resolve_origin_repo_key(git: &GitRunner, repo_root: &Path) -> RepoKey {
+    git.git(&["remote", "get-url", "origin"])
+        .ok()
+        .and_then(|url| normalize_repo_url(&url))
+        .unwrap_or_else(|| RepoKey::dirname_fallback(repo_root))
 }
