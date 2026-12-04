@@ -189,6 +189,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("sidebar-loading"));
     assert!(js_bundle.contains("Fetching active workers, queued tasks, and recent runs"));
     assert!(js_bundle.contains("Hold & Release Cep"));
+    assert!(js_bundle.contains("log-subagent-block"));
+    assert!(js_bundle.contains("log-subagent-summary"));
+    assert!(js_bundle.contains("log-subagent-body"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -202,6 +205,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".btn-link:disabled"));
     assert!(css_bundle.contains(".wt-run-link"));
     assert!(css_bundle.contains(".sidebar-loading"));
+    assert!(css_bundle.contains(".log-subagent-block"));
+    assert!(css_bundle.contains(".log-subagent-summary"));
+    assert!(css_bundle.contains(".log-subagent-body"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);

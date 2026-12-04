@@ -1690,6 +1690,60 @@ pre {
   overflow-y: auto;
 }
 
+.log-subagent-block {
+  margin: 4px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.05);
+  overflow: hidden;
+}
+
+.log-subagent-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+  user-select: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.08);
+}
+
+.log-subagent-summary:hover {
+  background: rgba(139, 92, 246, 0.14);
+}
+
+.log-subagent-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-subagent-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.log-subagent-body {
+  padding: 8px 12px 8px 20px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
 /* Diff Viewer */
 .diff-viewer {
   background: var(--bg-input);

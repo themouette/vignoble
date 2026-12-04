@@ -1,9 +1,12 @@
 pub use crate::agent::{
-    extract_session_id_from_jsonl, format_session_jsonl_line, resolve_session_jsonl_path,
-    resolve_session_jsonl_path_with_context,
+    extract_session_id_from_jsonl, format_session_jsonl_line, format_session_jsonl_with_companion,
+    resolve_session_jsonl_path, resolve_session_jsonl_path_with_context,
 };
 use crate::{
-    agent::{format_session_jsonl, profile_redirects_stdout_to_session},
+    agent::{
+        format_session_jsonl, format_session_jsonl_with_companion_state,
+        profile_redirects_stdout_to_session, CompanionStreamState,
+    },
     commands::{
         exec, is_receipt_process_alive, reconcile_crashed_worktree, reconcile_running_receipts,
         resolve_crashed_end_sha, resolve_receipt_worktree_path, resolve_run_target,
@@ -196,6 +199,8 @@ fn stream_run_logs_with_sigint<W: Write>(
     let mut session_offset = 0u64;
     let mut session_line_buf = String::new();
     let mut session_id_synced = false;
+    let mut effective_session_id = receipt.session_id.clone();
+    let mut companion_state = CompanionStreamState::default();
     let allow_session = receipt.interactive
         || log_content.trim().is_empty()
         || receipt.status == RunStatus::Running
@@ -210,14 +215,22 @@ fn stream_run_logs_with_sigint<W: Write>(
     let session_initial = if let Some(ref session_path) = resolved_session_path {
         read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
         if !session_id_synced {
-            session_id_synced =
-                sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+            if let Some(minted_id) =
+                sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf)
+            {
+                effective_session_id = minted_id;
+                session_id_synced = true;
+            }
         }
-        if args.follow && receipt.status == RunStatus::Running {
-            drain_complete_session_lines(&mut session_line_buf)
-        } else {
-            drain_all_session_lines(&mut session_line_buf)
-        }
+        let complete_only = args.follow && receipt.status == RunStatus::Running;
+        let raw_initial = take_session_raw_chunk(&mut session_line_buf, complete_only);
+        format_session_jsonl_with_companion_state(
+            &raw_initial,
+            session_path,
+            &effective_session_id,
+            complete_only,
+            &mut companion_state,
+        )
     } else {
         String::new()
     };
@@ -265,10 +278,20 @@ fn stream_run_logs_with_sigint<W: Write>(
             if let Some(ref session_path) = resolved_session_path {
                 read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
                 if !session_id_synced {
-                    session_id_synced =
-                        sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+                    if let Some(minted_id) =
+                        sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf)
+                    {
+                        effective_session_id = minted_id;
+                        session_id_synced = true;
+                    }
                 }
-                let new_session = drain_complete_session_lines(&mut session_line_buf);
+                let raw_chunk = take_session_raw_chunk(&mut session_line_buf, true);
+                let new_session = companion_state.format_parent_chunk_with_companions(
+                    &raw_chunk,
+                    session_path,
+                    &effective_session_id,
+                    true,
+                );
                 if !new_session.is_empty() {
                     using_session = true;
                     emitted_from_session = true;
@@ -310,7 +333,17 @@ fn stream_run_logs_with_sigint<W: Write>(
 
         if sigint.is_some_and(SigintGuard::is_interrupted) {
             if allow_session {
-                let final_session = drain_all_session_lines(&mut session_line_buf);
+                let raw_remaining = take_session_raw_chunk(&mut session_line_buf, false);
+                let final_session = if let Some(ref session_path) = resolved_session_path {
+                    companion_state.format_parent_chunk_with_companions(
+                        &raw_remaining,
+                        session_path,
+                        &effective_session_id,
+                        false,
+                    )
+                } else {
+                    format_session_jsonl(&raw_remaining)
+                };
                 if !final_session.is_empty() {
                     session_pending.push_str(&final_session);
                 }
@@ -343,12 +376,25 @@ fn stream_run_logs_with_sigint<W: Write>(
                 if let Some(ref session_path) = resolved_session_path {
                     read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
                     if !session_id_synced {
-                        let _ =
-                            sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf);
+                        if let Some(minted_id) =
+                            sync_session_id_from_chunk(store, &receipt.run_id, &session_line_buf)
+                        {
+                            effective_session_id = minted_id;
+                        }
                     }
                     current = store.read_receipt(&receipt.run_id).unwrap_or(current);
                 }
-                let final_session = drain_all_session_lines(&mut session_line_buf);
+                let raw_remaining = take_session_raw_chunk(&mut session_line_buf, false);
+                let final_session = if let Some(ref session_path) = resolved_session_path {
+                    companion_state.format_parent_chunk_with_companions(
+                        &raw_remaining,
+                        session_path,
+                        &effective_session_id,
+                        false,
+                    )
+                } else {
+                    format_session_jsonl(&raw_remaining)
+                };
                 if !final_session.is_empty() {
                     emitted_from_session = true;
                     session_pending.push_str(&final_session);
@@ -388,17 +434,15 @@ fn stream_run_logs_with_sigint<W: Write>(
     Ok(())
 }
 
-fn sync_session_id_from_chunk(store: &VignobleStore, run_id: &str, chunk: &str) -> bool {
-    let Some(minted_id) = extract_session_id_from_jsonl(chunk) else {
-        return false;
-    };
+fn sync_session_id_from_chunk(store: &VignobleStore, run_id: &str, chunk: &str) -> Option<String> {
+    let minted_id = extract_session_id_from_jsonl(chunk)?;
     if let Ok(mut current) = store.read_receipt(run_id) {
         if current.session_id != minted_id {
-            current.session_id = minted_id;
+            current.session_id = minted_id.clone();
             let _ = store.write_receipt(&current);
         }
     }
-    true
+    Some(minted_id)
 }
 
 pub fn read_formatted_session_jsonl_with_context(
@@ -408,7 +452,13 @@ pub fn read_formatted_session_jsonl_with_context(
 ) -> Option<String> {
     let session_path = resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)?;
     let session_raw = fs::read_to_string(&session_path).ok()?;
-    let formatted = format_session_jsonl(&session_raw);
+    let effective_session_id = if !receipt.session_id.trim().is_empty() {
+        receipt.session_id.clone()
+    } else {
+        extract_session_id_from_jsonl(&session_raw).unwrap_or_default()
+    };
+    let formatted =
+        format_session_jsonl_with_companion(&session_raw, &session_path, &effective_session_id);
     if formatted.trim().is_empty() {
         None
     } else {
@@ -486,20 +536,15 @@ pub fn read_inspect_log_tail_with_context(
     Some(tail_lines(&content, max_lines))
 }
 
-fn drain_complete_session_lines(session_line_buf: &mut String) -> String {
-    let Some(last_newline) = session_line_buf.rfind('\n') else {
-        return String::new();
-    };
-    let complete: String = session_line_buf.drain(..=last_newline).collect();
-    format_session_jsonl(&complete)
-}
-
-fn drain_all_session_lines(session_line_buf: &mut String) -> String {
-    if session_line_buf.is_empty() {
-        return String::new();
+fn take_session_raw_chunk(session_line_buf: &mut String, complete_only: bool) -> String {
+    if complete_only {
+        let Some(last_newline) = session_line_buf.rfind('\n') else {
+            return String::new();
+        };
+        session_line_buf.drain(..=last_newline).collect()
+    } else {
+        std::mem::take(session_line_buf)
     }
-    let remaining = std::mem::take(session_line_buf);
-    format_session_jsonl(&remaining)
 }
 
 fn diff_scrollback_suffix<'a>(prev: &str, next: &'a str) -> &'a str {
@@ -732,6 +777,29 @@ not valid json line
             format_session_jsonl_line(string_args),
             "[web_search] rust serde_json\n[trajectory_status]\n"
         );
+
+        // Subagent tool calls format with `[subagent:<agent>] <label-or-task>` or `[subagent] <action> <id>`.
+        let subagent_calls = concat!(
+            r#"{"type":"message","message":{"role":"assistant","content":["#,
+            r#"{"type":"toolCall","name":"subagent","arguments":{"agent":"worker","label":"Implement SSH SIGINT & log detach","task":"Raw prompt text that should not override label"}},"#,
+            r#"{"type":"toolCall","name":"subagent","arguments":{"agent":"oracle","task":"Review the plan\nand check edge cases"}},"#,
+            r#"{"type":"toolCall","name":"subagent","arguments":{"action":"status","id":"2576be65"}},"#,
+            r#"{"type":"toolCall","name":"subagent","arguments":{"action":"list"}},"#,
+            r#"{"type":"tool_use","name":"Task","input":{"subagent_type":"Explore","description":"Find session log handlers","prompt":"Search crates/saisonnier"}},"#,
+            r#"{"type":"tool_use","name":"Agent","input":{"description":"Run check","prompt":"cargo check"}}"#,
+            r#"]}}"#,
+        );
+        assert_eq!(
+            format_session_jsonl_line(subagent_calls),
+            concat!(
+                "[subagent:worker] Implement SSH SIGINT & log detach\n",
+                "[subagent:oracle] Review the plan and check edge cases\n",
+                "[subagent] status 2576be65\n",
+                "[subagent] list\n",
+                "[subagent:Explore] Find session log handlers\n",
+                "[subagent:agent] Run check\n",
+            )
+        );
     }
 
     #[test]
@@ -885,8 +953,43 @@ not valid json line
             f.flush().unwrap();
 
             thread::sleep(Duration::from_millis(30));
-            // Complete the JSONL line and append final assistant text message.
+            // Complete the JSONL line and launch a child subagent.
             writeln!(f, r#","arguments":{{"command":"cargo test"}}}}]}}}}"#).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"sub_1","name":"subagent","arguments":{{"agent":"worker","label":"Stream child events","task":"Run child steps"}}}}]}}}}"#
+            )
+            .unwrap();
+            f.flush().unwrap();
+
+            // Simulate child subagent writing live events while parent `.session.jsonl` waits.
+            thread::sleep(Duration::from_millis(30));
+            let companion_jsonl = store_for_thread
+                .session_companion_dir(&receipt_for_thread.run_id)
+                .join("worker-1/run-0/session.jsonl");
+            fs::create_dir_all(companion_jsonl.parent().unwrap()).unwrap();
+            let mut cf = fs::File::create(&companion_jsonl).unwrap();
+            writeln!(
+                cf,
+                r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"toolCall","name":"edit","arguments":{{"path":"src/lib.rs"}}}}]}}}}"#
+            )
+            .unwrap();
+            cf.flush().unwrap();
+
+            thread::sleep(Duration::from_millis(30));
+            writeln!(
+                cf,
+                r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Child subagent finished."}}]}}}}"#
+            )
+            .unwrap();
+            cf.flush().unwrap();
+
+            // Append parent toolResult and final assistant message.
+            writeln!(
+                f,
+                r#"{{"type":"message","message":{{"role":"toolResult","toolCallId":"sub_1","toolName":"subagent","content":[{{"type":"text","text":"Completed worker-1/run-0/session.jsonl"}}]}}}}"#
+            )
+            .unwrap();
             writeln!(
                 f,
                 r#"{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"All tests passed."}}]}}}}"#
@@ -930,6 +1033,9 @@ not valid json line
             concat!(
                 "[read] Cargo.toml\n",
                 "[bash] cargo test\n",
+                "[subagent:worker] Stream child events\n",
+                "  [edit] src/lib.rs\n",
+                "  Child subagent finished.\n",
                 "All tests passed.\n",
             )
         );
