@@ -1,7 +1,7 @@
 mod common;
 
 use assert_cmd::Command;
-use common::{run_git, TestGitRepo};
+use common::{run_git, FakeTmux, TestGitRepo};
 use git_core::{
     worktree::{
         add_worktree_detached, get_agent_marker, list_worktrees, lock_worktree, set_agent_marker,
@@ -90,6 +90,42 @@ impl TestEnv {
 
     fn cmd(&self) -> Command {
         self.cmd_in(&self.repo_dir)
+    }
+
+    fn fake_tmux(&self) -> FakeTmux {
+        FakeTmux::new(self._tmp.path())
+    }
+
+    fn cmd_with_tmux(&self, fake_tmux: &FakeTmux) -> Command {
+        let mut cmd = self.cmd();
+        cmd.env("PATH", fake_tmux.path_env());
+        cmd
+    }
+
+    fn vignoble_cmd(&self) -> Command {
+        let vignoble_bin = self
+            .saisonnier_bin
+            .parent()
+            .unwrap()
+            .join(format!("vignoble{}", std::env::consts::EXE_SUFFIX));
+        let mut cmd = Command::new(vignoble_bin);
+        cmd.current_dir(&self.repo_dir);
+        cmd.env("HOME", self._tmp.path());
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.env("VIGNOBLE_TMUX_SOCKET", &self.tmux_socket);
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("VIBE_HOME")
+            .env_remove("VIGNOBLE_SAISONNIER")
+            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env_remove("SAISONNIER_RUNNER")
+            .env_remove("SAISONNIER_MODEL");
+        cmd
     }
 
     fn cmd_in(&self, dir: &Path) -> Command {
@@ -9773,4 +9809,2396 @@ git commit -m "Commit after default cancel"
         merlot_after_tick.locked.as_deref(),
         Some("saisonnier:keep:20261202-120001-keep1 (feat/cancel-keep)")
     );
+}
+
+#[test]
+fn test_scenario_a1_poison_pill_and_branch_collision_do_not_wedge_tick() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+printf "%s\n" "$SAISONNIER_PROMPT" > completed-$SAISONNIER_RUN_ID.txt
+git add completed-$SAISONNIER_RUN_ID.txt
+git commit -q -m "Complete $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    // Lock `merlot` on `feat/occupied` to create a transient branch collision for Task 1.
+    let merlot_path = env.cep_path("merlot");
+    run_git(&merlot_path, &["checkout", "-b", "feat/occupied"]);
+    lock_worktree(&env.git(), &merlot_path, Some("manual-lock")).unwrap();
+
+    // Task 1 collides with locked `merlot` on `feat/occupied`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/occupied",
+            "Blocked by branch collision",
+        ])
+        .assert()
+        .success();
+
+    // Task 2 has a permanent configuration error (unknown profile).
+    let poison_task_id = "20261203-010002-poison".to_string();
+    env.store()
+        .write_task(&saisonnier::store::QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: poison_task_id.clone(),
+            created_at: "2026-12-03T01:00:02Z".to_string(),
+            title: Some("Poison pill profile".to_string()),
+            prompt: "Run with missing profile".to_string(),
+            branch: Some("feat/poison-pill".to_string()),
+            base: Some("origin/main".to_string()),
+            profile: Some("missing-profile".to_string()),
+            model: None,
+            continue_from: None,
+            labels: Default::default(),
+            hold: false,
+            interactive: false,
+            paused_stash_sha: None,
+            paused_from_run: None,
+            last_error: None,
+        })
+        .unwrap();
+
+    // Task 3 targets a healthy free branch.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/healthy-a1",
+            "Healthy task behind blocked tasks",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    // Task 3 claimed `syrah` and finished despite Task 1 and Task 2 ahead of it.
+    let healthy_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/healthy-a1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(healthy_receipt.status, RunStatus::Completed);
+    assert_eq!(healthy_receipt.cep, "syrah");
+
+    // Task 1 remains ready (`hold == false`, `last_error == None`) waiting for `feat/occupied`.
+    let remaining_tasks = env.store().list_tasks().unwrap();
+    let task1 = remaining_tasks
+        .iter()
+        .find(|t| t.branch.as_deref() == Some("feat/occupied"))
+        .unwrap();
+    assert!(!task1.hold);
+    assert!(task1.last_error.is_none());
+
+    // Task 2 transitioned to Needs Fixing (`hold == true`, `last_error == Some(...)`).
+    let task2 = env.store().find_task(&poison_task_id).unwrap().unwrap();
+    assert!(task2.hold);
+    assert!(task2
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("Unknown profile 'missing-profile'")));
+
+    env.cmd()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[needs fix]"))
+        .stdout(predicate::str::contains(
+            "Unknown profile 'missing-profile'",
+        ));
+    env.cmd()
+        .args(["inspect", &poison_task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[needs fix]"))
+        .stdout(predicate::str::contains(
+            "Unknown profile 'missing-profile'",
+        ));
+
+    // Fix Task 2 with `saisonnier edit` and run it with `saisonnier unhold --inline`.
+    env.cmd()
+        .args(["edit", &poison_task_id, "--profile", "worker"])
+        .assert()
+        .success();
+    let edited_task2 = env.store().find_task(&poison_task_id).unwrap().unwrap();
+    assert!(edited_task2.last_error.is_none());
+
+    env.cmd()
+        .args(["unhold", "--inline", &poison_task_id])
+        .assert()
+        .success();
+    let fixed_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/poison-pill")
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixed_receipt.status, RunStatus::Completed);
+}
+
+#[test]
+fn test_scenario_a2_and_c_mid_claim_and_tmux_spawn_failure_preserve_paused_stash_and_task() {
+    let env = TestEnv::setup(&["syrah"]);
+    let fake_tmux = env.fake_tmux();
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+test "$(cat tracked-wip.txt)" = "tracked paused edit"
+test "$(cat untracked-wip.txt)" = "untracked paused edit"
+echo "resumed and committed" >> tracked-wip.txt
+git add tracked-wip.txt untracked-wip.txt
+git commit -q -m "Commit restored paused work"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    run_git(&syrah_path, &["checkout", "-b", "feat/paused-a2-c"]);
+    fs::write(syrah_path.join("tracked-wip.txt"), "initial\n").unwrap();
+    run_git(&syrah_path, &["add", "tracked-wip.txt"]);
+    run_git(&syrah_path, &["commit", "-m", "Add tracked file"]);
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // Dirty both tracked and untracked files, then snapshot into `refs/vignoble/paused/<parent_id>`.
+    fs::write(syrah_path.join("tracked-wip.txt"), "tracked paused edit\n").unwrap();
+    fs::write(
+        syrah_path.join("untracked-wip.txt"),
+        "untracked paused edit\n",
+    )
+    .unwrap();
+    let parent_id = "20261203-020001-paused-parent".to_string();
+    let stash_sha =
+        git_core::worktree::snapshot_and_clean_worktree(&env.git(), &syrah_path, &parent_id)
+            .unwrap()
+            .expect("expected paused stash commit");
+    git_core::worktree::release_worktree_to_pool(&env.git(), &syrah_path, "syrah", false).unwrap();
+
+    let parent_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: parent_id.clone(),
+        task_id: "20261203-020001-task".to_string(),
+        title: Some("Paused run with stash".to_string()),
+        cep: "syrah".to_string(),
+        branch: "feat/paused-a2-c".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: start_sha.clone(),
+        end_sha: Some(start_sha),
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&parent_id),
+        log_path: env.store().log_path(&parent_id),
+        session_path: env.store().session_path(&parent_id),
+        session_id: "00000000-0000-4000-8000-000000000801".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-03T02:00:01Z".to_string(),
+        finished_at: Some("2026-12-03T02:01:00Z".to_string()),
+        exit_code: None,
+        status: RunStatus::Paused,
+        summary: Some("paused by user".to_string()),
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: Some(stash_sha.clone()),
+    };
+    env.store().write_receipt(&parent_receipt).unwrap();
+
+    let cont_task_id = "20261203-020002-cont-task".to_string();
+    env.store()
+        .write_task(&saisonnier::store::QueuedTask {
+            schema_version: SCHEMA_VERSION,
+            task_id: cont_task_id.clone(),
+            created_at: "2026-12-03T02:00:02Z".to_string(),
+            title: Some("Continue paused run".to_string()),
+            prompt: "Finish paused work".to_string(),
+            branch: Some("feat/paused-a2-c".to_string()),
+            base: Some("origin/main".to_string()),
+            profile: Some("worker".to_string()),
+            model: None,
+            continue_from: Some(parent_id.clone()),
+            labels: Default::default(),
+            hold: true,
+            interactive: false,
+            paused_stash_sha: Some(stash_sha.clone()),
+            paused_from_run: Some(parent_id.clone()),
+            last_error: None,
+        })
+        .unwrap();
+
+    // Inject a `tmux new-session` failure after `claim_and_prepare_task` restores the stash into `syrah`.
+    fake_tmux.set_fail_new_session_with_message("simulated tmux server failure on spawn");
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["unhold", &cont_task_id])
+        .assert()
+        .success();
+
+    // Verify `syrah` was cleaned, detached, and unlocked back to the pool.
+    let syrah_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert!(syrah_wt.locked.is_none());
+    assert_eq!(syrah_wt.head, WorktreeHead::Detached);
+    assert!(!git_core::worktree::is_worktree_dirty(&env.git(), &syrah_path).unwrap());
+
+    // Verify `refs/vignoble/paused/<parent_id>` and `parent.paused_stash_sha` were NOT lost.
+    assert_eq!(
+        env.git()
+            .git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/vignoble/paused/{}", parent_id)
+            ])
+            .unwrap(),
+        stash_sha
+    );
+    let parent_after_fail = env.store().read_receipt(&parent_id).unwrap();
+    assert_eq!(
+        parent_after_fail.paused_stash_sha.as_deref(),
+        Some(stash_sha.as_str())
+    );
+
+    // Verify the continuation task was NOT removed from `queue/`: it is held with `last_error`.
+    let held_after_fail = env.store().find_task(&cont_task_id).unwrap().unwrap();
+    assert!(held_after_fail.hold);
+    assert!(held_after_fail
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("simulated tmux server failure on spawn")));
+
+    // Clear the tmux fault, unhold the task, and execute the spawned session to verify full recovery.
+    fake_tmux.set_fail_new_session(false);
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["unhold", &cont_task_id])
+        .assert()
+        .success();
+
+    assert!(env.store().find_task(&cont_task_id).unwrap().is_none());
+    let running_cont = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.run_id != parent_id)
+        .unwrap();
+    assert_eq!(running_cont.status, RunStatus::Running);
+    assert!(fake_tmux.is_session_registered(&running_cont.tmux_session));
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["exec", &running_cont.run_id])
+        .assert()
+        .success();
+    fake_tmux.remove_session(&running_cont.tmux_session);
+
+    let finished_cont = env.store().read_receipt(&running_cont.run_id).unwrap();
+    assert_eq!(finished_cont.status, RunStatus::Completed);
+    assert!(env
+        .git()
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/vignoble/paused/{}", parent_id)
+        ])
+        .is_err());
+
+    // Part 2: In-place handoff (`prev_lock == Some(...)`) when the parent `Dirty` receipt still owns
+    // the locked worktree with uncommitted files and `tmux new-session` fails.
+    let inplace_parent_id = "20261203-020003-inplace-parent".to_string();
+    let inplace_lock_reason = format!("saisonnier:{} (feat/paused-a2-c)", inplace_parent_id);
+    let inplace_head = env.git().git(&["rev-parse", "feat/paused-a2-c"]).unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            run_id: inplace_parent_id.clone(),
+            task_id: "20261203-020003-task".to_string(),
+            cep: "syrah".to_string(),
+            branch: "feat/paused-a2-c".to_string(),
+            start_sha: inplace_head.clone(),
+            end_sha: Some(inplace_head),
+            prompt_file: env.store().prompt_path(&inplace_parent_id),
+            log_path: env.store().log_path(&inplace_parent_id),
+            session_path: env.store().session_path(&inplace_parent_id),
+            tmux_session: String::new(),
+            pid: None,
+            status: RunStatus::Dirty,
+            paused_stash_sha: None,
+            ..parent_receipt
+        })
+        .unwrap();
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--continue-from",
+            &inplace_parent_id,
+            "Continue in-place after dirty",
+        ])
+        .assert()
+        .success();
+
+    run_git(&syrah_path, &["checkout", "feat/paused-a2-c"]);
+    lock_worktree(&env.git(), &syrah_path, Some(&inplace_lock_reason)).unwrap();
+    fs::write(syrah_path.join("inplace-dirty.txt"), "inplace dirty edit\n").unwrap();
+
+    fake_tmux.set_fail_new_session_with_message("simulated in-place tmux spawn failure");
+    env.cmd_with_tmux(&fake_tmux).arg("tick").assert().success();
+
+    let syrah_after_inplace_fail = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert_eq!(
+        syrah_after_inplace_fail.locked.as_deref(),
+        Some(inplace_lock_reason.as_str()),
+        "expected in-place handoff rollback to restore parent lock reason"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_path.join("inplace-dirty.txt")).unwrap(),
+        "inplace dirty edit\n",
+        "expected in-place handoff rollback to preserve parent uncommitted file"
+    );
+    let inplace_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(inplace_tasks.len(), 1);
+    assert!(inplace_tasks[0].hold);
+    assert!(inplace_tasks[0]
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("simulated in-place tmux spawn failure")));
+}
+
+#[test]
+fn test_scenario_b_multiple_queued_tasks_same_branch_non_inline_with_fake_tmux() {
+    let env = TestEnv::setup(&["syrah", "melon"]);
+    let fake_tmux = env.fake_tmux();
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+printf "%s\n" "$SAISONNIER_PROMPT" >> shared-history.txt
+git add shared-history.txt
+git commit -q -m "Turn: $SAISONNIER_PROMPT"
+'''
+"#,
+    );
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/shared",
+            "First turn on shared branch",
+        ])
+        .assert()
+        .success();
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/shared",
+            "Second turn on shared branch",
+        ])
+        .assert()
+        .success();
+
+    // Non-inline `tick` with `FakeTmux`: Task 1 claims `feat/shared` on one cep and stays `Running`,
+    // while Task 2 is deferred (`hold == false`, `last_error == None`) during the same pass.
+    env.cmd_with_tmux(&fake_tmux).arg("tick").assert().success();
+
+    let receipts_after_pass1 = env.store().list_receipts().unwrap();
+    assert_eq!(receipts_after_pass1.len(), 1);
+    let run1 = &receipts_after_pass1[0];
+    assert_eq!(run1.status, RunStatus::Running);
+    assert_eq!(run1.branch, "feat/shared");
+    assert!(fake_tmux.is_session_registered(&run1.tmux_session));
+
+    let queued_after_pass1 = env.store().list_tasks().unwrap();
+    assert_eq!(queued_after_pass1.len(), 1);
+    assert_eq!(queued_after_pass1[0].prompt, "Second turn on shared branch");
+    assert!(!queued_after_pass1[0].hold);
+    assert!(queued_after_pass1[0].last_error.is_none());
+
+    // Execute Run 1 (`exec` finishes Run 1, releases the cep, and triggers post-release `tick` which claims Task 2).
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["exec", &run1.run_id])
+        .assert()
+        .success();
+    fake_tmux.remove_session(&run1.tmux_session);
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let run2 = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.run_id != run1.run_id)
+        .unwrap();
+    assert_eq!(run2.status, RunStatus::Running);
+    assert_eq!(run2.branch, "feat/shared");
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["exec", &run2.run_id])
+        .assert()
+        .success();
+    fake_tmux.remove_session(&run2.tmux_session);
+
+    let run2_done = env.store().read_receipt(&run2.run_id).unwrap();
+    assert_eq!(run2_done.status, RunStatus::Completed);
+    let log_on_shared = env
+        .git()
+        .git(&["show", "feat/shared:shared-history.txt"])
+        .unwrap();
+    assert_eq!(
+        log_on_shared.trim(),
+        "First turn on shared branch\nSecond turn on shared branch"
+    );
+}
+
+#[test]
+fn test_scenario_d_terminal_hook_dirty_artifacts_post_hook_ownership_and_inline_followup() {
+    // Part 1: `on_completed` hook dirties the worktree and enqueues a follow-up task during an `--inline` run.
+    let env = TestEnv::setup(&["syrah"]);
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}' >> "$SAISONNIER_SESSION_PATH"
+if [ -z "${SAISONNIER_CONTINUE_FROM:-}" ]; then
+  echo "turn 1" > turn1.txt
+  git add turn1.txt
+  git commit -q -m "Turn 1 commit"
+else
+  test -f hook-dirty.txt
+  test "$(cat hook-dirty.txt)" = "created by on_completed hook"
+  git add hook-dirty.txt
+  git commit -q -m "Turn 2 commits hook artifact"
+fi
+'''
+
+[saisonnier.hooks]
+on_completed = '''
+set -eu
+if [ -z "${SAISONNIER_CONTINUE_FROM:-}" ]; then
+  printf "created by on_completed hook\n" > hook-dirty.txt
+  saisonnier enqueue --no-tick --continue-from "$SAISONNIER_RUN_ID" "Follow up from on_completed"
+fi
+'''
+"#,
+    );
+
+    env.cmd()
+        .args([
+            "run",
+            "--print",
+            "--inline",
+            "-b",
+            "feat/hook-followup",
+            "Start turn 1",
+        ])
+        .assert()
+        .success();
+
+    assert!(env.store().list_tasks().unwrap().is_empty());
+    let receipts = env.store().list_receipts().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|r| r.status == RunStatus::Completed));
+    assert_eq!(
+        env.git()
+            .git(&["show", "feat/hook-followup:hook-dirty.txt"])
+            .unwrap()
+            .trim(),
+        "created by on_completed hook"
+    );
+
+    // Part 2: If a terminal hook releases and reassigns the cep to another owner while `tick.lock` is dropped,
+    // `finalize_post_hook_worktree_release` re-verifies ownership and does not clobber the new owner's worktree.
+    let env2 = TestEnv::setup(&["syrah"]);
+    env2.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "done" > done.txt
+git add done.txt
+git commit -q -m "Worker commit"
+'''
+
+[saisonnier.hooks]
+post_run = '''
+set -eu
+git worktree unlock "$SAISONNIER_WORKTREE_PATH"
+git worktree lock --reason "manual-reassigned-owner" "$SAISONNIER_WORKTREE_PATH"
+printf "new owner uncommitted edit\n" > "$SAISONNIER_WORKTREE_PATH/new-owner.txt"
+'''
+"#,
+    );
+
+    env2.cmd()
+        .args([
+            "run",
+            "--print",
+            "--inline",
+            "-b",
+            "feat/hook-reassigned",
+            "Run with reassigning post_run hook",
+        ])
+        .assert()
+        .success();
+
+    let syrah_path = env2.cep_path("syrah");
+    let syrah_wt = list_worktrees(&env2.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "syrah")
+        .unwrap();
+    assert_eq!(
+        syrah_wt.locked.as_deref(),
+        Some("manual-reassigned-owner"),
+        "expected post-hook release to respect reassigned worktree lock"
+    );
+    assert_eq!(
+        fs::read_to_string(syrah_path.join("new-owner.txt")).unwrap(),
+        "new owner uncommitted edit\n"
+    );
+}
+
+#[test]
+fn test_scenario_e_resume_and_continuation_branch_preservation_and_log_append() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let fake_tmux = env.fake_tmux();
+    fake_tmux.set_exec_on_spawn(true);
+
+    fs::write(env.repo_dir.join(".git/info/exclude"), ".vignoble.toml\n").unwrap();
+    let run_env_capture = env._tmp.path().join("interactive-continue-env.txt");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+default_model = "sonnet-4"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "Initial print output line"
+printf "turn\n" >> turns.txt
+echo '{{"session_id":"00000000-0000-4000-8000-000000000901"}}' >> "$SAISONNIER_SESSION_PATH"
+git add turns.txt
+git commit -q -m "Print turn: $SAISONNIER_PROMPT"
+'''
+resume = '''
+set -eu
+printf "%s|%s|%s|%s|%s|%s\n" "$SAISONNIER_BRANCH" "$SAISONNIER_BASE" "${{SAISONNIER_MODEL:-}}" "$SAISONNIER_SESSION_ID" "${{SAISONNIER_CONTINUE_FROM:-}}" "$SAISONNIER_PROMPT" > '{}'
+printf "resumed\n" >> turns.txt
+git add turns.txt
+git commit -q -m "Resume turn"
+'''
+"#,
+        run_env_capture.display()
+    ));
+
+    let base_sha = env.git().git(&["rev-parse", "origin/main"]).unwrap();
+
+    // E.1: Run initial `--print --inline` task, then `saisonnier resume` with `FakeTmux` `capture-pane`.
+    env.cmd()
+        .args([
+            "run",
+            "--print",
+            "--inline",
+            "-b",
+            "feat/scenario-e",
+            "Initial E1 turn",
+        ])
+        .assert()
+        .success();
+
+    let initial_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/scenario-e")
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial_receipt.status, RunStatus::Completed);
+    assert_eq!(initial_receipt.start_sha, base_sha);
+    let commit1_sha = initial_receipt.end_sha.clone().unwrap();
+    assert_ne!(commit1_sha, base_sha);
+
+    fake_tmux.set_scrollback(
+        "Resumed interactive scrollback line 1\nResumed interactive scrollback line 2\n",
+    );
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["resume", &initial_receipt.run_id])
+        .assert()
+        .success();
+
+    let after_resume1 = env.store().read_receipt(&initial_receipt.run_id).unwrap();
+    assert_eq!(after_resume1.status, RunStatus::Completed);
+    assert_eq!(
+        after_resume1.start_sha, base_sha,
+        "expected resume to retain initial start_sha"
+    );
+    let commit2_sha = after_resume1.end_sha.clone().unwrap();
+    assert_ne!(commit2_sha, commit1_sha);
+
+    let combined_log = fs::read_to_string(&after_resume1.log_path).unwrap();
+    assert!(
+        combined_log.contains("Initial print output line"),
+        "expected initial print log to be preserved in:\n{combined_log}"
+    );
+    assert!(
+        combined_log.contains("--- Resumed session ---\nResumed interactive scrollback line 1\nResumed interactive scrollback line 2\n"),
+        "expected resumed capture-pane output to be appended with separator in:\n{combined_log}"
+    );
+
+    // E.2: Delete `feat/scenario-e` locally. Verify both `saisonnier resume` (without flags)
+    // and continuation via `saisonnier send` recreate `feat/scenario-e` at `end_sha` (never `base`).
+    run_git(&env.repo_dir, &["branch", "-D", "feat/scenario-e"]);
+    assert!(!env.git().branch_exists("feat/scenario-e", None));
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["resume", &initial_receipt.run_id])
+        .assert()
+        .success();
+    assert!(env.git().branch_exists("feat/scenario-e", None));
+    let commit3_sha = env.git().git(&["rev-parse", "feat/scenario-e"]).unwrap();
+    assert_eq!(
+        env.git().git(&["rev-parse", "feat/scenario-e~1"]).unwrap(),
+        commit2_sha,
+        "expected recreated branch on resume to start at commit2_sha, not base"
+    );
+
+    run_git(&env.repo_dir, &["branch", "-D", "feat/scenario-e"]);
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "send",
+            &initial_receipt.run_id,
+            "Continue after deleting branch",
+        ])
+        .assert()
+        .success();
+    assert!(env.git().branch_exists("feat/scenario-e", None));
+    let send_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/scenario-e")
+        .unwrap()
+        .unwrap();
+    assert_ne!(send_receipt.run_id, initial_receipt.run_id);
+    assert_eq!(send_receipt.status, RunStatus::Completed);
+    assert_eq!(
+        env.git().git(&["rev-parse", "feat/scenario-e~1"]).unwrap(),
+        commit3_sha,
+        "expected tick continuation to recreate deleted branch at parent end_sha, not base"
+    );
+
+    // E.3: Check out `feat/scenario-e` in clean unlocked linked cep `merlot`, then in clean unlocked `main`.
+    // Verify `saisonnier resume` auto-detaches `merlot`, and `vignoble api` Web UI resume with `detach_holder`
+    // detaches `main` and keeps the resumed run on `refs/heads/feat/scenario-e`.
+    let merlot_path = env.cep_path("merlot");
+    run_git(&merlot_path, &["checkout", "feat/scenario-e"]);
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["resume", &send_receipt.run_id])
+        .assert()
+        .success();
+    let merlot_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "merlot")
+        .unwrap();
+    assert_eq!(merlot_wt.head, WorktreeHead::Detached);
+
+    run_git(&env.repo_dir, &["checkout", "feat/scenario-e"]);
+    let detail_out = env
+        .vignoble_cmd()
+        .env("PATH", fake_tmux.path_env())
+        .args(["api", "GET", &format!("/api/runs/{}", send_receipt.run_id)])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let detail_json: Value = serde_json::from_slice(&detail_out.stdout).unwrap();
+    assert_eq!(detail_json["branch_checked_out_in"], "my-repo");
+    assert_eq!(detail_json["branch_holder_can_detach"], true);
+
+    env.vignoble_cmd()
+        .env("PATH", fake_tmux.path_env())
+        .args([
+            "api",
+            "POST",
+            &format!("/api/runs/{}/resume", send_receipt.run_id),
+        ])
+        .write_stdin(
+            serde_json::to_string(&json!({
+                "mode": "auto",
+                "branch_action": "detach_holder"
+            }))
+            .unwrap(),
+        )
+        .assert()
+        .success();
+
+    let main_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.is_main)
+        .unwrap();
+    assert_eq!(main_wt.head, WorktreeHead::Detached);
+    run_git(&env.repo_dir, &["checkout", "main"]);
+
+    // E.4: `saisonnier run --continue-from <target> --inline` inherits branch, base, profile, model, session_id, and prompt.
+    assert_eq!(send_receipt.session_id, initial_receipt.session_id);
+    env.cmd()
+        .args([
+            "run",
+            "--continue-from",
+            &send_receipt.run_id,
+            "--inline",
+            "Interactive continuation prompt",
+        ])
+        .assert()
+        .success();
+
+    let captured_env = fs::read_to_string(&run_env_capture).unwrap();
+    assert_eq!(
+        captured_env.trim(),
+        format!(
+            "feat/scenario-e|origin/main|sonnet-4|{}|{}|Interactive continuation prompt",
+            send_receipt.session_id, send_receipt.run_id
+        )
+    );
+}
+
+#[test]
+fn test_scenario_f_cancel_scrollback_auto_stash_keep_lock_and_orphaned_reconcile() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let fake_tmux = env.fake_tmux();
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo "claimed after cancel" > claimed-after-cancel.txt
+git add claimed-after-cancel.txt
+git commit -q -m "Claimed after cancel"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // F.1: Default `cancel` on a running FakeTmux worker captures pane scrollback, snapshots dirty files,
+    // kills the tmux session, releases `syrah`, and ticks the next queued task.
+    let run1_id = "20261203-060001-cancel-tmux".to_string();
+    let run1_session = format!("saisonnier-{}", run1_id);
+    fake_tmux.register_session(&run1_session, &syrah_path, "saisonnier exec");
+    fake_tmux.set_session_scrollback(
+        &run1_session,
+        "Worker partial output before cancel\nSecond scrollback line\n",
+    );
+
+    run_git(&syrah_path, &["checkout", "-b", "feat/cancel-f1"]);
+    fs::write(
+        syrah_path.join("dirty-f1.txt"),
+        "dirty work before cancel\n",
+    )
+    .unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/cancel-f1)", run1_id)),
+    )
+    .unwrap();
+
+    let run1_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: run1_id.clone(),
+        task_id: "20261203-060001-task".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/cancel-f1".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: start_sha.clone(),
+        end_sha: None,
+        profile: "worker".to_string(),
+        model: None,
+        prompt_file: env.store().prompt_path(&run1_id),
+        log_path: env.store().log_path(&run1_id),
+        session_path: env.store().session_path(&run1_id),
+        session_id: "00000000-0000-4000-8000-000000000951".to_string(),
+        tmux_session: run1_session.clone(),
+        pid: None,
+        started_at: "2026-12-03T06:00:01Z".to_string(),
+        finished_at: None,
+        exit_code: None,
+        status: RunStatus::Running,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: None,
+    };
+    env.store().write_receipt(&run1_receipt).unwrap();
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["cancel", "--no-tick", &run1_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("released worktree syrah"));
+
+    assert!(!fake_tmux.is_session_registered(&run1_session));
+    let cancelled1 = env.store().read_receipt(&run1_id).unwrap();
+    assert_eq!(cancelled1.status, RunStatus::Cancelled);
+    assert!(cancelled1.paused_stash_sha.is_some());
+    assert_eq!(
+        fs::read_to_string(&cancelled1.log_path).unwrap(),
+        "Worker partial output before cancel\nSecond scrollback line\n"
+    );
+
+    // F.2: An orphaned `Cancelled` receipt with a normal `saisonnier:<id>` lock is auto-reconciled (stashed & released)
+    // on `tick`, whereas `saisonnier:keep:<id>` (`--no-release`) is preserved.
+    let orphan_id = "20261203-060002-orphan-cancel".to_string();
+    run_git(&syrah_path, &["checkout", "-b", "feat/orphan-cancel"]);
+    fs::write(syrah_path.join("orphan-wip.txt"), "orphan cancelled edit\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/orphan-cancel)", orphan_id)),
+    )
+    .unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            run_id: orphan_id.clone(),
+            task_id: "20261203-060002-task".to_string(),
+            cep: "syrah".to_string(),
+            branch: "feat/orphan-cancel".to_string(),
+            prompt_file: env.store().prompt_path(&orphan_id),
+            log_path: env.store().log_path(&orphan_id),
+            session_path: env.store().session_path(&orphan_id),
+            tmux_session: String::new(),
+            pid: None,
+            status: RunStatus::Cancelled,
+            finished_at: Some("2026-12-03T06:02:00Z".to_string()),
+            paused_stash_sha: None,
+            ..run1_receipt.clone()
+        })
+        .unwrap();
+
+    let keep_id = "20261203-060003-keep-cancel".to_string();
+    run_git(&merlot_path, &["checkout", "-b", "feat/keep-cancel"]);
+    fs::write(merlot_path.join("keep-wip.txt"), "keep cancelled edit\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &merlot_path,
+        Some(&format!("saisonnier:keep:{} (feat/keep-cancel)", keep_id)),
+    )
+    .unwrap();
+    env.store()
+        .write_receipt(&RunReceipt {
+            run_id: keep_id.clone(),
+            task_id: "20261203-060003-task".to_string(),
+            cep: "merlot".to_string(),
+            branch: "feat/keep-cancel".to_string(),
+            prompt_file: env.store().prompt_path(&keep_id),
+            log_path: env.store().log_path(&keep_id),
+            session_path: env.store().session_path(&keep_id),
+            tmux_session: String::new(),
+            pid: None,
+            status: RunStatus::Cancelled,
+            finished_at: Some("2026-12-03T06:03:00Z".to_string()),
+            paused_stash_sha: None,
+            ..run1_receipt
+        })
+        .unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "-b",
+            "feat/after-orphan-reconcile",
+            "Claim syrah after orphan reconcile",
+        ])
+        .assert()
+        .success();
+
+    env.cmd().args(["tick", "--inline"]).assert().success();
+
+    let reconciled_orphan = env.store().read_receipt(&orphan_id).unwrap();
+    assert!(
+        reconciled_orphan.paused_stash_sha.is_some(),
+        "expected orphaned Cancelled worktree to be snapshotted and released"
+    );
+    let after_orphan = env
+        .store()
+        .find_receipt_by_branch("feat/after-orphan-reconcile")
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_orphan.status, RunStatus::Completed);
+    assert_eq!(after_orphan.cep, "syrah");
+
+    let merlot_wt = list_worktrees(&env.git())
+        .unwrap()
+        .into_iter()
+        .find(|w| w.short_name == "merlot")
+        .unwrap();
+    assert_eq!(
+        merlot_wt.locked.as_deref(),
+        Some("saisonnier:keep:20261203-060003-keep-cancel (feat/keep-cancel)")
+    );
+}
+
+#[test]
+fn test_scenario_g_zero_turn_startup_failure_vs_no_changes_continuation() {
+    let env = TestEnv::setup(&["syrah"]);
+    let env_log = env._tmp.path().join("scenario-g-env.log");
+
+    env.write_config(&format!(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+printf "CONTINUE_FROM=%s|PROMPT=%s\n" "${{SAISONNIER_CONTINUE_FROM:-}}" "$SAISONNIER_PROMPT" >> '{}'
+case "$SAISONNIER_PROMPT" in
+  "FAIL_STARTUP:"*)
+    echo "startup auth failure before creating session file" >&2
+    exit 1
+    ;;
+  "NO_CHANGES:"*)
+    echo '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Blocked waiting for input"}}]}}
+}}' > "$SAISONNIER_SESSION_PATH"
+    exit 0
+    ;;
+  *)
+    echo '{{"type":"message","message":{{"role":"assistant","content":[{{"type":"text","text":"Completed work"}}]}}
+}}' >> "$SAISONNIER_SESSION_PATH"
+    echo "$SAISONNIER_PROMPT" > scenario-g.txt
+    git add scenario-g.txt
+    git commit -q -m "Scenario G commit"
+    ;;
+esac
+'''
+"#,
+        env_log.display()
+    ));
+
+    // G.1: 0-turn startup failure (`exit 1`, no session file created).
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "-b",
+            "feat/startup-fail",
+            "FAIL_STARTUP: Initial prompt",
+        ])
+        .assert()
+        .success();
+
+    let failed_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/startup-fail")
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_receipt.status, RunStatus::Failed);
+    assert!(!failed_receipt.session_path.exists());
+
+    // Continuing a 0-turn startup failure must NOT export `SAISONNIER_CONTINUE_FROM`
+    // (because no prior session file exists) and must preserve the prompt.
+    fs::write(&env_log, "").unwrap();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "send",
+            &failed_receipt.run_id,
+            "Retry after startup failure",
+        ])
+        .assert()
+        .success();
+
+    let g1_env = fs::read_to_string(&env_log).unwrap();
+    assert_eq!(
+        g1_env.trim(),
+        "CONTINUE_FROM=|PROMPT=Retry after startup failure"
+    );
+    let retried_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/startup-fail")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried_receipt.status, RunStatus::Completed);
+
+    // G.2: `exit 0` with no commits and a session file maps to `RunStatus::NoChanges`,
+    // and continuing it DOES export `SAISONNIER_CONTINUE_FROM`.
+    env.cmd()
+        .args([
+            "enqueue",
+            "--inline",
+            "-b",
+            "feat/no-changes-g2",
+            "NO_CHANGES: Inspect only",
+        ])
+        .assert()
+        .success();
+
+    let no_changes_receipt = env
+        .store()
+        .find_receipt_by_branch("feat/no-changes-g2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(no_changes_receipt.status, RunStatus::NoChanges);
+    assert!(no_changes_receipt.session_path.is_file());
+
+    fs::write(&env_log, "").unwrap();
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "send",
+            &no_changes_receipt.run_id,
+            "Apply changes on follow-up",
+        ])
+        .assert()
+        .success();
+
+    let g2_env = fs::read_to_string(&env_log).unwrap();
+    assert_eq!(
+        g2_env.trim(),
+        format!(
+            "CONTINUE_FROM={}|PROMPT=Apply changes on follow-up",
+            no_changes_receipt.run_id
+        )
+    );
+    let completed_g2 = env
+        .store()
+        .find_receipt_by_branch("feat/no-changes-g2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed_g2.status, RunStatus::Completed);
+}
+
+#[test]
+fn test_phase_2_to_4_regressions_cancel_stash_clean_hold_migration_and_send_guard() {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let fake_tmux = env.fake_tmux();
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "claude"
+
+[saisonnier.profiles.claude]
+session_file = "~/.claude/projects/*/{session_id}.jsonl"
+run = '''
+set -eu
+echo "migrated" > migrated.txt
+git add migrated.txt
+git commit -q -m "Migrated claude turn"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+    let start_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+    // 1. Regression: cancelling a queued follow-up task preserves `refs/vignoble/paused/<parent_id>`
+    //    and `parent.paused_stash_sha` while the parent receipt still exists.
+    run_git(&syrah_path, &["checkout", "-b", "feat/parent-stash-reg"]);
+    fs::write(syrah_path.join("parent-stash.txt"), "preserve me\n").unwrap();
+    let parent_id = "20261203-080001-parent-stash".to_string();
+    let stash_sha =
+        git_core::worktree::snapshot_and_clean_worktree(&env.git(), &syrah_path, &parent_id)
+            .unwrap()
+            .unwrap();
+    git_core::worktree::release_worktree_to_pool(&env.git(), &syrah_path, "syrah", false).unwrap();
+
+    let parent_receipt = RunReceipt {
+        schema_version: SCHEMA_VERSION,
+        run_id: parent_id.clone(),
+        task_id: "20261203-080001-task".to_string(),
+        title: None,
+        cep: "syrah".to_string(),
+        branch: "feat/parent-stash-reg".to_string(),
+        base: Some("origin/main".to_string()),
+        start_sha: start_sha.clone(),
+        end_sha: Some(start_sha.clone()),
+        profile: "claude".to_string(),
+        model: Some("claude-sonnet-4-5".to_string()),
+        prompt_file: env.store().prompt_path(&parent_id),
+        log_path: env.store().log_path(&parent_id),
+        session_path: env.store().session_path(&parent_id),
+        session_id: "00000000-0000-4000-8000-000000000991".to_string(),
+        tmux_session: String::new(),
+        pid: None,
+        started_at: "2026-12-03T08:00:01Z".to_string(),
+        finished_at: Some("2026-12-03T08:01:00Z".to_string()),
+        exit_code: Some(0),
+        status: RunStatus::Dirty,
+        summary: None,
+        seen: false,
+        labels: Default::default(),
+        interactive: false,
+        continue_from: None,
+        pr_urls: Vec::new(),
+        pause_requested: false,
+        paused_stash_sha: Some(stash_sha.clone()),
+    };
+    env.store().write_receipt(&parent_receipt).unwrap();
+
+    env.cmd()
+        .args([
+            "enqueue",
+            "--no-tick",
+            "--continue-from",
+            &parent_id,
+            "Temporary follow-up to cancel",
+        ])
+        .assert()
+        .success();
+    let followup_task = env.store().list_tasks().unwrap().remove(0);
+
+    env.cmd()
+        .args(["cancel", &followup_task.task_id])
+        .assert()
+        .success();
+
+    assert_eq!(
+        env.git()
+            .git(&[
+                "rev-parse",
+                "--verify",
+                &format!("refs/vignoble/paused/{}", parent_id)
+            ])
+            .unwrap(),
+        stash_sha
+    );
+    assert_eq!(
+        env.store()
+            .read_receipt(&parent_id)
+            .unwrap()
+            .paused_stash_sha
+            .as_deref(),
+        Some(stash_sha.as_str())
+    );
+
+    // 2. Regression: `saisonnier clean --all` skips `Dirty` / `Cancelled` / `Failed` / `Crashed` receipts
+    //    that still have an unapplied `paused_stash_sha` unless `--force` is passed.
+    env.cmd()
+        .args(["clean", "--all"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("has unapplied stashed changes"));
+    assert!(env.store().read_receipt(&parent_id).is_ok());
+    assert!(env
+        .git()
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/vignoble/paused/{}", parent_id)
+        ])
+        .is_ok());
+
+    // 3. Regression: `agent.rs` cross-worktree session migration rewrites the old worktree path to the new worktree path
+    //    in the copied `.jsonl`, copies any companion `<session_id>/` directory in `~/.claude/projects/<slug>/`,
+    //    and preserves mid-session model changes (`extract_last_session_model_from_jsonl`).
+    let syrah_canon = syrah_path.canonicalize().unwrap();
+    let merlot_canon = merlot_path.canonicalize().unwrap();
+    let syrah_slug = saisonnier::agent::encode_claude_project_slug(&syrah_canon);
+    let claude_syrah_dir = env
+        ._tmp
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join(&syrah_slug);
+    let companion_dir = claude_syrah_dir.join(&parent_receipt.session_id);
+    fs::create_dir_all(&companion_dir).unwrap();
+    let transcript_content = format!(
+        "{{\"type\":\"user\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"Edit {}/src/lib.rs\"}}}}\n{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{{\"type\":\"text\",\"text\":\"Updated {}/src/lib.rs\"}}]}}}}\n",
+        syrah_canon.display(),
+        syrah_canon.display(),
+        syrah_canon.display()
+    );
+    fs::write(
+        claude_syrah_dir.join(format!("{}.jsonl", parent_receipt.session_id)),
+        &transcript_content,
+    )
+    .unwrap();
+    fs::write(
+        companion_dir.join("subagent.jsonl"),
+        format!("{{\"cwd\":\"{}\"}}\n", syrah_canon.display()),
+    )
+    .unwrap();
+
+    // Lock `syrah` so the continuation task must migrate from `syrah` to `merlot`.
+    lock_worktree(&env.git(), &syrah_path, Some("manual-lock-on-syrah")).unwrap();
+
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_id,
+            "Continue on merlot with migrated session",
+        ])
+        .assert()
+        .success();
+
+    let migrated_receipt = env
+        .store()
+        .list_receipts()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.run_id != parent_id)
+        .unwrap();
+    assert_eq!(migrated_receipt.cep, "merlot");
+    assert_eq!(
+        migrated_receipt.model.as_deref(),
+        Some("claude-opus-4-6"),
+        "expected mid-session model switch from JSONL to be preserved on continuation"
+    );
+
+    let merlot_slug = saisonnier::agent::encode_claude_project_slug(&merlot_canon);
+    let claude_merlot_dir = env
+        ._tmp
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join(&merlot_slug);
+    let migrated_jsonl =
+        fs::read_to_string(claude_merlot_dir.join(format!("{}.jsonl", parent_receipt.session_id)))
+            .unwrap();
+    assert!(migrated_jsonl.contains(merlot_canon.to_string_lossy().as_ref()));
+    assert!(!migrated_jsonl.contains(syrah_canon.to_string_lossy().as_ref()));
+
+    let migrated_companion = fs::read_to_string(
+        claude_merlot_dir
+            .join(&parent_receipt.session_id)
+            .join("subagent.jsonl"),
+    )
+    .unwrap();
+    assert!(migrated_companion.contains(merlot_canon.to_string_lossy().as_ref()));
+    assert!(!migrated_companion.contains(syrah_canon.to_string_lossy().as_ref()));
+
+    git_core::worktree::unlock_worktree(&env.git(), &syrah_path).unwrap();
+
+    // 4. Regression: `saisonnier hold` multi-target partial failure resilience & `fallback_task` persistence,
+    //    and `saisonnier send` active `🤖` turn collision guard.
+    let live_syrah_id = "20261203-080004-live-syrah".to_string();
+    let live_syrah_sess = format!("saisonnier-{}", live_syrah_id);
+    fake_tmux.register_session(&live_syrah_sess, &syrah_path, "saisonnier exec");
+    run_git(&syrah_path, &["checkout", "-b", "feat/send-guard"]);
+    lock_worktree(
+        &env.git(),
+        &syrah_path,
+        Some(&format!("saisonnier:{} (feat/send-guard)", live_syrah_id)),
+    )
+    .unwrap();
+    set_agent_marker(&env.git(), "syrah", "🤖").unwrap();
+
+    let live_syrah_receipt = RunReceipt {
+        run_id: live_syrah_id.clone(),
+        task_id: "20261203-080004-task".to_string(),
+        cep: "syrah".to_string(),
+        branch: "feat/send-guard".to_string(),
+        prompt_file: env.store().prompt_path(&live_syrah_id),
+        log_path: env.store().log_path(&live_syrah_id),
+        session_path: env.store().session_path(&live_syrah_id),
+        tmux_session: live_syrah_sess.clone(),
+        pid: None,
+        status: RunStatus::Running,
+        finished_at: None,
+        exit_code: None,
+        paused_stash_sha: None,
+        ..parent_receipt.clone()
+    };
+    env.store().write_receipt(&live_syrah_receipt).unwrap();
+
+    // `saisonnier send` rejects mid-turn injection while marker is `🤖`.
+    fake_tmux.clear_invocations();
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["send", "syrah", "Should be rejected mid-turn"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is actively working (🤖)"));
+    assert!(fake_tmux.last_pasted_buffer().is_none());
+
+    // Once marker is `💬`, `saisonnier send` dispatches the prompt to `FakeTmux`.
+    set_agent_marker(&env.git(), "syrah", "💬").unwrap();
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["send", "syrah", "Allowed at turn boundary"])
+        .assert()
+        .success();
+    assert_eq!(
+        fake_tmux.pasted_to_session(&live_syrah_sess).as_deref(),
+        Some("Allowed at turn boundary")
+    );
+
+    // Multi-target `hold`: simulate an un-snapshotable rebase on `syrah` while `merlot` is a healthy dirty worker.
+    let syrah_git_dir_raw = env
+        .git()
+        .git(&[
+            "-C",
+            syrah_path.to_string_lossy().as_ref(),
+            "rev-parse",
+            "--git-dir",
+        ])
+        .unwrap();
+    let syrah_git_dir = PathBuf::from(syrah_git_dir_raw.trim());
+    fs::create_dir_all(syrah_git_dir.join("rebase-merge")).unwrap();
+    fs::write(syrah_path.join("rebase-wip.txt"), "in rebase\n").unwrap();
+
+    let live_merlot_id = "20261203-080005-live-merlot".to_string();
+    let live_merlot_sess = format!("saisonnier-{}", live_merlot_id);
+    fake_tmux.register_session(&live_merlot_sess, &merlot_path, "saisonnier exec");
+    run_git(&merlot_path, &["checkout", "-b", "feat/hold-merlot"]);
+    fs::write(merlot_path.join("merlot-wip.txt"), "merlot paused work\n").unwrap();
+    lock_worktree(
+        &env.git(),
+        &merlot_path,
+        Some(&format!("saisonnier:{} (feat/hold-merlot)", live_merlot_id)),
+    )
+    .unwrap();
+    let live_merlot_receipt = RunReceipt {
+        run_id: live_merlot_id.clone(),
+        task_id: "20261203-080005-task".to_string(),
+        cep: "merlot".to_string(),
+        branch: "feat/hold-merlot".to_string(),
+        prompt_file: env.store().prompt_path(&live_merlot_id),
+        log_path: env.store().log_path(&live_merlot_id),
+        session_path: env.store().session_path(&live_merlot_id),
+        tmux_session: live_merlot_sess,
+        pid: None,
+        status: RunStatus::Running,
+        finished_at: None,
+        exit_code: None,
+        paused_stash_sha: None,
+        ..parent_receipt
+    };
+    env.store()
+        .write_prompt(&live_merlot_id, "Hold merlot prompt")
+        .unwrap();
+    env.store().write_receipt(&live_merlot_receipt).unwrap();
+
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["hold", "--now", "--no-tick", "syrah", "merlot"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(&live_syrah_id));
+
+    // Even though `syrah` failed to snapshot (marked `Dirty` with `⚠`), `merlot` was finalized to `Paused`!
+    let syrah_after_hold = env.store().read_receipt(&live_syrah_id).unwrap();
+    assert_eq!(syrah_after_hold.status, RunStatus::Dirty);
+    let merlot_after_hold = env.store().read_receipt(&live_merlot_id).unwrap();
+    assert_eq!(merlot_after_hold.status, RunStatus::Paused);
+    assert!(merlot_after_hold.paused_stash_sha.is_some());
+
+    // Delete the held task for `live_merlot_id` and verify `finalize_paused_run` / `unhold` persists `fallback_task`.
+    for t in env.store().list_tasks().unwrap() {
+        env.store().remove_task(&t.task_id).unwrap();
+    }
+    let ctx = saisonnier::commands::ExecutionContext::load(&env.repo_dir, None, false).unwrap();
+    let (_, fallback_task) =
+        saisonnier::commands::hold::finalize_paused_run(&ctx, &live_merlot_id).unwrap();
+    assert!(
+        env.store()
+            .find_task(&fallback_task.task_id)
+            .unwrap()
+            .is_some(),
+        "expected fallback_task for Paused run to be persisted in queue/"
+    );
+
+    // 5. Regression: `saisonnier hold` cooperative checkpoint does not treat `❓` or an in-flight
+    //    background tool call (`run_in_background: true` without `<task-notification>`) as a safe boundary.
+    let bg_run_id = "20261203-080006-bg-hold".to_string();
+    let bg_sess = format!("saisonnier-{}", bg_run_id);
+    fake_tmux.register_session(&bg_sess, &merlot_path, "saisonnier exec");
+    run_git(&merlot_path, &["checkout", "-b", "feat/bg-checkpoint"]);
+    lock_worktree(
+        &env.git(),
+        &merlot_path,
+        Some(&format!("saisonnier:{} (feat/bg-checkpoint)", bg_run_id)),
+    )
+    .unwrap();
+    let bg_session_path = env.store().session_path(&bg_run_id);
+    fs::write(
+        &bg_session_path,
+        "{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\",\"run_in_background\":true}}\n",
+    )
+    .unwrap();
+    let bg_receipt = RunReceipt {
+        run_id: bg_run_id.clone(),
+        task_id: "20261203-080006-task".to_string(),
+        cep: "merlot".to_string(),
+        branch: "feat/bg-checkpoint".to_string(),
+        profile: "worker".to_string(),
+        prompt_file: env.store().prompt_path(&bg_run_id),
+        log_path: env.store().log_path(&bg_run_id),
+        session_path: bg_session_path.clone(),
+        tmux_session: bg_sess.clone(),
+        pid: None,
+        status: RunStatus::Running,
+        finished_at: None,
+        exit_code: None,
+        paused_stash_sha: None,
+        ..live_merlot_receipt
+    };
+    env.store().write_receipt(&bg_receipt).unwrap();
+
+    // Marker `❓` is not a cooperative checkpoint, and marker `💬` with an in-flight background tool call is not either.
+    set_agent_marker(&env.git(), "merlot", "❓").unwrap();
+    let _ = fs::remove_dir_all(syrah_git_dir.join("rebase-merge"));
+    let poll_count_file = fake_tmux.state_dir.join("bg_poll_count");
+    fake_tmux.set_on_list_panes_script(Some(&format!(
+        r#"
+if [ "$FAKE_TMUX_SESSION" != "{bg_sess}" ]; then
+  exit 0
+fi
+count=0
+if [ -f '{poll_file}' ]; then
+  count="$(cat '{poll_file}')"
+fi
+count=$((count + 1))
+printf '%s' "$count" > '{poll_file}'
+if [ "$count" = "3" ]; then
+  git -C '{repo_dir}' config cep.state.merlot.marker '💬'
+elif [ "$count" = "4" ]; then
+  printf '<task-notification>done</task-notification>\n' >> '{session_file}'
+fi
+"#,
+        bg_sess = bg_sess,
+        poll_file = poll_count_file.display(),
+        repo_dir = env.repo_dir.display(),
+        session_file = bg_session_path.display(),
+    )));
+    env.cmd_with_tmux(&fake_tmux)
+        .args(["hold", "--timeout", "30", "--no-tick", &bg_run_id])
+        .assert()
+        .success();
+    fake_tmux.set_on_list_panes_script(None);
+    assert_eq!(
+        fs::read_to_string(&poll_count_file).unwrap().trim(),
+        "6",
+        "expected hold to reject ❓ on poll 2 and in-flight background tool on poll 3 before finalizing on poll 4"
+    );
+    assert_eq!(
+        env.store().read_receipt(&bg_run_id).unwrap().status,
+        RunStatus::Paused
+    );
+
+    // Finally, verify `saisonnier clean --all --force` removes stashed receipts and deletes their stash refs.
+    for t in env.store().list_tasks().unwrap() {
+        env.store().remove_task(&t.task_id).unwrap();
+    }
+    env.cmd()
+        .args(["clean", "--all", "--force"])
+        .assert()
+        .success();
+    assert!(env.store().read_receipt(&parent_id).is_err());
+    assert!(env
+        .git()
+        .git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/vignoble/paused/{}", parent_id)
+        ])
+        .is_err());
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixWorktreeState {
+    Clean,
+    DirtyTracked,
+    DirtyUntracked,
+    StashedAndReleased,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatrixAction {
+    Tick,
+    Resume,
+    Send,
+    Cancel,
+    Clean,
+    CleanForce,
+    Hold,
+    Unhold,
+}
+
+struct MatrixCase {
+    name: &'static str,
+    initial_status: RunStatus,
+    worktree_state: MatrixWorktreeState,
+    action: MatrixAction,
+}
+
+fn stash_commit_contains_file_payload(
+    git: &GitRunner,
+    stash_sha: &str,
+    filename: &str,
+    expected_payload: &str,
+) -> bool {
+    for rev in [
+        format!("{}:{}", stash_sha, filename),
+        format!("{}^3:{}", stash_sha, filename),
+    ] {
+        if let Ok(content) = git.git(&["show", &rev]) {
+            if content.contains(expected_payload) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_all_five_global_invariants(
+    env: &TestEnv,
+    fake_tmux: &FakeTmux,
+    case: &MatrixCase,
+    original_branch: &str,
+    initial_end_sha: &str,
+    tracked_or_untracked_file: &str,
+    expected_payload: Option<&str>,
+    progress_branch: Option<&str>,
+) {
+    let git = env.git();
+    let store = env.store();
+    let worktrees = list_worktrees(&git).unwrap();
+    let receipts = store.list_receipts().unwrap();
+    let tasks = store.list_tasks().unwrap();
+
+    // Global Invariant 1: No leaked `cep` locks.
+    // Every `saisonnier`-locked worktree must be owned by a live `Running` receipt,
+    // explicitly locked with `saisonnier:keep:<run_id>`, or marked `⚠`.
+    for wt in &worktrees {
+        let Some(ref lock_reason) = wt.locked else {
+            continue;
+        };
+        let Some(locked_run_id) = git_core::worktree::extract_saisonnier_run_id(lock_reason) else {
+            // Non-saisonnier manual lock is allowed.
+            continue;
+        };
+        if git_core::worktree::is_saisonnier_keep_lock(Some(lock_reason.as_str())) {
+            continue;
+        }
+        if get_agent_marker(&git, &wt.short_name).as_deref()
+            == Some(cli_core::ui::AGENT_WARNING_SYMBOL)
+        {
+            continue;
+        }
+        let owner = receipts.iter().find(|r| r.run_id == locked_run_id);
+        let is_live_running = owner.is_some_and(|r| {
+            r.status == RunStatus::Running
+                && (!r.tmux_session.is_empty() && fake_tmux.is_session_registered(&r.tmux_session))
+        });
+        assert!(
+            is_live_running,
+            "[{}] Invariant 1 violated: worktree '{}' has leaked lock '{}' (owner: {:?})",
+            case.name, wt.short_name, lock_reason, owner
+        );
+    }
+
+    // Global Invariant 2: No lost uncommitted work.
+    if let Some(payload) = expected_payload {
+        if case.action != MatrixAction::CleanForce {
+            let in_worktree = worktrees.iter().any(|wt| {
+                fs::read_to_string(wt.path.join(tracked_or_untracked_file))
+                    .map(|c| c.contains(payload))
+                    .unwrap_or(false)
+            });
+            let on_branch = git
+                .git(&[
+                    "show",
+                    &format!("{}:{}", original_branch, tracked_or_untracked_file),
+                ])
+                .map(|c| c.contains(payload))
+                .unwrap_or(false);
+            let in_valid_stash = receipts.iter().any(|r| {
+                r.paused_stash_sha.as_deref().is_some_and(|sha| {
+                    git.git(&[
+                        "rev-parse",
+                        "--verify",
+                        &format!("refs/vignoble/paused/{}", r.run_id),
+                    ])
+                    .ok()
+                    .as_deref()
+                        == Some(sha)
+                        && stash_commit_contains_file_payload(
+                            &git,
+                            sha,
+                            tracked_or_untracked_file,
+                            payload,
+                        )
+                })
+            });
+            assert!(
+                in_worktree || on_branch || in_valid_stash,
+                "[{}] Invariant 2 violated: uncommitted payload '{}' in '{}' was lost (in_worktree={}, on_branch={}, in_valid_stash={})",
+                case.name,
+                payload,
+                tracked_or_untracked_file,
+                in_worktree,
+                on_branch,
+                in_valid_stash
+            );
+        }
+    }
+
+    // Global Invariant 3: No dangling stash refs.
+    let raw_refs = git
+        .git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/vignoble/paused",
+        ])
+        .unwrap_or_default();
+    for line in raw_refs.lines() {
+        let refname = line.trim();
+        let Some(stash_run_id) = refname.strip_prefix("refs/vignoble/paused/") else {
+            continue;
+        };
+        let referenced_by_receipt = receipts
+            .iter()
+            .any(|r| r.run_id == stash_run_id && r.paused_stash_sha.is_some());
+        let referenced_by_task = tasks.iter().any(|t| {
+            t.paused_from_run.as_deref() == Some(stash_run_id)
+                || t.continue_from.as_deref() == Some(stash_run_id)
+        });
+        assert!(
+            referenced_by_receipt || referenced_by_task,
+            "[{}] Invariant 3 violated: dangling stash ref '{}' is not referenced by any receipt or queued task",
+            case.name,
+            refname
+        );
+    }
+
+    // Global Invariant 4: Forward progress of `tick`.
+    if let Some(target_branch) = progress_branch {
+        let progress_receipt = store.find_receipt_by_branch(target_branch).unwrap();
+        assert!(
+            progress_receipt.is_some_and(|r| r.status == RunStatus::Completed),
+            "[{}] Invariant 4 violated: expected ready task on '{}' to be claimed and completed during tick",
+            case.name,
+            target_branch
+        );
+    }
+
+    // Global Invariant 5: Branch preservation on resume & continuation.
+    if matches!(
+        case.action,
+        MatrixAction::Resume | MatrixAction::Send | MatrixAction::Unhold
+    ) {
+        assert!(
+            git.branch_exists(original_branch, None),
+            "[{}] Invariant 5 violated: original branch '{}' does not exist after {:?}",
+            case.name,
+            original_branch,
+            case.action
+        );
+        let ancestor_ok = git
+            .git(&[
+                "merge-base",
+                "--is-ancestor",
+                initial_end_sha,
+                original_branch,
+            ])
+            .is_ok();
+        assert!(
+            ancestor_ok,
+            "[{}] Invariant 5 violated: initial end_sha '{}' is no longer an ancestor of '{}' after {:?}",
+            case.name,
+            initial_end_sha,
+            original_branch,
+            case.action
+        );
+        let latest_for_branch = store
+            .find_receipt_by_branch(original_branch)
+            .unwrap()
+            .expect("expected receipt on original branch");
+        assert_eq!(
+            latest_for_branch.branch, original_branch,
+            "[{}] Invariant 5 violated: receipt branch changed from '{}' to '{}'",
+            case.name, original_branch, latest_for_branch.branch
+        );
+        let current_branch_sha = git.git(&["rev-parse", original_branch]).unwrap();
+        assert_ne!(
+            current_branch_sha, initial_end_sha,
+            "[{}] Invariant 5 violated: original branch '{}' did not advance past initial_end_sha '{}' after {:?}",
+            case.name, original_branch, initial_end_sha, case.action
+        );
+        assert_eq!(
+            latest_for_branch.end_sha.as_deref(),
+            Some(current_branch_sha.as_str()),
+            "[{}] Invariant 5 violated: receipt end_sha {:?} does not match refs/heads/{} '{}'",
+            case.name,
+            latest_for_branch.end_sha,
+            original_branch,
+            current_branch_sha
+        );
+    }
+}
+
+#[test]
+fn test_curated_global_invariant_state_transition_matrix() {
+    let cases = [
+        // Paused (6 cases)
+        MatrixCase {
+            name: "01_paused_stashed_unhold",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Unhold,
+        },
+        MatrixCase {
+            name: "02_paused_stashed_resume",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "03_paused_stashed_send",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "04_paused_stashed_cancel_task",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Cancel,
+        },
+        MatrixCase {
+            name: "05_paused_stashed_clean_force",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        MatrixCase {
+            name: "06_paused_clean_unhold",
+            initial_status: RunStatus::Paused,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Unhold,
+        },
+        // Completed (5 cases)
+        MatrixCase {
+            name: "07_completed_clean_resume",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "08_completed_clean_send_deleted_branch",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "09_completed_clean_clean",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "10_completed_clean_tick_forward_progress",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "11_completed_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Completed,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        // NoChanges (4 cases)
+        MatrixCase {
+            name: "12_no_changes_clean_resume",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "13_no_changes_clean_send",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "14_no_changes_clean_clean",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "15_no_changes_dirty_untracked_tick_reconcile",
+            initial_status: RunStatus::NoChanges,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Tick,
+        },
+        // Dirty (5 cases)
+        MatrixCase {
+            name: "16_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "17_dirty_untracked_send_in_place",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "18_dirty_stashed_resume",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "19_dirty_stashed_clean_protected",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        MatrixCase {
+            name: "20_dirty_stashed_clean_force",
+            initial_status: RunStatus::Dirty,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        // Failed (4 cases)
+        MatrixCase {
+            name: "21_failed_clean_resume",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::Clean,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "22_failed_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "23_failed_stashed_send",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "24_failed_stashed_clean_protected",
+            initial_status: RunStatus::Failed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        // Crashed (3 cases)
+        MatrixCase {
+            name: "25_crashed_dirty_untracked_tick_reconcile",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "26_crashed_stashed_resume",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Resume,
+        },
+        MatrixCase {
+            name: "27_crashed_stashed_clean_force",
+            initial_status: RunStatus::Crashed,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::CleanForce,
+        },
+        // Cancelled (3 cases)
+        MatrixCase {
+            name: "28_cancelled_dirty_tracked_tick_reconcile",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Tick,
+        },
+        MatrixCase {
+            name: "29_cancelled_stashed_send",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Send,
+        },
+        MatrixCase {
+            name: "30_cancelled_stashed_clean_protected",
+            initial_status: RunStatus::Cancelled,
+            worktree_state: MatrixWorktreeState::StashedAndReleased,
+            action: MatrixAction::Clean,
+        },
+        // Running -> Hold & Cancel transitions (2 cases)
+        MatrixCase {
+            name: "31_running_dirty_tracked_hold",
+            initial_status: RunStatus::Running,
+            worktree_state: MatrixWorktreeState::DirtyTracked,
+            action: MatrixAction::Hold,
+        },
+        MatrixCase {
+            name: "32_running_dirty_untracked_cancel",
+            initial_status: RunStatus::Running,
+            worktree_state: MatrixWorktreeState::DirtyUntracked,
+            action: MatrixAction::Cancel,
+        },
+    ];
+
+    assert!(
+        (25..=35).contains(&cases.len()),
+        "expected curated matrix to have 25..=35 cases, got {}",
+        cases.len()
+    );
+
+    let indexed_cases: Vec<(usize, &MatrixCase)> = cases.iter().enumerate().collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for chunk in indexed_cases.chunks(8) {
+            handles.push(scope.spawn(move || {
+                run_matrix_case_chunk(chunk);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("matrix chunk thread panicked");
+        }
+    });
+}
+
+fn run_matrix_case_chunk(chunk: &[(usize, &MatrixCase)]) {
+    let env = TestEnv::setup(&["syrah", "merlot"]);
+    let fake_tmux = env.fake_tmux();
+    fake_tmux.set_exec_on_spawn(true);
+
+    env.write_config(
+        r#"
+[saisonnier]
+default_profile = "worker"
+
+[saisonnier.profiles.worker]
+run = '''
+set -eu
+echo '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"matrix turn"}]}}' >> "$SAISONNIER_SESSION_PATH"
+printf "run-%s\n" "$SAISONNIER_RUN_ID" >> matrix-turns.txt
+git add -A
+git commit -q -m "Matrix run commit for $SAISONNIER_BRANCH"
+'''
+resume = '''
+set -eu
+echo '{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"matrix resume"}]}}' >> "$SAISONNIER_SESSION_PATH"
+printf "resume-%s\n" "$SAISONNIER_RUN_ID" >> matrix-turns.txt
+git add -A
+git commit -q -m "Matrix resume commit for $SAISONNIER_BRANCH"
+'''
+"#,
+    );
+
+    let syrah_path = env.cep_path("syrah");
+    let merlot_path = env.cep_path("merlot");
+    let base_sha = env.git().git(&["rev-parse", "origin/main"]).unwrap();
+
+    for &(idx, case) in chunk {
+        // Reset worktrees, store, and stash refs cleanly before each case.
+        for wt_path in [&syrah_path, &merlot_path] {
+            let _ = git_core::worktree::unlock_worktree(&env.git(), wt_path);
+            let wt_str = wt_path.to_string_lossy();
+            let _ = env
+                .git()
+                .git(&["-C", wt_str.as_ref(), "reset", "--hard", "-q"]);
+            let _ = env
+                .git()
+                .git(&["-C", wt_str.as_ref(), "clean", "-fd", "-q"]);
+            let _ = git_core::worktree::detach_worktree_head(&env.git(), wt_path);
+        }
+        let _ = git_core::worktree::clear_agent_marker(&env.git(), "syrah");
+        let _ = git_core::worktree::clear_agent_marker(&env.git(), "merlot");
+        for r in env.store().list_receipts().unwrap() {
+            git_core::worktree::delete_paused_worktree_ref(&env.git(), &r.run_id);
+            let _ = env.store().remove_receipt(&r.run_id);
+        }
+        for t in env.store().list_tasks().unwrap() {
+            let _ = env.store().remove_task(&t.task_id);
+        }
+        let leftover_refs = env
+            .git()
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/vignoble/paused",
+            ])
+            .unwrap_or_default();
+        for line in leftover_refs.lines() {
+            if !line.trim().is_empty() {
+                let _ = env.git().git(&["update-ref", "-d", line.trim()]);
+            }
+        }
+
+        let run_id = format!("20261203-09{:04}-matrix", idx + 1);
+        let branch = format!("feat/matrix-case-{}", idx + 1);
+        run_git(&syrah_path, &["checkout", "-B", &branch, "origin/main"]);
+        let tracked_file = format!("tracked-{}.txt", idx + 1);
+        fs::write(
+            syrah_path.join(&tracked_file),
+            format!("base tracked content {}\n", idx + 1),
+        )
+        .unwrap();
+        run_git(&syrah_path, &["add", &tracked_file]);
+        run_git(
+            &syrah_path,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("Initial commit for {}", case.name),
+            ],
+        );
+        let initial_end_sha = worktree_head_sha(&env.git(), &syrah_path).unwrap();
+
+        let (target_file, expected_payload, paused_stash_sha) = match case.worktree_state {
+            MatrixWorktreeState::Clean => {
+                if case.action == MatrixAction::Tick {
+                    lock_worktree(
+                        &env.git(),
+                        &syrah_path,
+                        Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                    )
+                    .unwrap();
+                } else {
+                    git_core::worktree::release_worktree_to_pool(
+                        &env.git(),
+                        &syrah_path,
+                        "syrah",
+                        false,
+                    )
+                    .unwrap();
+                }
+                (tracked_file.clone(), None, None)
+            }
+            MatrixWorktreeState::DirtyTracked => {
+                let payload = format!("dirty-tracked-payload-{}", idx + 1);
+                fs::write(
+                    syrah_path.join(&tracked_file),
+                    format!("base tracked content {}\n{}\n", idx + 1, payload),
+                )
+                .unwrap();
+                lock_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                )
+                .unwrap();
+                (tracked_file.clone(), Some(payload), None)
+            }
+            MatrixWorktreeState::DirtyUntracked => {
+                let untracked_file = format!("untracked-{}.txt", idx + 1);
+                let payload = format!("dirty-untracked-payload-{}", idx + 1);
+                fs::write(syrah_path.join(&untracked_file), format!("{}\n", payload)).unwrap();
+                lock_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    Some(&format!("saisonnier:{} ({})", run_id, branch)),
+                )
+                .unwrap();
+                (untracked_file, Some(payload), None)
+            }
+            MatrixWorktreeState::StashedAndReleased => {
+                let untracked_file = format!("stashed-{}.txt", idx + 1);
+                let payload = format!("stashed-payload-{}", idx + 1);
+                fs::write(syrah_path.join(&untracked_file), format!("{}\n", payload)).unwrap();
+                let sha = git_core::worktree::snapshot_and_clean_worktree(
+                    &env.git(),
+                    &syrah_path,
+                    &run_id,
+                )
+                .unwrap()
+                .expect("expected stash sha");
+                git_core::worktree::release_worktree_to_pool(
+                    &env.git(),
+                    &syrah_path,
+                    "syrah",
+                    false,
+                )
+                .unwrap();
+                (untracked_file, Some(payload), Some(sha))
+            }
+        };
+
+        let tmux_session = if case.initial_status == RunStatus::Running {
+            let sess = format!("saisonnier-{}", run_id);
+            fake_tmux.register_session(&sess, &syrah_path, "saisonnier exec");
+            sess
+        } else {
+            String::new()
+        };
+
+        env.store()
+            .write_prompt(&run_id, &format!("Prompt for {}", case.name))
+            .unwrap();
+        let session_path = env.store().session_path(&run_id);
+        if let Some(parent_dir) = session_path.parent() {
+            fs::create_dir_all(parent_dir).unwrap();
+        }
+        fs::write(
+            &session_path,
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"prior turn\"}]}}\n",
+        )
+        .unwrap();
+
+        let receipt = RunReceipt {
+            schema_version: SCHEMA_VERSION,
+            run_id: run_id.clone(),
+            task_id: format!("20261203-09{:04}-task", idx + 1),
+            title: Some(case.name.to_string()),
+            cep: "syrah".to_string(),
+            branch: branch.clone(),
+            base: Some("origin/main".to_string()),
+            start_sha: if case.initial_status == RunStatus::NoChanges {
+                initial_end_sha.clone()
+            } else {
+                base_sha.clone()
+            },
+            end_sha: Some(initial_end_sha.clone()),
+            profile: "worker".to_string(),
+            model: None,
+            prompt_file: env.store().prompt_path(&run_id),
+            log_path: env.store().log_path(&run_id),
+            session_path,
+            session_id: format!("00000000-0000-4000-8000-00000000{:04}", idx + 1),
+            tmux_session,
+            pid: None,
+            started_at: "2026-12-03T09:00:00Z".to_string(),
+            finished_at: (case.initial_status != RunStatus::Running)
+                .then(|| "2026-12-03T09:01:00Z".to_string()),
+            exit_code: match case.initial_status {
+                RunStatus::Running
+                | RunStatus::Paused
+                | RunStatus::Cancelled
+                | RunStatus::Crashed => None,
+                RunStatus::Failed => Some(1),
+                RunStatus::Completed | RunStatus::NoChanges | RunStatus::Dirty => Some(0),
+            },
+            status: case.initial_status,
+            summary: Some(format!("Initial {}", case.name)),
+            seen: false,
+            labels: Default::default(),
+            interactive: false,
+            continue_from: None,
+            pr_urls: Vec::new(),
+            pause_requested: false,
+            paused_stash_sha: paused_stash_sha.clone(),
+        };
+        env.store().write_receipt(&receipt).unwrap();
+
+        let held_task_id = format!("20261203-09{:04}-held", idx + 1);
+        if case.initial_status == RunStatus::Paused && case.action != MatrixAction::CleanForce {
+            env.store()
+                .write_task(&saisonnier::store::QueuedTask {
+                    schema_version: SCHEMA_VERSION,
+                    task_id: held_task_id.clone(),
+                    created_at: "2026-12-03T09:01:01Z".to_string(),
+                    title: Some(format!("Held {}", case.name)),
+                    prompt: format!("Prompt for {}", case.name),
+                    branch: Some(branch.clone()),
+                    base: Some("origin/main".to_string()),
+                    profile: Some("worker".to_string()),
+                    model: None,
+                    continue_from: Some(run_id.clone()),
+                    labels: Default::default(),
+                    hold: true,
+                    interactive: false,
+                    paused_stash_sha: paused_stash_sha.clone(),
+                    paused_from_run: Some(run_id.clone()),
+                    last_error: None,
+                })
+                .unwrap();
+        }
+
+        let mut progress_branch = None;
+
+        match case.action {
+            MatrixAction::Tick => {
+                // Seed a colliding task on locked `merlot`, a needs-fixing held task, and a ready task
+                // to verify Global Invariant 4 (forward progress of `tick`).
+                let occupied_branch = format!("feat/occupied-{}", idx + 1);
+                run_git(
+                    &merlot_path,
+                    &["checkout", "-B", &occupied_branch, "origin/main"],
+                );
+                lock_worktree(&env.git(), &merlot_path, Some("manual-lock")).unwrap();
+
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-colliding", idx + 1),
+                        created_at: "2026-12-03T09:01:30Z".to_string(),
+                        title: None,
+                        prompt: "Colliding task ahead in queue".to_string(),
+                        branch: Some(occupied_branch),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: false,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: None,
+                    })
+                    .unwrap();
+
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-needsfix", idx + 1),
+                        created_at: "2026-12-03T09:02:00Z".to_string(),
+                        title: None,
+                        prompt: "Needs fixing task".to_string(),
+                        branch: Some(format!("feat/needs-fix-{}", idx + 1)),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: true,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: Some("previous error".to_string()),
+                    })
+                    .unwrap();
+
+                let ready_branch = format!("feat/progress-{}", idx + 1);
+                env.store()
+                    .write_task(&saisonnier::store::QueuedTask {
+                        schema_version: SCHEMA_VERSION,
+                        task_id: format!("20261203-09{:04}-ready", idx + 1),
+                        created_at: "2026-12-03T09:02:30Z".to_string(),
+                        title: None,
+                        prompt: "Ready task that must make forward progress".to_string(),
+                        branch: Some(ready_branch.clone()),
+                        base: Some("origin/main".to_string()),
+                        profile: Some("worker".to_string()),
+                        model: None,
+                        continue_from: None,
+                        labels: Default::default(),
+                        hold: false,
+                        interactive: false,
+                        paused_stash_sha: None,
+                        paused_from_run: None,
+                        last_error: None,
+                    })
+                    .unwrap();
+                progress_branch = Some(ready_branch);
+
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["tick", "--inline"])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Resume => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["resume", "--inline", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Send => {
+                if case.name == "08_completed_clean_send_deleted_branch" {
+                    run_git(&env.repo_dir, &["branch", "-D", &branch]);
+                }
+                env.cmd_with_tmux(&fake_tmux)
+                    .env("SAISONNIER_RUNNER", "inline")
+                    .args(["send", &run_id, &format!("Follow up for {}", case.name)])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Unhold => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["unhold", "--inline", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Hold => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["hold", "--now", "--no-tick", &run_id])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Cancel => {
+                let target = if case.initial_status == RunStatus::Paused {
+                    held_task_id.as_str()
+                } else {
+                    run_id.as_str()
+                };
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["cancel", "--no-tick", target])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::Clean => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["clean", "--all"])
+                    .assert()
+                    .success();
+            }
+            MatrixAction::CleanForce => {
+                env.cmd_with_tmux(&fake_tmux)
+                    .args(["clean", "--all", "--force"])
+                    .assert()
+                    .success();
+            }
+        }
+
+        assert_all_five_global_invariants(
+            &env,
+            &fake_tmux,
+            case,
+            &branch,
+            &initial_end_sha,
+            &target_file,
+            expected_payload.as_deref(),
+            progress_branch.as_deref(),
+        );
+    }
 }
