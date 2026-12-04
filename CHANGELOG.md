@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
 ### Fixed
 - `git-core` / `sarment`: Require exact ref verification (`git show-ref --verify --quiet`) in `GitRunner::branch_exists` and pass `--verify --quiet` to `git rev-parse --symbolic-full-name` in `guess_upstream` so nested refs ending in `/<stage>` (such as `refs/remotes/origin/<service>/staging`) and matching working-tree paths are not mistaken for top-level stage branches.
 
@@ -173,7 +175,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/themouette/vignoble/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/themouette/vignoble/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/themouette/vignoble/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/themouette/vignoble/compare/v0.5.2...v0.5.3
