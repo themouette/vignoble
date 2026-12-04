@@ -75,7 +75,9 @@ pub fn resolve_session_jsonl_path_with_context(
                     let ext_mtime = ext.modified().ok();
                     let local_mtime = local.modified().ok();
                     if local_mtime > ext_mtime
-                        || (local_mtime == ext_mtime && receipt.continue_from.is_none())
+                        || (local_mtime == ext_mtime
+                            && receipt.continue_from.is_none()
+                            && receipt.turns.len() <= 1)
                     {
                         return Some(receipt.session_path.clone());
                     }
@@ -161,12 +163,17 @@ fn build_worktree_path_replacements(
     new_worktree_path: &Path,
     source_raw: Option<&str>,
 ) -> Vec<(String, String)> {
-    let parent_cep = parent.cep.trim();
     let new_cep_name = new_worktree_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    if !parent_cep.is_empty() && parent_cep == new_cep_name {
+    let mut prior_ceps: Vec<&str> = Vec::new();
+    for cep in std::iter::once(parent.cep.trim()).chain(parent.turns.iter().map(|t| t.cep.trim())) {
+        if !cep.is_empty() && cep != new_cep_name && !prior_ceps.contains(&cep) {
+            prior_ceps.push(cep);
+        }
+    }
+    if prior_ceps.is_empty() && !parent.cep.trim().is_empty() {
         return Vec::new();
     }
 
@@ -178,23 +185,23 @@ fn build_worktree_path_replacements(
 
     let mut replacements = Vec::new();
 
-    if parent_cep == "main" {
-        if let Some(ref main_root) = inferred_main_root {
-            if main_root == new_worktree_path {
-                return Vec::new();
+    for prior_cep in &prior_ceps {
+        if *prior_cep == "main" {
+            if let Some(ref main_root) = inferred_main_root {
+                if main_root == new_worktree_path {
+                    continue;
+                }
+                let old_raw = main_root.to_string_lossy().into_owned();
+                if let (Some(old_canon), Some(nc)) = (
+                    canonicalize_or_parent(main_root).map(|p| p.to_string_lossy().into_owned()),
+                    new_canon.as_deref(),
+                ) {
+                    push_unique_replacement(&mut replacements, old_canon, nc);
+                }
+                push_unique_replacement(&mut replacements, old_raw, new_raw.clone());
             }
-            let old_raw = main_root.to_string_lossy().into_owned();
-            if let (Some(old_canon), Some(nc)) = (
-                canonicalize_or_parent(main_root).map(|p| p.to_string_lossy().into_owned()),
-                new_canon.as_deref(),
-            ) {
-                push_unique_replacement(&mut replacements, old_canon, nc);
-            }
-            push_unique_replacement(&mut replacements, old_raw, new_raw.clone());
-        }
-    } else if !parent_cep.is_empty() {
-        if let Some(parent_dir) = new_worktree_path.parent() {
-            let old_sibling = parent_dir.join(parent_cep);
+        } else if let Some(parent_dir) = new_worktree_path.parent() {
+            let old_sibling = parent_dir.join(prior_cep);
             if old_sibling != new_worktree_path {
                 let old_raw = old_sibling.to_string_lossy().into_owned();
                 if let (Some(old_canon), Some(nc)) = (
@@ -209,6 +216,7 @@ fn build_worktree_path_replacements(
     }
 
     if let Some(raw) = source_raw {
+        let had_main_cep = prior_ceps.contains(&"main");
         for line in raw.lines() {
             let trimmed = line.trim();
             if !trimmed.starts_with('{') {
@@ -233,14 +241,14 @@ fn build_worktree_path_replacements(
             }
             let cwd_path = Path::new(cwd);
             let cwd_name = cwd_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if parent_cep == "main" {
+            if had_main_cep && !prior_ceps.contains(&cwd_name) {
                 let is_main_checkout = cwd_path.join(".git").exists()
                     || inferred_main_root.as_deref() == Some(cwd_path)
                     || replacements.is_empty();
                 if !is_main_checkout {
                     continue;
                 }
-            } else if !parent_cep.is_empty() && cwd_name != parent_cep {
+            } else if !prior_ceps.is_empty() && !prior_ceps.contains(&cwd_name) {
                 continue;
             }
             let target_new = match new_canon.as_ref() {
@@ -332,7 +340,7 @@ fn copy_or_rewrite_file(
         if let Ok(raw) = fs::read_to_string(source_path) {
             let rewritten = rewrite_worktree_paths(&raw, replacements);
             if source_path != target_path || rewritten != raw {
-                fs::write(target_path, rewritten)?;
+                cli_core::config::atomic_write_file(target_path, rewritten.as_bytes())?;
             }
             return Ok(());
         }
@@ -397,7 +405,7 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
             if let Some(parent_dir) = new_session_path.parent() {
                 fs::create_dir_all(parent_dir)?;
             }
-            fs::write(new_session_path, rewritten)?;
+            cli_core::config::atomic_write_file(new_session_path, rewritten.as_bytes())?;
         }
     } else if source_path != new_session_path {
         if let Some(parent_dir) = new_session_path.parent() {
@@ -465,7 +473,7 @@ pub fn copy_or_migrate_session_for_continuation_with_context(
         if let Some(ref rewritten) = rewritten_source {
             if source_path != target_path || Some(rewritten.as_str()) != source_raw.as_deref() {
                 fs::create_dir_all(&target_dir)?;
-                fs::write(&target_path, rewritten)?;
+                cli_core::config::atomic_write_file(&target_path, rewritten.as_bytes())?;
             }
         } else if source_path != target_path {
             fs::create_dir_all(&target_dir)?;
