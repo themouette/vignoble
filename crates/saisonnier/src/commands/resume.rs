@@ -44,7 +44,7 @@ pub struct ResumeArgs {
     #[arg(long = "detach-holder")]
     pub detach_holder: bool,
 
-    /// Resume on detached HEAD in the run's original worktree
+    /// Resume on detached HEAD in the resumed worktree
     #[arg(long = "detach")]
     pub detach: bool,
 
@@ -547,14 +547,6 @@ pub fn select_or_claim_cep_for_resume(
     let orig_owned = match orig_candidate {
         Some(wt) if is_worktree_owned_by_run(wt, &receipt.run_id) || wt.locked.is_none() => {
             wt.clone()
-        }
-        None if receipt.status != RunStatus::Paused && receipt.paused_stash_sha.is_none() => {
-            bail!(
-                "Cannot resume '{}': worktree '{}' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create {}'.",
-                receipt.run_id,
-                receipt.cep,
-                receipt.cep
-            );
         }
         _ => {
             let mut free_ceps = crate::commands::tick::find_free_ceps(ctx)?;

@@ -1267,9 +1267,8 @@ exit 0
     assert_eq!(dirty_run.status, RunStatus::Dirty);
     assert_eq!(dirty_run.cep, initial_cep);
 
-    // 3. When `initial_cep` is busy and `alternate_cep` is also locked, `resume` fails with a clear busy-pool error;
-    //    when `alternate_cep` is free, `resume` falls back to `alternate_cep`;
-    //    if a run's original worktree no longer exists, `resume` fails with a clear missing-worktree error.
+    // 3. When `initial_cep` is busy and `alternate_cep` is locked, `resume` fails with a busy-pool error.
+    //    When `alternate_cep` is free, `resume` relocates to `alternate_cep` even if the original worktree is busy or missing.
     lock_worktree(&env.git(), &env.cep_path(alternate_cep), Some("busy-other")).unwrap();
     let expected_busy_err = format!(
         "Cannot resume '{}': worktree '{}' is currently claimed (saisonnier:{} (feat/dirty)) and no other free cep worktrees are available.",
@@ -1321,8 +1320,9 @@ exit 0
     };
     env.store().write_receipt(&missing_cep_receipt).unwrap();
 
+    lock_worktree(&env.git(), &env.cep_path(alternate_cep), Some("busy-other")).unwrap();
     let expected_missing_err = format!(
-        "Cannot resume '{}': worktree 'chardonnay' no longer exists (session history is bound to its worktree path). Recreate it with 'cep create chardonnay'.",
+        "Cannot resume '{}': worktree 'chardonnay' no longer exists and no free cep worktrees are available.",
         missing_cep_run_id
     );
     env.cmd()
@@ -1330,6 +1330,18 @@ exit 0
         .assert()
         .failure()
         .stderr(predicate::str::contains(&expected_missing_err));
+    git_core::worktree::unlock_worktree(&env.git(), &env.cep_path(alternate_cep)).unwrap();
+
+    env.cmd()
+        .args(["resume", "--inline", &missing_cep_run_id])
+        .assert()
+        .success();
+    let relocated_missing = env
+        .store()
+        .find_receipt(&missing_cep_run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(relocated_missing.cep, alternate_cep);
     env.store().remove_receipt(&missing_cep_run_id).unwrap();
 
     // Lock `alternate_cep` under `saisonnier:resume:<run_id>` to verify `clean` releases resume-locked worktrees too.
