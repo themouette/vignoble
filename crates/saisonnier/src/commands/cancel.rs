@@ -466,6 +466,27 @@ mod tests {
             Some(stash_sha.clone())
         );
 
+        // 1b. Cancelling by the parent session `<run_id>` (when a pending follow-up is attached)
+        //     also removes the queued follow-up task cleanly without dropping `paused_stash_sha`.
+        store.write_task(&followup_task).unwrap();
+        execute(
+            &ctx,
+            &CancelArgs {
+                targets: vec![parent_id.to_string()],
+                ..CancelArgs::default()
+            },
+        )
+        .unwrap();
+        assert!(store.list_tasks().unwrap().is_empty());
+        assert_eq!(
+            git.git(&["rev-parse", "--verify", &paused_ref]).unwrap(),
+            stash_sha
+        );
+        assert_eq!(
+            store.read_receipt(parent_id).unwrap().paused_stash_sha,
+            Some(stash_sha.clone())
+        );
+
         // 2. When parent receipt no longer owns the stash (or is removed), cancelling the last
         //    referencing queued task cleans up refs/vignoble/paused/<parent_id>.
         store.remove_receipt(parent_id).unwrap();

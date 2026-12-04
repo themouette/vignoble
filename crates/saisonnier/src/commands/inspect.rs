@@ -431,5 +431,85 @@ mod tests {
             error_json["task"]["last_error"],
             "Unknown profile 'bogus'. Configure [saisonnier.profiles.bogus]."
         );
+
+        // Verify `Turns (N):` and `Pending follow-up:` formatting and `InspectOutput::Run` JSON output.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let p1 = tmp.path().join("turn1.prompt.md");
+        let p2 = tmp.path().join("turn2.prompt.md");
+        fs::write(&p1, "Implement initial feature\nMore details").unwrap();
+        fs::write(&p2, "Address code review feedback").unwrap();
+
+        let mut receipt = RunReceipt::sample_for_test(
+            "20261204-0100-run1",
+            "syrah",
+            "feat/inspect-turns",
+            crate::store::RunStatus::Completed,
+        );
+        receipt.prompt_file = p1.clone();
+        receipt.end_sha = Some("2222222222222222222222222222222222222222".to_string());
+        receipt.started_at = "1970-01-01T00:00:00Z".to_string();
+        receipt.finished_at = Some("1970-01-01T00:00:15Z".to_string());
+        receipt.ensure_initial_turn_recorded();
+        receipt.turns.push(RunTurn {
+            turn_id: "20261204-0101-turn2".to_string(),
+            task_id: "20261204-0101-task2".to_string(),
+            kind: crate::store::TurnKind::Send,
+            cep: "merlot".to_string(),
+            model: Some("opus".to_string()),
+            prompt_file: p2,
+            log_path: tmp.path().join("turn2.log"),
+            start_sha: "2222222222222222222222222222222222222222".to_string(),
+            end_sha: Some("3333333333333333333333333333333333333333".to_string()),
+            started_at: "1970-01-01T00:00:20Z".to_string(),
+            finished_at: Some("1970-01-01T00:01:05Z".to_string()),
+            exit_code: Some(0),
+            status: crate::store::RunStatus::Completed,
+            summary: Some("Updated tests".to_string()),
+        });
+
+        let turns = receipt.effective_turns();
+        let turns_rendered = format_run_turns_section(&turns, 100);
+        assert!(turns_rendered.contains("Turns (2):"));
+        assert!(turns_rendered.contains("#1"));
+        assert!(turns_rendered.contains("20261204-0100-run1"));
+        assert!(turns_rendered.contains("[run]"));
+        assert!(turns_rendered.contains("1111111..2222222"));
+        assert!(turns_rendered.contains("15s"));
+        assert!(turns_rendered.contains("\"Implement initial feature\""));
+        assert!(turns_rendered.contains("#2"));
+        assert!(turns_rendered.contains("20261204-0101-turn2"));
+        assert!(turns_rendered.contains("[send]"));
+        assert!(turns_rendered.contains("merlot"));
+        assert!(turns_rendered.contains("2222222..3333333"));
+        assert!(turns_rendered.contains("45s"));
+        assert!(turns_rendered.contains("\"Address code review feedback\""));
+
+        let mut pending = QueuedTask::sample_for_test("20261204-0102-next", "Final polish prompt");
+        pending.continue_from = Some(receipt.run_id.clone());
+        pending.hold = true;
+        pending.last_error = Some("CEP pool full".to_string());
+        let pending_rendered = format_pending_followups_section(std::slice::from_ref(&pending));
+        assert!(pending_rendered.contains("Pending follow-up:"));
+        assert!(pending_rendered.contains("20261204-0102-next"));
+        assert!(pending_rendered.contains("⚠ [needs fix]"));
+        assert!(pending_rendered.contains("queued (on hold)"));
+        assert!(pending_rendered.contains("\"Final polish prompt\""));
+        assert!(pending_rendered.contains("↳ CEP pool full"));
+
+        let run_json = serde_json::to_value(InspectOutput::Run {
+            receipt: Box::new(receipt),
+            turns,
+            pending_tasks: vec![pending],
+            prompt: Some("Address code review feedback".to_string()),
+            log_tail: Some("tail".to_string()),
+        })
+        .unwrap();
+        assert_eq!(run_json["kind"], "run");
+        assert_eq!(run_json["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(run_json["pending_tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            run_json["pending_tasks"][0]["task_id"],
+            "20261204-0102-next"
+        );
     }
 }

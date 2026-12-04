@@ -72,7 +72,7 @@ pub(crate) fn build_forwarded_logs_args(args: &LogsArgs) -> Vec<String> {
     forwarded
 }
 
-pub fn resolve_turn<'a>(turns: &'a [RunTurn], turn_spec: &str) -> Result<(usize, &'a RunTurn)> {
+fn resolve_turn<'a>(turns: &'a [RunTurn], turn_spec: &str) -> Result<(usize, &'a RunTurn)> {
     let spec = turn_spec.trim();
     if spec.is_empty() {
         bail!("Turn selector cannot be empty");
@@ -276,6 +276,7 @@ fn stream_run_logs_with_sigint<W: Write>(
     sigint: Option<&SigintGuard>,
 ) -> Result<()> {
     let mut target_receipt = std::borrow::Cow::Borrowed(receipt);
+    let mut active_turn_index = 0usize;
     if let Some(ref turn_spec) = args.turn {
         let turns = receipt.effective_turns();
         let (turn_index, turn) = resolve_turn(&turns, turn_spec)?;
@@ -294,6 +295,7 @@ fn stream_run_logs_with_sigint<W: Write>(
             }
             return Ok(());
         }
+        active_turn_index = turn_index;
         if turn.log_path != receipt.log_path {
             let mut owned = receipt.clone();
             owned.log_path = turn.log_path.clone();
@@ -335,6 +337,11 @@ fn stream_run_logs_with_sigint<W: Write>(
     };
 
     let session_initial = if let Some(ref session_path) = resolved_session_path {
+        if active_turn_index > 0 {
+            if let Ok(raw) = fs::read_to_string(session_path) {
+                session_offset = session_turn_start_offset(&raw, active_turn_index);
+            }
+        }
         read_new_bytes(session_path, &mut session_offset, &mut session_line_buf);
         if !session_id_synced {
             if let Some(minted_id) =
@@ -637,6 +644,29 @@ pub fn read_effective_log_content_with_context(
     Ok(log_content)
 }
 
+fn session_turn_start_offset(content: &str, target_turn_index: usize) -> u64 {
+    if target_turn_index == 0 {
+        return 0;
+    }
+    let mut turn_idx = 0usize;
+    let mut has_output = false;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        if is_session_turn_boundary_line(line) && has_output {
+            turn_idx += 1;
+            has_output = false;
+            if turn_idx == target_turn_index {
+                return offset as u64;
+            }
+        }
+        if !format_session_jsonl_line(line).trim().is_empty() {
+            has_output = true;
+        }
+        offset += line.len();
+    }
+    content.len() as u64
+}
+
 fn is_session_turn_boundary_line(line: &str) -> bool {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -646,7 +676,7 @@ fn is_session_turn_boundary_line(line: &str) -> bool {
         return false;
     };
     let event_type = val.get("type").and_then(serde_json::Value::as_str);
-    if matches!(event_type, Some("turn.started" | "session")) {
+    if event_type == Some("turn.started") {
         return true;
     }
     let msg = val.get("message").unwrap_or(&val);
@@ -654,7 +684,20 @@ fn is_session_turn_boundary_line(line: &str) -> bool {
         .get("role")
         .and_then(serde_json::Value::as_str)
         .or(event_type);
-    role == Some("user")
+    if role != Some("user") {
+        return false;
+    }
+    if let Some(serde_json::Value::Array(items)) = msg.get("content") {
+        if items.iter().any(|item| {
+            matches!(
+                item.get("type").and_then(serde_json::Value::as_str),
+                Some("tool_result" | "toolResult")
+            )
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 fn split_formatted_session_jsonl_by_turn(content: &str) -> Vec<String> {
@@ -672,7 +715,8 @@ fn split_formatted_session_jsonl_by_turn(content: &str) -> Vec<String> {
     segments
 }
 
-pub fn read_turn_log_content(
+#[cfg(test)]
+fn read_turn_log_content(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
     turn_index: usize,
@@ -683,7 +727,7 @@ pub fn read_turn_log_content(
     read_turn_log_content_with_context(config, receipt, turn_index, turn, &expand_ctx)
 }
 
-pub fn read_turn_log_content_with_context(
+pub(crate) fn read_turn_log_content_with_context(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
     turn_index: usize,
@@ -1737,6 +1781,180 @@ not valid json line
         assert_eq!(
             store.read_receipt(opencode_run_id).unwrap().session_id,
             "ses_opencode_777"
+        );
+    }
+
+    #[test]
+    fn test_resolve_turn_and_per_turn_log_isolation() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
+
+        let run_id = "20261204-010000-turn1";
+        let turn2_id = "20261204-020000-turn2";
+        let mut receipt = sample_receipt(&store, run_id, RunStatus::Running);
+        receipt.ensure_initial_turn_recorded();
+        receipt.turns[0].status = RunStatus::Completed;
+        receipt.turns[0].finished_at = Some("2026-12-04T01:01:00Z".to_string());
+        receipt.turns.push(RunTurn {
+            turn_id: turn2_id.to_string(),
+            task_id: "20261204-020000-task2".to_string(),
+            kind: crate::store::TurnKind::Send,
+            cep: "syrah".to_string(),
+            model: None,
+            prompt_file: store.prompt_path(turn2_id),
+            log_path: store.log_path(turn2_id),
+            start_sha: receipt.start_sha.clone(),
+            end_sha: None,
+            started_at: "2026-12-04T02:00:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        receipt.log_path = store.log_path(turn2_id);
+
+        fs::write(store.log_path(run_id), "Turn 1 stdout log\n").unwrap();
+        fs::write(store.log_path(turn2_id), "Turn 2 stdout log\n").unwrap();
+        fs::write(
+            &receipt.session_path,
+            concat!(
+                r#"{"type":"session","id":"s1"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":"Turn 1"}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"ls"}}]}}"#,
+                "\n",
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"file.txt"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Session JSONL turn 1"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":"Turn 2"}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Session JSONL turn 2"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&receipt).unwrap();
+
+        let turns = receipt.effective_turns();
+
+        // 1-based index resolution (1 and 2).
+        let (idx1, t1) = resolve_turn(&turns, "1").unwrap();
+        assert_eq!(idx1, 0);
+        assert_eq!(t1.turn_id, run_id);
+        let (idx2, t2) = resolve_turn(&turns, "2").unwrap();
+        assert_eq!(idx2, 1);
+        assert_eq!(t2.turn_id, turn2_id);
+
+        // Turn ID prefix resolution (including numeric date prefix > turns.len()).
+        let (idx_prefix, t_prefix) = resolve_turn(&turns, "20261204-02").unwrap();
+        assert_eq!(idx_prefix, 1);
+        assert_eq!(t_prefix.turn_id, turn2_id);
+
+        let mut numeric_turns = turns.clone();
+        numeric_turns[1].turn_id = "20261205".to_string();
+        let (idx_num_prefix, _) = resolve_turn(&numeric_turns, "20261205").unwrap();
+        assert_eq!(idx_num_prefix, 1);
+
+        // Out-of-range and ambiguity errors.
+        assert!(resolve_turn(&turns, "0")
+            .unwrap_err()
+            .to_string()
+            .contains("out of range"));
+        assert!(resolve_turn(&turns, "3")
+            .unwrap_err()
+            .to_string()
+            .contains("out of range"));
+        assert!(resolve_turn(&turns, "20261204")
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous"));
+        assert!(resolve_turn(&turns, "nonexistent")
+            .unwrap_err()
+            .to_string()
+            .contains("No turn found matching 'nonexistent'"));
+
+        // Per-turn log content reads each turn's dedicated .log without being overridden by full-session .session.jsonl.
+        assert_eq!(
+            read_turn_log_content(&config, &receipt, 0, &turns[0]).unwrap(),
+            "Turn 1 stdout log\n"
+        );
+        assert_eq!(
+            read_turn_log_content(&config, &receipt, 1, &turns[1]).unwrap(),
+            "Turn 2 stdout log\n"
+        );
+
+        // `logs --follow --turn 1` while Turn 2 is Running prints Turn 1's finished log and returns immediately.
+        let mut out_t1 = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &receipt,
+            &LogsArgs {
+                run_id: run_id.to_string(),
+                turn: Some("1".to_string()),
+                follow: true,
+                lines: None,
+                raw: true,
+                parcelle: None,
+            },
+            &mut out_t1,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out_t1).unwrap(), "Turn 1 stdout log\n");
+
+        // When per-turn .log files are empty, `read_turn_log_content` slices `.session.jsonl` by turn
+        // and does not split Turn 1 at Claude Code `role: "user"` tool_result messages.
+        fs::write(store.log_path(run_id), "").unwrap();
+        fs::write(store.log_path(turn2_id), "").unwrap();
+        let turn1_sliced = read_turn_log_content(&config, &receipt, 0, &turns[0]).unwrap();
+        assert_eq!(turn1_sliced, "[Bash] ls\nSession JSONL turn 1\n");
+        assert_eq!(
+            read_turn_log_content(&config, &receipt, 1, &turns[1]).unwrap(),
+            "Session JSONL turn 2\n"
+        );
+
+        // `logs --follow --turn 2` on the active turn with an empty turn2.log skips Turn 1's
+        // `.session.jsonl` lines and emits only Turn 2's session output.
+        receipt.pid = Some(999_999_999);
+        store.write_receipt(&receipt).unwrap();
+        let mut out_t2_follow = Vec::new();
+        stream_run_logs(
+            &store,
+            &config,
+            &receipt,
+            &LogsArgs {
+                run_id: run_id.to_string(),
+                turn: Some("2".to_string()),
+                follow: true,
+                lines: None,
+                raw: true,
+                parcelle: None,
+            },
+            &mut out_t2_follow,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out_t2_follow).unwrap(),
+            "Session JSONL turn 2\n"
+        );
+
+        // Parcelle forwarding includes `--turn`.
+        assert_eq!(
+            build_forwarded_logs_args(&LogsArgs {
+                run_id: run_id.to_string(),
+                turn: Some("2".to_string()),
+                follow: true,
+                lines: Some(25),
+                raw: true,
+                parcelle: Some("remote".to_string()),
+            }),
+            vec!["logs", run_id, "--turn", "2", "--follow", "--lines", "25", "--raw"]
         );
     }
 }

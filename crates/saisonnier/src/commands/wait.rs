@@ -1228,6 +1228,97 @@ mod tests {
             RunStatus::Running
         );
         assert!(store.task_path(&t_sigint.task_id).is_file());
+        store.remove_task(&t_sigint.task_id).unwrap();
+        store.remove_receipt(&r_sigint.run_id).unwrap();
+
+        // 6. Waiting on a stopped session that has a queued same-session continuation task
+        //    does not return Turn 1 prematurely (even with --first), and waits until Turn 2
+        //    reopens the session in place and finishes.
+        let mut r_session = RunReceipt::sample_for_test(
+            "20261201-0400-session",
+            "syrah",
+            "feat/session-wait",
+            RunStatus::Completed,
+        );
+        r_session.started_at = "2026-12-01T00:05:00Z".to_string();
+        r_session.finished_at = Some("2026-12-01T00:05:10Z".to_string());
+        r_session.summary = Some("Turn 1 summary".to_string());
+        r_session.ensure_initial_turn_recorded();
+        store.write_receipt(&r_session).unwrap();
+
+        let t_cont = QueuedTask {
+            branch: Some("feat/session-wait".to_string()),
+            continue_from: Some(r_session.run_id.clone()),
+            ..QueuedTask::sample_for_test("20261201-0401-cont", "Turn 2 continuation")
+        };
+        store.write_task(&t_cont).unwrap();
+
+        let resolved_cont = resolve_wait_targets_in(
+            &store,
+            &[],
+            &[r_session.run_id.clone()],
+            &[],
+            &[WaitUntil::Finished],
+        )
+        .unwrap();
+        assert_eq!(resolved_cont.tasks, vec![t_cont.clone()]);
+        assert_eq!(resolved_cont.runs, vec![r_session.clone()]);
+
+        let store_for_cont = store.clone();
+        let session_id_for_cont = r_session.run_id.clone();
+        let cont_task_id = t_cont.task_id.clone();
+        let session_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                targets: vec![r_session.run_id.clone()],
+                until: vec![WaitUntil::Finished],
+                first: true,
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            move |epoch, _| match epoch {
+                1 => {
+                    let mut reopened = store_for_cont.read_receipt(&session_id_for_cont).unwrap();
+                    reopened.task_id = cont_task_id.clone();
+                    reopened.status = RunStatus::Running;
+                    reopened.finished_at = None;
+                    reopened.pid = Some(std::process::id());
+                    let mut turn2 = reopened.turns[0].clone();
+                    turn2.turn_id = "20261201-0402-turn2".to_string();
+                    turn2.task_id = cont_task_id.clone();
+                    turn2.status = RunStatus::Running;
+                    turn2.finished_at = None;
+                    reopened.turns.push(turn2);
+                    store_for_cont.write_receipt(&reopened).unwrap();
+                    store_for_cont.remove_task(&cont_task_id).unwrap();
+                }
+                2 => {
+                    let mut done = store_for_cont.read_receipt(&session_id_for_cont).unwrap();
+                    done.status = RunStatus::Completed;
+                    done.finished_at = Some("2026-12-01T00:05:30Z".to_string());
+                    done.summary = Some("Turn 2 summary".to_string());
+                    done.pid = None;
+                    done.finalize_active_turn(
+                        RunStatus::Completed,
+                        done.end_sha.clone(),
+                        Some("2026-12-01T00:05:30Z".to_string()),
+                        Some(0),
+                        Some("Turn 2 summary".to_string()),
+                    );
+                    store_for_cont.write_receipt(&done).unwrap();
+                }
+                _ => {}
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(session_outcome.receipt.run_id, r_session.run_id);
+        assert_eq!(session_outcome.receipt.turns.len(), 2);
+        assert_eq!(
+            session_outcome.receipt.summary.as_deref(),
+            Some("Turn 2 summary")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

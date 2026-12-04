@@ -1047,6 +1047,17 @@ mod tests {
             other => panic!("expected Hold via pause alias, got {:?}", other),
         }
         assert_eq!(HoldArgs::default().timeout, 30);
+
+        let logs_turn_cmd =
+            Cli::try_parse_from(["saisonnier", "logs", "-t", "2", "-f", "syrah"]).unwrap();
+        match logs_turn_cmd.command {
+            Some(Commands::Logs(args)) => {
+                assert_eq!(args.run_id, "syrah");
+                assert_eq!(args.turn.as_deref(), Some("2"));
+                assert!(args.follow);
+            }
+            other => panic!("expected Logs, got {:?}", other),
+        }
     }
 
     #[test]

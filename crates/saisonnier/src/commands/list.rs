@@ -575,5 +575,102 @@ mod tests {
         assert!(error_rendered.contains("(on hold)"));
         assert!(error_rendered
             .contains("Base ref 'nonexistent-base-ref' does not resolve to a valid commit."));
+
+        // Partition standalone queued tasks vs. attached pending_tasks, format (N turns) and ↳ rows,
+        // retain sessions with pending_tasks during truncation, and serialize pending_tasks in JSON.
+        let mut r1 = RunReceipt::sample_for_test(
+            "20261204-0001-r1",
+            "syrah",
+            "feat/session-1",
+            RunStatus::Completed,
+        );
+        r1.end_sha = Some("2222222222222222222222222222222222222222".to_string());
+        r1.ensure_initial_turn_recorded();
+        let mut t2 = r1.turns[0].clone();
+        t2.turn_id = "20261204-0002-turn2".to_string();
+        r1.turns.push(t2);
+
+        let mut r2 = RunReceipt::sample_for_test(
+            "20261204-0000-r2",
+            "merlot",
+            "feat/session-2",
+            RunStatus::Paused,
+        );
+        r2.ensure_initial_turn_recorded();
+
+        let mut attached_ready =
+            QueuedTask::sample_for_test("20261204-0010-followup1", "Add follow-up tests");
+        attached_ready.branch = Some("feat/session-1".to_string());
+        attached_ready.continue_from = Some(r1.run_id.clone());
+
+        let mut attached_held =
+            QueuedTask::sample_for_test("20261204-0011-followup2", "Resume paused work");
+        attached_held.branch = Some("feat/session-2".to_string());
+        attached_held.paused_from_run = Some(r2.run_id.clone());
+        attached_held.hold = true;
+        attached_held.last_error = Some("Worktree busy".to_string());
+
+        let queued = vec![
+            ready_task.clone(),
+            attached_ready.clone(),
+            attached_held.clone(),
+        ];
+        let mut recent = vec![
+            RecentRunView {
+                receipt: r1.clone(),
+                pending_tasks: vec![attached_ready.clone()],
+            },
+            RecentRunView {
+                receipt: RunReceipt::sample_for_test(
+                    "20261204-0000-unpinned",
+                    "pinot",
+                    "feat/unpinned",
+                    RunStatus::Completed,
+                ),
+                pending_tasks: Vec::new(),
+            },
+            RecentRunView {
+                receipt: r2.clone(),
+                pending_tasks: vec![attached_held.clone()],
+            },
+        ];
+
+        // Truncating to limit=2 retains both sessions that have pending_tasks and drops the unpinned one.
+        truncate_recent_runs(&mut recent, 2);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].receipt.run_id, r1.run_id);
+        assert_eq!(recent[1].receipt.run_id, r2.run_id);
+
+        let standalone = filter_standalone_queued(&queued, &[], &recent);
+        assert_eq!(standalone, vec![&ready_task]);
+
+        let r1_rendered = format_recent_run_lines(&recent[0], 100);
+        assert!(r1_rendered.contains("(2 turns)"));
+        assert!(r1_rendered.contains(
+            "    ↳ • 20261204-0010-followup1  queued follow-up  \"Add follow-up tests\""
+        ));
+
+        let r2_rendered = format_recent_run_lines(&recent[1], 100);
+        assert!(!r2_rendered.contains("turns)"));
+        assert!(r2_rendered.contains("⚠ [needs fix]"));
+        assert!(r2_rendered.contains("queued follow-up"));
+        assert!(r2_rendered.contains("(on hold)"));
+        assert!(r2_rendered.contains("↳ Worktree busy"));
+
+        let report_json = serde_json::to_value(StatusReport {
+            queued,
+            active: Vec::new(),
+            recent,
+        })
+        .unwrap();
+        assert_eq!(report_json["queued"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            report_json["recent"][0]["pending_tasks"][0]["task_id"],
+            "20261204-0010-followup1"
+        );
+        assert_eq!(
+            report_json["recent"][0]["turns"].as_array().unwrap().len(),
+            2
+        );
     }
 }
