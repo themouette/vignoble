@@ -13,11 +13,14 @@ use crate::{
 };
 use anyhow::{bail, Result};
 use clap::{Args, ValueEnum};
-use cli_core::ui::{color_str, AgentMarker};
+use cli_core::{
+    ssh::SigintGuard,
+    ui::{color_str, AgentMarker},
+};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::thread;
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -128,11 +131,23 @@ pub fn execute(ctx: &ExecutionContext, args: &WaitArgs) -> Result<()> {
 
     if let Some(ref parcelle_name) = args.parcelle {
         let forwarded = build_forwarded_wait_args(args);
-        return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
+        return parcelle::relay_command(
+            &ctx.config,
+            parcelle_name,
+            &forwarded,
+            None,
+            std::io::stdin().is_terminal(),
+        );
     }
 
-    let outcome = wait_for_target(ctx, args, Duration::from_millis(100))?;
-    print_outcome(&outcome, args.json)?;
+    match wait_for_target(ctx, args, Duration::from_millis(100))? {
+        Some(outcome) => print_outcome(&outcome, args.json)?,
+        None => {
+            if std::io::stderr().is_terminal() {
+                eprintln!("Stopped waiting (workers are still running).");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -337,8 +352,8 @@ pub fn wait_for_target(
     ctx: &ExecutionContext,
     args: &WaitArgs,
     poll_interval: Duration,
-) -> Result<WaitOutcome> {
-    wait_for_target_with_hook(ctx, args, poll_interval, |_| {})
+) -> Result<Option<WaitOutcome>> {
+    wait_for_target_with_hook(ctx, args, poll_interval, |_, _| {})
 }
 
 fn wait_for_target_with_hook<F>(
@@ -346,11 +361,12 @@ fn wait_for_target_with_hook<F>(
     args: &WaitArgs,
     poll_interval: Duration,
     mut on_poll: F,
-) -> Result<WaitOutcome>
+) -> Result<Option<WaitOutcome>>
 where
-    F: FnMut(usize),
+    F: FnMut(usize, &SigintGuard),
 {
     let label_filters = parse_label_filters(&args.filter)?;
+    let sigint = SigintGuard::install();
     let start = Instant::now();
 
     let (mut tracked_task_ids, mut tracked_run_ids, initial_receipt_ids) = {
@@ -379,7 +395,10 @@ where
     let mut finished_epochs: HashMap<String, usize> = HashMap::new();
 
     loop {
-        on_poll(poll_epoch);
+        on_poll(poll_epoch, &sigint);
+        if sigint.is_interrupted() {
+            return Ok(None);
+        }
         let tracked_receipts = {
             let _lock = ctx.store.acquire_tick_lock().ok();
             let _ = reconcile_running_receipts(ctx);
@@ -452,7 +471,7 @@ where
                 if let Some(outcome) =
                     evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
                 {
-                    return Ok(outcome);
+                    return Ok(Some(outcome));
                 }
             }
         }
@@ -464,7 +483,7 @@ where
                     if let Some(outcome) =
                         evaluate_receipt_wait_state(receipt, marker.as_deref(), &args.until)
                     {
-                        return Ok(outcome);
+                        return Ok(Some(outcome));
                     }
                 }
             }
@@ -485,7 +504,7 @@ where
                     if let Some(outcome) =
                         evaluate_receipt_wait_state(last_receipt, marker.as_deref(), &args.until)
                     {
-                        return Ok(outcome);
+                        return Ok(Some(outcome));
                     }
                 }
             }
@@ -530,7 +549,9 @@ where
         }
 
         poll_epoch += 1;
-        thread::sleep(poll_interval);
+        if sigint.sleep(poll_interval) {
+            return Ok(None);
+        }
     }
 }
 
@@ -967,7 +988,7 @@ mod tests {
                 ..WaitArgs::default()
             },
             Duration::from_millis(5),
-            move |epoch| {
+            move |epoch, _| {
                 if epoch == 1 {
                     store_for_cancel.remove_task(&task_id_for_cancel).unwrap();
                 }
@@ -996,7 +1017,7 @@ mod tests {
                 ..WaitArgs::default()
             },
             Duration::from_millis(5),
-            move |epoch| {
+            move |epoch, _| {
                 if epoch == 1 {
                     let mut receipt = RunReceipt::sample_for_test(
                         "20261201-0101-run1",
@@ -1013,6 +1034,7 @@ mod tests {
                 }
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(promoted_outcome.receipt.run_id, "20261201-0101-run1");
         assert_eq!(promoted_outcome.state, "completed");
@@ -1047,7 +1069,7 @@ mod tests {
                 ..WaitArgs::default()
             },
             Duration::from_millis(5),
-            move |epoch| {
+            move |epoch, _| {
                 if epoch == 1 {
                     let mut r1 = RunReceipt::sample_for_test(
                         "20261201-0211-r1",
@@ -1064,6 +1086,7 @@ mod tests {
                 }
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(first_outcome.receipt.run_id, "20261201-0211-r1");
         assert!(store.task_path(&t_second.task_id).is_file());
@@ -1083,7 +1106,7 @@ mod tests {
                 ..WaitArgs::default()
             },
             Duration::from_millis(5),
-            move |epoch| match epoch {
+            move |epoch, _| match epoch {
                 1 => {
                     let t_third = QueuedTask {
                         branch: Some("feat/stack-3".to_string()),
@@ -1124,8 +1147,49 @@ mod tests {
                 _ => {}
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(all_outcome.receipt.run_id, "20261201-0213-r3");
+
+        // 5. SIGINT interruption returns Ok(None) while leaving the Running receipt and queued tasks untouched.
+        let mut r_sigint = RunReceipt::sample_for_test(
+            "20261201-0300-running",
+            "syrah",
+            "feat/sigint-wait",
+            RunStatus::Running,
+        );
+        r_sigint.pid = Some(std::process::id());
+        r_sigint.tmux_session = String::new();
+        store.write_receipt(&r_sigint).unwrap();
+        let t_sigint = QueuedTask {
+            branch: Some("feat/sigint-queued".to_string()),
+            hold: true,
+            ..QueuedTask::sample_for_test("20261201-0301-queued", "Queued during sigint")
+        };
+        store.write_task(&t_sigint).unwrap();
+
+        let interrupted_outcome = wait_for_target_with_hook(
+            &ctx,
+            &WaitArgs {
+                targets: vec![r_sigint.run_id.clone(), t_sigint.task_id.clone()],
+                until: vec![WaitUntil::Finished],
+                timeout: Some(5),
+                ..WaitArgs::default()
+            },
+            Duration::from_millis(5),
+            |epoch, sigint| {
+                if epoch == 1 {
+                    sigint.trigger();
+                }
+            },
+        )
+        .unwrap();
+        assert!(interrupted_outcome.is_none());
+        assert_eq!(
+            store.read_receipt(&r_sigint.run_id).unwrap().status,
+            RunStatus::Running
+        );
+        assert!(store.task_path(&t_sigint.task_id).is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

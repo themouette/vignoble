@@ -784,6 +784,15 @@ pub fn attach_or_switch_session_with_program(program: &OsStr, session: &str) -> 
     Ok(())
 }
 
+pub fn print_detach_notice(cep_name: &str) {
+    eprintln!(
+        "{}Detached from saisonnier on {} (still running — reattach with 'saisonnier resume {}')",
+        cli_core::ui::color_str(cli_core::ui::GREEN_TICK_SYMBOL, "green"),
+        cep_name,
+        cep_name
+    );
+}
+
 pub fn attach_and_print_detach_notice(session: &str, cep_name: &str) -> Result<()> {
     attach_and_print_detach_notice_with_program(OsStr::new("tmux"), session, cep_name)
 }
@@ -795,12 +804,7 @@ pub fn attach_and_print_detach_notice_with_program(
 ) -> Result<()> {
     attach_or_switch_session_with_program(program, session)?;
     if is_session_alive_with_program(program, session) {
-        eprintln!(
-            "{}Detached from saisonnier on {} (still running — reattach with 'saisonnier resume {}')",
-            cli_core::ui::color_str(cli_core::ui::GREEN_TICK_SYMBOL, "green"),
-            cep_name,
-            cep_name
-        );
+        print_detach_notice(cep_name);
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Args;
-use cli_core::{config::PathExpandContext, ui::render_markdown};
+use cli_core::{config::PathExpandContext, ssh::SigintGuard, ui::render_markdown};
 use git_core::worktree::list_worktrees;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -83,7 +83,9 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
 
     if args.follow && was_running {
         if let Ok(mut updated) = ctx.store.read_receipt(&receipt.run_id) {
-            if updated.status == RunStatus::Crashed {
+            if updated.status == RunStatus::Running && is_receipt_process_alive(&updated) {
+                tmux::print_detach_notice(&updated.cep);
+            } else if updated.status == RunStatus::Crashed {
                 if let Ok(_lock) = ctx.store.acquire_tick_lock() {
                     let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
                     let needs_hooks = updated.end_sha.is_none();
@@ -144,6 +146,30 @@ pub fn stream_run_logs_with_context<W: Write>(
     out: &mut W,
     poll_interval: Duration,
     expand_ctx: &PathExpandContext,
+) -> Result<()> {
+    let sigint = args.follow.then(SigintGuard::install);
+    stream_run_logs_with_sigint(
+        store,
+        config,
+        receipt,
+        args,
+        out,
+        poll_interval,
+        expand_ctx,
+        sigint.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_run_logs_with_sigint<W: Write>(
+    store: &VignobleStore,
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    args: &LogsArgs,
+    out: &mut W,
+    poll_interval: Duration,
+    expand_ctx: &PathExpandContext,
+    sigint: Option<&SigintGuard>,
 ) -> Result<()> {
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
@@ -268,6 +294,18 @@ pub fn stream_run_logs_with_context<W: Write>(
             flush_ready_markdown_to(out, &mut log_pending, args.raw, false)?;
         }
 
+        if sigint.is_some_and(SigintGuard::is_interrupted) {
+            if allow_session {
+                let final_session = drain_all_session_lines(&mut session_line_buf);
+                if !final_session.is_empty() {
+                    session_pending.push_str(&final_session);
+                }
+            }
+            flush_ready_markdown_to(out, &mut session_pending, args.raw, true)?;
+            flush_ready_markdown_to(out, &mut log_pending, args.raw, true)?;
+            break;
+        }
+
         let mut current = store.read_receipt(&receipt.run_id)?;
         if current.status == RunStatus::Running && !is_receipt_process_alive(&current) {
             current = store.read_receipt(&receipt.run_id)?;
@@ -326,7 +364,11 @@ pub fn stream_run_logs_with_context<W: Write>(
             break;
         }
 
-        thread::sleep(poll_interval);
+        if let Some(guard) = sigint {
+            let _ = guard.sleep(poll_interval);
+        } else {
+            thread::sleep(poll_interval);
+        }
     }
 
     Ok(())
@@ -878,6 +920,56 @@ not valid json line
             )
         );
         assert!(store.read_receipt(run_id).unwrap().seen);
+
+        // Interrupting follow mode via SigintGuard performs a final read pass, force-flushes buffered output, and leaves the receipt Running.
+        let sigint_run_id = "20261129-010002-sigint-follow";
+        let sigint_receipt = sample_receipt(&store, sigint_run_id, RunStatus::Running);
+        fs::write(&sigint_receipt.log_path, "initial line\n").unwrap();
+        store.write_receipt(&sigint_receipt).unwrap();
+
+        let sigint = SigintGuard::install();
+        let cancel_handle = sigint.cancel_handle();
+        let log_for_sigint = sigint_receipt.log_path.clone();
+        let sigint_writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&log_for_sigint)
+                .unwrap();
+            write!(f, "```rust\nlet x = 42;\ntrailing without newline").unwrap();
+            f.flush().unwrap();
+            cancel_handle.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let sigint_args = LogsArgs {
+            run_id: sigint_run_id.to_string(),
+            follow: true,
+            lines: None,
+            raw: true,
+            parcelle: None,
+        };
+        let expand_ctx = PathExpandContext::for_home(tmp.path());
+        let mut sigint_out = Vec::new();
+        stream_run_logs_with_sigint(
+            &store,
+            &config,
+            &sigint_receipt,
+            &sigint_args,
+            &mut sigint_out,
+            Duration::from_millis(50),
+            &expand_ctx,
+            Some(&sigint),
+        )
+        .unwrap();
+        sigint_writer.join().unwrap();
+
+        assert_eq!(
+            String::from_utf8(sigint_out).unwrap(),
+            "initial line\n```rust\nlet x = 42;\ntrailing without newline"
+        );
+        let after_sigint = store.read_receipt(sigint_run_id).unwrap();
+        assert_eq!(after_sigint.status, RunStatus::Running);
+        assert!(after_sigint.finished_at.is_none());
     }
 
     #[test]
