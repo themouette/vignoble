@@ -260,13 +260,29 @@ pub fn quote_remote_target_dir(remote_path: &str) -> String {
     }
 }
 
+/// Build the chained `\; set-option ...` arguments that configure the managed `tmux` server
+/// (`@continuum-restore`, `@resurrect-dir`, `extended-keys`, `set-clipboard`, `allow-passthrough`,
+/// and `terminal-features`).
+pub fn build_tmux_server_options_chain() -> String {
+    let mut chain = String::new();
+    for &(opt, val) in crate::TMUX_SERVER_GLOBAL_OPTIONS {
+        chain.push_str(&format!(" \\; set-option -g {opt} {val}"));
+    }
+    chain.push_str(&format!(
+        " \\; set-option -as terminal-features {}",
+        shell_quote(crate::TERMINAL_FEATURES_APPEND)
+    ));
+    chain
+}
+
 /// Build the remote `/bin/sh` script that attaches to or creates a `tmux` session in `dir_expr`,
 /// or starts a login shell in `dir_expr` when `tmux` is not installed.
 pub fn build_remote_tmux_attach_script(dir_expr: &str, session_expr: &str, socket: &str) -> String {
     let quoted_socket = shell_quote(socket);
     let sanitized_session = session_expr.replace(['.', ':'], "_");
+    let server_opts = build_tmux_server_options_chain();
     format!(
-        "if command -v tmux >/dev/null 2>&1; then case \"${{TERM:-}}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || {{ command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }}; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L {quoted_socket} new-session -A -s {sanitized_session} -c {dir_expr}; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- {dir_expr} && exec \"${{SHELL:-/bin/sh}}\" -l; fi"
+        "if command -v tmux >/dev/null 2>&1; then case \"${{TERM:-}}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || {{ command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }}; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L {quoted_socket} new-session -A -s {sanitized_session} -c {dir_expr}{server_opts}; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- {dir_expr} && exec \"${{SHELL:-/bin/sh}}\" -l; fi"
     )
 }
 
@@ -751,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             attach_script,
-            "if command -v tmux >/dev/null 2>&1; then case \"${TERM:-}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || { command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L 'vignoble' new-session -A -s 'api_v2_prod/syrah_1' -c '/srv/worktrees/api/syrah'; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- '/srv/worktrees/api/syrah' && exec \"${SHELL:-/bin/sh}\" -l; fi"
+            "if command -v tmux >/dev/null 2>&1; then case \"${TERM:-}\" in ''|dumb|-*|*[!A-Za-z0-9._+-]*) _term_ok=0 ;; *) _term_ok=1 ;; esac; if [ \"$_term_ok\" = 0 ] || { command -v infocmp >/dev/null 2>&1 && ! infocmp -- \"$TERM\" >/dev/null 2>&1; }; then TERM=xterm-256color; export TERM; for _t in xterm-256color tmux-256color screen-256color xterm; do if ! command -v infocmp >/dev/null 2>&1 || infocmp -- \"$_t\" >/dev/null 2>&1; then TERM=\"$_t\"; export TERM; break; fi; done; fi; exec tmux -L 'vignoble' new-session -A -s 'api_v2_prod/syrah_1' -c '/srv/worktrees/api/syrah' \\; set-option -g @continuum-restore off \\; set-option -g @continuum-save-interval 0 \\; set-option -g @workspaces-restore-state ready \\; set-option -g @resurrect-dir /dev/null \\; set-option -g extended-keys on \\; set-option -g extended-keys-format csi-u \\; set-option -g set-clipboard on \\; set-option -g allow-passthrough on \\; set-option -as terminal-features ',*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys'; else echo \"Warning: tmux not found; starting login shell\" >&2; cd -- '/srv/worktrees/api/syrah' && exec \"${SHELL:-/bin/sh}\" -l; fi"
         );
 
         #[cfg(unix)]
@@ -766,6 +782,7 @@ mod tests {
 
             let infocmp_log = tmp.path().join("infocmp.log");
             let tmux_term_out = tmp.path().join("tmux-term.txt");
+            let tmux_args_out = tmp.path().join("tmux-args.txt");
             let supported_file = tmp.path().join("supported-terms.txt");
 
             let fake_infocmp = bin_dir.join("infocmp");
@@ -786,8 +803,9 @@ mod tests {
             fs::write(
                 &fake_tmux,
                 format!(
-                    "#!/bin/sh\nprintf '%s' \"${{TERM:-}}\" > '{}'\nexit 0\n",
-                    tmux_term_out.display()
+                    "#!/bin/sh\nprintf '%s' \"${{TERM:-}}\" > '{}'\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n",
+                    tmux_term_out.display(),
+                    tmux_args_out.display()
                 ),
             )
             .unwrap();
@@ -846,6 +864,7 @@ mod tests {
             ] {
                 let _ = fs::remove_file(&infocmp_log);
                 let _ = fs::remove_file(&tmux_term_out);
+                let _ = fs::remove_file(&tmux_args_out);
                 fs::write(&supported_file, supported).unwrap();
 
                 let mut cmd = Command::new("/bin/sh");
@@ -866,6 +885,18 @@ mod tests {
                     "unexpected TERM for input {:?}",
                     raw_term
                 );
+                let tmux_args = fs::read_to_string(&tmux_args_out).unwrap();
+                for &(opt, val) in crate::TMUX_SERVER_GLOBAL_OPTIONS {
+                    let expected_opt = format!("; set-option -g {opt} {val}");
+                    assert!(
+                        tmux_args.contains(&expected_opt),
+                        "expected '{expected_opt}' in:\n{tmux_args}"
+                    );
+                }
+                assert!(tmux_args.contains(&format!(
+                    "; set-option -as terminal-features {}",
+                    crate::TERMINAL_FEATURES_APPEND
+                )));
                 if let Some(forbidden) = must_not_probe {
                     let logged = fs::read_to_string(&infocmp_log).unwrap_or_default();
                     assert!(

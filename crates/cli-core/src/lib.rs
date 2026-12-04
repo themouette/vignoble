@@ -12,6 +12,47 @@ pub use version::{
 };
 
 pub const DEFAULT_TMUX_SOCKET: &str = "vignoble";
+pub const TERMINAL_FEATURES_APPEND: &str =
+    ",*:clipboard,xterm-kitty:extkeys,screen*:extkeys,tmux*:extkeys";
+pub const TMUX_SERVER_GLOBAL_OPTIONS: &[(&str, &str)] = &[
+    ("@continuum-restore", "off"),
+    ("@continuum-save-interval", "0"),
+    ("@workspaces-restore-state", "ready"),
+    ("@resurrect-dir", "/dev/null"),
+    ("extended-keys", "on"),
+    ("extended-keys-format", "csi-u"),
+    ("set-clipboard", "on"),
+    ("allow-passthrough", "on"),
+];
+
+pub fn configure_tmux_server_options_with_program(program: &std::ffi::OsStr, socket: &str) {
+    use std::process::{Command, Stdio};
+
+    for &(opt, val) in TMUX_SERVER_GLOBAL_OPTIONS {
+        let _ = Command::new(program)
+            .env_remove("TMUX")
+            .args(["-L", socket, "set-option", "-g", opt, val])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = Command::new(program)
+        .env_remove("TMUX")
+        .args([
+            "-L",
+            socket,
+            "set-option",
+            "-as",
+            "terminal-features",
+            TERMINAL_FEATURES_APPEND,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
 
 pub fn tmux_socket_name_from(raw: Option<&str>) -> String {
     raw.map(str::trim)

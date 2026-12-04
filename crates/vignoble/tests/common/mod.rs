@@ -207,6 +207,9 @@ case "$subcmd" in
         -F|-n|-t)
           shift 2
           ;;
+        ';')
+          break
+          ;;
         *)
           cmd="$1"
           shift
