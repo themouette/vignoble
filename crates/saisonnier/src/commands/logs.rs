@@ -14,10 +14,10 @@ use crate::{
     },
     config::EffectiveConfig,
     parcelle,
-    store::{now_iso8601_utc, RunReceipt, RunStatus, VignobleStore},
+    store::{now_iso8601_utc, RunReceipt, RunStatus, RunTurn, VignobleStore},
     tmux,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args;
 use cli_core::{config::PathExpandContext, ssh::SigintGuard, ui::render_markdown};
 use git_core::worktree::list_worktrees;
@@ -27,10 +27,14 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct LogsArgs {
     /// Target cep, branch, or run ID whose log to view
     pub run_id: String,
+
+    /// View log for a specific turn (1-based index or turn ID prefix)
+    #[arg(short = 't', long = "turn", value_name = "TURN")]
+    pub turn: Option<String>,
 
     /// Follow log output as the saisonnier runs
     #[arg(short = 'f', long = "follow")]
@@ -49,19 +53,86 @@ pub struct LogsArgs {
     pub parcelle: Option<String>,
 }
 
+pub(crate) fn build_forwarded_logs_args(args: &LogsArgs) -> Vec<String> {
+    let mut forwarded = vec!["logs".to_string(), args.run_id.clone()];
+    if let Some(ref turn) = args.turn {
+        forwarded.push("--turn".to_string());
+        forwarded.push(turn.clone());
+    }
+    if args.follow {
+        forwarded.push("--follow".to_string());
+    }
+    if let Some(n) = args.lines {
+        forwarded.push("--lines".to_string());
+        forwarded.push(n.to_string());
+    }
+    if args.raw {
+        forwarded.push("--raw".to_string());
+    }
+    forwarded
+}
+
+pub fn resolve_turn<'a>(turns: &'a [RunTurn], turn_spec: &str) -> Result<(usize, &'a RunTurn)> {
+    let spec = turn_spec.trim();
+    if spec.is_empty() {
+        bail!("Turn selector cannot be empty");
+    }
+    if turns.is_empty() {
+        bail!("Run has no recorded turns");
+    }
+
+    if let Ok(idx) = spec.parse::<usize>() {
+        if idx == 0 {
+            bail!(
+                "Turn index 0 is out of range (expected 1..={})",
+                turns.len()
+            );
+        }
+        if idx <= turns.len() {
+            return Ok((idx - 1, &turns[idx - 1]));
+        }
+        if let Some((i, exact)) = turns.iter().enumerate().find(|(_, t)| t.turn_id == spec) {
+            return Ok((i, exact));
+        }
+        let prefix_matches: Vec<(usize, &RunTurn)> = turns
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.turn_id.starts_with(spec))
+            .collect();
+        return match prefix_matches.as_slice() {
+            [(i, only)] => Ok((*i, *only)),
+            [] => bail!(
+                "Turn index {} is out of range (expected 1..={})",
+                idx,
+                turns.len()
+            ),
+            _ => bail!("Turn ID prefix '{}' is ambiguous", spec),
+        };
+    }
+
+    if let Some((i, exact)) = turns.iter().enumerate().find(|(_, t)| t.turn_id == spec) {
+        return Ok((i, exact));
+    }
+
+    let prefix_matches: Vec<(usize, &RunTurn)> = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.turn_id.starts_with(spec))
+        .collect();
+    match prefix_matches.as_slice() {
+        [(i, only)] => Ok((*i, *only)),
+        [] => bail!(
+            "No turn found matching '{}' (expected 1..={} or turn ID prefix)",
+            spec,
+            turns.len()
+        ),
+        _ => bail!("Turn ID prefix '{}' is ambiguous", spec),
+    }
+}
+
 pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
-        let mut forwarded = vec!["logs".to_string(), args.run_id.clone()];
-        if args.follow {
-            forwarded.push("--follow".to_string());
-        }
-        if let Some(n) = args.lines {
-            forwarded.push("--lines".to_string());
-            forwarded.push(n.to_string());
-        }
-        if args.raw {
-            forwarded.push("--raw".to_string());
-        }
+        let forwarded = build_forwarded_logs_args(args);
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, args.follow);
     }
 
@@ -83,7 +154,17 @@ pub fn execute_resolved_with_sigint(
     args: &LogsArgs,
     sigint: Option<&SigintGuard>,
 ) -> Result<()> {
-    let was_running = receipt.status == RunStatus::Running;
+    let turns = receipt.effective_turns();
+    let was_running = match args.turn.as_deref() {
+        Some(spec) => resolve_turn(&turns, spec)
+            .map(|(idx, turn)| {
+                idx + 1 == turns.len()
+                    && turn.status == RunStatus::Running
+                    && receipt.status == RunStatus::Running
+            })
+            .unwrap_or(false),
+        None => receipt.status == RunStatus::Running,
+    };
     let expand_ctx =
         PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
     let mut stdout = io::stdout();
@@ -194,6 +275,33 @@ fn stream_run_logs_with_sigint<W: Write>(
     expand_ctx: &PathExpandContext,
     sigint: Option<&SigintGuard>,
 ) -> Result<()> {
+    let mut target_receipt = std::borrow::Cow::Borrowed(receipt);
+    if let Some(ref turn_spec) = args.turn {
+        let turns = receipt.effective_turns();
+        let (turn_index, turn) = resolve_turn(&turns, turn_spec)?;
+        let is_active_running_turn = turn_index + 1 == turns.len()
+            && turn.status == RunStatus::Running
+            && receipt.status == RunStatus::Running;
+        if !args.follow || !is_active_running_turn {
+            let initial_content =
+                read_turn_log_content_with_context(config, receipt, turn_index, turn, expand_ctx)?;
+            let to_print = match args.lines {
+                Some(n) => tail_lines_with_newline(&initial_content, n),
+                None => initial_content,
+            };
+            if !to_print.is_empty() {
+                write_log_chunk_to(out, &to_print, args.raw)?;
+            }
+            return Ok(());
+        }
+        if turn.log_path != receipt.log_path {
+            let mut owned = receipt.clone();
+            owned.log_path = turn.log_path.clone();
+            target_receipt = std::borrow::Cow::Owned(owned);
+        }
+    }
+    let receipt = target_receipt.as_ref();
+
     let log_content = if receipt.log_path.is_file() {
         fs::read_to_string(&receipt.log_path)
             .with_context(|| format!("Failed to read log file {}", receipt.log_path.display()))?
@@ -207,11 +315,19 @@ fn stream_run_logs_with_sigint<W: Write>(
     let mut session_id_synced = false;
     let mut effective_session_id = receipt.session_id.clone();
     let mut companion_state = CompanionStreamState::default();
-    let allow_session = receipt.interactive
-        || log_content.trim().is_empty()
-        || receipt.status == RunStatus::Running
-        || profile_redirects_stdout_to_session(config, &receipt.profile)
-        || read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_some();
+    let allow_session = if args.turn.is_some()
+        && receipt.effective_turns().len() > 1
+        && !log_content.trim().is_empty()
+        && !profile_redirects_stdout_to_session(config, &receipt.profile)
+    {
+        false
+    } else {
+        receipt.interactive
+            || log_content.trim().is_empty()
+            || receipt.status == RunStatus::Running
+            || profile_redirects_stdout_to_session(config, &receipt.profile)
+            || read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_some()
+    };
     let mut resolved_session_path = if allow_session {
         resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
     } else {
@@ -508,6 +624,120 @@ pub fn read_effective_log_content_with_context(
     }
 
     if log_content.trim().is_empty()
+        && receipt.status == RunStatus::Running
+        && !receipt.tmux_session.is_empty()
+    {
+        if let Some(captured) = tmux::capture_pane_scrollback(&receipt.tmux_session) {
+            if !captured.trim().is_empty() {
+                return Ok(captured);
+            }
+        }
+    }
+
+    Ok(log_content)
+}
+
+fn is_session_turn_boundary_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    let event_type = val.get("type").and_then(serde_json::Value::as_str);
+    if matches!(event_type, Some("turn.started" | "session")) {
+        return true;
+    }
+    let msg = val.get("message").unwrap_or(&val);
+    let role = msg
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .or(event_type);
+    role == Some("user")
+}
+
+fn split_formatted_session_jsonl_by_turn(content: &str) -> Vec<String> {
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in content.lines() {
+        if is_session_turn_boundary_line(line) && !current.trim().is_empty() {
+            segments.push(std::mem::take(&mut current));
+        }
+        current.push_str(&format_session_jsonl_line(line));
+    }
+    if !current.trim().is_empty() || segments.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+pub fn read_turn_log_content(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    turn_index: usize,
+    turn: &RunTurn,
+) -> Result<String> {
+    let expand_ctx =
+        PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
+    read_turn_log_content_with_context(config, receipt, turn_index, turn, &expand_ctx)
+}
+
+pub fn read_turn_log_content_with_context(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    turn_index: usize,
+    turn: &RunTurn,
+    expand_ctx: &PathExpandContext,
+) -> Result<String> {
+    let turns = receipt.effective_turns();
+    let log_content = if turn.log_path.is_file() {
+        fs::read_to_string(&turn.log_path)
+            .with_context(|| format!("Failed to read log file {}", turn.log_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let log_is_shared = turns
+        .iter()
+        .enumerate()
+        .any(|(i, other)| i != turn_index && other.log_path == turn.log_path);
+
+    if !log_content.trim().is_empty()
+        && !log_is_shared
+        && !profile_redirects_stdout_to_session(config, &receipt.profile)
+    {
+        if turns.len() > 1 {
+            return Ok(log_content);
+        }
+        if read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_none() {
+            return Ok(log_content);
+        }
+    }
+
+    if let Some(session_path) = resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
+    {
+        if let Ok(session_raw) = fs::read_to_string(&session_path) {
+            if turns.len() <= 1 {
+                let formatted = format_session_jsonl(&session_raw);
+                if !formatted.trim().is_empty() {
+                    return Ok(formatted);
+                }
+            } else {
+                let segments = split_formatted_session_jsonl_by_turn(&session_raw);
+                if let Some(seg) = segments.get(turn_index).filter(|s| !s.trim().is_empty()) {
+                    return Ok(seg.clone());
+                }
+            }
+        }
+    }
+
+    if !log_content.trim().is_empty() {
+        return Ok(log_content);
+    }
+
+    if turn_index + 1 == turns.len()
+        && turn.status == RunStatus::Running
         && receipt.status == RunStatus::Running
         && !receipt.tmux_session.is_empty()
     {
@@ -848,6 +1078,7 @@ not valid json line
         // `--lines 2` returns only the last two lines of formatted session output.
         let args = LogsArgs {
             run_id: run_id.to_string(),
+            turn: None,
             follow: false,
             lines: Some(2),
             raw: true,
@@ -1025,6 +1256,7 @@ not valid json line
 
         let args = LogsArgs {
             run_id: run_id.to_string(),
+            turn: None,
             follow: true,
             lines: None,
             raw: true,
@@ -1078,6 +1310,7 @@ not valid json line
 
         let sigint_args = LogsArgs {
             run_id: sigint_run_id.to_string(),
+            turn: None,
             follow: true,
             lines: None,
             raw: true,
@@ -1264,6 +1497,7 @@ not valid json line
 
         let args = LogsArgs {
             run_id: run_id.to_string(),
+            turn: None,
             follow: true,
             lines: None,
             raw: true,
@@ -1315,6 +1549,7 @@ not valid json line
 
         let args = LogsArgs {
             run_id: tmux_run_id.to_string(),
+            turn: None,
             follow: true,
             lines: None,
             raw: true,
@@ -1359,6 +1594,7 @@ not valid json line
 
         let pid_args = LogsArgs {
             run_id: pid_run_id.to_string(),
+            turn: None,
             follow: true,
             lines: None,
             raw: true,
@@ -1430,6 +1666,7 @@ not valid json line
 
         let args = LogsArgs {
             run_id: codex_run_id.to_string(),
+            turn: None,
             follow: false,
             lines: None,
             raw: true,
@@ -1477,6 +1714,7 @@ not valid json line
 
         let oc_args = LogsArgs {
             run_id: opencode_run_id.to_string(),
+            turn: None,
             follow: false,
             lines: None,
             raw: true,

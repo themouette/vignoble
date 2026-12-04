@@ -163,6 +163,7 @@ fn colored_after_help() -> String {
          \x20 {bin_name} unhold [<branch|task-or-run-id>...] [-f <filter>]\n\n\
          \x20 # Follow live logs or inspect a run by cep, branch, or run ID\n\
          \x20 {bin_name} logs -f <cep|branch|run-id>\n\
+         \x20 {bin_name} logs --turn 1 <cep|branch|run-id>\n\
          \x20 {bin_name} inspect <cep|branch|run-id>\n\n\
          \x20 # Resume a past run or attach to an active run (auto-selects when omitted)\n\
          \x20 {bin_name} resume [<cep|branch|run-id>] [--detach-holder]\n\

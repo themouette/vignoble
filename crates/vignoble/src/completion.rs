@@ -247,7 +247,8 @@ _saisonnier_try_complete_labels() {{
                 } else {
                     let rewritten = line
                         .replace(":FILTER:_default", ":FILTER:_saisonnier_complete_labels")
-                        .replace(":SPEC:_default", ":SPEC:_saisonnier_complete_labels");
+                        .replace(":SPEC:_default", ":SPEC:_saisonnier_complete_labels")
+                        .replace(":TURN:_default", ":TURN:");
                     out.push_str(&rewritten);
                     out.push('\n');
                 }
@@ -292,6 +293,11 @@ end
                 out.push_str(line);
                 if matched {
                     out.push_str(" -f -a \"(__fish_saisonnier_complete_labels)\"");
+                } else if line.contains("-n \"__fish_saisonnier_using_subcommand logs\" ")
+                    && line.contains(" -s t -l turn ")
+                    && line.ends_with(" -r")
+                {
+                    out.push_str(" -f");
                 }
                 out.push('\n');
             }
@@ -607,9 +613,11 @@ mod tests {
         assert!(zsh_out.contains(":FILTER:_saisonnier_complete_labels"));
         assert!(zsh_out.contains(":SPEC:_saisonnier_complete_labels"));
         assert!(zsh_out.contains(":PARCELLE:_vignoble_complete_parcelles"));
+        assert!(zsh_out.contains(":TURN:"));
         assert!(!zsh_out.contains(":FILTER:_default"));
         assert!(!zsh_out.contains(":SPEC:_default"));
         assert!(!zsh_out.contains(":PARCELLE:_default"));
+        assert!(!zsh_out.contains(":TURN:_default"));
         assert!(zsh_out.contains("'*:specs -- "));
         assert!(!zsh_out.contains("'*::specs -- "));
         // wait -l and --label aliases are wired in Zsh.
@@ -658,6 +666,9 @@ mod tests {
         }
         assert!(fish_out.contains(
             "complete -c saisonnier -n \"__fish_saisonnier_using_subcommand label\" -f -a \"(__fish_saisonnier_complete_labels)\""
+        ));
+        assert!(fish_out.contains(
+            "complete -c saisonnier -n \"__fish_saisonnier_using_subcommand logs\" -s t -l turn"
         ));
         for tool in ["vignoble", "sarment", "cep", "saisonnier"] {
             assert!(
