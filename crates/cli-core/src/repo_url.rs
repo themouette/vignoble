@@ -189,25 +189,233 @@ pub fn resolve_origin_github_repo(git: &GitRunner) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn test_normalize_repo_url_equivalence_and_local_rejection() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (
+                "https://github.com/owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "https://GitHub.com/owner/repo/",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "git@github.com:owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "ssh://git@github.com:22/owner/repo",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "git+ssh://git@github.com/owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "https://www.github.com/owner/repo",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "http://github.com/owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "git://github.com/owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "https://user:token@github.com/owner/repo.git",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "https://github.com/owner/repo.GIT/",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "git@WWW.GITHUB.COM:owner/repo.git/",
+                Some("github.com/owner/repo"),
+            ),
+            (
+                "git@github.com:Owner/Repo.git",
+                Some("github.com/Owner/Repo"),
+            ),
+            (
+                "https://gitlab.com/group/sub/name.git",
+                Some("gitlab.com/group/sub/name"),
+            ),
+            (
+                "git@gitlab.com:group/sub/name.git",
+                Some("gitlab.com/group/sub/name"),
+            ),
+            (
+                "https://git.corp.example/team/svc",
+                Some("git.corp.example/team/svc"),
+            ),
+            (
+                "ssh://deploy@git.corp.example:2222/team/svc.git",
+                Some("git.corp.example/team/svc"),
+            ),
+            ("git@git.corp.example:svc.git", Some("git.corp.example/svc")),
+            ("", None),
+            ("   ", None),
+            ("/srv/git/repo.git", None),
+            ("../repo", None),
+            ("./local:colon/repo", None),
+            ("local/colon:repo", None),
+            ("~/repo.git", None),
+            ("C:/Users/dev/repo.git", None),
+            ("C:\\Users\\dev\\repo.git", None),
+            ("file:///srv/git/repo.git", None),
+            ("file://localhost/srv/git/repo.git", None),
+            ("ftp://github.com/owner/repo.git", None),
+            ("https://github.com", None),
+            ("https://github.com/", None),
+            ("https://github.com/.git", None),
+            ("https://github.com/owner/.git", None),
+            ("https://github.com/owner/..", None),
+            ("https://github.com/owner/.", None),
+            ("https://github.com/owner//repo.git", None),
+            ("https://@github.com/owner/repo.git", None),
+            ("@github.com:owner/repo.git", None),
+            ("ssh://git@github.com:notaport/owner/repo.git", None),
+        ];
+
+        for &(input, expected) in cases {
+            let actual = normalize_repo_url(input);
+            assert_eq!(
+                actual.as_ref().map(RepoKey::as_str),
+                expected,
+                "unexpected result for input {input:?}"
+            );
+            if let Some(key) = actual {
+                assert!(
+                    !key.is_dirname_fallback(),
+                    "URL-derived key must not be dirname fallback: {key}"
+                );
+                assert!(key.as_str().contains('/'));
+                assert_eq!(key.to_string(), expected.unwrap());
+                assert_eq!(key.as_ref(), expected.unwrap());
+            }
+        }
+    }
 
     #[test]
     fn test_parse_github_owner_repo() {
+        let cases: &[(&str, Option<(&str, &str)>)] = &[
+            (
+                "git@github.com:TheMouette/Vignoble.git",
+                Some(("TheMouette", "Vignoble")),
+            ),
+            (
+                "https://github.com/themouette/vignoble.git/",
+                Some(("themouette", "vignoble")),
+            ),
+            (
+                "ssh://git@github.com/themouette/vignoble",
+                Some(("themouette", "vignoble")),
+            ),
+            (
+                "https://www.GitHub.com/Owner/Repo.GIT/",
+                Some(("Owner", "Repo")),
+            ),
+            (
+                "https://user:token@github.com/owner/repo.git",
+                Some(("owner", "repo")),
+            ),
+            (
+                "git+ssh://git@github.com:22/owner/repo.git",
+                Some(("owner", "repo")),
+            ),
+            ("https://gitlab.com/themouette/vignoble.git", None),
+            ("https://gitlab.com/group/sub/name.git", None),
+            ("https://github.com/group/sub/name.git", None),
+            ("https://github.com/only-owner", None),
+            ("https://git.corp.example/team/svc.git", None),
+            ("https://github.com/owner/bad$repo.git", None),
+            ("/tmp/local/repo.git", None),
+            ("file:///srv/git/repo.git", None),
+        ];
+
+        for &(input, expected) in cases {
+            let expected_owned = expected.map(|(o, r)| (o.to_string(), r.to_string()));
+            assert_eq!(
+                parse_github_owner_repo(input),
+                expected_owned,
+                "unexpected github owner/repo for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_origin_repo_key_and_github_repo_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("my-checkout");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        let git = GitRunner::new(&repo_dir, false);
+
+        let fallback_key = resolve_origin_repo_key(&git, &repo_dir);
+        assert_eq!(fallback_key, RepoKey::new("my-checkout"));
+        assert!(fallback_key.is_dirname_fallback());
+        assert!(!fallback_key.as_str().contains('/'));
+        assert_eq!(resolve_origin_github_repo(&git), None);
+
+        run_git(&["remote", "add", "origin", "/srv/git/repo.git"]);
+        let local_origin_key = resolve_origin_repo_key(&git, &repo_dir);
+        assert_eq!(local_origin_key, RepoKey::new("my-checkout"));
+        assert!(local_origin_key.is_dirname_fallback());
+        assert_eq!(resolve_origin_github_repo(&git), None);
+
+        run_git(&["remote", "set-url", "origin", "file:///srv/git/repo.git"]);
+        let file_origin_key = resolve_origin_repo_key(&git, &repo_dir);
+        assert_eq!(file_origin_key, RepoKey::new("my-checkout"));
+        assert!(file_origin_key.is_dirname_fallback());
+        assert_eq!(resolve_origin_github_repo(&git), None);
+
+        run_git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/group/sub/name.git",
+        ]);
+        let gitlab_key = resolve_origin_repo_key(&git, &repo_dir);
+        assert_eq!(gitlab_key, RepoKey::new("gitlab.com/group/sub/name"));
+        assert!(!gitlab_key.is_dirname_fallback());
+        assert!(gitlab_key.as_str().contains('/'));
+        assert_eq!(resolve_origin_github_repo(&git), None);
+
+        run_git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "git@github.com:TheMouette/Vignoble.git",
+        ]);
+        let github_key = resolve_origin_repo_key(&git, &repo_dir);
+        assert_eq!(github_key, RepoKey::new("github.com/TheMouette/Vignoble"));
+        assert!(!github_key.is_dirname_fallback());
+        assert!(github_key.as_str().contains('/'));
         assert_eq!(
-            parse_github_owner_repo("git@github.com:TheMouette/Vignoble.git"),
+            resolve_origin_github_repo(&git),
             Some(("TheMouette".to_string(), "Vignoble".to_string()))
         );
-        assert_eq!(
-            parse_github_owner_repo("https://github.com/themouette/vignoble.git/"),
-            Some(("themouette".to_string(), "vignoble".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("ssh://git@github.com/themouette/vignoble"),
-            Some(("themouette".to_string(), "vignoble".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("https://gitlab.com/themouette/vignoble.git"),
-            None
-        );
-        assert_eq!(parse_github_owner_repo("/tmp/local/repo.git"), None);
+
+        let root_fallback = RepoKey::dirname_fallback(Path::new("/"));
+        assert_eq!(root_fallback, RepoKey::new("repo"));
+        assert!(root_fallback.is_dirname_fallback());
     }
 }
