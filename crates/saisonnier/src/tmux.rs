@@ -401,14 +401,14 @@ fn spawn_detached_exec_command(session: &str, workdir: &Path, exec_cmd: &str) ->
     spawn_detached_exec_command_with_program(OsStr::new("tmux"), session, workdir, exec_cmd)
 }
 
-fn spawn_detached_exec_command_with_program(
+pub fn spawn_detached_exec_command_with_program(
     program: &OsStr,
     session: &str,
     workdir: &Path,
     exec_cmd: &str,
 ) -> Result<()> {
     let socket = socket_name();
-    let args = tmux_spawn_or_reuse_args(session, false, workdir, exec_cmd);
+    let args = tmux_spawn_or_reuse_args(session, workdir, exec_cmd);
     let run_new_session = || {
         let mut cmd = Command::new(program);
         apply_compatible_term(&mut cmd);
@@ -424,7 +424,12 @@ fn spawn_detached_exec_command_with_program(
 
     let mut output = run_new_session()?;
     if !output.status.success() && has_tmux_session_with_program(program, session) {
-        let _ = kill_session_with_program(program, session);
+        if is_session_alive_with_program(program, session) {
+            bail!("tmux session '{}' is already running", session);
+        }
+        if has_tmux_session_with_program(program, session) {
+            let _ = kill_session_with_program(program, session);
+        }
         output = run_new_session()?;
     }
 
@@ -651,12 +656,7 @@ pub fn send_prompt_to_session_with_program(
     Ok(())
 }
 
-pub fn tmux_spawn_or_reuse_args(
-    session: &str,
-    _session_alive: bool,
-    workdir: &Path,
-    shell_cmd: &str,
-) -> Vec<String> {
+pub fn tmux_spawn_or_reuse_args(session: &str, workdir: &Path, shell_cmd: &str) -> Vec<String> {
     vec![
         "new-session".to_string(),
         "-d".to_string(),
@@ -682,6 +682,11 @@ pub fn spawn_or_reuse_detached_session_with_program(
     workdir: &Path,
     shell_cmd: &str,
 ) -> Result<()> {
+    if is_session_alive_with_program(program, session) {
+        let (cep, branch) = resolve_worktree_cep_and_branch(workdir);
+        configure_session_with_program(program, session, &cep, &branch);
+        return Ok(());
+    }
     spawn_detached_exec_command_with_program(program, session, workdir, shell_cmd)
 }
 
@@ -778,6 +783,10 @@ pub fn detach_current_client_with_program(program: &OsStr) -> Result<()> {
 }
 
 pub fn attach_or_switch_session(session: &str) -> Result<()> {
+    attach_or_switch_session_with_program(OsStr::new("tmux"), session)
+}
+
+pub fn attach_or_switch_session_with_program(program: &OsStr, session: &str) -> Result<()> {
     let socket = socket_name();
     let exact = format!("={}", session);
     let tmux_env = std::env::var("TMUX").ok();
@@ -788,7 +797,7 @@ pub fn attach_or_switch_session(session: &str) -> Result<()> {
         "attach-session"
     };
 
-    let mut cmd = Command::new("tmux");
+    let mut cmd = Command::new(program);
     apply_compatible_term(&mut cmd);
     if !inside_target_tmux {
         cmd.env_remove("TMUX");
@@ -807,8 +816,16 @@ pub fn attach_or_switch_session(session: &str) -> Result<()> {
 }
 
 pub fn attach_and_print_detach_notice(session: &str, cep_name: &str) -> Result<()> {
-    attach_or_switch_session(session)?;
-    if is_session_alive(session) {
+    attach_and_print_detach_notice_with_program(OsStr::new("tmux"), session, cep_name)
+}
+
+pub fn attach_and_print_detach_notice_with_program(
+    program: &OsStr,
+    session: &str,
+    cep_name: &str,
+) -> Result<()> {
+    attach_or_switch_session_with_program(program, session)?;
+    if is_session_alive_with_program(program, session) {
         eprintln!(
             "{}Detached from saisonnier on {} (still running — reattach with 'saisonnier resume {}')",
             cli_core::ui::color_str(cli_core::ui::GREEN_TICK_SYMBOL, "green"),
@@ -1107,6 +1124,114 @@ mod tests {
         assert_eq!(
             resolve_compatible_term_for(Some("xterm-kitty"), missing_infocmp.as_os_str()),
             "xterm-256color"
+        );
+
+        // Live session protection vs dead-pane cleanup in `spawn_detached_exec_command_with_program`
+        // and `spawn_or_reuse_detached_session_with_program`.
+        let dup_log = tmp.path().join("tmux-dup.log");
+        let pane_state = tmp.path().join("pane-state.txt");
+        let session_exists = tmp.path().join("session-exists");
+        let fake_dup_tmux = tmp.path().join("fake-dup-tmux.sh");
+        std::fs::write(
+            &fake_dup_tmux,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "printf '%s\\n' \"$*\" >> '{log}'\n",
+                    "while [ $# -gt 0 ]; do\n",
+                    "  case \"$1\" in -L|-f|-S) shift 2 ;; *) break ;; esac\n",
+                    "done\n",
+                    "subcmd=\"$1\"; shift\n",
+                    "case \"$subcmd\" in\n",
+                    "  new-session)\n",
+                    "    if [ -f '{exists}' ]; then\n",
+                    "      echo 'duplicate session: saisonnier-run1' >&2\n",
+                    "      exit 1\n",
+                    "    fi\n",
+                    "    touch '{exists}'\n",
+                    "    exit 0\n",
+                    "    ;;\n",
+                    "  has-session)\n",
+                    "    [ -f '{exists}' ]\n",
+                    "    exit $?\n",
+                    "    ;;\n",
+                    "  list-panes)\n",
+                    "    cat '{pane}'\n",
+                    "    exit 0\n",
+                    "    ;;\n",
+                    "  kill-session)\n",
+                    "    rm -f '{exists}'\n",
+                    "    exit 0\n",
+                    "    ;;\n",
+                    "  *)\n",
+                    "    exit 0\n",
+                    "    ;;\n",
+                    "esac\n",
+                ),
+                log = dup_log.display(),
+                exists = session_exists.display(),
+                pane = pane_state.display(),
+            ),
+        )
+        .unwrap();
+        let mut dup_perms = std::fs::metadata(&fake_dup_tmux).unwrap().permissions();
+        dup_perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_dup_tmux, dup_perms).unwrap();
+
+        // 1. Live duplicate session: `spawn_detached_exec_command_with_program` errors without killing it,
+        //    whereas `spawn_or_reuse_detached_session_with_program` reuses and configures it in place.
+        std::fs::write(&session_exists, "1").unwrap();
+        std::fs::write(&pane_state, "0\tsaisonnier exec\n").unwrap();
+        let err = spawn_detached_exec_command_with_program(
+            fake_dup_tmux.as_os_str(),
+            "saisonnier-run1",
+            tmp.path(),
+            "saisonnier exec run1",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("tmux session 'saisonnier-run1' is already running"),
+            "unexpected error: {err}"
+        );
+        let logged_live = std::fs::read_to_string(&dup_log).unwrap();
+        assert!(
+            !logged_live.contains("kill-session"),
+            "live session must never be killed:\n{logged_live}"
+        );
+        assert!(session_exists.is_file());
+
+        let _ = std::fs::remove_file(&dup_log);
+        spawn_or_reuse_detached_session_with_program(
+            fake_dup_tmux.as_os_str(),
+            "saisonnier-run1",
+            tmp.path(),
+            "saisonnier exec run1",
+        )
+        .unwrap();
+        let logged_reuse = std::fs::read_to_string(&dup_log).unwrap();
+        assert!(!logged_reuse.contains("kill-session"));
+        assert!(!logged_reuse.contains("new-session"));
+        assert!(logged_reuse.contains("set-option"));
+
+        // 2. Dead duplicate pane (`1\tsaisonnier exec`): cleaned up and respawned cleanly.
+        let _ = std::fs::remove_file(&dup_log);
+        std::fs::write(&pane_state, "1\tsaisonnier exec\n").unwrap();
+        spawn_detached_exec_command_with_program(
+            fake_dup_tmux.as_os_str(),
+            "saisonnier-run1",
+            tmp.path(),
+            "saisonnier exec run1",
+        )
+        .unwrap();
+        let logged_dead = std::fs::read_to_string(&dup_log).unwrap();
+        assert!(logged_dead.contains("kill-session"));
+        assert_eq!(
+            logged_dead
+                .lines()
+                .filter(|l| l.contains("new-session"))
+                .count(),
+            2
         );
     }
 }

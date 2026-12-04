@@ -75,21 +75,19 @@ fn test_tmux_spawn_or_reuse_args_always_spawns_detached_new_session() {
     let cmd = "'/usr/local/bin/vignoble' saisonnier exec --resume 'run-123'";
     let session = tmux::run_session_name("run-123");
 
-    for alive in [false, true] {
-        let args = tmux::tmux_spawn_or_reuse_args(&session, alive, workdir, cmd);
-        assert_eq!(
-            args,
-            vec![
-                "new-session",
-                "-d",
-                "-s",
-                "saisonnier-run-123",
-                "-c",
-                "/wt/syrah",
-                cmd,
-            ]
-        );
-    }
+    let args = tmux::tmux_spawn_or_reuse_args(&session, workdir, cmd);
+    assert_eq!(
+        args,
+        vec![
+            "new-session",
+            "-d",
+            "-s",
+            "saisonnier-run-123",
+            "-c",
+            "/wt/syrah",
+            cmd,
+        ]
+    );
 }
 
 #[test]

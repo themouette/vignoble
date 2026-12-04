@@ -9,13 +9,13 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Args;
-use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
+use cli_core::ui::{color_str, AGENT_WORKING_SYMBOL, GREEN_TICK_SYMBOL};
 use dialoguer::{console::Term, theme::ColorfulTheme, Input, Select};
 use git_core::{
     worktree::{
         apply_paused_worktree_snapshot, checkout_branch_in_worktree, checkout_detached_in_worktree,
         delete_paused_worktree_ref, detach_worktree_head, is_worktree_dirty, list_worktrees,
-        lock_worktree, release_worktree_to_pool, unlock_worktree,
+        lock_worktree, release_worktree_to_pool, set_agent_marker, unlock_worktree,
     },
     GitRunner, WorktreeInfo,
 };
@@ -114,6 +114,27 @@ fn is_running_session_interactive(git: &GitRunner, receipt: &RunReceipt) -> bool
         .unwrap_or(false)
 }
 
+fn reconcile_live_session_worktree(
+    ctx: &ExecutionContext,
+    receipt: &RunReceipt,
+    restore_working_marker: bool,
+) {
+    if let Ok(worktrees) = list_worktrees(&ctx.git) {
+        if let Some(wt) = worktrees
+            .iter()
+            .find(|wt| wt.short_name == receipt.cep || (wt.is_main && receipt.cep == "main"))
+        {
+            if wt.locked.is_none() && wt.branch_name() == Some(receipt.branch.as_str()) {
+                let reason = format!("saisonnier:{} ({})", receipt.run_id, receipt.branch);
+                let _ = lock_worktree(&ctx.git, &wt.path, Some(&reason));
+            }
+        }
+    }
+    if restore_working_marker {
+        let _ = set_agent_marker(&ctx.git, &receipt.cep, AGENT_WORKING_SYMBOL);
+    }
+}
+
 pub fn execute_with_options_and_program(
     ctx: &ExecutionContext,
     args: &ResumeArgs,
@@ -161,17 +182,28 @@ pub fn execute_with_options_and_program(
             Some(target) => resolve_run_target(ctx, target)?,
             None => resolve_default_resume_target(ctx)?,
         };
-        if receipt.status == RunStatus::Running {
+        let live_tmux_session = !receipt.tmux_session.is_empty()
+            && tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session);
+        if receipt.status != RunStatus::Running && live_tmux_session {
+            receipt.status = RunStatus::Running;
+            receipt.finished_at = None;
+            receipt.exit_code = None;
+            receipt.seen = true;
+            reconcile_live_session_worktree(ctx, &receipt, true);
+            ctx.store.write_receipt(&receipt)?;
+            let session = receipt.tmux_session.clone();
+            (receipt, None, None, Some(session), false)
+        } else if receipt.status == RunStatus::Running {
+            if live_tmux_session {
+                reconcile_live_session_worktree(ctx, &receipt, false);
+            }
             if !args.no_attach && !is_running_session_interactive(&ctx.git, &receipt) {
                 if !receipt.seen {
                     receipt.seen = true;
                     ctx.store.write_receipt(&receipt)?;
                 }
                 (receipt, None, None, None, true)
-            } else if !args.no_attach
-                && !receipt.tmux_session.is_empty()
-                && tmux::is_session_alive_with_program(tmux_bin, &receipt.tmux_session)
-            {
+            } else if !args.no_attach && live_tmux_session {
                 if !receipt.seen {
                     receipt.seen = true;
                     ctx.store.write_receipt(&receipt)?;
@@ -262,15 +294,22 @@ pub fn execute_with_options_and_program(
     }
 
     if let Some(session) = attach_session {
-        eprintln!(
-            "{}Attaching to running session {} in worktree {} ({})",
-            color_str(GREEN_TICK_SYMBOL, "green"),
-            color_str(&receipt.run_id, "cyan"),
-            color_str(&receipt.cep, "green"),
-            session
-        );
         tmux::configure_session_with_program(tmux_bin, &session, &receipt.cep, &receipt.branch);
-        return tmux::attach_and_print_detach_notice(&session, &receipt.cep);
+        if !args.no_attach {
+            eprintln!(
+                "{}Attaching to running session {} in worktree {} ({})",
+                color_str(GREEN_TICK_SYMBOL, "green"),
+                color_str(&receipt.run_id, "cyan"),
+                color_str(&receipt.cep, "green"),
+                session
+            );
+            return tmux::attach_and_print_detach_notice_with_program(
+                tmux_bin,
+                &session,
+                &receipt.cep,
+            );
+        }
+        return Ok(());
     }
 
     let claimed = claimed.expect("cep must be selected when resuming a finished run");
@@ -307,7 +346,11 @@ pub fn execute_with_options_and_program(
             commit_resume_claim(ctx, &mut receipt, &claimed)?;
         }
         if !args.no_attach {
-            tmux::attach_and_print_detach_notice(&receipt.tmux_session, &receipt.cep)?;
+            tmux::attach_and_print_detach_notice_with_program(
+                tmux_bin,
+                &receipt.tmux_session,
+                &receipt.cep,
+            )?;
         }
         return Ok(());
     }
@@ -972,5 +1015,126 @@ mod tests {
         let syrah_wt2 = after_main.iter().find(|w| w.short_name == "syrah").unwrap();
         assert_eq!(main_wt.head, WorktreeHead::Detached);
         assert_eq!(syrah_wt2.branch_name(), Some("feat/held"));
+
+        // 3. When a receipt's status is non-`Running` (`Cancelled` / `Failed`) while its `tmux` session
+        //    is still alive, `execute_with_options_and_program` heals the receipt to `Running`,
+        //    best-effort re-locks `syrah` on `feat/held`, restores `🤖`, and attaches without killing or respawning.
+        #[cfg(unix)]
+        {
+            use git_core::worktree::{clear_agent_marker, get_agent_marker};
+            use std::os::unix::fs::PermissionsExt;
+
+            unlock_worktree(&git, &syrah_dir).unwrap();
+            clear_agent_marker(&git, "syrah").unwrap();
+
+            let tmux_log = tmp.path().join("resume-tmux.log");
+            let fake_tmux = tmp.path().join("fake-resume-tmux.sh");
+            fs::write(
+                &fake_tmux,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "printf '%s\\n' \"$*\" >> '{log}'\n",
+                        "while [ $# -gt 0 ]; do\n",
+                        "  case \"$1\" in -L|-f|-S) shift 2 ;; -V) echo 'tmux 3.4'; exit 0 ;; *) break ;; esac\n",
+                        "done\n",
+                        "subcmd=\"$1\"; shift\n",
+                        "case \"$subcmd\" in\n",
+                        "  has-session) exit 0 ;;\n",
+                        "  list-panes) printf '0\\tsaisonnier exec\\n'; exit 0 ;;\n",
+                        "  *) exit 0 ;;\n",
+                        "esac\n",
+                    ),
+                    log = tmux_log.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_tmux).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_tmux, perms).unwrap();
+
+            let live_run_id = "20261204-030000-liveheal";
+            let mut desync_receipt = RunReceipt::sample_for_test(
+                live_run_id,
+                "syrah",
+                "feat/held",
+                RunStatus::Cancelled,
+            );
+            desync_receipt.tmux_session = format!("saisonnier-{}", live_run_id);
+            desync_receipt.finished_at = Some("2026-12-04T03:01:00Z".to_string());
+            desync_receipt.exit_code = Some(130);
+            desync_receipt.seen = false;
+            store.write_receipt(&desync_receipt).unwrap();
+
+            execute_with_options_and_program(
+                &ctx,
+                &ResumeArgs {
+                    run_id: Some(live_run_id.to_string()),
+                    tmux: true,
+                    detach: true,
+                    ..Default::default()
+                },
+                &ResumeBranchOptions::default(),
+                fake_tmux.as_os_str(),
+            )
+            .unwrap();
+
+            let healed = store.read_receipt(live_run_id).unwrap();
+            assert_eq!(healed.status, RunStatus::Running);
+            assert!(healed.finished_at.is_none());
+            assert!(healed.exit_code.is_none());
+            assert!(healed.seen);
+
+            let syrah_healed = list_worktrees(&git)
+                .unwrap()
+                .into_iter()
+                .find(|w| w.short_name == "syrah")
+                .unwrap();
+            assert_eq!(
+                syrah_healed.locked.as_deref(),
+                Some("saisonnier:20261204-030000-liveheal (feat/held)")
+            );
+            assert_eq!(
+                get_agent_marker(&git, "syrah").as_deref(),
+                Some(AGENT_WORKING_SYMBOL)
+            );
+
+            let logged = fs::read_to_string(&tmux_log).unwrap();
+            assert!(!logged.contains("kill-session"));
+            assert!(!logged.contains("new-session"));
+            assert!(
+                logged.contains("attach-session -t =saisonnier-20261204-030000-liveheal")
+                    || logged.contains("switch-client -t =saisonnier-20261204-030000-liveheal"),
+                "expected attach-session or switch-client in:\n{logged}"
+            );
+
+            // With `no_attach: true`, healing still persists without invoking attach-session or switch-client.
+            let _ = fs::remove_file(&tmux_log);
+            unlock_worktree(&git, &syrah_dir).unwrap();
+            clear_agent_marker(&git, "syrah").unwrap();
+            desync_receipt.status = RunStatus::Failed;
+            desync_receipt.seen = false;
+            store.write_receipt(&desync_receipt).unwrap();
+
+            execute_with_options_and_program(
+                &ctx,
+                &ResumeArgs {
+                    run_id: Some(live_run_id.to_string()),
+                    tmux: true,
+                    no_attach: true,
+                    ..Default::default()
+                },
+                &ResumeBranchOptions::default(),
+                fake_tmux.as_os_str(),
+            )
+            .unwrap();
+
+            let healed_no_attach = store.read_receipt(live_run_id).unwrap();
+            assert_eq!(healed_no_attach.status, RunStatus::Running);
+            assert!(healed_no_attach.seen);
+            let logged_no_attach = fs::read_to_string(&tmux_log).unwrap();
+            assert!(!logged_no_attach.contains("attach-session"));
+            assert!(!logged_no_attach.contains("switch-client"));
+        }
     }
 }
