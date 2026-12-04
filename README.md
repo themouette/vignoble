@@ -126,6 +126,7 @@ vignoble plugin status                              # Check installed agent plug
 
 ## Configuration & Development
 
+- **Common workflows & patterns:** [`docs/common-patterns.md`](docs/common-patterns.md)
 - **Configuration reference:** [`docs/config.md`](docs/config.md)
 - **Development, `-dev` / `-debug` binaries & releases:** [`docs/development.md`](docs/development.md)
 

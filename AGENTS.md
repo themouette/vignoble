@@ -17,6 +17,7 @@ When you add, change, or remove a CLI tool, subcommand, flag, environment variab
 4. **Changelog:**
    - Add an entry under `## [Unreleased]` (`### Added`, `### Changed`, `### Fixed`, or `### Removed`) in `CHANGELOG.md`.
    - Prefix each bullet with the affected tool name (for example, ``- `saisonnier`: ...`` or ``- `vignoble` / `cep`: ...``).
+   - Documentation-only PRs should not update `CHANGELOG.md`.
 5. **Web UI Assets (`vignoble ui`):**
    - `crates/vignoble/src/ui.rs` embeds `crates/vignoble/ui/dist/{index.html,app.css,app.js}` at compile time with `include_str!`.
    - When you change files under `crates/vignoble/ui/src/` or `crates/vignoble/ui/index.html`, rebuild `crates/vignoble/ui/dist/` before you run `cargo test` or commit.
