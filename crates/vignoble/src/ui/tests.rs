@@ -3055,4 +3055,89 @@ git commit -m "Worker commit"
         run_ok_json["state"]["recent"][0]["status"],
         json!("completed")
     );
+
+    // 4. Enqueue a task targeting `main` (which is checked out in the non-pooled main worktree `my-repo`):
+    //    verify `blocked_reason` is exposed on `GET /api/state` and surfaced in `message` on `/api/tick`,
+    //    `/api/tasks/:id/run-now`, and `/api/tasks/:id/unhold`, while keeping `hold: false` and `last_error: null`.
+    let (enq_main_code, enq_main_body) = http_call(
+        port,
+        "POST",
+        "/api/tasks",
+        Some("last-error-token"),
+        Some(&json!({
+            "title": "Blocked on main",
+            "prompt": "Attempt to run on main branch",
+            "branch": "main",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(enq_main_code, 200, "enqueue main failed: {}", enq_main_body);
+    let enq_main_json: Value = serde_json::from_str(&enq_main_body).unwrap();
+    let main_queued = &enq_main_json["state"]["queued"][0];
+    let main_task_id = main_queued["task_id"].as_str().unwrap().to_string();
+    let expected_reason = "branch 'main' is checked out in worktree 'my-repo' (main worktree)";
+    assert_eq!(main_queued["hold"], json!(false));
+    assert!(main_queued.get("last_error").is_none());
+    assert_eq!(main_queued["blocked_reason"], json!(expected_reason));
+
+    let (tick_blocked_code, tick_blocked_body) =
+        http_call(port, "POST", "/api/tick", Some("last-error-token"), None);
+    assert_eq!(tick_blocked_code, 200);
+    let tick_blocked_json: Value = serde_json::from_str(&tick_blocked_body).unwrap();
+    assert_eq!(
+        tick_blocked_json["message"],
+        json!(format!(
+            "Task {} could not start: {}",
+            main_task_id, expected_reason
+        ))
+    );
+    assert_eq!(
+        tick_blocked_json["state"]["queued"][0]["blocked_reason"],
+        json!(expected_reason)
+    );
+
+    let (run_blocked_code, run_blocked_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/run-now", main_task_id),
+        Some("last-error-token"),
+        None,
+    );
+    assert_eq!(run_blocked_code, 200);
+    let run_blocked_json: Value = serde_json::from_str(&run_blocked_body).unwrap();
+    assert_eq!(
+        run_blocked_json["message"],
+        json!(format!(
+            "Task {} could not start: {}",
+            main_task_id, expected_reason
+        ))
+    );
+    assert_eq!(run_blocked_json["state"]["queued"][0]["hold"], json!(false));
+    assert!(run_blocked_json["state"]["queued"][0]
+        .get("last_error")
+        .is_none());
+
+    let _ = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/hold", main_task_id),
+        Some("last-error-token"),
+        None,
+    );
+    let (unhold_blocked_code, unhold_blocked_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/tasks/{}/unhold", main_task_id),
+        Some("last-error-token"),
+        None,
+    );
+    assert_eq!(unhold_blocked_code, 200);
+    let unhold_blocked_json: Value = serde_json::from_str(&unhold_blocked_body).unwrap();
+    assert!(unhold_blocked_json["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!(
+            "Task {} could not start: {}",
+            main_task_id, expected_reason
+        )));
 }

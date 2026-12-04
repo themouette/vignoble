@@ -10374,7 +10374,13 @@ git commit -q -m "Complete $SAISONNIER_BRANCH"
         .assert()
         .success();
 
-    env.cmd().args(["tick", "--inline"]).assert().success();
+    env.cmd()
+        .args(["tick", "--inline"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "skipped: branch 'feat/occupied' is checked out in worktree 'merlot' (locked).",
+        ));
 
     // Task 3 claimed `syrah` and finished despite Task 1 and Task 2 ahead of it.
     let healthy_receipt = env
@@ -10406,10 +10412,32 @@ git commit -q -m "Complete $SAISONNIER_BRANCH"
         .arg("list")
         .assert()
         .success()
+        .stdout(predicate::str::contains(
+            "↳ waiting: branch 'feat/occupied' is checked out in worktree 'merlot' (locked)",
+        ))
         .stdout(predicate::str::contains("[needs fix]"))
         .stdout(predicate::str::contains(
             "Unknown profile 'missing-profile'",
         ));
+    env.cmd()
+        .args(["inspect", &task1.task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Blocked:     branch 'feat/occupied' is checked out in worktree 'merlot' (locked)",
+        ));
+    let inspect_task1_out = env
+        .cmd()
+        .args(["inspect", "--json", &task1.task_id])
+        .output()
+        .unwrap();
+    assert!(inspect_task1_out.status.success());
+    let inspect_task1_json: serde_json::Value =
+        serde_json::from_slice(&inspect_task1_out.stdout).unwrap();
+    assert_eq!(
+        inspect_task1_json["blocked_reason"],
+        "branch 'feat/occupied' is checked out in worktree 'merlot' (locked)"
+    );
     env.cmd()
         .args(["inspect", &poison_task_id])
         .assert()

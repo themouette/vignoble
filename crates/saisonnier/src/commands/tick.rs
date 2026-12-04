@@ -41,6 +41,24 @@ pub struct TickArgs {
     pub inline: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TickOutcome {
+    pub started_runs: Vec<String>,
+    pub skipped_tasks: Vec<(String, String)>,
+}
+
+fn record_skipped_collision(
+    outcome: &mut TickOutcome,
+    notified_skips: &mut HashSet<String>,
+    task_id: &str,
+    reason: String,
+) {
+    if notified_skips.insert(task_id.to_string()) {
+        eprintln!("Note: task '{}' skipped: {}.", task_id, reason);
+        outcome.skipped_tasks.push((task_id.to_string(), reason));
+    }
+}
+
 pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
     if let Some(ref parcelle_name) = args.parcelle {
         let mut forwarded = vec!["tick".to_string()];
@@ -54,7 +72,13 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
     }
 
+    execute_with_outcome(ctx, args).map(|_| ())
+}
+
+pub fn execute_with_outcome(ctx: &ExecutionContext, args: &TickArgs) -> Result<TickOutcome> {
     let inline = ExecutionContext::should_run_inline(args.inline);
+    let mut outcome = TickOutcome::default();
+    let mut notified_skips: HashSet<String> = HashSet::new();
 
     loop {
         let claimed_runs = {
@@ -90,38 +114,7 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
             let known_branches: Vec<Option<String>> = tasks
                 .iter()
                 .zip(parent_receipts.iter())
-                .map(|(task, parent)| {
-                    task.branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|b| !b.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            parent
-                                .as_ref()
-                                .map(|p| p.branch.trim().to_string())
-                                .filter(|b| !b.is_empty())
-                        })
-                        .or_else(|| {
-                            if !ctx.config.branch_template.contains("{run_id}") {
-                                let slug_source = task
-                                    .title
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or(&task.prompt);
-                                let rendered = render_branch_template(
-                                    &ctx.config.branch_template,
-                                    "",
-                                    slug_source,
-                                    &current_user(),
-                                );
-                                Some(avoid_git_ref_prefix_collision(&ctx.git, &rendered))
-                            } else {
-                                None
-                            }
-                        })
-                })
+                .map(|(task, parent)| resolve_known_task_branch(ctx, task, parent.as_ref()))
                 .collect();
 
             let mut affinity_ceps: Vec<Option<(WorktreeInfo, bool)>> = vec![None; tasks.len()];
@@ -192,6 +185,19 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                         &wt,
                         &active_branches,
                     ) {
+                        if let Some(reason) = describe_blocking_branch_collision(
+                            &ctx.git,
+                            &all_worktrees,
+                            branch,
+                            Some(&wt),
+                        ) {
+                            record_skipped_collision(
+                                &mut outcome,
+                                &mut notified_skips,
+                                &task.task_id,
+                                reason,
+                            );
+                        }
                         if from_pool {
                             return_cep_to_free_pool(&ctx.git, &mut free_ceps, wt);
                             for skipped in skipped_for_no_free_cep.drain(..).rev() {
@@ -239,6 +245,19 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                             })
                         });
                     let Some(pos) = preferred_pos else {
+                        if let Some(reason) = describe_blocking_branch_collision(
+                            &ctx.git,
+                            &all_worktrees,
+                            branch,
+                            None,
+                        ) {
+                            record_skipped_collision(
+                                &mut outcome,
+                                &mut notified_skips,
+                                &task.task_id,
+                                reason,
+                            );
+                        }
                         continue;
                     };
                     (free_ceps.remove(pos), true)
@@ -321,6 +340,8 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                     continue;
                 }
 
+                outcome.skipped_tasks.retain(|(id, _)| id != &task.task_id);
+                outcome.started_runs.push(claimed.receipt.run_id.clone());
                 active_branches.insert(claimed.receipt.branch.clone());
                 all_worktrees = list_worktrees(&ctx.git)?;
                 sync_free_ceps_with_worktrees(&mut free_ceps, &all_worktrees);
@@ -329,6 +350,24 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
                     break;
                 }
             }
+
+            if started.is_empty() {
+                for skipped_idx in skipped_for_no_free_cep {
+                    let task = &tasks[skipped_idx];
+                    let branch = known_branches[skipped_idx].as_deref();
+                    if let Some(reason) =
+                        describe_blocking_branch_collision(&ctx.git, &all_worktrees, branch, None)
+                    {
+                        record_skipped_collision(
+                            &mut outcome,
+                            &mut notified_skips,
+                            &task.task_id,
+                            reason,
+                        );
+                    }
+                }
+            }
+
             started
         };
 
@@ -355,7 +394,43 @@ pub fn execute(ctx: &ExecutionContext, args: &TickArgs) -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(outcome)
+}
+
+pub fn resolve_known_task_branch(
+    ctx: &ExecutionContext,
+    task: &QueuedTask,
+    parent_receipt: Option<&RunReceipt>,
+) -> Option<String> {
+    task.branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            parent_receipt
+                .map(|p| p.branch.trim().to_string())
+                .filter(|b| !b.is_empty())
+        })
+        .or_else(|| {
+            if !ctx.config.branch_template.contains("{run_id}") {
+                let slug_source = task
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(&task.prompt);
+                let rendered = render_branch_template(
+                    &ctx.config.branch_template,
+                    "",
+                    slug_source,
+                    &current_user(),
+                );
+                Some(avoid_git_ref_prefix_collision(&ctx.git, &rendered))
+            } else {
+                None
+            }
+        })
 }
 
 pub(crate) fn find_free_ceps(ctx: &ExecutionContext) -> Result<Vec<WorktreeInfo>> {
@@ -407,20 +482,90 @@ pub(crate) fn has_blocking_branch_collision(
     if reserved.contains(b) {
         return true;
     }
+    describe_blocking_branch_collision(git, worktrees, Some(b), Some(candidate_cep)).is_some()
+}
+
+pub fn describe_blocking_branch_collision(
+    git: &git_core::GitRunner,
+    worktrees: &[WorktreeInfo],
+    branch: Option<&str>,
+    candidate_cep: Option<&WorktreeInfo>,
+) -> Option<String> {
+    let b = branch?.trim();
+    if b.is_empty() {
+        return None;
+    }
     for wt in worktrees {
-        if wt.path == candidate_cep.path || wt.short_name == candidate_cep.short_name {
-            continue;
+        if let Some(candidate) = candidate_cep {
+            if wt.path == candidate.path || wt.short_name == candidate.short_name {
+                continue;
+            }
         }
         if wt.branch_name() != Some(b) {
             continue;
         }
-        let can_auto_detach =
-            !wt.is_main && wt.locked.is_none() && !is_worktree_dirty(git, &wt.path).unwrap_or(true);
-        if !can_auto_detach {
-            return true;
+        if wt.is_main {
+            let main_pooled = is_main_worktree_pooled(git);
+            if candidate_cep.is_none()
+                && main_pooled
+                && wt.locked.is_none()
+                && !is_worktree_dirty(git, &wt.path).unwrap_or(true)
+                && get_agent_marker(git, &wt.short_name).is_none()
+            {
+                continue;
+            }
+            let reason = if main_pooled && wt.locked.is_some() {
+                "locked"
+            } else if main_pooled && is_worktree_dirty(git, &wt.path).unwrap_or(true) {
+                "uncommitted changes"
+            } else {
+                "main worktree"
+            };
+            return Some(format!(
+                "branch '{}' is checked out in worktree '{}' ({})",
+                b, wt.short_name, reason
+            ));
+        }
+        if wt.locked.is_some() {
+            return Some(format!(
+                "branch '{}' is checked out in worktree '{}' (locked)",
+                b, wt.short_name
+            ));
+        }
+        if is_worktree_dirty(git, &wt.path).unwrap_or(true) {
+            return Some(format!(
+                "branch '{}' is checked out in worktree '{}' (uncommitted changes)",
+                b, wt.short_name
+            ));
         }
     }
-    false
+    None
+}
+
+pub fn describe_task_branch_collision(
+    ctx: &ExecutionContext,
+    task: &QueuedTask,
+    worktrees: &[WorktreeInfo],
+) -> Option<String> {
+    if task.hold
+        || task
+            .last_error
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    let parent = task
+        .continue_from
+        .as_deref()
+        .or(task.paused_from_run.as_deref())
+        .and_then(|id| ctx.store.read_receipt(id).ok());
+    let branch = resolve_known_task_branch(ctx, task, parent.as_ref())?;
+    let in_place_wt = parent
+        .as_ref()
+        .filter(|p| p.status != RunStatus::Running && !is_receipt_process_alive(p))
+        .and_then(|p| find_worktree_owned_by_run(worktrees, p));
+    describe_blocking_branch_collision(&ctx.git, worktrees, Some(&branch), in_place_wt)
 }
 
 fn hold_task_with_error(ctx: &ExecutionContext, task: &QueuedTask, err: &anyhow::Error) {
@@ -1078,7 +1223,7 @@ mod tests {
             ctx.store.write_task(task).unwrap();
         }
 
-        execute(
+        let outcome = execute_with_outcome(
             &ctx,
             &TickArgs {
                 inline: true,
@@ -1086,6 +1231,27 @@ mod tests {
             },
         )
         .unwrap();
+
+        assert_eq!(
+            outcome.skipped_tasks,
+            vec![
+                (
+                    t_locked.task_id.clone(),
+                    "branch 'feat/locked' is checked out in worktree 'merlot' (locked)".to_string(),
+                ),
+                (
+                    t_dirty.task_id.clone(),
+                    "branch 'feat/dirty' is checked out in worktree 'pinot' (uncommitted changes)"
+                        .to_string(),
+                ),
+                (
+                    t_main.task_id.clone(),
+                    "branch 'main' is checked out in worktree 'my-repo' (main worktree)"
+                        .to_string(),
+                ),
+            ]
+        );
+        assert_eq!(outcome.started_runs.len(), 1);
 
         for deferred_id in [&t_locked.task_id, &t_dirty.task_id, &t_main.task_id] {
             let task = ctx.store.find_task(deferred_id).unwrap().unwrap();

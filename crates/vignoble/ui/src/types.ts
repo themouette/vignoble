@@ -41,6 +41,7 @@ export interface QueuedTask {
   paused_stash_sha?: string | null;
   paused_from_run?: string | null;
   last_error?: string | null;
+  blocked_reason?: string | null;
   effective_profile: string | null;
   effective_model: string | null;
 }

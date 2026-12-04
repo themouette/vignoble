@@ -345,20 +345,46 @@ fn dispatch_local_api(
                 serde_json::from_slice(&req.body).unwrap_or_default()
             };
             let ctx = state.build_saisonnier_context()?;
+            let inline = body.inline || !tmux::is_tmux_program_available(tmux_bin);
             hold::execute_unhold(
                 &ctx,
                 &UnholdArgs {
                     targets: vec![(*task_id).to_string()],
                     filter: Vec::new(),
-                    no_tick: body.no_tick,
-                    inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
+                    no_tick: true,
+                    inline,
                     parcelle: None,
                 },
             )?;
+            let outcome = if !body.no_tick {
+                Some(tick::execute_with_outcome(
+                    &ctx,
+                    &TickArgs {
+                        model: None,
+                        parcelle: None,
+                        inline,
+                    },
+                )?)
+            } else {
+                None
+            };
+            let app_state = collect_app_state(&ctx, tmux_bin)?;
+            let message = match (!body.no_tick)
+                .then(|| find_task_skip_reason(task_id, outcome.as_ref(), &app_state))
+                .flatten()
+            {
+                Some((id, reason)) => {
+                    format!(
+                        "Unheld task {} (Task {} could not start: {})",
+                        id, id, reason
+                    )
+                }
+                None => format!("Unheld task {}", task_id),
+            };
             Ok(json!({
                 "ok": true,
-                "message": format!("Unheld task {}", task_id),
-                "state": collect_app_state(&ctx, tmux_bin)?,
+                "message": message,
+                "state": app_state,
             }))
         }
         ("DELETE", ["tasks", task_id]) => {
@@ -526,7 +552,7 @@ fn dispatch_local_api(
             };
             let model = validate_safe_token_opt("model", body.model)?;
             let ctx = state.build_saisonnier_context()?;
-            tick::execute(
+            let outcome = tick::execute_with_outcome(
                 &ctx,
                 &TickArgs {
                     model,
@@ -534,10 +560,12 @@ fn dispatch_local_api(
                     inline: body.inline || !tmux::is_tmux_program_available(tmux_bin),
                 },
             )?;
+            let app_state = collect_app_state(&ctx, tmux_bin)?;
+            let message = format_tick_message(&outcome, &app_state);
             Ok(json!({
                 "ok": true,
-                "message": "Triggered saisonnier tick",
-                "state": collect_app_state(&ctx, tmux_bin)?,
+                "message": message,
+                "state": app_state,
             }))
         }
         ("POST", ["worktrees"]) => {
@@ -917,7 +945,7 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
         task.task_id
     };
 
-    tick::execute(
+    let outcome = tick::execute_with_outcome(
         ctx,
         &TickArgs {
             model: None,
@@ -925,12 +953,91 @@ fn handle_run_task_now(ctx: &SaisonnierContext, task_id: &str, tmux_bin: &OsStr)
             inline: !tmux::is_tmux_program_available(tmux_bin),
         },
     )?;
+    let app_state = collect_app_state(ctx, tmux_bin)?;
+    let message = match find_task_skip_reason(&target_task_id, Some(&outcome), &app_state) {
+        Some((id, reason)) => format!("Task {} could not start: {}", id, reason),
+        None => format!("Triggered tick for task {}", target_task_id),
+    };
 
     Ok(json!({
         "ok": true,
-        "message": format!("Triggered tick for task {}", target_task_id),
-        "state": collect_app_state(ctx, tmux_bin)?,
+        "message": message,
+        "state": app_state,
     }))
+}
+
+fn find_task_skip_reason(
+    task_id: &str,
+    outcome: Option<&tick::TickOutcome>,
+    app_state: &super::state::AppStateResponse,
+) -> Option<(String, String)> {
+    if let Some(outcome) = outcome {
+        if let Some((id, reason)) = outcome
+            .skipped_tasks
+            .iter()
+            .find(|(id, _)| id == task_id || id.starts_with(task_id))
+        {
+            return Some((id.clone(), reason.clone()));
+        }
+    }
+    let matched_view = app_state
+        .queued
+        .iter()
+        .find(|v| v.task.task_id == task_id || v.task.task_id.starts_with(task_id))
+        .or_else(|| {
+            app_state
+                .active
+                .iter()
+                .chain(app_state.recent.iter())
+                .filter_map(|r| r.pending_task.as_ref())
+                .find(|v| v.task.task_id == task_id || v.task.task_id.starts_with(task_id))
+        })?;
+    if let Some(ref reason) = matched_view.blocked_reason {
+        return Some((matched_view.task.task_id.clone(), reason.clone()));
+    }
+    if let Some(ref err) = matched_view.task.last_error {
+        let trimmed = err.trim();
+        if !trimmed.is_empty() {
+            return Some((matched_view.task.task_id.clone(), trimmed.to_string()));
+        }
+    }
+    None
+}
+
+fn format_tick_message(
+    outcome: &tick::TickOutcome,
+    app_state: &super::state::AppStateResponse,
+) -> String {
+    let mut skipped_notes: Vec<String> = outcome
+        .skipped_tasks
+        .iter()
+        .map(|(id, reason)| format!("Task {} could not start: {}", id, reason))
+        .collect();
+    if skipped_notes.is_empty() {
+        for view in app_state.queued.iter().chain(
+            app_state
+                .active
+                .iter()
+                .chain(app_state.recent.iter())
+                .filter_map(|r| r.pending_task.as_ref()),
+        ) {
+            if !view.task.hold {
+                if let Some(ref reason) = view.blocked_reason {
+                    skipped_notes.push(format!(
+                        "Task {} could not start: {}",
+                        view.task.task_id, reason
+                    ));
+                }
+            }
+        }
+    }
+    if skipped_notes.is_empty() {
+        "Triggered saisonnier tick".to_string()
+    } else if outcome.started_runs.is_empty() {
+        skipped_notes.join("; ")
+    } else {
+        format!("Triggered saisonnier tick ({})", skipped_notes.join("; "))
+    }
 }
 
 fn handle_resume_run(
