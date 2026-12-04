@@ -751,6 +751,7 @@ fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
         format!(
             "#!/bin/sh\n\
              printf '%s\\n' \"$*\" >> \"{ssh_log}\"\n\
+             if [ -n \"${{FAKE_SSH_EXIT:-}}\" ]; then exit \"$FAKE_SSH_EXIT\"; fi\n\
              for last; do :; done\n\
              export HOME=\"{remote_home}\"\n\
              export PATH=\"{bin_dir}:$PATH\"\n\
@@ -813,6 +814,7 @@ fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
     let cd_stdout = String::from_utf8_lossy(&cd_eval.stdout);
     assert!(cd_stdout.trim().starts_with("ssh -t"));
     assert!(!cd_stdout.contains("BatchMode=yes"));
+    assert!(cd_stdout.contains("trap : INT;"));
     assert!(cd_stdout.contains("tmux -L"));
 
     // 4. `cep claim --shell-eval` emits a single-shot `ssh -t` command that safely quotes metacharacters in `-m`.
@@ -853,6 +855,23 @@ fn test_cep_parcelle_remote_ssh_relay_and_single_shot_interactive() {
         .success();
     let tmux_logged = fs::read_to_string(&tmux_log).unwrap();
     assert!(tmux_logged.contains("new-session -A -s api/merlot"));
+
+    // Interactive `cep cd` treats exit status 130 (Ctrl-C) as clean cancellation while failing on 255.
+    remote_cmd()
+        .env("FAKE_SSH_EXIT", "130")
+        .args(["cd", "devbox/api:syrah"])
+        .assert()
+        .success()
+        .stderr(predicate::str::is_empty());
+
+    remote_cmd()
+        .env("FAKE_SSH_EXIT", "255")
+        .args(["cd", "devbox/api:syrah"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Remote session on parcelle 'devbox/api' (user@devbox) exited with exit status: 255",
+        ));
 
     // 5. Non-interactive `cep claim --print-path` and `cep claim --no-cd`.
     let expected_syrah = canonical_remote_repo
