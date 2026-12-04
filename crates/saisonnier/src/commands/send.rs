@@ -229,15 +229,14 @@ pub fn execute_with_program(
         latest.ensure_initial_turn_recorded();
         let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
         let wt_path = crate::commands::resolve_receipt_worktree_path(ctx, &worktrees, &latest);
-        let head_sha = git_core::worktree::worktree_head_sha(&ctx.git, &wt_path).unwrap_or_else(
-            |_| {
+        let head_sha =
+            git_core::worktree::worktree_head_sha(&ctx.git, &wt_path).unwrap_or_else(|_| {
                 latest
                     .turns
                     .last()
                     .map(|t| t.start_sha.clone())
                     .unwrap_or_else(|| latest.start_sha.clone())
-            },
-        );
+            });
         let now = now_iso8601_utc();
         let prev_status = latest
             .active_turn_mut()
@@ -356,7 +355,7 @@ mod tests {
         let tmux_log = tmp.path().join("fake-tmux.log");
         let fake_tmux = tmp.path().join("fake-tmux.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$3\" = \"list-panes\" ]; then\n  printf '0\\tsaisonnier exec\\n'\nfi\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$3\" = \"list-panes\" ]; then\n  printf '0\\tsaisonnier exec\\n'\nelif [ \"$3\" = \"load-buffer\" ]; then\n  cat >/dev/null\nfi\nexit 0\n",
             tmux_log.display()
         );
         fs::write(&fake_tmux, script).unwrap();
@@ -408,5 +407,17 @@ mod tests {
         let logged = fs::read_to_string(&tmux_log).unwrap();
         assert!(logged.contains("load-buffer"));
         assert!(logged.contains("paste-buffer"));
+
+        let updated = store.read_receipt(run_id).unwrap();
+        assert_eq!(updated.turns.len(), 2);
+        assert_eq!(updated.turns[0].turn_id, run_id);
+        assert_eq!(updated.turns[0].status, RunStatus::Completed);
+        assert_eq!(updated.turns[1].kind, TurnKind::Send);
+        assert_eq!(updated.turns[1].status, RunStatus::Running);
+        assert_eq!(updated.prompt_file, updated.turns[1].prompt_file);
+        assert_eq!(
+            fs::read_to_string(&updated.prompt_file).unwrap(),
+            "Follow up prompt"
+        );
     }
 }

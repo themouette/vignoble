@@ -2826,7 +2826,33 @@ mod tests {
         assert_eq!(fs::read_to_string(&new_session_path).unwrap(), transcript);
         assert!(!tmp.path().join(".claude/projects").exists());
 
-        // Same source and destination path is a safe no-op.
+        // Same source and destination path preserves all JSONL lines when worktree is unchanged
+        // and rewrites old worktree paths in place when migrating to a new cep.
+        let syrah_wt_path = tmp.path().join("syrah");
+        fs::create_dir_all(&syrah_wt_path).unwrap();
+        fs::create_dir_all(&new_wt_path).unwrap();
+        let multi_line_transcript = format!(
+            concat!(
+                "{{\"type\":\"session\",\"id\":\"00000000-0000-4000-8000-000000000010\",\"cwd\":\"{syrah}\"}}\n",
+                "{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Inspect {syrah}/src/lib.rs\"}}}}\n",
+            ),
+            syrah = syrah_wt_path.display()
+        );
+        fs::write(&parent_session_path, &multi_line_transcript).unwrap();
+
+        copy_or_migrate_session_for_continuation_with_context(
+            &config,
+            &parent,
+            &parent_session_path,
+            &syrah_wt_path,
+            &expand_ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&parent_session_path).unwrap(),
+            multi_line_transcript
+        );
+
         copy_or_migrate_session_for_continuation_with_context(
             &config,
             &parent,
@@ -2837,7 +2863,13 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read_to_string(&parent_session_path).unwrap(),
-            transcript
+            format!(
+                concat!(
+                    "{{\"type\":\"session\",\"id\":\"00000000-0000-4000-8000-000000000010\",\"cwd\":\"{merlot}\"}}\n",
+                    "{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Inspect {merlot}/src/lib.rs\"}}}}\n",
+                ),
+                merlot = new_wt_path.display()
+            )
         );
     }
 

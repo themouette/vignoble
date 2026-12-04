@@ -1259,7 +1259,9 @@ fn reconcile_released_receipt_branch(
         receipt.status = RunStatus::Completed;
         if let Some(turn) = receipt.active_turn_mut() {
             turn.end_sha = Some(branch_sha);
-            if turn.status == RunStatus::Dirty && turn.end_sha.as_deref() != Some(turn.start_sha.as_str()) {
+            if turn.status == RunStatus::Dirty
+                && turn.end_sha.as_deref() != Some(turn.start_sha.as_str())
+            {
                 turn.status = RunStatus::Completed;
             }
         }
@@ -2544,5 +2546,52 @@ mod tests {
             Some("saisonnier:keep:20261202-010001-keep (feat/cancelled-keep)")
         );
         assert!(is_worktree_dirty(&git, &merlot_dir).unwrap());
+    }
+
+    #[test]
+    fn test_is_same_session_continuation_and_resolve_same_session_parent() {
+        let parent = RunReceipt::sample_for_test(
+            "20261204-0001-parent",
+            "syrah",
+            "feat/same-branch",
+            RunStatus::Completed,
+        );
+        let other = RunReceipt::sample_for_test(
+            "20261204-0002-other",
+            "merlot",
+            "feat/other-branch",
+            RunStatus::Completed,
+        );
+        let receipts = vec![parent.clone(), other];
+
+        let mut same_implicit = QueuedTask::sample_for_test("20261204-0003-t1", "Follow up");
+        same_implicit.continue_from = Some(parent.run_id.clone());
+        assert!(is_same_session_continuation(&same_implicit, &parent));
+        assert_eq!(
+            resolve_same_session_parent(&same_implicit, &receipts),
+            Some(&parent)
+        );
+
+        let mut same_explicit = same_implicit.clone();
+        same_explicit.branch = Some("  feat/same-branch  ".to_string());
+        assert!(is_same_session_continuation(&same_explicit, &parent));
+        assert_eq!(
+            resolve_same_session_parent(&same_explicit, &receipts),
+            Some(&parent)
+        );
+
+        let mut same_paused = QueuedTask::sample_for_test("20261204-0004-t2", "Resume paused");
+        same_paused.paused_from_run = Some(parent.run_id.clone());
+        same_paused.branch = Some(String::new());
+        assert!(is_same_session_continuation(&same_paused, &parent));
+
+        let mut cross_branch = same_implicit.clone();
+        cross_branch.branch = Some("feat/forked-branch".to_string());
+        assert!(!is_same_session_continuation(&cross_branch, &parent));
+        assert_eq!(resolve_same_session_parent(&cross_branch, &receipts), None);
+
+        let unrelated = QueuedTask::sample_for_test("20261204-0005-t3", "New task");
+        assert!(!is_same_session_continuation(&unrelated, &parent));
+        assert_eq!(resolve_same_session_parent(&unrelated, &receipts), None);
     }
 }

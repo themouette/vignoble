@@ -1178,7 +1178,7 @@ mod tests {
             RunStatus::Completed,
         );
         parent_receipt.base = Some("main".to_string());
-        parent_receipt.start_sha = base_sha;
+        parent_receipt.start_sha = base_sha.clone();
         parent_receipt.end_sha = Some(end_sha.clone());
         ctx.store.write_receipt(&parent_receipt).unwrap();
 
@@ -1196,8 +1196,12 @@ mod tests {
             .find(|wt| wt.short_name == "syrah")
             .unwrap();
         let claimed = claim_and_prepare_task(&ctx, &cont_task, &syrah_wt, true, None).unwrap();
+        assert_eq!(claimed.receipt.run_id, parent_id);
         assert_eq!(claimed.receipt.branch, "feat/cont");
-        assert_eq!(claimed.receipt.start_sha, end_sha);
+        assert_eq!(claimed.receipt.start_sha, base_sha);
+        assert_eq!(claimed.receipt.turns.len(), 2);
+        assert_eq!(claimed.receipt.turns[0].start_sha, base_sha);
+        assert_eq!(claimed.receipt.turns[1].start_sha, end_sha);
         assert_eq!(ctx.git.git(&["rev-parse", "feat/cont"]).unwrap(), end_sha);
     }
 
@@ -1373,6 +1377,8 @@ mod tests {
             "feat/in-place",
             RunStatus::Dirty,
         );
+        ctx.store.write_prompt(parent_id, "Parent prompt").unwrap();
+        fs::write(ctx.store.log_path(parent_id), "Parent log\n").unwrap();
         ctx.store.write_receipt(&parent_receipt).unwrap();
 
         let task = QueuedTask {
@@ -1389,6 +1395,10 @@ mod tests {
             .unwrap();
         let claimed = claim_and_prepare_task(&ctx, &task, &syrah_wt, true, None).unwrap();
         assert!(!claimed.applied_stash);
+        assert_eq!(claimed.receipt.run_id, parent_id);
+        assert_eq!(claimed.receipt.turns.len(), 2);
+        assert!(ctx.store.prompt_path(&claimed.turn_id).is_file());
+        fs::write(ctx.store.log_path(&claimed.turn_id), "Turn 2 partial log\n").unwrap();
         assert_eq!(
             claimed.prior_lock.as_deref(),
             Some(prior_lock_reason.as_str())
@@ -1422,10 +1432,11 @@ mod tests {
             get_agent_marker(&ctx.git, "syrah").as_deref(),
             Some(AGENT_WARNING_SYMBOL)
         );
-        assert!(ctx
-            .store
-            .find_receipt(&claimed.receipt.run_id)
-            .unwrap()
-            .is_none());
+        let restored = ctx.store.read_receipt(parent_id).unwrap();
+        assert_eq!(restored, parent_receipt);
+        assert!(ctx.store.prompt_path(parent_id).is_file());
+        assert!(ctx.store.log_path(parent_id).is_file());
+        assert!(!ctx.store.prompt_path(&claimed.turn_id).exists());
+        assert!(!ctx.store.log_path(&claimed.turn_id).exists());
     }
 }

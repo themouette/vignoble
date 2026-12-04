@@ -883,7 +883,7 @@ git commit -m "Labeled worker commit"
         })
     );
 
-    // 6. Execute tick inline for the follow-up task and verify its session file continues the parent session.
+    // 6. Execute tick inline for the same-branch follow-up task and verify it reopens the parent run in place.
     let (fu_tick_code, fu_tick_body) = http_call(
         port,
         "POST",
@@ -894,28 +894,74 @@ git commit -m "Labeled worker commit"
     assert_eq!(fu_tick_code, 200, "followup tick failed: {}", fu_tick_body);
     let fu_tick_json: Value = serde_json::from_str(&fu_tick_body).unwrap();
     let recent_runs = fu_tick_json["state"]["recent"].as_array().unwrap();
-    assert_eq!(recent_runs.len(), 2);
-    let child_run = recent_runs
+    assert_eq!(recent_runs.len(), 1);
+    let parent_run = &recent_runs[0];
+    assert_eq!(parent_run["run_id"], json!(run_id));
+    assert_eq!(parent_run["turns"].as_array().unwrap().len(), 2);
+
+    let parent_session_path = PathBuf::from(parent_run["session_path"].as_str().unwrap());
+    let parent_session = fs::read_to_string(&parent_session_path).unwrap();
+    assert_eq!(parent_session.lines().count(), 3);
+    assert!(parent_session.contains("Handled: Build auth feature"));
+    assert!(parent_session.contains("Handled: Add OAuth PKCE test coverage"));
+
+    // Cross-branch continuation forks a new run ID seeded from the parent session.
+    let (fork_enq_code, fork_enq_body) = http_call(
+        port,
+        "POST",
+        &format!("/api/runs/{}/resume", run_id),
+        Some("label-test-token"),
+        Some(&json!({
+            "mode": "followup",
+            "follow_up_prompt": "Fork OAuth onto mobile branch",
+            "no_tick": true
+        })),
+    );
+    assert_eq!(
+        fork_enq_code, 200,
+        "cross-branch followup enqueue failed: {}",
+        fork_enq_body
+    );
+    let fork_enq_json: Value = serde_json::from_str(&fork_enq_body).unwrap();
+    let fork_task_id = fork_enq_json["state"]["queued"][0]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (fork_patch_code, fork_patch_body) = http_call(
+        port,
+        "PATCH",
+        &format!("/api/tasks/{}", fork_task_id),
+        Some("label-test-token"),
+        Some(&json!({ "branch": "feat/auth-mobile" })),
+    );
+    assert_eq!(
+        fork_patch_code, 200,
+        "cross-branch task patch failed: {}",
+        fork_patch_body
+    );
+    let (fork_code, fork_body) = http_call(
+        port,
+        "POST",
+        "/api/tick",
+        Some("label-test-token"),
+        Some(&json!({ "inline": true })),
+    );
+    assert_eq!(fork_code, 200, "cross-branch fork failed: {}", fork_body);
+    let fork_json: Value = serde_json::from_str(&fork_body).unwrap();
+    let fork_recent = fork_json["state"]["recent"].as_array().unwrap();
+    assert_eq!(fork_recent.len(), 2);
+    let child_run = fork_recent
         .iter()
         .find(|r| r["run_id"].as_str() != Some(run_id.as_str()))
         .unwrap();
-    let parent_run = recent_runs
-        .iter()
-        .find(|r| r["run_id"].as_str() == Some(run_id.as_str()))
-        .unwrap();
     assert_eq!(child_run["continue_from"], json!(run_id));
     assert_eq!(child_run["session_id"], parent_run["session_id"]);
-
-    let parent_session_path = PathBuf::from(parent_run["session_path"].as_str().unwrap());
+    assert_eq!(child_run["turns"].as_array().unwrap().len(), 1);
     let child_session_path = PathBuf::from(child_run["session_path"].as_str().unwrap());
-    let parent_session = fs::read_to_string(&parent_session_path).unwrap();
     let child_session = fs::read_to_string(&child_session_path).unwrap();
-    assert_eq!(parent_session.lines().count(), 2);
-    assert!(parent_session.contains("Handled: Build auth feature"));
-    assert!(!parent_session.contains("Handled: Add OAuth PKCE test coverage"));
-    assert_eq!(child_session.lines().count(), 3);
+    assert_eq!(child_session.lines().count(), 4);
     assert!(child_session.starts_with(&parent_session));
-    assert!(child_session.contains("Handled: Add OAuth PKCE test coverage"));
+    assert!(child_session.contains("Handled: Fork OAuth onto mobile branch"));
     let child_run_id = child_run["run_id"].as_str().unwrap().to_string();
 
     // 7. Clean finished runs by label filter and run ID.
@@ -2231,6 +2277,7 @@ fn make_test_receipt(
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     }
 }
 

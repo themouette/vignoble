@@ -1463,6 +1463,62 @@ mod tests {
                 "[Note: This session was paused in worktree 'syrah' and resumed in worktree 'merlot' (/tmp/wt/merlot) on branch 'feat/paused-work'. Use relative paths or '/tmp/wt/merlot' for file operations.]"
             )
         );
+
+        // 4. In-place multi-turn session (`receipt.continue_from.is_none()` and `receipt.turns.len() >= 2`)
+        //    inspects `receipt.turns[len - 2]` for paused status, prompt file, and worktree relocation.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let turn1_prompt = tmp.path().join("turn1.prompt.md");
+        let turn2_prompt = tmp.path().join("turn2.prompt.md");
+        fs::write(&turn1_prompt, "Original long task specification\n").unwrap();
+        fs::write(&turn2_prompt, "Original long task specification\n").unwrap();
+
+        let mut in_place = RunReceipt::sample_for_test(
+            "20261201-0001-inplace",
+            "syrah",
+            "feat/paused-work",
+            RunStatus::Paused,
+        );
+        in_place.prompt_file = turn1_prompt;
+        in_place.ensure_initial_turn_recorded();
+        in_place.turns.push(crate::store::RunTurn {
+            turn_id: "20261201-0002-turn2".to_string(),
+            task_id: "20261201-0002-task".to_string(),
+            kind: crate::store::TurnKind::Run,
+            cep: "merlot".to_string(),
+            model: None,
+            prompt_file: turn2_prompt.clone(),
+            log_path: tmp.path().join("turn2.log"),
+            start_sha: in_place.start_sha.clone(),
+            end_sha: None,
+            started_at: "2026-12-01T00:02:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        in_place.cep = "merlot".to_string();
+        in_place.prompt_file = turn2_prompt;
+        in_place.status = RunStatus::Running;
+
+        assert_eq!(
+            resolve_continue_from_env(&in_place, true),
+            Some(in_place.run_id.as_str())
+        );
+        let in_place_relocated = build_execution_prompt(
+            "Original long task specification",
+            false,
+            true,
+            &in_place,
+            None,
+            Path::new("/tmp/wt/merlot"),
+        );
+        assert_eq!(
+            in_place_relocated,
+            concat!(
+                "Continue working on the task from where this session was paused.\n\n",
+                "[Note: This session was paused in worktree 'syrah' and resumed in worktree 'merlot' (/tmp/wt/merlot) on branch 'feat/paused-work'. Use relative paths or '/tmp/wt/merlot' for file operations.]"
+            )
+        );
     }
 
     #[test]

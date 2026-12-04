@@ -575,6 +575,7 @@ echo "line 4"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&unowned_crashed_receipt).unwrap();
     env.cmd().args(["list"]).assert().success();
@@ -628,6 +629,7 @@ echo "line 4"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&crashed_receipt).unwrap();
 
@@ -691,6 +693,7 @@ echo "line 4"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&clean_crashed_receipt).unwrap();
 
@@ -752,6 +755,7 @@ echo "line 4"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1317,6 +1321,7 @@ exit 0
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&missing_cep_receipt).unwrap();
 
@@ -1478,6 +1483,7 @@ resume = "true"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -1537,6 +1543,7 @@ resume = "true"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&unowned_receipt).unwrap();
 
@@ -1633,6 +1640,7 @@ resume = "true"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -1713,6 +1721,7 @@ resume = "true"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&session_receipt).unwrap();
 
@@ -1825,6 +1834,7 @@ resume = "true"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&claude_receipt).unwrap();
     let crash_waiter = std::thread::spawn(move || {
@@ -3090,6 +3100,7 @@ git commit -m "Commit from queued task after resume auto-release"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&crashed_resume_receipt).unwrap();
 
@@ -3317,6 +3328,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&other_receipt).unwrap();
 
@@ -3397,6 +3409,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&inspect_crash_receipt).unwrap();
 
@@ -3440,6 +3453,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&cancel_crash_receipt).unwrap();
 
@@ -3495,6 +3509,7 @@ resume = "printf '%s|%s|%s\n' \"$SAISONNIER_RUN_ID\" \"$SAISONNIER_CEP\" \"$SAIS
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&cancel_cep_receipt).unwrap();
 
@@ -3613,6 +3628,7 @@ exit 0
                 pr_urls: Vec::new(),
                 pause_requested: false,
                 paused_stash_sha: None,
+                turns: Vec::new(),
             })
             .unwrap();
     }
@@ -3803,6 +3819,7 @@ exit 0
                 pr_urls: Vec::new(),
                 pause_requested: false,
                 paused_stash_sha: None,
+                turns: Vec::new(),
             })
             .unwrap();
 
@@ -4168,8 +4185,16 @@ git commit -m "Resume print run"
         .args(["resume", "--tmux", &print_run.run_id])
         .assert()
         .success();
+    let resumed_print_run = env.store().read_receipt(&print_run.run_id).unwrap();
+    assert_eq!(resumed_print_run.turns.len(), 2);
     assert_eq!(
         fs::read_to_string(&print_run.log_path).unwrap().trim(),
+        "from print run"
+    );
+    assert_eq!(
+        fs::read_to_string(&resumed_print_run.log_path)
+            .unwrap()
+            .trim(),
         "from print run\n\n--- Resumed session ---\nInteractive agent line 1\nUnwrapped long line 2 from capture-pane"
     );
 
@@ -4217,6 +4242,7 @@ git commit -m "Resume print run"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&live_receipt).unwrap();
 
@@ -4406,6 +4432,7 @@ git commit -m "Resume print run"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&follow_receipt).unwrap();
 
@@ -4641,6 +4668,7 @@ path = "/work/repo"
                 pr_urls: Vec::new(),
                 pause_requested: false,
                 paused_stash_sha: None,
+                turns: Vec::new(),
             })
             .unwrap();
     }
@@ -5101,9 +5129,9 @@ git commit -m "Step: $SAISONNIER_PROMPT"
         )));
 
     // 3. Run `saisonnier tick` with both `merlot` and `syrah` free:
-    //    verify `tick` prefers `syrah`, copies `parent_receipt.session_path` into the new run's
-    //    `session_path` before launching the worker, preserves `session_id`, and leaves the parent
-    //    session file untouched.
+    //    verify `tick` prefers `syrah`, reopens `parent_receipt` in place for a same-branch
+    //    continuation, appends Turn 2, preserves `session_id` and `start_sha`, and appends
+    //    directly to `parent_receipt.session_path`.
     env.cmd()
         .env("SAISONNIER_RUNNER", "inline")
         .args(["tick"])
@@ -5111,31 +5139,68 @@ git commit -m "Step: $SAISONNIER_PROMPT"
         .success();
 
     let receipts = env.store().list_receipts().unwrap();
-    assert_eq!(receipts.len(), 2);
-    let child_receipt = receipts
+    assert_eq!(receipts.len(), 1);
+    let reopened_receipt = &receipts[0];
+    assert_eq!(reopened_receipt.run_id, parent_receipt.run_id);
+    assert_eq!(reopened_receipt.status, RunStatus::Completed);
+    assert_eq!(reopened_receipt.cep, "syrah");
+    assert_eq!(reopened_receipt.start_sha, parent_receipt.start_sha);
+    assert_eq!(reopened_receipt.continue_from, None);
+    assert_eq!(reopened_receipt.session_id, parent_receipt.session_id);
+    assert_eq!(reopened_receipt.turns.len(), 2);
+    assert_eq!(
+        reopened_receipt.summary.as_deref(),
+        Some("Done: Second turn (prior_lines=3)")
+    );
+
+    let reopened_session_raw = fs::read_to_string(&reopened_receipt.session_path).unwrap();
+    assert_eq!(reopened_session_raw.lines().count(), 5);
+    assert!(reopened_session_raw.starts_with(&parent_session_snapshot));
+    assert!(reopened_session_raw.contains("Second turn (prior_lines=3)"));
+
+    // 4. Cross-branch continuation (`-c <run_id> -b <new-branch>`) forks a new `run_id`,
+    //    copies `reopened_receipt.session_path` into the forked run's `session_path`,
+    //    preserves `session_id`, and leaves the parent session file untouched.
+    env.cmd()
+        .env("SAISONNIER_RUNNER", "inline")
+        .args([
+            "enqueue",
+            "--continue-from",
+            &parent_receipt.run_id,
+            "-b",
+            "feat/forked-session",
+            "Third turn on forked branch",
+        ])
+        .assert()
+        .success();
+
+    let forked_receipts = env.store().list_receipts().unwrap();
+    assert_eq!(forked_receipts.len(), 2);
+    let child_receipt = forked_receipts
         .into_iter()
         .find(|r| r.run_id != parent_receipt.run_id)
         .unwrap();
     assert_eq!(child_receipt.status, RunStatus::Completed);
-    assert_eq!(child_receipt.cep, "syrah");
+    assert_eq!(child_receipt.branch, "feat/forked-session");
     assert_eq!(
         child_receipt.continue_from.as_deref(),
         Some(parent_receipt.run_id.as_str())
     );
     assert_eq!(child_receipt.session_id, parent_receipt.session_id);
+    assert_eq!(child_receipt.turns.len(), 1);
     assert_eq!(
         child_receipt.summary.as_deref(),
-        Some("Done: Second turn (prior_lines=3)")
+        Some("Done: Third turn on forked branch (prior_lines=5)")
     );
 
     let child_session_raw = fs::read_to_string(&child_receipt.session_path).unwrap();
-    assert_eq!(child_session_raw.lines().count(), 5);
-    assert!(child_session_raw.starts_with(&parent_session_snapshot));
-    assert!(child_session_raw.contains("Second turn (prior_lines=3)"));
+    assert_eq!(child_session_raw.lines().count(), 7);
+    assert!(child_session_raw.starts_with(&reopened_session_raw));
+    assert!(child_session_raw.contains("Third turn on forked branch (prior_lines=5)"));
     assert_eq!(
         fs::read_to_string(&parent_receipt.session_path).unwrap(),
-        parent_session_snapshot,
-        "parent session file must remain an untouched snapshot of the parent run"
+        reopened_session_raw,
+        "parent session file must remain untouched when forking onto a new branch"
     );
 
     env.cmd()
@@ -5526,6 +5591,7 @@ git commit -m "Commit for $SAISONNIER_BRANCH"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&active_receipt).unwrap();
 
@@ -6144,6 +6210,7 @@ git commit -m "Recover $SAISONNIER_RUN_ID"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store()
         .write_prompt(&crashed_run_id, "Run step 1 before crash")
@@ -6344,6 +6411,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&list_crash_receipt).unwrap();
 
@@ -6435,6 +6503,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&clean_crash_receipt).unwrap();
 
@@ -6680,6 +6749,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&no_changes_receipt).unwrap();
 
@@ -6738,6 +6808,7 @@ git commit -m "Complete $SAISONNIER_BRANCH"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&completed_receipt).unwrap();
 
@@ -6950,21 +7021,17 @@ git commit -m "Commit from $SAISONNIER_RUN_ID"
     env.cmd().args(["tick", "--inline"]).assert().success();
 
     let r1_after = env.store().read_receipt(&r1.run_id).unwrap();
-    assert_eq!(r1_after.status, RunStatus::NoChanges);
+    assert_eq!(r1_after.status, RunStatus::Completed);
+    assert_eq!(r1_after.start_sha, r1.start_sha);
+    assert_ne!(r1_after.end_sha, Some(r1.start_sha.clone()));
+    assert_eq!(r1_after.turns.len(), 2);
+    assert_eq!(r1_after.turns[0].status, RunStatus::NoChanges);
     assert_eq!(
-        r1_after.end_sha.as_deref(),
+        r1_after.turns[0].end_sha.as_deref(),
         Some(r1.start_sha.as_str()),
-        "r1 end_sha must not be overwritten by follow-up commits on the same branch"
+        "Turn 1 end_sha must not be overwritten by follow-up commits on the same branch"
     );
-
-    let r2 = env
-        .store()
-        .find_receipt_by_branch("feat/shared")
-        .unwrap()
-        .unwrap();
-    assert_ne!(r2.run_id, r1.run_id);
-    assert_eq!(r2.status, RunStatus::Completed);
-    assert_ne!(r2.end_sha, Some(r1.start_sha));
+    assert_eq!(r1_after.turns[1].status, RunStatus::Completed);
 
     let events: Vec<String> = fs::read_to_string(&hooks_log)
         .unwrap()
@@ -6973,7 +7040,10 @@ git commit -m "Commit from $SAISONNIER_RUN_ID"
         .collect();
     assert_eq!(
         events,
-        vec![format!("on_completed:{}:feat/shared:completed", r2.run_id)]
+        vec![format!(
+            "on_completed:{}:feat/shared:completed",
+            r1_after.run_id
+        )]
     );
 }
 
@@ -7357,6 +7427,7 @@ exit 0
             pr_urls: Vec::new(),
             pause_requested: false,
             paused_stash_sha: None,
+            turns: Vec::new(),
         })
         .unwrap();
 
@@ -7440,6 +7511,7 @@ exit 0
             pr_urls: Vec::new(),
             pause_requested: false,
             paused_stash_sha: None,
+            turns: Vec::new(),
         })
         .unwrap();
 
@@ -7497,6 +7569,7 @@ exit 0
             pr_urls: Vec::new(),
             pause_requested: false,
             paused_stash_sha: None,
+            turns: Vec::new(),
         })
         .unwrap();
 
@@ -7611,6 +7684,7 @@ exit 0
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&oneshot_receipt).unwrap();
 
@@ -8143,6 +8217,7 @@ resume = "echo resumed"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&live_attn_receipt).unwrap();
 
@@ -8387,6 +8462,7 @@ fn test_complete_labels_discovers_task_and_receipt_labels_and_handles_parcelles_
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&receipt).unwrap();
 
@@ -8724,21 +8800,15 @@ fi
         .git()
         .git(&["rev-parse", "--verify", "--quiet", &paused_ref])
         .is_err());
-    let reloaded_parent = env.store().read_receipt(&paused_receipt.run_id).unwrap();
-    assert_eq!(reloaded_parent.status, RunStatus::Paused);
-    assert_eq!(reloaded_parent.paused_stash_sha, None);
-
-    let final_receipts = env.store().list_receipts().unwrap();
-    let resumed_receipt = final_receipts
-        .iter()
-        .find(|r| r.branch == "feat/paused-work" && r.run_id != paused_receipt.run_id)
-        .expect("resumed receipt must exist");
+    let resumed_receipt = env.store().read_receipt(&paused_receipt.run_id).unwrap();
     assert_eq!(resumed_receipt.status, RunStatus::Completed);
+    assert_eq!(resumed_receipt.paused_stash_sha, None);
     assert_eq!(resumed_receipt.cep, "merlot");
-    assert_eq!(
-        resumed_receipt.continue_from.as_deref(),
-        Some(paused_receipt.run_id.as_str())
-    );
+    assert_eq!(resumed_receipt.turns.len(), 2);
+    assert_eq!(resumed_receipt.turns[0].status, RunStatus::Paused);
+    assert_eq!(resumed_receipt.turns[0].cep, "syrah");
+    assert_eq!(resumed_receipt.turns[1].status, RunStatus::Completed);
+    assert_eq!(resumed_receipt.turns[1].cep, "merlot");
 
     let recorded_prompt = fs::read_to_string(&resumed_prompt_log).unwrap();
     assert!(recorded_prompt
@@ -9082,14 +9152,14 @@ fi
     let receipts = env.store().list_receipts().unwrap();
     let child_receipt = receipts
         .iter()
-        .find(|r| r.branch == "feat/in-place-handoff" && r.run_id != parent_receipt.run_id)
+        .find(|r| r.branch == "feat/in-place-handoff")
         .expect("continuation receipt must exist");
+    assert_eq!(child_receipt.run_id, parent_receipt.run_id);
     assert_eq!(child_receipt.status, RunStatus::Completed);
     assert_eq!(child_receipt.cep, "syrah");
-    assert_eq!(
-        child_receipt.continue_from.as_deref(),
-        Some(parent_receipt.run_id.as_str())
-    );
+    assert_eq!(child_receipt.turns.len(), 2);
+    assert_eq!(child_receipt.turns[0].status, RunStatus::Failed);
+    assert_eq!(child_receipt.turns[1].status, RunStatus::Completed);
 
     let unrelated_receipt = receipts
         .iter()
@@ -9215,12 +9285,11 @@ fi
         .find_receipt_by_branch("feat/failed-dirty")
         .unwrap()
         .unwrap();
-    assert_ne!(cont_receipt.run_id, failed_receipt.run_id);
+    assert_eq!(cont_receipt.run_id, failed_receipt.run_id);
     assert_eq!(cont_receipt.status, RunStatus::Completed);
-    assert_eq!(
-        cont_receipt.continue_from.as_deref(),
-        Some(failed_receipt.run_id.as_str())
-    );
+    assert_eq!(cont_receipt.turns.len(), 2);
+    assert_eq!(cont_receipt.turns[0].status, RunStatus::Failed);
+    assert_eq!(cont_receipt.turns[1].status, RunStatus::Completed);
     assert_eq!(
         cont_receipt.labels.values_of("feature"),
         Some(&["recovery".to_string()][..])
@@ -9305,11 +9374,20 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
 
     let outcome_json: Value =
         serde_json::from_slice(&send_out).expect("send --wait --json output must be valid JSON");
+    assert_eq!(outcome_json["run_id"], json!(first_run.run_id));
     assert_eq!(outcome_json["state"], json!("completed"));
     assert_eq!(outcome_json["branch"], json!("feat/send-cont"));
     assert_eq!(outcome_json["title"], json!("Initial feature title"));
-    assert_eq!(outcome_json["continue_from"], json!(first_run.run_id));
+    assert_eq!(outcome_json["continue_from"], json!(null));
     assert_eq!(outcome_json["labels"]["feature"], json!(["send-cont"]));
+    assert_eq!(
+        env.store()
+            .read_receipt(&first_run.run_id)
+            .unwrap()
+            .turns
+            .len(),
+        2
+    );
     assert!(env.store().list_tasks().unwrap().is_empty());
 
     // 3. Check that a live inline run without a tmux session rejects `saisonnier send`.
@@ -9344,6 +9422,7 @@ git commit -q -m "Turn: $SAISONNIER_PROMPT"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&live_inline_receipt).unwrap();
 
@@ -9414,6 +9493,7 @@ fn test_reconcile_released_receipt_branch_preserves_dirty_status_when_paused_sta
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&receipt).unwrap();
 
@@ -9637,7 +9717,8 @@ git commit -q -m "Run on $SAISONNIER_CEP"
         .find_receipt_by_branch("feat/parent-affinity")
         .unwrap()
         .unwrap();
-    assert_ne!(cont_receipt.run_id, parent_receipt.run_id);
+    assert_eq!(cont_receipt.run_id, parent_receipt.run_id);
+    assert_eq!(cont_receipt.turns.len(), 2);
     assert_eq!(cont_receipt.status, RunStatus::Completed);
     assert_eq!(cont_receipt.cep, parent_cep);
 }
@@ -9700,6 +9781,7 @@ git commit -q -m "Finish in-place handoff on syrah"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&parent_receipt).unwrap();
 
@@ -9779,7 +9861,8 @@ git commit -q -m "Finish in-place handoff on syrah"
         .find_receipt_by_branch("feat/in-place-only")
         .unwrap()
         .unwrap();
-    assert_ne!(cont_receipt.run_id, parent_id);
+    assert_eq!(cont_receipt.run_id, parent_id);
+    assert_eq!(cont_receipt.turns.len(), 2);
     assert_eq!(cont_receipt.status, RunStatus::Completed);
     assert_eq!(cont_receipt.cep, "syrah");
 
@@ -9906,6 +9989,7 @@ git commit -m "Commit after default cancel"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&keep_receipt).unwrap();
 
@@ -10223,6 +10307,7 @@ git commit -q -m "Commit restored paused work"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: Some(stash_sha.clone()),
+        turns: Vec::new(),
     };
     env.store().write_receipt(&parent_receipt).unwrap();
 
@@ -10299,14 +10384,9 @@ git commit -q -m "Commit restored paused work"
         .success();
 
     assert!(env.store().find_task(&cont_task_id).unwrap().is_none());
-    let running_cont = env
-        .store()
-        .list_receipts()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.run_id != parent_id)
-        .unwrap();
+    let running_cont = env.store().read_receipt(&parent_id).unwrap();
     assert_eq!(running_cont.status, RunStatus::Running);
+    assert_eq!(running_cont.turns.len(), 2);
     assert!(fake_tmux.is_session_registered(&running_cont.tmux_session));
 
     env.cmd_with_tmux(&fake_tmux)
@@ -10536,8 +10616,9 @@ fi
 
     assert!(env.store().list_tasks().unwrap().is_empty());
     let receipts = env.store().list_receipts().unwrap();
-    assert_eq!(receipts.len(), 2);
-    assert!(receipts.iter().all(|r| r.status == RunStatus::Completed));
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].status, RunStatus::Completed);
+    assert_eq!(receipts[0].turns.len(), 2);
     assert_eq!(
         env.git()
             .git(&["show", "feat/hook-followup:hook-dirty.txt"])
@@ -10721,7 +10802,7 @@ git commit -q -m "Resume turn"
         .find_receipt_by_branch("feat/scenario-e")
         .unwrap()
         .unwrap();
-    assert_ne!(send_receipt.run_id, initial_receipt.run_id);
+    assert_eq!(send_receipt.run_id, initial_receipt.run_id);
     assert_eq!(send_receipt.status, RunStatus::Completed);
     assert_eq!(
         env.git().git(&["rev-parse", "feat/scenario-e~1"]).unwrap(),
@@ -11084,6 +11165,7 @@ git commit -q -m "Claimed after cancel"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: None,
+        turns: Vec::new(),
     };
     env.store().write_receipt(&run1_receipt).unwrap();
 
@@ -11391,6 +11473,7 @@ git commit -q -m "Migrated claude turn"
         pr_urls: Vec::new(),
         pause_requested: false,
         paused_stash_sha: Some(stash_sha.clone()),
+        turns: Vec::new(),
     };
     env.store().write_receipt(&parent_receipt).unwrap();
 
@@ -11492,14 +11575,9 @@ git commit -q -m "Migrated claude turn"
         .assert()
         .success();
 
-    let migrated_receipt = env
-        .store()
-        .list_receipts()
-        .unwrap()
-        .into_iter()
-        .find(|r| r.run_id != parent_id)
-        .unwrap();
+    let migrated_receipt = env.store().read_receipt(&parent_id).unwrap();
     assert_eq!(migrated_receipt.cep, "merlot");
+    assert_eq!(migrated_receipt.turns.len(), 2);
     assert_eq!(
         migrated_receipt.model.as_deref(),
         Some("claude-opus-4-6"),
@@ -12432,6 +12510,7 @@ git commit -q -m "Matrix resume commit for $SAISONNIER_BRANCH"
             pr_urls: Vec::new(),
             pause_requested: false,
             paused_stash_sha: paused_stash_sha.clone(),
+            turns: Vec::new(),
         };
         env.store().write_receipt(&receipt).unwrap();
 

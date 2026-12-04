@@ -1399,8 +1399,8 @@ fn deduplicate_latest_by_task_id<'a>(
             .filter(|tid| tid.starts_with(task_id_prefix));
         for tid in matched_task_ids {
             match by_task.get(tid) {
-                Some(existing)
-                    if receipt_recency_key(existing) >= receipt_recency_key(receipt) => {}
+                Some(existing) if receipt_recency_key(existing) >= receipt_recency_key(receipt) => {
+                }
                 _ => {
                     by_task.insert(tid, receipt);
                 }
@@ -1726,6 +1726,27 @@ mod tests {
         assert!(receipt.pr_urls.is_empty());
         assert!(!receipt.pause_requested);
         assert_eq!(receipt.paused_stash_sha, None);
+        assert!(receipt.turns.is_empty());
+        let synthesized = receipt.effective_turns();
+        assert_eq!(synthesized.len(), 1);
+        assert_eq!(synthesized[0].turn_id, "20261129-0002-abcdef");
+        assert_eq!(synthesized[0].task_id, "20261129-0001-abcdef");
+        assert_eq!(synthesized[0].kind, TurnKind::Run);
+        assert_eq!(synthesized[0].cep, "syrah");
+        assert_eq!(synthesized[0].start_sha, "0000000");
+        assert_eq!(synthesized[0].status, RunStatus::Running);
+
+        let mut interactive_legacy = receipt.clone();
+        interactive_legacy.interactive = true;
+        assert_eq!(
+            interactive_legacy.effective_turns()[0].kind,
+            TurnKind::Interactive
+        );
+        interactive_legacy.ensure_initial_turn_recorded();
+        assert_eq!(interactive_legacy.turns.len(), 1);
+        interactive_legacy.ensure_initial_turn_recorded();
+        assert_eq!(interactive_legacy.turns.len(), 1);
+
         assert_eq!(normalize_title(None), None);
         assert_eq!(normalize_title(Some("")), None);
         assert_eq!(normalize_title(Some("   \n\t  ")), None);
@@ -2351,6 +2372,103 @@ mod tests {
             task_err.to_string(),
             "Task ID prefix '20261201-0010-shared' is ambiguous"
         );
+
+        // Multi-turn receipt: historical turn task_ids resolve to the session receipt,
+        // and remove_receipt cleans up all deduplicated turn prompt/log files in runs_dir.
+        let multi_id = "20261201-0040-multi";
+        let turn1_task_id = "20261201-0041-turn1-task";
+        let turn2_id = "20261201-0042-turn2";
+        let turn2_task_id = "20261201-0042-turn2-task";
+        let turn1_prompt = store.write_prompt(multi_id, "Turn 1 prompt").unwrap();
+        let turn1_log = store.log_path(multi_id);
+        fs::write(&turn1_log, "Turn 1 log\n").unwrap();
+        let turn2_prompt = store.write_prompt(turn2_id, "Turn 2 prompt").unwrap();
+        let turn2_log = store.log_path(turn2_id);
+        fs::write(&turn2_log, "Turn 2 log\n").unwrap();
+        let session_file = store.session_path(multi_id);
+        fs::write(&session_file, "{}\n").unwrap();
+        let outside_file = dir.join("outside-keep.log");
+        fs::write(&outside_file, "must not be deleted\n").unwrap();
+
+        let mut multi =
+            RunReceipt::sample_for_test(multi_id, "syrah", "feat/multi", RunStatus::Completed);
+        multi.task_id = turn1_task_id.to_string();
+        multi.prompt_file = turn1_prompt.clone();
+        multi.log_path = turn1_log.clone();
+        multi.session_path = session_file.clone();
+        multi.ensure_initial_turn_recorded();
+        multi.turns.push(RunTurn {
+            turn_id: turn2_id.to_string(),
+            task_id: turn2_task_id.to_string(),
+            kind: TurnKind::Send,
+            cep: "merlot".to_string(),
+            model: Some("opus".to_string()),
+            prompt_file: turn2_prompt.clone(),
+            log_path: turn2_log.clone(),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            started_at: "2026-12-01T00:42:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        multi.turns.push(RunTurn {
+            turn_id: "../invalid".to_string(),
+            task_id: turn2_task_id.to_string(),
+            kind: TurnKind::Resume,
+            cep: "merlot".to_string(),
+            model: None,
+            prompt_file: outside_file.clone(),
+            log_path: outside_file.clone(),
+            start_sha: "1111111111111111111111111111111111111111".to_string(),
+            end_sha: None,
+            started_at: "2026-12-01T00:43:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        multi.finalize_active_turn(
+            RunStatus::NoChanges,
+            Some("1111111111111111111111111111111111111111".to_string()),
+            Some("2026-12-01T00:44:00Z".to_string()),
+            Some(0),
+            Some("Turn 3 summary".to_string()),
+        );
+        multi.task_id = turn2_task_id.to_string();
+        multi.prompt_file = turn2_prompt.clone();
+        multi.log_path = turn2_log.clone();
+        store.write_receipt(&multi).unwrap();
+
+        assert_eq!(
+            store
+                .find_receipt_by_task_id(turn1_task_id)
+                .unwrap()
+                .unwrap()
+                .run_id,
+            multi_id
+        );
+        assert_eq!(
+            store
+                .find_receipt_by_task_id("20261201-0041-turn1")
+                .unwrap()
+                .unwrap()
+                .run_id,
+            multi_id
+        );
+        assert_eq!(
+            store.find_receipt(turn1_task_id).unwrap().unwrap().run_id,
+            multi_id
+        );
+
+        assert!(store.remove_receipt(multi_id).unwrap());
+        assert!(!turn1_prompt.exists());
+        assert!(!turn1_log.exists());
+        assert!(!turn2_prompt.exists());
+        assert!(!turn2_log.exists());
+        assert!(!session_file.exists());
+        assert!(outside_file.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
