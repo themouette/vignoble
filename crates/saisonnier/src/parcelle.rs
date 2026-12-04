@@ -2,7 +2,7 @@ use crate::config::EffectiveConfig;
 use anyhow::{bail, Result};
 use cli_core::{
     parcelle::resolve_parcelle,
-    ssh::{quote_remote_target_dir, run_ssh_interactive, shell_quote},
+    ssh::{is_interrupt_exit_status, quote_remote_target_dir, run_ssh_interactive, shell_quote},
 };
 
 pub fn relay_command(
@@ -33,7 +33,7 @@ pub fn relay_command(
         stdin_payload.map(str::as_bytes),
         allocate_tty,
     )?;
-    if !status.success() {
+    if !status.success() && !(allocate_tty && is_interrupt_exit_status(&status)) {
         bail!(
             "Remote saisonnier on parcelle '{}' exited with {}",
             resolved_name,

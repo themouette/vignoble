@@ -4,7 +4,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, SshError>;
@@ -286,10 +290,136 @@ pub fn build_remote_tmux_attach_script(dir_expr: &str, session_expr: &str, socke
     )
 }
 
-/// Wrap a remote command in `/bin/sh -c` with deterministic `PATH` prefixes.
+/// Wrap a remote command in `/bin/sh -c` with deterministic `PATH` prefixes and a POSIX `INT` trap.
 pub fn wrap_remote_command(remote_cmd: &str) -> String {
-    let inner = format!("{NON_LOGIN_PATH_EXPORT}; {remote_cmd}");
+    let inner = format!("{NON_LOGIN_PATH_EXPORT}; trap : INT; {remote_cmd}");
     format!("/bin/sh -c {}", shell_quote(&inner))
+}
+
+static SIGINT_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+const SIGINT_NUM: i32 = 2;
+#[cfg(unix)]
+const SIG_ERR_VAL: usize = usize::MAX;
+
+#[cfg(unix)]
+extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn sigint_handler(_sig: i32) {
+    unsafe {
+        let _ = signal(SIGINT_NUM, sigint_handler as *const () as usize);
+    }
+    SIGINT_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+#[derive(Default)]
+struct SigintHandlerState {
+    active_guards: usize,
+    #[cfg(unix)]
+    previous_handler: Option<usize>,
+}
+
+fn sigint_handler_state() -> &'static Mutex<SigintHandlerState> {
+    static STATE: OnceLock<Mutex<SigintHandlerState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(SigintHandlerState::default()))
+}
+
+/// Catch `SIGINT` while active and restore the previous handler when the last guard drops.
+#[derive(Debug)]
+pub struct SigintGuard {
+    installed_generation: usize,
+    local_interrupted: Arc<AtomicBool>,
+}
+
+impl SigintGuard {
+    /// Install the `SIGINT` handler if not already active and return a guard for the current scope.
+    pub fn install() -> Self {
+        let mut state = sigint_handler_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        if state.active_guards == 0 {
+            let prev = unsafe { signal(SIGINT_NUM, sigint_handler as *const () as usize) };
+            state.previous_handler = (prev != SIG_ERR_VAL).then_some(prev);
+        }
+        state.active_guards += 1;
+        let installed_generation = SIGINT_GENERATION.load(Ordering::SeqCst);
+        drop(state);
+
+        Self {
+            installed_generation,
+            local_interrupted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Return true when `SIGINT` or `trigger()` interrupted this guard after installation.
+    pub fn is_interrupted(&self) -> bool {
+        self.local_interrupted.load(Ordering::SeqCst)
+            || SIGINT_GENERATION.load(Ordering::SeqCst) != self.installed_generation
+    }
+
+    /// Mark this guard as interrupted without sending a process-wide OS signal.
+    pub fn trigger(&self) {
+        self.local_interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// Return a clone of the per-guard cancellation flag for cross-thread signalling.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.local_interrupted)
+    }
+
+    /// Sleep for up to `duration` in bounded slices and return true immediately if interrupted.
+    pub fn sleep(&self, duration: Duration) -> bool {
+        const MAX_SLICE: Duration = Duration::from_millis(25);
+        let start = Instant::now();
+        loop {
+            if self.is_interrupted() {
+                return true;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= duration {
+                return self.is_interrupted();
+            }
+            let remaining = duration.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(MAX_SLICE));
+        }
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        let mut state = sigint_handler_state()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.active_guards = state.active_guards.saturating_sub(1);
+        #[cfg(unix)]
+        if state.active_guards == 0 {
+            if let Some(prev) = state.previous_handler.take() {
+                unsafe {
+                    let _ = signal(SIGINT_NUM, prev);
+                }
+            }
+        }
+    }
+}
+
+/// Return true when `status` indicates `SIGINT` termination (exit code 130 or signal 2).
+pub fn is_interrupt_exit_status(status: &ExitStatus) -> bool {
+    if status.code() == Some(130) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if status.signal() == Some(SIGINT_NUM) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -672,7 +802,7 @@ mod tests {
         let wrapped = wrap_remote_command("cd '/work/my repo' && vignoble 'api'");
         assert_eq!(
             wrapped,
-            "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; cd '\\''/work/my repo'\\'' && vignoble '\\''api'\\'''"
+            "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; trap : INT; cd '\\''/work/my repo'\\'' && vignoble '\\''api'\\'''"
         );
 
         let control_dir = PathBuf::from("/tmp/vignoble-ssh-501");
@@ -699,7 +829,7 @@ mod tests {
                 "-o",
                 "ServerAliveCountMax=2",
                 "user@devbox",
-                "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; vignoble api'",
+                "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; trap : INT; vignoble api'",
             ]
         );
 
@@ -725,7 +855,7 @@ mod tests {
                 "-o",
                 "ServerAliveCountMax=3",
                 "devbox",
-                "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; saisonnier run'",
+                "/bin/sh -c 'PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; export PATH; trap : INT; saisonnier run'",
             ]
         );
 
@@ -907,6 +1037,92 @@ mod tests {
                     );
                 }
             }
+
+            // Wrapped `/bin/sh -c` with `trap : INT` returns 0 when child catches SIGINT and 130 when child dies from SIGINT.
+            use std::os::unix::process::ExitStatusExt;
+            let wrapped_handled =
+                wrap_remote_command("/bin/sh -c 'trap \"exit 0\" INT; kill -INT $$'");
+            let status_handled = Command::new("/bin/sh")
+                .args(["-c", &wrapped_handled])
+                .status()
+                .unwrap();
+            assert_eq!(status_handled.code(), Some(0));
+            assert!(!is_interrupt_exit_status(&status_handled));
+
+            let wrapped_killed = wrap_remote_command("/bin/sh -c 'kill -INT $$'");
+            let status_killed = Command::new("/bin/sh")
+                .args(["-c", &wrapped_killed])
+                .status()
+                .unwrap();
+            assert_eq!(status_killed.code(), Some(130));
+            assert_eq!(status_killed.signal(), None);
+            assert!(is_interrupt_exit_status(&status_killed));
+
+            let direct_sigint = Command::new("/bin/sh")
+                .args(["-c", "kill -INT $$"])
+                .status()
+                .unwrap();
+            assert_eq!(direct_sigint.code(), None);
+            assert_eq!(direct_sigint.signal(), Some(2));
+            assert!(is_interrupt_exit_status(&direct_sigint));
+
+            for non_interrupt_code in [0, 1, 255] {
+                let st = Command::new("/bin/sh")
+                    .args(["-c", &format!("exit {non_interrupt_code}")])
+                    .status()
+                    .unwrap();
+                assert!(!is_interrupt_exit_status(&st));
+            }
+
+            // Reference-counted SigintGuard catches real OS SIGINT, wakes sleep(), and restores handler when last guard drops.
+            let guard1 = SigintGuard::install();
+            let guard2 = SigintGuard::install();
+            assert!(!guard1.is_interrupted());
+            assert!(!guard2.is_interrupted());
+
+            let pid_str = std::process::id().to_string();
+            assert!(Command::new("kill")
+                .args(["-INT", &pid_str])
+                .status()
+                .unwrap()
+                .success());
+            assert!(guard1.is_interrupted());
+            assert!(guard2.is_interrupted());
+
+            let sleep_start = Instant::now();
+            assert!(guard1.sleep(Duration::from_secs(5)));
+            assert!(sleep_start.elapsed() < Duration::from_secs(1));
+
+            // Dropping guard1 while guard2 is still active keeps the custom SIGINT handler installed.
+            drop(guard1);
+            let guard3 = SigintGuard::install();
+            assert!(!guard3.is_interrupted());
+            assert!(Command::new("kill")
+                .args(["-INT", &pid_str])
+                .status()
+                .unwrap()
+                .success());
+            assert!(guard3.is_interrupted());
+
+            let guard4 = SigintGuard::install();
+            assert!(!guard4.is_interrupted());
+            assert!(!guard4.sleep(Duration::from_millis(5)));
+            let handle = guard4.cancel_handle();
+            handle.store(true, Ordering::SeqCst);
+            assert!(guard4.is_interrupted());
+
+            let guard5 = SigintGuard::install();
+            assert!(!guard5.is_interrupted());
+            guard5.trigger();
+            assert!(guard5.is_interrupted());
+
+            drop(guard2);
+            drop(guard3);
+            drop(guard4);
+            drop(guard5);
+            let final_state = sigint_handler_state().lock().unwrap();
+            assert_eq!(final_state.active_guards, 0);
+            assert!(final_state.previous_handler.is_none());
         }
     }
 
