@@ -7631,17 +7631,23 @@ exit 0
         .spawn()
         .unwrap();
 
-    for _ in 0..100 {
+    let mut attach_seen = false;
+    for _ in 0..400 {
         if env
             .store()
             .read_receipt(&oneshot_run_id)
             .map(|r| r.seen)
             .unwrap_or(false)
         {
+            attach_seen = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+    assert!(
+        attach_seen,
+        "expected attach to mark one-shot receipt as seen before sending SIGINT"
+    );
     {
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
@@ -7685,7 +7691,7 @@ exit 0
     let id_for_thread = oneshot_run_id.clone();
     let log_for_thread = oneshot_log_path.clone();
     let writer = std::thread::spawn(move || {
-        for _ in 0..100 {
+        for _ in 0..200 {
             if store_for_thread
                 .read_receipt(&id_for_thread)
                 .map(|r| r.seen)

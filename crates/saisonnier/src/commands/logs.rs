@@ -62,23 +62,37 @@ pub fn execute(ctx: &ExecutionContext, args: &LogsArgs) -> Result<()> {
         return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, args.follow);
     }
 
+    let sigint = args.follow.then(SigintGuard::install);
+
     {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
     }
 
     let mut receipt = resolve_run_target(ctx, &args.run_id)?;
-    let was_running = receipt.status == RunStatus::Running;
     ctx.store.mark_receipt_seen(&mut receipt);
+    execute_resolved_with_sigint(ctx, &receipt, args, sigint.as_ref())
+}
 
+pub fn execute_resolved_with_sigint(
+    ctx: &ExecutionContext,
+    receipt: &RunReceipt,
+    args: &LogsArgs,
+    sigint: Option<&SigintGuard>,
+) -> Result<()> {
+    let was_running = receipt.status == RunStatus::Running;
+    let expand_ctx =
+        PathExpandContext::from_env().unwrap_or_else(|_| PathExpandContext::for_home("."));
     let mut stdout = io::stdout();
-    let stream_res = stream_run_logs(
+    let stream_res = stream_run_logs_with_sigint(
         &ctx.store,
         &ctx.config,
-        &receipt,
+        receipt,
         args,
         &mut stdout,
         Duration::from_millis(150),
+        &expand_ctx,
+        sigint,
     );
 
     if args.follow && was_running {

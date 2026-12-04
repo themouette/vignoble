@@ -198,10 +198,6 @@ pub fn execute_with_options_and_program(
                 reconcile_live_session_worktree(ctx, &receipt, false);
             }
             if !args.no_attach && !is_running_session_interactive(&ctx.git, &receipt) {
-                if !receipt.seen {
-                    receipt.seen = true;
-                    ctx.store.write_receipt(&receipt)?;
-                }
                 (receipt, None, None, None, true)
             } else if !args.no_attach && live_tmux_session {
                 if !receipt.seen {
@@ -275,21 +271,28 @@ pub fn execute_with_options_and_program(
     };
 
     if follow_oneshot_logs {
+        let sigint = cli_core::ssh::SigintGuard::install();
         eprintln!(
             "{}Following live logs for one-shot run {} in worktree {} (Ctrl-C to stop following)",
             color_str(GREEN_TICK_SYMBOL, "green"),
             color_str(&receipt.run_id, "cyan"),
             color_str(&receipt.cep, "green")
         );
-        return crate::commands::logs::execute(
+        if !receipt.seen {
+            receipt.seen = true;
+            ctx.store.write_receipt(&receipt)?;
+        }
+        return crate::commands::logs::execute_resolved_with_sigint(
             ctx,
+            &receipt,
             &crate::commands::logs::LogsArgs {
-                run_id: receipt.run_id,
+                run_id: receipt.run_id.clone(),
                 follow: true,
                 lines: None,
                 raw: false,
                 parcelle: None,
             },
+            Some(&sigint),
         );
     }
 
