@@ -1468,8 +1468,8 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
     fs::create_dir_all(&remote_local_dir).unwrap();
     std::os::unix::fs::symlink(&bin_dir, remote_local_dir.join("bin")).unwrap();
 
-    // Link `cep` and `vignoble` in `bin_dir` so remote SSH commands execute the real `cep` binary.
-    for tool in ["vignoble", "cep"] {
+    // Link `vignoble`, `cep`, and `saisonnier` in `bin_dir` so remote SSH commands execute the real binaries.
+    for tool in ["vignoble", "cep", "saisonnier"] {
         let link = bin_dir.join(tool);
         std::os::unix::fs::symlink(vignoble_bin, &link).unwrap();
     }
@@ -1497,7 +1497,7 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
              for last; do :; done\n\
              export HOME=\"{remote_home}\"\n\
              export PATH=\"{bin_dir}:$PATH\"\n\
-             unset VIGNOBLE_SAISONNIER VIGNOBLE_SAISONNIER_INTERNAL\n\
+             unset VIGNOBLE_SAISONNIER VIGNOBLE_SAISONNIER_INTERNAL CLICOLOR_FORCE\n\
              eval \"$last\"\n",
             ssh_log = ssh_log.display(),
             remote_home = canonical_remote_home.display(),
@@ -1517,7 +1517,10 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
             .env("PATH", &path_env)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("VIGNOBLE_SAISONNIER")
-            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL");
+            .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR");
         cmd
     };
 
@@ -1665,6 +1668,114 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
                 .to_str()
                 .unwrap(),
         ));
+
+    // Verify remote parcelle color forwarding and non-interactive/JSON isolation.
+    parcelle_cmd()
+        .args([
+            "saisonnier",
+            "-P",
+            "devbox/api",
+            "enqueue",
+            "--hold",
+            "--profile",
+            "pi",
+            "Remote color check",
+        ])
+        .assert()
+        .success();
+
+    fs::write(&ssh_log, "").unwrap();
+    let plain_cep_out = parcelle_cmd()
+        .args(["cep", "-P", "devbox/api", "list"])
+        .output()
+        .unwrap();
+    assert!(plain_cep_out.status.success());
+    let plain_cep_stdout = String::from_utf8_lossy(&plain_cep_out.stdout);
+    assert!(plain_cep_stdout.contains("syrah"));
+    assert!(!plain_cep_stdout.contains("\x1b["));
+
+    let plain_saisonnier_out = parcelle_cmd()
+        .args(["saisonnier", "-P", "devbox/api", "list"])
+        .output()
+        .unwrap();
+    assert!(plain_saisonnier_out.status.success());
+    let plain_saisonnier_stdout = String::from_utf8_lossy(&plain_saisonnier_out.stdout);
+    assert!(plain_saisonnier_stdout.contains("Queued tasks:"));
+    assert!(!plain_saisonnier_stdout.contains("\x1b["));
+
+    let plain_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+    assert!(plain_ssh_logged.contains("&& cep "));
+    assert!(plain_ssh_logged.contains("&& saisonnier "));
+    assert!(!plain_ssh_logged.contains("CLICOLOR_FORCE=1"));
+
+    fs::write(&ssh_log, "").unwrap();
+    let color_cep_out = parcelle_cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["cep", "-P", "devbox/api", "list"])
+        .output()
+        .unwrap();
+    assert!(color_cep_out.status.success());
+    let color_cep_stdout = String::from_utf8_lossy(&color_cep_out.stdout);
+    assert!(color_cep_stdout.contains("syrah"));
+    assert!(color_cep_stdout.contains("\x1b["));
+
+    let color_saisonnier_out = parcelle_cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["saisonnier", "-P", "devbox/api", "list"])
+        .output()
+        .unwrap();
+    assert!(color_saisonnier_out.status.success());
+    let color_saisonnier_stdout = String::from_utf8_lossy(&color_saisonnier_out.stdout);
+    assert!(color_saisonnier_stdout.contains("Queued tasks:"));
+    assert!(color_saisonnier_stdout.contains("\x1b["));
+
+    let color_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+    assert!(color_ssh_logged.contains("&& CLICOLOR_FORCE=1 cep "));
+    assert!(color_ssh_logged.contains("&& CLICOLOR_FORCE=1 saisonnier "));
+
+    let json_saisonnier_out = parcelle_cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args(["saisonnier", "-P", "devbox/api", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(json_saisonnier_out.status.success());
+    let json_saisonnier_stdout = String::from_utf8_lossy(&json_saisonnier_out.stdout);
+    assert!(!json_saisonnier_stdout.contains("\x1b["));
+    let parsed_saisonnier_json: Value =
+        serde_json::from_slice(&json_saisonnier_out.stdout).unwrap();
+    assert_eq!(
+        parsed_saisonnier_json["queued"].as_array().unwrap().len(),
+        1
+    );
+
+    parcelle_cmd()
+        .args(["cep", "release", "--no-tick", "devbox/api:syrah"])
+        .assert()
+        .success();
+    fs::write(&ssh_log, "").unwrap();
+    let print_path_claim_out = parcelle_cmd()
+        .env("CLICOLOR_FORCE", "1")
+        .args([
+            "cep",
+            "claim",
+            "--print-path",
+            "-m",
+            "color-isolated-claim",
+            "devbox/api:syrah",
+        ])
+        .output()
+        .unwrap();
+    assert!(print_path_claim_out.status.success());
+    let print_path_stdout = String::from_utf8_lossy(&print_path_claim_out.stdout);
+    assert_eq!(
+        print_path_stdout.trim(),
+        expected_remote_wt.to_str().unwrap()
+    );
+    assert!(!print_path_stdout.contains("\x1b["));
+    let print_path_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+    assert!(print_path_ssh_logged.contains("&& cep "));
+    assert!(print_path_ssh_logged.contains("--print-path"));
+    assert!(!print_path_ssh_logged.contains("CLICOLOR_FORCE=1"));
 
     // 6. Inside an unplanted local repo named `api`, `vignoble visit --print-path api` resolves to the local repo
     // before falling back to the remote suffix match `devbox/api`.

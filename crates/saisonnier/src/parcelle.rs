@@ -26,7 +26,8 @@ pub fn relay_command(
         );
     };
 
-    let remote_cmd = build_remote_command(&parcelle.path, saisonnier_args);
+    let remote_cmd =
+        build_remote_command(&parcelle.path, saisonnier_args, console::colors_enabled());
     let status = run_ssh_interactive(
         host,
         &remote_cmd,
@@ -44,11 +45,13 @@ pub fn relay_command(
     Ok(())
 }
 
-fn build_remote_command(path: &str, saisonnier_args: &[String]) -> String {
+fn build_remote_command(path: &str, saisonnier_args: &[String], force_color: bool) -> String {
     let quoted_args: Vec<String> = saisonnier_args.iter().map(|a| shell_quote(a)).collect();
+    let color_prefix = if force_color { "CLICOLOR_FORCE=1 " } else { "" };
     format!(
-        "cd {} && saisonnier {}",
+        "cd {} && {}saisonnier {}",
         quote_remote_target_dir(path),
+        color_prefix,
         quoted_args.join(" ")
     )
 }
@@ -103,13 +106,19 @@ mod tests {
             "--prompt".to_string(),
             "Fix 'auth' & spaces".to_string(),
         ];
-        let cmd = build_remote_command("/home/user/my repo", &args);
+        let cmd = build_remote_command("/home/user/my repo", &args, false);
         assert_eq!(
             cmd,
             "cd '/home/user/my repo' && saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
         );
 
-        let tilde_cmd = build_remote_command("~/projects/my repo", &["list".to_string()]);
+        let color_cmd = build_remote_command("/home/user/my repo", &args, true);
+        assert_eq!(
+            color_cmd,
+            "cd '/home/user/my repo' && CLICOLOR_FORCE=1 saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
+        );
+
+        let tilde_cmd = build_remote_command("~/projects/my repo", &["list".to_string()], false);
         assert_eq!(
             tilde_cmd,
             "cd \"$HOME\"/'projects/my repo' && saisonnier 'list'"
@@ -125,7 +134,7 @@ mod tests {
                 parcelle: Some("devbox".to_string()),
             },
         );
-        let cancel_cmd = build_remote_command("/srv/repo", &cancel_args);
+        let cancel_cmd = build_remote_command("/srv/repo", &cancel_args, false);
         assert_eq!(
             cancel_cmd,
             "cd '/srv/repo' && saisonnier 'cancel' '--no-release' '--no-tick' '--filter' 'feature:auth' '--' 'syrah'"
