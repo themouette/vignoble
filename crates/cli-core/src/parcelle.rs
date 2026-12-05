@@ -867,6 +867,31 @@ pub fn infer_local_parcelle_name(
     find_local_parcelle_name(&normalized, main_repo_root)
 }
 
+/// Resolve the repository key for `cwd` from a planted local parcelle in `parcelles` or from the local `origin` remote.
+pub fn cwd_repo_key(
+    parcelles: &BTreeMap<String, ParcelleConfig>,
+    cwd: &Path,
+    expand_ctx: Option<&PathExpandContext>,
+    debug: bool,
+) -> Option<RepoKey> {
+    let git = GitRunner::new(cwd, debug);
+    let main_root = git.main_repo_root().ok()?;
+    let normalized;
+    let lookup_map = match expand_ctx {
+        Some(ctx) => {
+            normalized = normalize_registered_local_paths(parcelles, ctx);
+            &normalized
+        }
+        None => parcelles,
+    };
+    if let Some(name) = find_local_parcelle_name(lookup_map, &main_root) {
+        if let Some(cfg) = lookup_map.get(&name) {
+            return Some(cfg.repo_key());
+        }
+    }
+    Some(crate::repo_url::resolve_origin_repo_key(&git, &main_root))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ParcelleFileSection {
@@ -1966,6 +1991,49 @@ mod tests {
             .unwrap()
             .0,
             "work/web-ui"
+        );
+
+        run_git(
+            &repo_dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/DataDog/origin-web-ui.git",
+            ],
+        );
+
+        let mut planted_with_repo = BTreeMap::new();
+        planted_with_repo.insert(
+            "work/web-ui".to_string(),
+            ParcelleConfig {
+                host: None,
+                path: "~/work/web-ui".to_string(),
+                repo: Some("github.com/DataDog/configured-web-ui".to_string()),
+                host_alias: None,
+            },
+        );
+        assert_eq!(
+            cwd_repo_key(&planted_with_repo, &repo_dir, Some(&ctx), false),
+            Some(RepoKey::new("github.com/DataDog/configured-web-ui"))
+        );
+        assert_eq!(
+            cwd_repo_key(&planted_with_repo, &linked_wt, Some(&ctx), false),
+            Some(RepoKey::new("github.com/DataDog/configured-web-ui"))
+        );
+        assert_eq!(
+            cwd_repo_key(&BTreeMap::new(), &repo_dir, Some(&ctx), false),
+            Some(RepoKey::new("github.com/DataDog/origin-web-ui"))
+        );
+
+        run_git(&repo_dir, &["remote", "remove", "origin"]);
+        assert_eq!(
+            cwd_repo_key(&BTreeMap::new(), &repo_dir, Some(&ctx), false),
+            Some(RepoKey::new("web-ui"))
+        );
+        assert_eq!(
+            cwd_repo_key(&planted_with_repo, tmp.path(), Some(&ctx), false),
+            None
         );
     }
 
