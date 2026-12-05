@@ -268,7 +268,7 @@ version: {version}
 - **Plant a local or remote repository in `~/.config/vignoble/parcelles.toml`:** `vignoble plant [--name <name>] [--use-main | --no-use-main] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (resolves the canonical main repository root locally or over SSH even when invoked on a linked `cep` worktree, records the normalized `repo` key `<host>/<owner>/<name>` from `origin` when absent without overwriting an existing `repo` or storing a directory-name fallback, prompts once on first interactive plant to set `cep.use-main-worktree` when unset, disambiguates duplicate local basenames as `<parent>/<repo>` or derives `<short-host>/<repo>` for remote parcelles, checks remote `vignoble` / `tmux` availability with optional bootstrap, and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed; `[parcelle.<name>]` entries also accept optional hand-written `repo` and `host_alias` keys).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `vignoble uproot [<parcelle>]` (alias: `vignoble rm [<parcelle>]`; defaults to `.`, and resolves by full name, short name, local path, or remote `[user@]host:path`).
 - **Visit or claim a cep across local and remote parcelles:** `vignoble visit <parcelle>[:<cep>] [--claim] [--create]` (`cd`s into the local worktree or opens an interactive `ssh -t` + `tmux` session in the remote `cep` directory when `eval "$(vignoble shell-init)"` is enabled).
-- **Update `vignoble` on remote parcelles over SSH:** `vignoble update -P <parcelle>` (or `--parcelle <parcelle>`) to update a single parcelle, or `vignoble update --all` to update all unique remote parcelle hosts in parallel (pass `--check` to check for updates without installing).
+- **Update `vignoble` on remote parcelles or hosts over SSH:** `vignoble update --host <host>` to update one remote machine by host key (short SSH host label or `host_alias`), `vignoble update -P <parcelle>` (or `--parcelle <parcelle>`) to update a single parcelle, or `vignoble update --all` to update each remote machine once in parallel, deduplicated by host key and connecting via the first registered SSH host string in each group (pass `--check` to check for updates without installing).
 - **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).
 "#,
         working = AGENT_WORKING_SYMBOL,
@@ -1100,6 +1100,7 @@ mod tests {
             assert!(skill_md.contains("vignoble plant"));
             assert!(skill_md.contains("--by host|repo"));
             assert!(skill_md.contains("vignoble visit"));
+            assert!(skill_md.contains("vignoble update --host"));
             assert!(skill_md.contains("vignoble update -P"));
             assert!(skill_md.contains("vignoble update --all"));
             assert!(skill_md.contains("SAISONNIER_BASE"));

@@ -18,12 +18,16 @@ pub struct UpdateArgs {
     #[arg(long, short = 'y')]
     pub yes: bool,
 
-    /// Target a registered local or remote parcelle (supports short-name resolution)
-    #[arg(short = 'P', long = "parcelle", conflicts_with = "all")]
+    /// Target a registered local or remote parcelle (supports short-name and host-key resolution)
+    #[arg(short = 'P', long = "parcelle", conflicts_with_all = ["all", "host"])]
     pub parcelle: Option<String>,
 
-    /// Target all unique remote parcelle hosts in parallel over SSH
-    #[arg(long = "all", conflicts_with = "parcelle")]
+    /// Target one remote machine by host key (short SSH host label or host_alias) over SSH
+    #[arg(long = "host", value_name = "HOST", conflicts_with_all = ["parcelle", "all"])]
+    pub host: Option<String>,
+
+    /// Target all unique remote parcelle hosts in parallel over SSH, deduplicated by host key
+    #[arg(long = "all", conflicts_with_all = ["parcelle", "host"])]
     pub all: bool,
 }
 
@@ -172,12 +176,14 @@ mod tests {
             check: false,
             yes: true,
             parcelle: Some("devbox/web-ui".to_string()),
+            host: None,
             all: false,
         };
         assert_eq!(args.version.as_deref(), Some("v0.2.0"));
         assert!(!args.check);
         assert!(args.yes);
         assert_eq!(args.parcelle.as_deref(), Some("devbox/web-ui"));
+        assert_eq!(args.host, None);
         assert!(!args.all);
     }
 
@@ -185,15 +191,30 @@ mod tests {
     fn test_update_args_parcelle_and_all_flags_conflict() {
         let by_short = TestCli::try_parse_from(["test", "-P", "devbox/web-ui", "--check"]).unwrap();
         assert_eq!(by_short.update.parcelle.as_deref(), Some("devbox/web-ui"));
+        assert_eq!(by_short.update.host, None);
         assert!(by_short.update.check);
         assert!(!by_short.update.all);
+
+        let by_host = TestCli::try_parse_from(["test", "--host", "devbox", "--check"]).unwrap();
+        assert_eq!(by_host.update.host.as_deref(), Some("devbox"));
+        assert_eq!(by_host.update.parcelle, None);
+        assert!(by_host.update.check);
+        assert!(!by_host.update.all);
 
         let by_all = TestCli::try_parse_from(["test", "--all", "0.4.0"]).unwrap();
         assert!(by_all.update.all);
         assert_eq!(by_all.update.version.as_deref(), Some("0.4.0"));
         assert_eq!(by_all.update.parcelle, None);
+        assert_eq!(by_all.update.host, None);
 
         let conflict = TestCli::try_parse_from(["test", "--parcelle", "devbox", "--all"]);
         assert!(conflict.is_err());
+
+        let host_parcelle_conflict =
+            TestCli::try_parse_from(["test", "--host", "devbox", "-P", "devbox/web-ui"]);
+        assert!(host_parcelle_conflict.is_err());
+
+        let host_all_conflict = TestCli::try_parse_from(["test", "--host", "devbox", "--all"]);
+        assert!(host_all_conflict.is_err());
     }
 }
