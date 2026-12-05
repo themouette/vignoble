@@ -212,7 +212,7 @@ pub struct Cli {
     )]
     pub filter: Vec<String>,
 
-    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    /// Target local or remote parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 

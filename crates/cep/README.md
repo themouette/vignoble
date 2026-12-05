@@ -22,6 +22,7 @@ eval "$(vignoble shell-init --with-completion)"
 # List all worktrees (main, detached pool worktrees, and claimed worktrees)
 cep
 cep list -P web-ui
+cep list -P devbox
 
 # Create a new detached worktree in the pool with a random French grape variety name
 cep create
@@ -33,6 +34,7 @@ cep create syrah -b feat/login
 cep claim -b feat/payment -m "working on payment"
 cep claim main -b feat/payment -m "working in main checkout"
 cep claim --create --print-path
+cep claim --create -b feat/payment -P devbox
 cep claim --create -b feat/payment -P devbox/web-ui
 
 # Detach HEAD in a worktree while preserving its claim lock
