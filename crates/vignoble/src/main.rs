@@ -319,6 +319,10 @@ fn colored_after_help() -> String {
          \x20 # Remove a registered parcelle from ~/.config/vignoble/parcelles.toml (defaults to '.')\n\
          \x20 {bin_name} uproot\n\
          \x20 {bin_name} uproot web-ui\n\n\
+         \x20 # Update vignoble locally, on one remote machine by host key, or across all remote hosts\n\
+         \x20 {bin_name} update\n\
+         \x20 {bin_name} update --host devbox\n\
+         \x20 {bin_name} update --all\n\n\
          {}",
         sync_symbols_help_section(),
         agent_symbols_help_section(),
