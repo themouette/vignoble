@@ -805,6 +805,7 @@ run_case "saisonnier-dev list -f feature:a" saisonnier-dev list -f feature : a
 run_case "saisonnier -P web" saisonnier -P web
 run_case "saisonnier list --parcelle=web" saisonnier list --parcelle = web
 run_case "cep -P web" cep -P web
+run_case "vignoble list --by h" vignoble list --by h
 run_case "vignoble visit web" vignoble visit web
 run_case "vignoble visit web-ui:s" vignoble visit web-ui : s
 run_case "saisonnier list -f fea" saisonnier list -f fea
@@ -853,6 +854,7 @@ saisonnier-dev list -f feature:a => [auth]
 saisonnier -P web => [web-ui]
 saisonnier list --parcelle=web => [web-ui]
 cep -P web => [web-ui]
+vignoble list --by h => [host]
 vignoble visit web => [web-ui]
 vignoble visit web-ui:s => [syrah]
 saisonnier list -f fea => [feature:]

@@ -264,7 +264,7 @@ version: {version}
 
 ## Multi-Repository Parcelle Registry & Inventory (`vignoble`)
 
-- **List ceps and worker status across local and remote parcelles:** `vignoble` (or `vignoble list [<parcelle>] [--json]`; alias: `vignoble ls`; queries the implicit current repository and registered local/remote parcelles in parallel, showing `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, version drift badges, and `🔒 SSH auth required` hints).
+- **List ceps and worker status across local and remote parcelles:** `vignoble` (or `vignoble list [<parcelle>] [--by host|repo] [--host <host>] [--repo <repo>] [--json]`; alias: `vignoble ls`; applies static `--host` and `--repo` filters from config before querying matching parcelles in parallel, shows `<parcelle>:<cep>`, branch sync status, lock reasons, `saisonnier`/`tmux` status, `{working}` / `{blocked}` / `{waiting}` agent markers, and `🔒 SSH auth required` hints, deduplicates version and drift once per host key, lists merged SSH `host` strings on `--by host` headers, and marks fallback repository keys with `(derived from directory name)`).
 - **Plant a local or remote repository in `~/.config/vignoble/parcelles.toml`:** `vignoble plant [--name <name>] [--use-main | --no-use-main] [--sync-config] [-y|--yes] [<path|[user@]host:path>]` (resolves the canonical main repository root locally or over SSH even when invoked on a linked `cep` worktree, records the normalized `repo` key `<host>/<owner>/<name>` from `origin` when absent without overwriting an existing `repo` or storing a directory-name fallback, prompts once on first interactive plant to set `cep.use-main-worktree` when unset, disambiguates duplicate local basenames as `<parent>/<repo>` or derives `<short-host>/<repo>` for remote parcelles, checks remote `vignoble` / `tmux` availability with optional bootstrap, and pushes `~/.config/vignoble/repos/<repo>.toml` when `--sync-config` is passed; `[parcelle.<name>]` entries also accept optional hand-written `repo` and `host_alias` keys).
 - **Backfill or refresh parcelle repository keys:** `vignoble plant --refresh <parcelle>|--all [--force]` (re-reads `origin` for one parcelle or all registered parcelles in parallel with a 5 s SSH timeout to fill missing `repo` keys in `parcelles.toml`, or overwrites existing keys when `--force` is passed; `vignoble postinstall` also runs this backfill non-fatally across all build flavors).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `vignoble uproot [<parcelle>]` (alias: `vignoble rm [<parcelle>]`; defaults to `.`, and resolves by full name, short name, host key for the current repository, name prefix, local path, or remote `[user@]host:path`).
@@ -1094,6 +1094,7 @@ mod tests {
             assert!(skill_md.contains("--sync-config"));
             assert!(skill_md.contains("vignoble plant"));
             assert!(skill_md.contains("vignoble plant --refresh"));
+            assert!(skill_md.contains("--by host|repo"));
             assert!(skill_md.contains("vignoble visit"));
             assert!(skill_md.contains("vignoble update -P"));
             assert!(skill_md.contains("vignoble update --all"));

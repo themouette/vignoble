@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `vignoble`: `list --by host|repo`, `--host`, `--repo`; version and drift shown once per host.
 - `vignoble` / `cep`: `<parcelle>:<cep>` completion lists remote ceps when an SSH ControlMaster connection is live.
 - `saisonnier` / `vignoble`: session turns record host, repository and parcelle; shown in `inspect` and the UI.
 - `vignoble`: `postinstall` backfills missing parcelle repository keys; new `plant --refresh [<parcelle>|--all] [--force]`.
