@@ -2069,12 +2069,33 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
         &ParcelleConfig::remote("devbox", "/srv/remote-app"),
     )
     .unwrap();
+    upsert_parcelle_in_toml_file(
+        &parcelles_path,
+        "devbox/remote-api",
+        &ParcelleConfig::remote("user@devbox.corp", "/srv/remote-api"),
+    )
+    .unwrap();
 
     let ssh_log = tmp.path().join("ssh-route.log");
+    let ssh_fail_marker = tmp.path().join("ssh-fail-marker");
     let fake_ssh = tmp.path().join("fake-ssh-route");
     let fake_ssh_body = format!(
-        "#!/bin/sh\nprintf 'SSH=%s\\n' \"$*\" >> '{}'\nprintf '{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-app\",\"main_repo_root\":\"/srv/remote-app\",\"config\":{{\"default_profile\":\"pi\",\"default_model\":null,\"branch_template\":\"saisonnier/{{run_id}}\",\"base\":\"main\",\"profiles\":[],\"tmux_available\":true}},\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}\\n'\n",
+        "#!/bin/sh\n\
+         printf 'SSH=%s\\n' \"$*\" >> '{}'\n\
+         if [ -f '{}' ]; then\n\
+           echo 'remote update failed on host' >&2\n\
+           exit 1\n\
+         fi\n\
+         case \"$*\" in\n\
+           *\"vignoble update --yes\"*)\n\
+             echo 'vignoble updated to v{}'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         printf '{{\"version\":\"0.0.1\",\"api_version\":{},\"repo_name\":\"remote-app\",\"main_repo_root\":\"/srv/remote-app\",\"config\":{{\"default_profile\":\"pi\",\"default_model\":null,\"branch_template\":\"saisonnier/{{run_id}}\",\"base\":\"main\",\"profiles\":[],\"tmux_available\":true}},\"worktrees\":[],\"queued\":[],\"active\":[],\"recent\":[]}}\\n'\n",
         ssh_log.display(),
+        ssh_fail_marker.display(),
+        crate::VERSION,
         API_VERSION
     );
     fs::write(&fake_ssh, fake_ssh_body).unwrap();
@@ -2094,10 +2115,11 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
     state.ssh_program = Some(fake_ssh);
     state.ssh_control_dir = Some(control_dir);
     let server_state = Arc::new(state);
+    let server_state_for_thread = Arc::clone(&server_state);
 
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let _ = handle_connection(stream, &server_state);
+            let _ = handle_connection(stream, &server_state_for_thread);
         }
     });
 
@@ -2200,6 +2222,125 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
     );
     assert_eq!(inline_code, 400, "expected 400, got: {}", inline_body);
     assert!(inline_body.contains("inline: true"));
+
+    // 6. POST /api/hosts/<host_key>/update enforces auth, validates host keys, and updates each host once.
+    fs::write(&ssh_log, "").unwrap();
+
+    let (unauth_host_code, _) = http_call(port, "POST", "/api/hosts/devbox/update", None, None);
+    assert_eq!(unauth_host_code, 403);
+
+    let mut bad_origin_host_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    bad_origin_host_stream
+        .write_all(
+            format!(
+                "POST /api/hosts/devbox/update HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: https://evil.example.com\r\nX-Vignoble-Token: route-test-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut bad_origin_host_resp = String::new();
+    bad_origin_host_stream
+        .read_to_string(&mut bad_origin_host_resp)
+        .unwrap();
+    assert!(bad_origin_host_resp.starts_with("HTTP/1.1 403"));
+    assert_eq!(fs::read_to_string(&ssh_log).unwrap(), "");
+
+    for bad_host_key in ["nope", "local", "%20%20"] {
+        let (unknown_code, unknown_body) = http_call(
+            port,
+            "POST",
+            &format!("/api/hosts/{}/update", bad_host_key),
+            Some("route-test-token"),
+            None,
+        );
+        assert_eq!(
+            unknown_code, 400,
+            "expected 400 for host key '{}', got {}: {}",
+            bad_host_key, unknown_code, unknown_body
+        );
+        assert!(!unknown_body.contains(&home_dir.display().to_string()));
+        assert!(!unknown_body.contains("/srv/remote-app"));
+        assert!(!unknown_body.contains("parcelles.toml"));
+    }
+    assert_eq!(fs::read_to_string(&ssh_log).unwrap(), "");
+
+    let (upd_code, upd_body) = http_call(
+        port,
+        "POST",
+        "/api/hosts/devbox/update?parcelle=devbox%2Fremote-app",
+        Some("route-test-token"),
+        Some(&json!({ "version": "--injected-flag" })),
+    );
+    assert_eq!(upd_code, 200, "host update failed: {}", upd_body);
+    let upd_json: Value = serde_json::from_str(&upd_body).unwrap();
+    assert_eq!(upd_json["ok"], json!(true));
+    assert_eq!(upd_json["host_key"], json!("devbox"));
+    assert_eq!(upd_json["host"], json!("user@devbox.corp"));
+    assert_eq!(
+        upd_json["parcelles"],
+        json!(["devbox/remote-api", "devbox/remote-app"])
+    );
+    assert_eq!(upd_json["version"], json!(crate::VERSION));
+    assert!(upd_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("Updated host 'devbox'"));
+
+    let update_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
+    let update_lines: Vec<&str> = update_ssh_logged.lines().collect();
+    assert_eq!(
+        update_lines.len(),
+        1,
+        "expected exactly one SSH invocation for host 'devbox', got: {:?}",
+        update_lines
+    );
+    assert!(update_lines[0].contains("-o BatchMode=yes"));
+    assert!(update_lines[0].contains("user@devbox.corp"));
+    assert!(update_lines[0].contains("vignoble update --yes"));
+    assert!(!update_lines[0].contains("--injected-flag"));
+    assert!(!update_lines[0].contains("vignoble api"));
+
+    // Reject concurrent updates for the same host key while an update is in progress.
+    fs::write(&ssh_log, "").unwrap();
+    server_state
+        .updating_hosts
+        .lock()
+        .unwrap()
+        .insert("devbox".to_string());
+    let (busy_code, busy_body) = http_call(
+        port,
+        "POST",
+        "/api/hosts/devbox/update",
+        Some("route-test-token"),
+        None,
+    );
+    assert_eq!(
+        busy_code, 400,
+        "expected 400 when host update is busy: {}",
+        busy_body
+    );
+    assert!(busy_body.contains("already in progress"));
+    assert_eq!(fs::read_to_string(&ssh_log).unwrap(), "");
+    server_state.updating_hosts.lock().unwrap().remove("devbox");
+
+    // Non-zero SSH exit status returns HTTP 400 and releases the host update lock.
+    fs::write(&ssh_fail_marker, "1").unwrap();
+    let (fail_code, fail_body) = http_call(
+        port,
+        "POST",
+        "/api/hosts/devbox/update",
+        Some("route-test-token"),
+        None,
+    );
+    assert_eq!(fail_code, 400, "expected 400 on SSH failure: {}", fail_body);
+    assert!(fail_body.contains("remote update failed on host"));
+    assert!(!server_state
+        .updating_hosts
+        .lock()
+        .unwrap()
+        .contains("devbox"));
+    fs::remove_file(&ssh_fail_marker).unwrap();
 }
 
 #[test]
