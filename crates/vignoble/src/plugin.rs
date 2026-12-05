@@ -509,12 +509,6 @@ pub fn execute_with_profiles(
     }
 }
 
-pub fn upgrade_installed(version: &str) -> Result<Vec<String>> {
-    let expand_ctx = PathExpandContext::from_env()?;
-    let config = EffectiveConfig::load_global_only(&expand_ctx)?;
-    upgrade_installed_with_profiles(&config.profiles, &expand_ctx, version)
-}
-
 pub fn upgrade_installed_with_profiles(
     profiles: &BTreeMap<String, ProfileConfig>,
     expand_ctx: &PathExpandContext,

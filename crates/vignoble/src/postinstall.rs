@@ -1,10 +1,18 @@
-use crate::plugin;
+use crate::{
+    parcelle::refresh::{refresh_repo_keys_with_ssh, RefreshSummary, DEFAULT_REFRESH_TIMEOUT},
+    plugin,
+};
 use anyhow::{Context, Result};
 use clap::Args;
-use cli_core::ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL};
+use cli_core::{
+    config::PathExpandContext,
+    parcelle::load_registered_parcelles,
+    ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
+};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub use cli_core::version::{BuildFlavor, SUITE_SUBTOOLS};
@@ -21,9 +29,39 @@ pub struct PostinstallArgs {
     pub destination: Option<PathBuf>,
 }
 
-pub fn execute(args: &PostinstallArgs, version: &str) -> Result<()> {
-    let exe_path = env::current_exe().context("Could not determine current executable path")?;
-    let flavor = BuildFlavor::from_exe_path(&exe_path);
+/// Backfill missing `repo` keys for all registered parcelles without failing.
+/// Return `None` when zero parcelles are registered.
+pub fn backfill_registered_repo_keys(
+    expand_ctx: &PathExpandContext,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+    timeout: Duration,
+) -> Option<RefreshSummary> {
+    let registered = load_registered_parcelles(expand_ctx).ok()?;
+    if registered.is_empty() {
+        return None;
+    }
+    Some(refresh_repo_keys_with_ssh(
+        &registered,
+        false,
+        timeout,
+        expand_ctx,
+        ssh_program,
+        control_dir,
+    ))
+}
+
+/// Run `postinstall` with an explicit path expansion context and optional SSH overrides.
+pub fn execute_with_context(
+    args: &PostinstallArgs,
+    version: &str,
+    exe_path: &Path,
+    expand_ctx: &PathExpandContext,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+    refresh_timeout: Duration,
+) -> Result<Option<RefreshSummary>> {
+    let flavor = BuildFlavor::from_exe_path(exe_path);
 
     let bin_dir = match &args.destination {
         Some(dir) => dir.clone(),
@@ -32,21 +70,22 @@ pub fn execute(args: &PostinstallArgs, version: &str) -> Result<()> {
                 .parent()
                 .context("Executable path has no parent directory")?
                 .to_path_buf(),
-            BuildFlavor::Dev | BuildFlavor::Debug => {
-                let home = env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(dirs::home_dir)
-                    .context("Could not determine home directory for ~/.local/bin")?;
-                home.join(".local").join("bin")
-            }
+            BuildFlavor::Dev | BuildFlavor::Debug => expand_ctx.home_dir.join(".local").join("bin"),
         },
     };
 
-    install_flavored_links(&exe_path, &bin_dir, flavor, SUITE_SUBTOOLS, args.yes)?;
+    install_flavored_links(exe_path, &bin_dir, flavor, SUITE_SUBTOOLS, args.yes)?;
+
+    let refresh_summary =
+        backfill_registered_repo_keys(expand_ctx, ssh_program, control_dir, refresh_timeout);
+    if let Some(ref summary) = refresh_summary {
+        println!("{}", summary.render());
+    }
 
     if flavor == BuildFlavor::Release {
-        let upgraded = plugin::upgrade_installed(version)?;
+        let config = saisonnier::config::EffectiveConfig::load_global_only(expand_ctx)?;
+        let upgraded =
+            plugin::upgrade_installed_with_profiles(&config.profiles, expand_ctx, version)?;
         for agent_name in upgraded {
             println!(
                 "{}Upgraded vignoble plugin for {} to v{}",
@@ -57,6 +96,22 @@ pub fn execute(args: &PostinstallArgs, version: &str) -> Result<()> {
         }
     }
 
+    Ok(refresh_summary)
+}
+
+pub fn execute(args: &PostinstallArgs, version: &str) -> Result<()> {
+    let exe_path = env::current_exe().context("Could not determine current executable path")?;
+    let expand_ctx = PathExpandContext::from_env()
+        .context("Could not determine home directory for postinstall")?;
+    let _ = execute_with_context(
+        args,
+        version,
+        &exe_path,
+        &expand_ctx,
+        None,
+        None,
+        DEFAULT_REFRESH_TIMEOUT,
+    )?;
     Ok(())
 }
 
@@ -440,6 +495,13 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use cli_core::parcelle::{
+                default_parcelles_toml_path, load_parcelles_from_toml_file,
+                upsert_parcelle_in_toml_file, ParcelleConfig,
+            };
+            use std::os::unix::fs::PermissionsExt;
+            use std::process::Command;
+
             assert_eq!(fs::read_link(&vignoble_dev).unwrap(), exe_path);
             assert_eq!(
                 fs::read_link(&sarment_dev).unwrap(),
@@ -448,6 +510,127 @@ mod tests {
             assert_eq!(
                 fs::read_link(&cep_dev).unwrap(),
                 PathBuf::from("vignoble-dev")
+            );
+
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let ctx = PathExpandContext::for_home(&home);
+            let args = PostinstallArgs {
+                yes: true,
+                destination: None,
+            };
+
+            // Zero registered parcelles: postinstall succeeds and returns None for summary.
+            let rel_dir = tmp.path().join("rel_bin");
+            fs::create_dir_all(&rel_dir).unwrap();
+            let rel_exe = rel_dir.join("vignoble");
+            fs::write(&rel_exe, b"release-binary").unwrap();
+            assert_eq!(
+                execute_with_context(
+                    &args,
+                    "0.6.2",
+                    &rel_exe,
+                    &ctx,
+                    None,
+                    Some(tmp.path()),
+                    Duration::from_millis(100),
+                )
+                .unwrap(),
+                None
+            );
+
+            let target_debug = tmp.path().join("target").join("debug");
+            fs::create_dir_all(&target_debug).unwrap();
+            let debug_exe = target_debug.join("vignoble");
+            fs::write(&debug_exe, b"debug-binary").unwrap();
+
+            let repo_dir = tmp.path().join("postinstall-repo");
+            fs::create_dir_all(&repo_dir).unwrap();
+            for git_args in [
+                &["init", "-b", "main"][..],
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/owner/postinstall-repo.git",
+                ][..],
+            ] {
+                let st = Command::new("git")
+                    .args(git_args)
+                    .current_dir(&repo_dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+
+            let fake_ssh = tmp.path().join("fake-ssh");
+            fs::write(
+                &fake_ssh,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *'/srv/down'*) exit 255 ;;\n\
+                   *'/srv/slow'*) sleep 5; exit 0 ;;\n\
+                 esac\n\
+                 exit 1\n",
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, perms).unwrap();
+
+            let parcelles_path = default_parcelles_toml_path(&ctx);
+            upsert_parcelle_in_toml_file(
+                &parcelles_path,
+                "postinstall-repo",
+                &ParcelleConfig::local(repo_dir.to_string_lossy().into_owned()),
+            )
+            .unwrap();
+            upsert_parcelle_in_toml_file(
+                &parcelles_path,
+                "devbox/down",
+                &ParcelleConfig::remote("user@devbox", "/srv/down"),
+            )
+            .unwrap();
+            upsert_parcelle_in_toml_file(
+                &parcelles_path,
+                "devbox/slow",
+                &ParcelleConfig::remote("user@devbox", "/srv/slow"),
+            )
+            .unwrap();
+
+            // Run postinstall across Release, Dev, and Debug flavors: non-fatal even with exit 255 and timeout.
+            for (idx, exe) in [&rel_exe, &exe_path, &debug_exe].iter().enumerate() {
+                let summary = execute_with_context(
+                    &args,
+                    "0.6.2",
+                    exe,
+                    &ctx,
+                    Some(&fake_ssh),
+                    Some(tmp.path()),
+                    Duration::from_millis(100),
+                )
+                .unwrap()
+                .expect("expected summary when parcelles are registered");
+
+                if idx == 0 {
+                    assert_eq!(summary.filled, 1);
+                    assert_eq!(summary.already_set, 0);
+                } else {
+                    assert_eq!(summary.filled, 0);
+                    assert_eq!(summary.already_set, 1);
+                }
+                assert_eq!(
+                    summary.unreachable,
+                    vec!["devbox/down".to_string(), "devbox/slow".to_string()]
+                );
+            }
+
+            let loaded = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(
+                loaded.get("postinstall-repo").unwrap().repo.as_deref(),
+                Some("github.com/owner/postinstall-repo")
             );
         }
     }
