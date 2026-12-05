@@ -269,7 +269,7 @@ version: {version}
 - **Backfill or refresh parcelle repository keys:** `vignoble plant --refresh <parcelle>|--all [--force]` (re-reads `origin` for one parcelle or all registered parcelles in parallel with a 5 s SSH timeout to fill missing `repo` keys in `parcelles.toml`, or overwrites existing keys when `--force` is passed; `vignoble postinstall` also runs this backfill non-fatally across all build flavors).
 - **Uproot a registered parcelle from `~/.config/vignoble/parcelles.toml`:** `vignoble uproot [<parcelle>]` (alias: `vignoble rm [<parcelle>]`; defaults to `.`, and resolves by full name, short name, host key for the current repository, name prefix, local path, or remote `[user@]host:path`).
 - **Visit or claim a cep across local and remote parcelles:** `vignoble visit <parcelle>[:<cep>] [--claim] [--create]` (`cd`s into the local worktree or opens an interactive `ssh -t` + `tmux` session in the remote `cep` directory when `eval "$(vignoble shell-init)"` is enabled; `<host>` / `<host>:<cep>` resolves to the parcelle on that host for the current repository).
-- **Update `vignoble` on remote parcelles over SSH:** `vignoble update -P <parcelle>` (or `--parcelle <parcelle>`) to update a single parcelle, or `vignoble update --all` to update all unique remote parcelle hosts in parallel (pass `--check` to check for updates without installing).
+- **Update `vignoble` on remote parcelles or hosts over SSH:** `vignoble update --host <host>` to update one remote machine by host key (short SSH host label or `host_alias`), `vignoble update -P <parcelle>` (or `--parcelle <parcelle>`) to update a single parcelle, or `vignoble update --all` to update each remote machine once in parallel, deduplicated by host key and connecting via the first registered SSH host string in each group (pass `--check` to check for updates without installing).
 - **Manage parcelles in the web UI:** `vignoble ui` (starts inside or outside a Git repository, switches across local and remote parcelles, and plants an unplanted current repository into `~/.config/vignoble/parcelles.toml`).
 "#,
         working = AGENT_WORKING_SYMBOL,
@@ -1096,6 +1096,7 @@ mod tests {
             assert!(skill_md.contains("vignoble plant --refresh"));
             assert!(skill_md.contains("--by host|repo"));
             assert!(skill_md.contains("vignoble visit"));
+            assert!(skill_md.contains("vignoble update --host"));
             assert!(skill_md.contains("vignoble update -P"));
             assert!(skill_md.contains("vignoble update --all"));
             assert!(skill_md.contains("SAISONNIER_BASE"));

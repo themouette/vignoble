@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `vignoble`: `update --host <h>` updates one machine.
 - `vignoble`: `list --by host|repo`, `--host`, `--repo`; version and drift shown once per host.
 - `vignoble` / `cep`: `<parcelle>:<cep>` completion lists remote ceps when an SSH ControlMaster connection is live.
 - `saisonnier` / `vignoble`: session turns record host, repository and parcelle; shown in `inspect` and the UI.
@@ -20,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `vignoble`: `update --all` updates each host once, deduplicated by host key.
 - `vignoble` / `cep` / `saisonnier`: `-P <host>` picks the parcelle on that host for the current repository; warns when a single-parcelle host holds another repository.
 - `saisonnier`: Reopen existing `RunReceipt` sessions in place on same-branch continuations (`send`, `resume`, `unhold`, `enqueue -c`, `run -c`, and Web UI follow-ups) while preserving Turn 1's `start_sha` for cumulative session commits and status, and fork a new `RunReceipt` only when `-c <target> -b <new-branch>` targets a different branch.
 - `vignoble`: Swap the two lines on the right side of the `vignoble ui` top header so action controls (`Worktree Pool`, `Tick Queue`, `Clean Completed`, `+ Enqueue Task`) appear above the status pills (`Active`, `Queued`, `Free Ceps`), and show a hover tooltip on the `🌱 Plant` button explaining parcelle enrollment (`Enroll this parcelle (repository + machine) so you can see its status from anywhere on this host.`).
