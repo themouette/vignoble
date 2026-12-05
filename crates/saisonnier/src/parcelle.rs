@@ -1,7 +1,8 @@
 use crate::config::EffectiveConfig;
 use anyhow::{bail, Result};
 use cli_core::{
-    parcelle::resolve_parcelle,
+    config::PathExpandContext,
+    parcelle::{cwd_repo_key, resolve_parcelle_in_repo},
     ssh::{is_interrupt_exit_status, quote_remote_target_dir, run_ssh_interactive, shell_quote},
 };
 
@@ -12,7 +13,19 @@ pub fn relay_command(
     stdin_payload: Option<&str>,
     allocate_tty: bool,
 ) -> Result<()> {
-    let (resolved_name, parcelle) = resolve_parcelle(&config.parcelles, parcelle_name)?;
+    let cwd = std::env::current_dir().ok();
+    let expand_ctx = PathExpandContext::from_env().ok();
+    let cwd_repo = cwd
+        .as_deref()
+        .and_then(|dir| cwd_repo_key(&config.parcelles, dir, expand_ctx.as_ref(), false));
+    let resolution = resolve_parcelle_in_repo(
+        &config.parcelles,
+        parcelle_name,
+        cwd.as_deref(),
+        expand_ctx.as_ref(),
+        cwd_repo.as_ref(),
+    )?;
+    let (resolved_name, parcelle) = (resolution.name, resolution.config);
 
     let Some(host) = parcelle
         .host
@@ -110,6 +123,55 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err_local.contains("local parcelle"));
+
+        // Relaying with the resolved name for a host that holds two repositories does not fail as ambiguous.
+        let mut multi_host_cfg = EffectiveConfig::default();
+        multi_host_cfg.parcelles.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig {
+                host: Some("dev@devbox".to_string()),
+                path: "/srv/api".to_string(),
+                repo: Some("github.com/DataDog/api".to_string()),
+                host_alias: None,
+            },
+        );
+        multi_host_cfg.parcelles.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig {
+                host: None,
+                path: "/Users/dev/web-ui".to_string(),
+                repo: Some("github.com/DataDog/web-ui".to_string()),
+                host_alias: Some("devbox".to_string()),
+            },
+        );
+        let ambig_err = relay_command(
+            &multi_host_cfg,
+            "devbox",
+            &["list".to_string()],
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            ambig_err.contains("Ambiguous parcelle 'devbox'")
+                && ambig_err.contains("devbox/api:, devbox/web-ui:"),
+            "unexpected error: {ambig_err}"
+        );
+
+        let resolved_err = relay_command(
+            &multi_host_cfg,
+            "devbox/web-ui",
+            &["list".to_string()],
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            resolved_err.contains("Parcelle 'devbox/web-ui' is a local parcelle"),
+            "expected resolved parcelle name to bypass host ambiguity, got: {resolved_err}"
+        );
     }
 
     #[test]

@@ -17,8 +17,9 @@ use cli_core::{
     parcelle::{
         derive_local_parcelle_name, find_local_parcelle_name, load_registered_parcelles,
         normalize_registered_local_paths, parse_parcelle_cep_target, resolve_parcelle,
-        resolve_parcelle_with_context, validate_parcelle_token, ParcelleConfig,
+        resolve_parcelle_in_repo, validate_parcelle_token, ParcelleConfig,
     },
+    repo_url::resolve_origin_repo_key,
     ssh::{
         build_remote_tmux_attach_script, is_interrupt_exit_status, quote_remote_target_dir,
         run_ssh_background, run_ssh_interactive, shell_quote, SshCommandBuilder, SshError, SshMode,
@@ -228,10 +229,8 @@ pub fn discover_target_parcelles(
     debug: bool,
 ) -> Result<Vec<ResolvedParcelle>> {
     let normalized_registered = normalize_registered_local_paths(registered, expand_ctx);
-    let cwd_main_root = GitRunner::new(cwd, debug)
-        .main_repo_root()
-        .ok()
-        .map(|p| canonicalize_or_keep(&p));
+    let git = GitRunner::new(cwd, debug);
+    let cwd_main_root = git.main_repo_root().ok().map(|p| canonicalize_or_keep(&p));
 
     let planted_current_name = cwd_main_root
         .as_ref()
@@ -276,16 +275,27 @@ pub fn discover_target_parcelles(
             }
         }
 
-        let (resolved_name, cfg) = resolve_parcelle_with_context(
+        let cwd_repo = match (&planted_current_name, &cwd_main_root) {
+            (Some(cur_name), _) => normalized_registered
+                .get(cur_name)
+                .map(ParcelleConfig::repo_key),
+            (None, Some(cur_root)) => Some(resolve_origin_repo_key(&git, cur_root)),
+            (None, None) => None,
+        };
+        let resolution = resolve_parcelle_in_repo(
             &normalized_registered,
             raw_filter,
             Some(cwd),
             Some(expand_ctx),
+            cwd_repo.as_ref(),
         )?;
-        let is_current = planted_current_name.as_deref() == Some(resolved_name);
+        if let Some(ref warning) = resolution.warning {
+            eprintln!("{warning}");
+        }
+        let is_current = planted_current_name.as_deref() == Some(resolution.name);
         return Ok(vec![ResolvedParcelle {
-            name: resolved_name.to_string(),
-            config: cfg.clone(),
+            name: resolution.name.to_string(),
+            config: resolution.config.clone(),
             planted: true,
             is_current,
         }]);
@@ -384,21 +394,24 @@ pub fn resolve_remove_parcelle_targets(
     }
 
     let mut resolved_parcelle: Option<ResolvedParcelle> = None;
+    let mut seen_queries = std::collections::BTreeSet::new();
     let mut cep_targets = Vec::with_capacity(targets.len());
 
     for raw in targets {
         let (p_query, cep) = parse_required_parcelle_cep_target(raw.trim(), "cep remove")?;
-        let candidate = resolve_target_parcelle(p_query, cwd, expand_ctx, debug)?;
-        if let Some(ref existing) = resolved_parcelle {
-            if existing.name != candidate.name {
-                return Err(CliError::Parcelle(format!(
-                    "Cannot remove worktrees across multiple parcelles in a single command ('{}' and '{}').",
-                    existing.name, candidate.name
-                ))
-                .into());
+        if seen_queries.insert(p_query) {
+            let candidate = resolve_target_parcelle(p_query, cwd, expand_ctx, debug)?;
+            if let Some(ref existing) = resolved_parcelle {
+                if existing.name != candidate.name {
+                    return Err(CliError::Parcelle(format!(
+                        "Cannot remove worktrees across multiple parcelles in a single command ('{}' and '{}').",
+                        existing.name, candidate.name
+                    ))
+                    .into());
+                }
+            } else {
+                resolved_parcelle = Some(candidate);
             }
-        } else {
-            resolved_parcelle = Some(candidate);
         }
         cep_targets.push(cep.to_string());
     }
@@ -1206,6 +1219,146 @@ mod tests {
             true
         )
         .is_err());
+
+        // Rule 6: host-key resolution from an unplanted repository uses local origin without invoking SSH,
+        // and single-parcelle host mismatch warnings print to stderr rather than stdout.
+        if std::env::var_os("VIGNOBLE_CEP_MISMATCH_STDERR_CHILD").is_some() {
+            let cli = <crate::Cli as clap::Parser>::try_parse_from([
+                "cep",
+                "cd",
+                "--shell-eval",
+                "-P",
+                "singlebox",
+            ])
+            .unwrap();
+            crate::run(cli).unwrap();
+            return;
+        }
+
+        let unplanted_repo = tmp.path().join("unplanted-web-ui");
+        fs::create_dir_all(&unplanted_repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&unplanted_repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/DataDog/web-ui.git",
+        ]);
+
+        let bin_dir = tmp.path().join("fake-bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let ssh_marker = tmp.path().join("ssh-invoked.marker");
+        let fake_ssh = bin_dir.join("ssh");
+        fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\necho \"ssh invoked: $*\" > \"{}\"\nexit 99\n",
+                ssh_marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, perms).unwrap();
+        }
+
+        let mut registered = BTreeMap::new();
+        registered.insert(
+            "devbox/api".to_string(),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/srv/api".to_string(),
+                repo: Some("github.com/DataDog/api".to_string()),
+                host_alias: None,
+            },
+        );
+        registered.insert(
+            "devbox/web-ui".to_string(),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/srv/web-ui".to_string(),
+                repo: Some("github.com/DataDog/web-ui".to_string()),
+                host_alias: None,
+            },
+        );
+        registered.insert(
+            "singlebox/api".to_string(),
+            ParcelleConfig {
+                host: Some("user@singlebox".to_string()),
+                path: "/srv/api".to_string(),
+                repo: Some("github.com/DataDog/api".to_string()),
+                host_alias: None,
+            },
+        );
+
+        let discovered =
+            discover_target_parcelles(&unplanted_repo, &ctx, &registered, Some("devbox"), false)
+                .unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "devbox/web-ui");
+        assert!(!ssh_marker.exists(), "resolution must never invoke ssh");
+
+        let parcelles_path = cli_core::parcelle::default_parcelles_toml_path(&ctx);
+        for (name, p_cfg) in &registered {
+            cli_core::parcelle::upsert_parcelle_in_toml_file(&parcelles_path, name, p_cfg).unwrap();
+        }
+
+        let path_with_fake_ssh = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let child_out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "parcelle::tests::test_target_disambiguation_rules",
+                "--nocapture",
+            ])
+            .current_dir(&unplanted_repo)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("PATH", &path_with_fake_ssh)
+            .env("VIGNOBLE_CEP_MISMATCH_STDERR_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            child_out.status.success(),
+            "child test failed: stderr={}",
+            String::from_utf8_lossy(&child_out.stderr)
+        );
+        let child_stdout = String::from_utf8_lossy(&child_out.stdout);
+        let child_stderr = String::from_utf8_lossy(&child_out.stderr);
+        assert!(
+            child_stderr.contains(
+                "warning: singlebox/api is github.com/DataDog/api, not the current repository github.com/DataDog/web-ui"
+            ),
+            "expected mismatch warning on stderr, got stderr:\n{child_stderr}"
+        );
+        assert!(
+            !child_stdout.contains("warning:"),
+            "mismatch warning must not appear on stdout:\n{child_stdout}"
+        );
+        assert!(
+            child_stdout.contains("ssh -t "),
+            "expected shell-eval ssh command on stdout:\n{child_stdout}"
+        );
+        assert!(
+            !ssh_marker.exists(),
+            "shell-eval resolution must not invoke ssh"
+        );
     }
 
     #[test]
