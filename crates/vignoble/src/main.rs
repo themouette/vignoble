@@ -13,7 +13,10 @@ use cli_core::{
     parcelle::{
         load_registered_parcelles, resolve_parcelle_with_context, ParcelleConfig, VIGNOBLE_APP_NAME,
     },
-    ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
+    ssh::{
+        run_ssh_background_with_builder, shell_quote, SshCommandBuilder, SshError, SshMode,
+        SshOutput,
+    },
     ui::{
         agent_symbols_help_section, color_str, exit_on_cli_result, format_config_help_section,
         sync_symbols_help_section, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL,
@@ -499,6 +502,7 @@ fn run(cli: Cli) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostTarget {
+    pub host_key: String,
     pub host: String,
     pub parcelles: Vec<String>,
 }
@@ -550,7 +554,7 @@ fn ssh_command_failed(host: &str, output: &SshOutput) -> SshError {
     }
 }
 
-/// Collect unique remote SSH hosts across registered parcelles in deterministic order.
+/// Group remote parcelles by host key in BTreeMap order. Keep the first literal SSH host for each group.
 pub fn collect_unique_remote_hosts(
     registered: &BTreeMap<String, ParcelleConfig>,
 ) -> Vec<RemoteHostTarget> {
@@ -559,10 +563,12 @@ pub fn collect_unique_remote_hosts(
         let Some(host) = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
             continue;
         };
-        if let Some(existing) = targets.iter_mut().find(|t| t.host == host) {
+        let host_key = cfg.host_key();
+        if let Some(existing) = targets.iter_mut().find(|t| t.host_key == host_key.as_str()) {
             existing.parcelles.push(name.clone());
         } else {
             targets.push(RemoteHostTarget {
+                host_key: host_key.as_str().to_string(),
                 host: host.to_string(),
                 parcelles: vec![name.clone()],
             });
@@ -571,13 +577,53 @@ pub fn collect_unique_remote_hosts(
     targets
 }
 
-fn execute_update(args: &UpdateArgs) -> Result<()> {
+/// Run a remote `vignoble update` command on `target` over SSH with optional SSH overrides.
+pub fn update_remote_host_with_ssh(
+    target: &RemoteHostTarget,
+    args: &UpdateArgs,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> std::result::Result<SshOutput, SshError> {
+    let remote_cmd = build_remote_update_command(args).map_err(|err| SshError::CommandFailed {
+        host: target.host.clone(),
+        exit_code: None,
+        stderr: err.to_string(),
+    })?;
+    let mut builder = SshCommandBuilder::new(&target.host, remote_cmd).mode(SshMode::Background);
+    if let Some(prog) = ssh_program {
+        builder = builder.ssh_program(prog);
+    }
+    if let Some(dir) = control_dir {
+        builder = builder.control_dir(dir);
+    }
+    let first_parcelle = target.parcelles.first().map(String::as_str);
+    let output = run_ssh_background_with_builder(&builder, first_parcelle, None)?;
+    if !output.status.success() {
+        return Err(ssh_command_failed(&target.host, &output));
+    }
+    Ok(output)
+}
+
+/// Run a remote `vignoble update` command on `target` over SSH.
+pub fn update_remote_host(
+    target: &RemoteHostTarget,
+    args: &UpdateArgs,
+) -> std::result::Result<SshOutput, SshError> {
+    update_remote_host_with_ssh(target, args, None, None)
+}
+
+/// Execute `vignoble update` with explicit path expansion, working directory, and SSH overrides.
+pub fn execute_update_with_context(
+    args: &UpdateArgs,
+    expand_ctx: &PathExpandContext,
+    cwd: Option<&Path>,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> Result<()> {
     if let Some(ref query) = args.parcelle {
-        let cwd = env::current_dir().ok();
-        let expand_ctx = PathExpandContext::from_env()?;
-        let registered = load_registered_parcelles(&expand_ctx)?;
+        let registered = load_registered_parcelles(expand_ctx)?;
         let (resolved_name, cfg) =
-            resolve_parcelle_with_context(&registered, query, cwd.as_deref(), Some(&expand_ctx))?;
+            resolve_parcelle_with_context(&registered, query, cwd, Some(expand_ctx))?;
 
         if cfg.is_local() {
             let updated = update::execute("vignoble", VERSION, args)?;
@@ -593,11 +639,13 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
             .map(str::trim)
             .filter(|h| !h.is_empty())
             .expect("remote parcelle must have a non-empty host");
-        let remote_cmd = build_remote_update_command(args)?;
-        let output = run_ssh_background(host, Some(resolved_name), &remote_cmd, None)?;
-        if !output.status.success() {
-            return Err(ssh_command_failed(host, &output).into());
-        }
+        let _ = build_remote_update_command(args)?;
+        let target = RemoteHostTarget {
+            host_key: cfg.host_key().as_str().to_string(),
+            host: host.to_string(),
+            parcelles: vec![resolved_name.to_string()],
+        };
+        let output = update_remote_host_with_ssh(&target, args, ssh_program, control_dir)?;
 
         println!(
             "{}{} ({})",
@@ -614,23 +662,20 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
     }
 
     if args.all {
-        let expand_ctx = PathExpandContext::from_env()?;
-        let registered = load_registered_parcelles(&expand_ctx)?;
+        let registered = load_registered_parcelles(expand_ctx)?;
         let targets = collect_unique_remote_hosts(&registered);
         if targets.is_empty() {
             println!("No remote parcelles registered.");
             return Ok(());
         }
 
-        let remote_cmd = build_remote_update_command(args)?;
+        let _ = build_remote_update_command(args)?;
         let results: Vec<_> = thread::scope(|s| {
             let handles: Vec<_> = targets
                 .iter()
                 .map(|target| {
-                    let remote_cmd = &remote_cmd;
-                    let first_parcelle = target.parcelles.first().map(String::as_str);
                     s.spawn(move || {
-                        run_ssh_background(&target.host, first_parcelle, remote_cmd, None)
+                        update_remote_host_with_ssh(target, args, ssh_program, control_dir)
                     })
                 })
                 .collect();
@@ -653,7 +698,7 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         for (target, result) in targets.iter().zip(results) {
             let parcelles_label = target.parcelles.join(", ");
             match result {
-                Ok(output) if output.status.success() => {
+                Ok(output) => {
                     println!(
                         "{}{} ({})",
                         color_str(GREEN_TICK_SYMBOL, "green"),
@@ -664,17 +709,6 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
                     for line in stdout.lines() {
                         println!("  {}", line);
                     }
-                }
-                Ok(output) => {
-                    let err = ssh_command_failed(&target.host, &output);
-                    println!(
-                        "{}{} ({}): {}",
-                        color_str(RED_CROSS_SYMBOL, "red"),
-                        color_str(&target.host, "bold"),
-                        parcelles_label,
-                        color_str(&err.to_string(), "red")
-                    );
-                    failures.push(format!("{} ({}): {}", target.host, parcelles_label, err));
                 }
                 Err(err) => {
                     println!(
@@ -704,6 +738,12 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         spawn_postinstall_from_new_binary(args.yes)?;
     }
     Ok(())
+}
+
+fn execute_update(args: &UpdateArgs) -> Result<()> {
+    let cwd = env::current_dir().ok();
+    let expand_ctx = PathExpandContext::from_env()?;
+    execute_update_with_context(args, &expand_ctx, cwd.as_deref(), None, None)
 }
 
 /// Spawn `postinstall` on the newly replaced executable on disk so new suite tools
@@ -1059,12 +1099,30 @@ mod tests {
             ParcelleConfig::local("/Users/dev/web-ui"),
         );
         registered.insert(
+            "a/svc".to_string(),
+            ParcelleConfig {
+                host: Some("user@10.0.0.5".to_string()),
+                path: "/srv/a".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        );
+        registered.insert(
+            "b/svc".to_string(),
+            ParcelleConfig {
+                host: Some("box.internal".to_string()),
+                path: "/srv/b".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        );
+        registered.insert(
             "devbox/web-ui".to_string(),
-            ParcelleConfig::remote("user@devbox", "/srv/web-ui"),
+            ParcelleConfig::remote("devbox", "/srv/web-ui"),
         );
         registered.insert(
             "devbox/api".to_string(),
-            ParcelleConfig::remote("user@devbox", "/srv/api"),
+            ParcelleConfig::remote("user@devbox.corp", "/srv/api"),
         );
         registered.insert(
             "staging/web".to_string(),
@@ -1076,10 +1134,17 @@ mod tests {
             hosts,
             vec![
                 RemoteHostTarget {
-                    host: "user@devbox".to_string(),
+                    host_key: "box".to_string(),
+                    host: "user@10.0.0.5".to_string(),
+                    parcelles: vec!["a/svc".to_string(), "b/svc".to_string()],
+                },
+                RemoteHostTarget {
+                    host_key: "devbox".to_string(),
+                    host: "user@devbox.corp".to_string(),
                     parcelles: vec!["devbox/api".to_string(), "devbox/web-ui".to_string()],
                 },
                 RemoteHostTarget {
+                    host_key: "staging".to_string(),
                     host: "user@staging".to_string(),
                     parcelles: vec!["staging/web".to_string()],
                 },

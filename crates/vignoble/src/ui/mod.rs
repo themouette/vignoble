@@ -20,12 +20,13 @@ use clap::Args;
 use cli_core::{config::PathExpandContext, ui::color_str};
 use saisonnier::{commands::ExecutionContext as SaisonnierContext, store::generate_uuid_v4};
 use std::{
+    collections::HashSet,
     env,
     ffi::OsStr,
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -57,6 +58,7 @@ struct ServerState {
     expand_ctx: Option<PathExpandContext>,
     ssh_program: Option<PathBuf>,
     ssh_control_dir: Option<PathBuf>,
+    updating_hosts: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ServerState {
@@ -71,6 +73,7 @@ impl ServerState {
             expand_ctx: None,
             ssh_program: None,
             ssh_control_dir: None,
+            updating_hosts: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
