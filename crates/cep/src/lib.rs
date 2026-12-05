@@ -86,7 +86,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Target parcelle (by full name, repo short name, host prefix, local path, or '[user@]host:path')
+    /// Target parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 

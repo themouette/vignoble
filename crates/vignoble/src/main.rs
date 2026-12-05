@@ -295,8 +295,9 @@ fn colored_after_help() -> String {
          Parcelle name resolution precedence:\n\
          \x20 1. Exact full-name match (e.g. 'web-ui' or 'devbox/web-ui')\n\
          \x20 2. Unambiguous repository suffix match ('<host>/<query>')\n\
-         \x20 3. Unambiguous host prefix match ('<query>/<repo>')\n\
-         \x20 4. Remote '[user@]host:path' match or local filesystem path match ('.', '~/...', etc.)\n\n\
+         \x20 3. Host-key match ('<host>' or 'host_alias', picking the current repository on multi-repo hosts and warning on single-repo mismatch)\n\
+         \x20 4. Unambiguous name-prefix match ('<query>/<repo>')\n\
+         \x20 5. Remote '[user@]host:path' match or local filesystem path match ('.', '~/...', etc.)\n\n\
          More usage examples:\n\n\
          \x20 # List all ceps and worker status across local and remote parcelles\n\
          \x20 {bin_name}\n\

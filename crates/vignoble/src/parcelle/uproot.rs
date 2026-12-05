@@ -13,7 +13,7 @@ use std::env;
 
 #[derive(Args, Debug, Clone)]
 pub struct UprootArgs {
-    /// Name, short name, local repository path, or remote '[user@]host:path' of the parcelle to remove from parcelles.toml (defaults to '.')
+    /// Name, short name, host key for the current repository, name prefix, local repository path, or remote '[user@]host:path' of the parcelle to remove from parcelles.toml (defaults to '.')
     #[arg(default_value = ".")]
     pub parcelle: String,
 }

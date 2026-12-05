@@ -698,7 +698,7 @@ pub fn resolve_parcelle_with_context<'a>(
     resolve_parcelle_in_repo(parcelles, query, cwd, expand_ctx, None).map(|r| (r.name, r.config))
 }
 
-/// Resolve a parcelle query across exact match, unique repository suffix, unique host prefix, remote `[user@]host:path`, or local path.
+/// Resolve a parcelle query across exact match, unique repository suffix, host key, unique name prefix, remote `[user@]host:path`, or local path.
 pub fn resolve_parcelle<'a>(
     parcelles: &'a BTreeMap<String, ParcelleConfig>,
     query: &str,
