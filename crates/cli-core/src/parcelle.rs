@@ -397,13 +397,21 @@ fn normalize_remote_rel_path(path: &str) -> &str {
     }
 }
 
-/// Resolve a parcelle query across registered parcelles using optional `cwd` and `~` expansion context.
-pub fn resolve_parcelle_with_context<'a>(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParcelleResolution<'a> {
+    pub name: &'a str,
+    pub config: &'a ParcelleConfig,
+    pub warning: Option<String>,
+}
+
+/// Resolve a parcelle query across registered parcelles using optional `cwd`, `~` expansion context, and current repository key.
+pub fn resolve_parcelle_in_repo<'a>(
     parcelles: &'a BTreeMap<String, ParcelleConfig>,
     query: &str,
     cwd: Option<&Path>,
     expand_ctx: Option<&PathExpandContext>,
-) -> Result<(&'a str, &'a ParcelleConfig)> {
+    cwd_repo: Option<&RepoKey>,
+) -> Result<ParcelleResolution<'a>> {
     let query = query.trim();
     if query.is_empty() {
         return Err(CliError::Parcelle(
@@ -411,8 +419,12 @@ pub fn resolve_parcelle_with_context<'a>(
         ));
     }
 
-    if let Some((name, cfg)) = parcelles.get_key_value(query) {
-        return Ok((name.as_str(), cfg));
+    if let Some((name, config)) = parcelles.get_key_value(query) {
+        return Ok(ParcelleResolution {
+            name: name.as_str(),
+            config,
+            warning: None,
+        });
     }
 
     let suffix_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
@@ -424,13 +436,67 @@ pub fn resolve_parcelle_with_context<'a>(
         .map(|(name, cfg)| (name.as_str(), cfg))
         .collect();
     if suffix_matches.len() == 1 {
-        return Ok(suffix_matches[0]);
+        let (name, config) = suffix_matches[0];
+        return Ok(ParcelleResolution {
+            name,
+            config,
+            warning: None,
+        });
     }
     if suffix_matches.len() > 1 {
         let names: Vec<&str> = suffix_matches.iter().map(|(n, _)| *n).collect();
         return Err(CliError::Parcelle(format!(
             "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
             names.join(", ")
+        )));
+    }
+
+    let host_matches: Vec<(&'a str, &'a ParcelleConfig)> = parcelles
+        .iter()
+        .filter(|(_, cfg)| {
+            let hk = cfg.host_key();
+            !hk.is_local() && hk.as_str() == query
+        })
+        .map(|(name, cfg)| (name.as_str(), cfg))
+        .collect();
+    if host_matches.len() == 1 {
+        let (name, config) = host_matches[0];
+        let warning = cwd_repo.and_then(|current_repo| {
+            let target_repo = config.repo_key();
+            if &target_repo != current_repo {
+                Some(format!(
+                    "warning: {name} is {target_repo}, not the current repository {current_repo}"
+                ))
+            } else {
+                None
+            }
+        });
+        return Ok(ParcelleResolution {
+            name,
+            config,
+            warning,
+        });
+    }
+    if host_matches.len() > 1 {
+        if let Some(current_repo) = cwd_repo {
+            let repo_matches: Vec<(&'a str, &'a ParcelleConfig)> = host_matches
+                .iter()
+                .copied()
+                .filter(|(_, cfg)| &cfg.repo_key() == current_repo)
+                .collect();
+            if repo_matches.len() == 1 {
+                let (name, config) = repo_matches[0];
+                return Ok(ParcelleResolution {
+                    name,
+                    config,
+                    warning: None,
+                });
+            }
+        }
+        let candidates: Vec<String> = host_matches.iter().map(|(n, _)| format!("{n}:")).collect();
+        return Err(CliError::Parcelle(format!(
+            "Ambiguous parcelle '{query}'. Matching parcelles: {}. Specify the full name.",
+            candidates.join(", ")
         )));
     }
 
@@ -443,7 +509,12 @@ pub fn resolve_parcelle_with_context<'a>(
         .map(|(name, cfg)| (name.as_str(), cfg))
         .collect();
     if prefix_matches.len() == 1 {
-        return Ok(prefix_matches[0]);
+        let (name, config) = prefix_matches[0];
+        return Ok(ParcelleResolution {
+            name,
+            config,
+            warning: None,
+        });
     }
     if prefix_matches.len() > 1 {
         let names: Vec<&str> = prefix_matches.iter().map(|(n, _)| *n).collect();
@@ -499,7 +570,12 @@ pub fn resolve_parcelle_with_context<'a>(
                 };
 
                 if remote_matches.len() == 1 {
-                    return Ok(remote_matches[0]);
+                    let (name, config) = remote_matches[0];
+                    return Ok(ParcelleResolution {
+                        name,
+                        config,
+                        warning: None,
+                    });
                 }
                 if remote_matches.len() > 1 {
                     let names: Vec<&str> = remote_matches.iter().map(|(n, _)| *n).collect();
@@ -583,7 +659,12 @@ pub fn resolve_parcelle_with_context<'a>(
             .collect();
 
         if local_matches.len() == 1 {
-            return Ok(local_matches[0]);
+            let (name, config) = local_matches[0];
+            return Ok(ParcelleResolution {
+                name,
+                config,
+                warning: None,
+            });
         }
         if local_matches.len() > 1 {
             let names: Vec<&str> = local_matches.iter().map(|(n, _)| *n).collect();
@@ -605,6 +686,16 @@ pub fn resolve_parcelle_with_context<'a>(
         "Unknown parcelle '{query}'. Configured parcelles: {}",
         names.join(", ")
     )))
+}
+
+/// Resolve a parcelle query across registered parcelles using optional `cwd` and `~` expansion context.
+pub fn resolve_parcelle_with_context<'a>(
+    parcelles: &'a BTreeMap<String, ParcelleConfig>,
+    query: &str,
+    cwd: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+) -> Result<(&'a str, &'a ParcelleConfig)> {
+    resolve_parcelle_in_repo(parcelles, query, cwd, expand_ctx, None).map(|r| (r.name, r.config))
 }
 
 /// Resolve a parcelle query across exact match, unique repository suffix, unique host prefix, remote `[user@]host:path`, or local path.
@@ -1512,7 +1603,12 @@ mod tests {
         let mut parcelles = BTreeMap::new();
         parcelles.insert(
             "devbox/web-ui".to_string(),
-            ParcelleConfig::remote("user@devbox", "/home/user/web-ui"),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/home/user/web-ui".to_string(),
+                repo: Some("github.com/DataDog/web-ui".to_string()),
+                host_alias: None,
+            },
         );
 
         assert_eq!(
@@ -1556,21 +1652,152 @@ mod tests {
 
         parcelles.insert(
             "devbox/api".to_string(),
-            ParcelleConfig::remote("user@devbox", "/home/user/api"),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/home/user/api".to_string(),
+                repo: Some("github.com/DataDog/api".to_string()),
+                host_alias: None,
+            },
         );
         let ambig_host = resolve_parcelle(&parcelles, "devbox").unwrap_err();
         assert!(
             ambig_host
                 .to_string()
                 .contains("Ambiguous parcelle 'devbox'")
-                && ambig_host.to_string().contains("devbox/api, devbox/web-ui"),
+                && ambig_host
+                    .to_string()
+                    .contains("devbox/api:, devbox/web-ui:"),
             "unexpected error: {ambig_host}"
         );
+
+        let web_ui_key = RepoKey::new("github.com/DataDog/web-ui");
+        let api_key = RepoKey::new("github.com/DataDog/api");
+        let other_key = RepoKey::new("github.com/DataDog/other");
+
+        let resolved_in_repo =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, Some(&web_ui_key)).unwrap();
+        assert_eq!(resolved_in_repo.name, "devbox/web-ui");
+        assert_eq!(resolved_in_repo.warning, None);
+
+        let no_repo_match_err =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, Some(&other_key))
+                .unwrap_err();
+        assert!(
+            no_repo_match_err
+                .to_string()
+                .contains("Ambiguous parcelle 'devbox'")
+                && no_repo_match_err
+                    .to_string()
+                    .contains("devbox/api:, devbox/web-ui:"),
+            "unexpected error: {no_repo_match_err}"
+        );
+
+        parcelles.insert(
+            "devbox/web-ui-2".to_string(),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/home/user/web-ui-2".to_string(),
+                repo: Some("github.com/DataDog/web-ui".to_string()),
+                host_alias: None,
+            },
+        );
+        let dup_repo_err =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, Some(&web_ui_key))
+                .unwrap_err();
+        assert!(
+            dup_repo_err
+                .to_string()
+                .contains("Ambiguous parcelle 'devbox'")
+                && dup_repo_err
+                    .to_string()
+                    .contains("devbox/api:, devbox/web-ui:, devbox/web-ui-2:"),
+            "unexpected error: {dup_repo_err}"
+        );
+        parcelles.remove("devbox/web-ui-2");
 
         let unknown = resolve_parcelle(&parcelles, "nonexistent").unwrap_err();
         assert_eq!(
             unknown.to_string(),
             "Unknown parcelle 'nonexistent'. Configured parcelles: devbox/api, devbox/web-ui, staging/web-ui"
+        );
+
+        // Single-parcelle host returns the parcelle and warns only when cwd_repo is known and differs.
+        parcelles.remove("devbox/web-ui");
+        let mismatch =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, Some(&web_ui_key)).unwrap();
+        assert_eq!(mismatch.name, "devbox/api");
+        assert_eq!(
+            mismatch.warning.as_deref(),
+            Some("warning: devbox/api is github.com/DataDog/api, not the current repository github.com/DataDog/web-ui")
+        );
+        let matching_single =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, Some(&api_key)).unwrap();
+        assert_eq!(matching_single.name, "devbox/api");
+        assert_eq!(matching_single.warning, None);
+        let unknown_cwd_single =
+            resolve_parcelle_in_repo(&parcelles, "devbox", None, None, None).unwrap();
+        assert_eq!(unknown_cwd_single.name, "devbox/api");
+        assert_eq!(unknown_cwd_single.warning, None);
+
+        // Local parcelles resolve through the name-prefix fallback and never match '-P local'.
+        let mut local_only = BTreeMap::new();
+        local_only.insert(
+            "work/web-ui".to_string(),
+            ParcelleConfig::local("/Users/dev/work/web-ui"),
+        );
+        let prefix_fallback =
+            resolve_parcelle_in_repo(&local_only, "work", None, None, Some(&api_key)).unwrap();
+        assert_eq!(prefix_fallback.name, "work/web-ui");
+        assert_eq!(prefix_fallback.warning, None);
+        let local_keyword_err =
+            resolve_parcelle_in_repo(&local_only, "local", None, None, Some(&web_ui_key))
+                .unwrap_err();
+        assert_eq!(
+            local_keyword_err.to_string(),
+            "Unknown parcelle 'local'. Configured parcelles: work/web-ui"
+        );
+
+        // Host alias matches and groups multiple entries sharing the same alias for disambiguation.
+        let mut alias_parcelles = BTreeMap::new();
+        alias_parcelles.insert(
+            "devbox-7/web-ui".to_string(),
+            ParcelleConfig {
+                host: Some("user@devbox-7.corp".to_string()),
+                path: "/srv/web-ui".to_string(),
+                repo: Some("github.com/DataDog/web-ui".to_string()),
+                host_alias: Some("box".to_string()),
+            },
+        );
+        let single_alias =
+            resolve_parcelle_in_repo(&alias_parcelles, "box", None, None, Some(&web_ui_key))
+                .unwrap();
+        assert_eq!(single_alias.name, "devbox-7/web-ui");
+        assert_eq!(single_alias.warning, None);
+
+        alias_parcelles.insert(
+            "devbox-8/api".to_string(),
+            ParcelleConfig {
+                host: Some("admin@devbox-8.corp".to_string()),
+                path: "/srv/api".to_string(),
+                repo: Some("github.com/DataDog/api".to_string()),
+                host_alias: Some("box".to_string()),
+            },
+        );
+        let disambiguated_alias =
+            resolve_parcelle_in_repo(&alias_parcelles, "box", None, None, Some(&api_key)).unwrap();
+        assert_eq!(disambiguated_alias.name, "devbox-8/api");
+        assert_eq!(disambiguated_alias.warning, None);
+
+        let ambiguous_alias =
+            resolve_parcelle_in_repo(&alias_parcelles, "box", None, None, None).unwrap_err();
+        assert!(
+            ambiguous_alias
+                .to_string()
+                .contains("Ambiguous parcelle 'box'")
+                && ambiguous_alias
+                    .to_string()
+                    .contains("devbox-7/web-ui:, devbox-8/api:"),
+            "unexpected error: {ambiguous_alias}"
         );
     }
 
