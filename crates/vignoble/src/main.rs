@@ -14,7 +14,10 @@ use cli_core::{
         cwd_repo_key, load_registered_parcelles, resolve_parcelle_in_repo, ParcelleConfig,
         VIGNOBLE_APP_NAME,
     },
-    ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
+    ssh::{
+        run_ssh_background_with_builder, shell_quote, SshCommandBuilder, SshError, SshMode,
+        SshOutput,
+    },
     ui::{
         agent_symbols_help_section, color_str, exit_on_cli_result, format_config_help_section,
         sync_symbols_help_section, GREEN_TICK_SYMBOL, RED_CROSS_SYMBOL,
@@ -583,21 +586,54 @@ pub fn collect_unique_remote_hosts(
     targets
 }
 
-fn execute_update(args: &UpdateArgs) -> Result<()> {
+/// Run a remote `vignoble update` command on `target` over SSH with optional SSH overrides.
+pub fn update_remote_host_with_ssh(
+    target: &RemoteHostTarget,
+    args: &UpdateArgs,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> std::result::Result<SshOutput, SshError> {
+    let remote_cmd = build_remote_update_command(args).map_err(|err| SshError::CommandFailed {
+        host: target.host.clone(),
+        exit_code: None,
+        stderr: err.to_string(),
+    })?;
+    let mut builder = SshCommandBuilder::new(&target.host, remote_cmd).mode(SshMode::Background);
+    if let Some(prog) = ssh_program {
+        builder = builder.ssh_program(prog);
+    }
+    if let Some(dir) = control_dir {
+        builder = builder.control_dir(dir);
+    }
+    let first_parcelle = target.parcelles.first().map(String::as_str);
+    let output = run_ssh_background_with_builder(&builder, first_parcelle, None)?;
+    if !output.status.success() {
+        return Err(ssh_command_failed(&target.host, &output));
+    }
+    Ok(output)
+}
+
+/// Run a remote `vignoble update` command on `target` over SSH.
+pub fn update_remote_host(
+    target: &RemoteHostTarget,
+    args: &UpdateArgs,
+) -> std::result::Result<SshOutput, SshError> {
+    update_remote_host_with_ssh(target, args, None, None)
+}
+
+/// Execute `vignoble update` with explicit path expansion, working directory, and SSH overrides.
+pub fn execute_update_with_context(
+    args: &UpdateArgs,
+    expand_ctx: &PathExpandContext,
+    cwd: Option<&Path>,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> Result<()> {
     if let Some(ref query) = args.parcelle {
-        let cwd = env::current_dir().ok();
-        let expand_ctx = PathExpandContext::from_env()?;
-        let registered = load_registered_parcelles(&expand_ctx)?;
-        let cwd_repo = cwd
-            .as_deref()
-            .and_then(|dir| cwd_repo_key(&registered, dir, Some(&expand_ctx), false));
-        let resolution = resolve_parcelle_in_repo(
-            &registered,
-            query,
-            cwd.as_deref(),
-            Some(&expand_ctx),
-            cwd_repo.as_ref(),
-        )?;
+        let registered = load_registered_parcelles(expand_ctx)?;
+        let cwd_repo = cwd.and_then(|dir| cwd_repo_key(&registered, dir, Some(expand_ctx), false));
+        let resolution =
+            resolve_parcelle_in_repo(&registered, query, cwd, Some(expand_ctx), cwd_repo.as_ref())?;
         if let Some(ref warning) = resolution.warning {
             eprintln!("{warning}");
         }
@@ -617,11 +653,13 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
             .map(str::trim)
             .filter(|h| !h.is_empty())
             .expect("remote parcelle must have a non-empty host");
-        let remote_cmd = build_remote_update_command(args)?;
-        let output = run_ssh_background(host, Some(resolved_name), &remote_cmd, None)?;
-        if !output.status.success() {
-            return Err(ssh_command_failed(host, &output).into());
-        }
+        let _ = build_remote_update_command(args)?;
+        let target = RemoteHostTarget {
+            host_key: cfg.host_key().as_str().to_string(),
+            host: host.to_string(),
+            parcelles: vec![resolved_name.to_string()],
+        };
+        let output = update_remote_host_with_ssh(&target, args, ssh_program, control_dir)?;
 
         println!(
             "{}{} ({})",
@@ -637,24 +675,55 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(ref raw_host) = args.host {
+        let requested_host = raw_host.trim();
+        if requested_host.is_empty() {
+            anyhow::bail!("Invalid host key: value cannot be empty.");
+        }
+        let registered = load_registered_parcelles(expand_ctx)?;
+        let targets = collect_unique_remote_hosts(&registered);
+        let Some(target) = targets.iter().find(|t| t.host_key == requested_host) else {
+            if targets.is_empty() {
+                anyhow::bail!("Unknown host '{requested_host}'. No remote hosts are registered.");
+            }
+            let known: Vec<&str> = targets.iter().map(|t| t.host_key.as_str()).collect();
+            anyhow::bail!(
+                "Unknown host '{requested_host}'. Known hosts: {}",
+                known.join(", ")
+            );
+        };
+
+        let _ = build_remote_update_command(args)?;
+        let output = update_remote_host_with_ssh(target, args, ssh_program, control_dir)?;
+        let parcelles_label = target.parcelles.join(", ");
+        println!(
+            "{}{} ({})",
+            color_str(GREEN_TICK_SYMBOL, "green"),
+            color_str(&target.host, "bold"),
+            parcelles_label
+        );
+        let stdout = output.stdout_lossy();
+        for line in stdout.lines() {
+            println!("  {}", line);
+        }
+        return Ok(());
+    }
+
     if args.all {
-        let expand_ctx = PathExpandContext::from_env()?;
-        let registered = load_registered_parcelles(&expand_ctx)?;
+        let registered = load_registered_parcelles(expand_ctx)?;
         let targets = collect_unique_remote_hosts(&registered);
         if targets.is_empty() {
             println!("No remote parcelles registered.");
             return Ok(());
         }
 
-        let remote_cmd = build_remote_update_command(args)?;
+        let _ = build_remote_update_command(args)?;
         let results: Vec<_> = thread::scope(|s| {
             let handles: Vec<_> = targets
                 .iter()
                 .map(|target| {
-                    let remote_cmd = &remote_cmd;
-                    let first_parcelle = target.parcelles.first().map(String::as_str);
                     s.spawn(move || {
-                        run_ssh_background(&target.host, first_parcelle, remote_cmd, None)
+                        update_remote_host_with_ssh(target, args, ssh_program, control_dir)
                     })
                 })
                 .collect();
@@ -677,7 +746,7 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         for (target, result) in targets.iter().zip(results) {
             let parcelles_label = target.parcelles.join(", ");
             match result {
-                Ok(output) if output.status.success() => {
+                Ok(output) => {
                     println!(
                         "{}{} ({})",
                         color_str(GREEN_TICK_SYMBOL, "green"),
@@ -688,17 +757,6 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
                     for line in stdout.lines() {
                         println!("  {}", line);
                     }
-                }
-                Ok(output) => {
-                    let err = ssh_command_failed(&target.host, &output);
-                    println!(
-                        "{}{} ({}): {}",
-                        color_str(RED_CROSS_SYMBOL, "red"),
-                        color_str(&target.host, "bold"),
-                        parcelles_label,
-                        color_str(&err.to_string(), "red")
-                    );
-                    failures.push(format!("{} ({}): {}", target.host, parcelles_label, err));
                 }
                 Err(err) => {
                     println!(
@@ -728,6 +786,12 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         spawn_postinstall_from_new_binary(args.yes)?;
     }
     Ok(())
+}
+
+fn execute_update(args: &UpdateArgs) -> Result<()> {
+    let cwd = env::current_dir().ok();
+    let expand_ctx = PathExpandContext::from_env()?;
+    execute_update_with_context(args, &expand_ctx, cwd.as_deref(), None, None)
 }
 
 /// Spawn `postinstall` on the newly replaced executable on disk so new suite tools
@@ -907,6 +971,20 @@ mod tests {
                 assert!(args.shell_eval);
             }
             other => panic!("expected Visit, got {:?}", other),
+        }
+
+        let update_host =
+            Cli::try_parse_from(["vignoble", "update", "--host", "devbox", "--check", "0.4.0"])
+                .unwrap();
+        match update_host.command {
+            Some(Commands::Update(args)) => {
+                assert_eq!(args.host.as_deref(), Some("devbox"));
+                assert_eq!(args.parcelle, None);
+                assert!(!args.all);
+                assert!(args.check);
+                assert_eq!(args.version.as_deref(), Some("0.4.0"));
+            }
+            other => panic!("expected Update with --host, got {:?}", other),
         }
 
         let debug_ui = Cli::try_parse_from(["vignoble", "--debug", "ui", "--no-open"]).unwrap();
@@ -1230,5 +1308,189 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_execute_update_with_context_host_filter_and_unknown_host_error() {
+        use cli_core::parcelle::{default_parcelles_toml_path, upsert_parcelle_in_toml_file};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::tempdir;
+
+        let tmp = tempdir().unwrap();
+        let home_dir = tmp.path().join("home");
+        let control_dir = tmp.path().join("ssh-ctrl");
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&control_dir).unwrap();
+        fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let expand_ctx = PathExpandContext::for_home(&home_dir);
+        let parcelles_path = default_parcelles_toml_path(&expand_ctx);
+
+        let ssh_log = tmp.path().join("ssh.log");
+        let fake_ssh = tmp.path().join("fake-ssh.sh");
+        fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\n\
+                 host=\"\"\n\
+                 prev=\"\"\n\
+                 for arg in \"$@\"; do\n\
+                   host=\"$prev\"\n\
+                   prev=\"$arg\"\n\
+                 done\n\
+                 remote_cmd=\"$prev\"\n\
+                 printf '%s|%s\\n' \"$host\" \"$remote_cmd\" >> \"{log}\"\n\
+                 echo \"updated $host\"\n",
+                log = ssh_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let empty_err = execute_update_with_context(
+            &UpdateArgs {
+                host: Some("   ".to_string()),
+                check: true,
+                ..Default::default()
+            },
+            &expand_ctx,
+            Some(tmp.path()),
+            Some(&fake_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(empty_err.contains("Invalid host key"));
+        assert!(!ssh_log.exists());
+
+        let no_hosts_err = execute_update_with_context(
+            &UpdateArgs {
+                host: Some("nope".to_string()),
+                check: true,
+                ..Default::default()
+            },
+            &expand_ctx,
+            Some(tmp.path()),
+            Some(&fake_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            no_hosts_err.contains("Unknown host 'nope'")
+                && no_hosts_err.contains("No remote hosts are registered"),
+            "unexpected error when no remote hosts exist: {no_hosts_err}"
+        );
+        assert!(!ssh_log.exists());
+
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "devbox/web-ui",
+            &ParcelleConfig::remote("devbox", "/srv/web-ui"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "devbox/api",
+            &ParcelleConfig::remote("user@devbox.corp", "/srv/api"),
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "a/svc",
+            &ParcelleConfig {
+                host: Some("user@10.0.0.5".to_string()),
+                path: "/srv/a".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        )
+        .unwrap();
+        upsert_parcelle_in_toml_file(
+            &parcelles_path,
+            "b/svc",
+            &ParcelleConfig {
+                host: Some("box.internal".to_string()),
+                path: "/srv/b".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        )
+        .unwrap();
+
+        let unknown_err = execute_update_with_context(
+            &UpdateArgs {
+                host: Some("nope".to_string()),
+                check: true,
+                ..Default::default()
+            },
+            &expand_ctx,
+            Some(tmp.path()),
+            Some(&fake_ssh),
+            Some(&control_dir),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unknown_err.contains("Unknown host 'nope'")
+                && unknown_err.contains("Known hosts: box, devbox"),
+            "unexpected unknown host error: {unknown_err}"
+        );
+        assert!(
+            !ssh_log.exists(),
+            "SSH must not be invoked when --host does not match a known host key"
+        );
+
+        execute_update_with_context(
+            &UpdateArgs {
+                host: Some("devbox".to_string()),
+                check: true,
+                ..Default::default()
+            },
+            &expand_ctx,
+            Some(tmp.path()),
+            Some(&fake_ssh),
+            Some(&control_dir),
+        )
+        .unwrap();
+
+        let logged = fs::read_to_string(&ssh_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected 1 SSH call for --host devbox: {lines:?}"
+        );
+        assert!(lines[0].starts_with("user@devbox.corp|"));
+        assert!(lines[0].contains("vignoble update --yes --check'"));
+
+        fs::remove_file(&ssh_log).unwrap();
+        execute_update_with_context(
+            &UpdateArgs {
+                all: true,
+                check: true,
+                ..Default::default()
+            },
+            &expand_ctx,
+            Some(tmp.path()),
+            Some(&fake_ssh),
+            Some(&control_dir),
+        )
+        .unwrap();
+
+        let all_logged = fs::read_to_string(&ssh_log).unwrap();
+        let mut all_lines: Vec<&str> = all_logged.lines().collect();
+        all_lines.sort();
+        assert_eq!(
+            all_lines.len(),
+            2,
+            "expected once-per-host-key SSH calls for --all: {all_lines:?}"
+        );
+        assert!(all_lines[0].starts_with("user@10.0.0.5|"));
+        assert!(all_lines[0].contains("vignoble update --yes --check'"));
+        assert!(all_lines[1].starts_with("user@devbox.corp|"));
+        assert!(all_lines[1].contains("vignoble update --yes --check'"));
     }
 }
