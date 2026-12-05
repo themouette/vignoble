@@ -120,7 +120,7 @@ vignoble plant --name work/ui .                     # Register with an explicit 
 vignoble plant --refresh --all                      # Backfill missing 'repo' keys from 'origin' across all registered parcelles (--force to overwrite)
 vignoble plant --refresh --force devbox/web-ui      # Re-read 'origin' and overwrite the recorded 'repo' key for one parcelle
 vignoble uproot [web-ui]                            # Remove a registered parcelle from parcelles.toml (defaults to '.', accepts name, path, or host:path; alias: rm)
-vignoble ui                                         # Start the multi-parcelle web UI (grouped by repository or host) and open the browser
+vignoble ui                                         # Start the multi-parcelle web UI (grouped by repository or host, with a per-host status panel) and open the browser
 vignoble update                                     # Self-update vignoble, refresh suite links, backfill missing parcelle repo keys, and upgrade plugins
 vignoble update --host devbox                       # Update vignoble on one remote machine by host key (short SSH label or host_alias)
 vignoble update -P devbox/web-ui                    # Update vignoble on a target remote parcelle over SSH (supports short names)
