@@ -1,13 +1,16 @@
+use crate::parcelle::refresh::{
+    try_refresh_repo_keys_with_ssh, RefreshSummary, DEFAULT_REFRESH_TIMEOUT,
+};
 use anyhow::{bail, Result};
-use clap::Args;
+use clap::{builder::ArgPredicate, Args};
 use cli_core::{
     config::PathExpandContext,
     error::CliError,
     parcelle::{
         derive_local_parcelle_name, derive_remote_parcelle_name, has_explicit_local_prefix,
-        load_registered_parcelles, normalize_registered_local_paths, upsert_parcelle_in_toml_file,
-        validate_parcelle_name, validate_parcelle_token, validate_ssh_host,
-        writable_parcelles_toml_path, ParcelleConfig, VIGNOBLE_APP_NAME,
+        load_registered_parcelles, normalize_registered_local_paths, resolve_parcelle_with_context,
+        upsert_parcelle_in_toml_file, validate_parcelle_name, validate_parcelle_token,
+        validate_ssh_host, writable_parcelles_toml_path, ParcelleConfig, VIGNOBLE_APP_NAME,
     },
     repo_url::normalize_repo_url,
     ssh::{
@@ -21,19 +24,30 @@ use git_core::{
     GitRunner,
 };
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::IsTerminal,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 pub const REMOTE_BOOTSTRAP_COMMAND: &str =
     "curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash && vignoble plugin install all";
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
+#[command(group(
+    clap::ArgGroup::new("refresh_target")
+        .args(["target", "all"])
+        .multiple(false)
+))]
 pub struct PlantArgs {
-    /// Local repository path or remote SSH target ('[user@]host:path') to register (defaults to '.')
-    #[arg(default_value = ".")]
-    pub target: String,
+    /// Local repository path or remote SSH target ('[user@]host:path') to register (defaults to '.'), or parcelle name with --refresh
+    #[arg(
+        value_name = "TARGET",
+        default_value = ".",
+        default_value_if("refresh", ArgPredicate::IsPresent, None)
+    )]
+    pub target: Option<String>,
 
     /// Custom parcelle name (defaults to '<repo>', '<parent>/<repo>', or '<short-host>/<repo>')
     #[arg(long, short = 'n')]
@@ -54,6 +68,22 @@ pub struct PlantArgs {
     /// Do not claim the main worktree from the pool (sets cep.use-main-worktree=false)
     #[arg(long = "no-use-main", conflicts_with = "use_main")]
     pub no_use_main: bool,
+
+    /// Re-read 'origin' to fill missing repository keys for <TARGET> or --all
+    #[arg(
+        long,
+        requires = "refresh_target",
+        conflicts_with_all = ["name", "sync_config", "use_main", "no_use_main"]
+    )]
+    pub refresh: bool,
+
+    /// Refresh repository keys across all registered parcelles (requires --refresh)
+    #[arg(long, requires = "refresh", conflicts_with = "target")]
+    pub all: bool,
+
+    /// Overwrite existing repository keys when refreshing (requires --refresh)
+    #[arg(long, requires = "refresh")]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -767,10 +797,82 @@ fn execute_remote(
     execute_remote_with_ssh(args, host, remote_path, expand_ctx, None)
 }
 
+/// Refresh repository keys for `--all` or a single `<parcelle>` target.
+pub fn execute_refresh_with_ssh(
+    args: &PlantArgs,
+    cwd: &Path,
+    expand_ctx: &PathExpandContext,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<RefreshSummary> {
+    let registered = load_registered_parcelles(expand_ctx)?;
+    if args.all {
+        if registered.is_empty() {
+            let summary = RefreshSummary::default();
+            println!("{}", summary.render());
+            return Ok(summary);
+        }
+        let summary = try_refresh_repo_keys_with_ssh(
+            &registered,
+            args.force,
+            timeout,
+            expand_ctx,
+            ssh_program,
+            control_dir,
+        )?;
+        println!("{}", summary.render());
+        return Ok(summary);
+    }
+
+    let Some(raw_target) = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(CliError::Parcelle(
+            "Pass a parcelle name or '--all' with 'vignoble plant --refresh'.".to_string(),
+        )
+        .into());
+    };
+
+    let (resolved_name, cfg) =
+        resolve_parcelle_with_context(&registered, raw_target, Some(cwd), Some(expand_ctx))?;
+    let mut single_target = BTreeMap::new();
+    single_target.insert(resolved_name.to_string(), cfg.clone());
+
+    let summary = try_refresh_repo_keys_with_ssh(
+        &single_target,
+        args.force,
+        timeout,
+        expand_ctx,
+        ssh_program,
+        control_dir,
+    )?;
+    println!("{}", summary.render());
+
+    if !summary.unreachable.is_empty() {
+        return Err(CliError::Parcelle(format!(
+            "Failed to refresh repository key for parcelle '{resolved_name}': parcelle is unreachable."
+        ))
+        .into());
+    }
+
+    Ok(summary)
+}
+
 pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
     let cwd = env::current_dir()?;
     let expand_ctx = PathExpandContext::from_env()?;
-    let target = parse_plant_target(&args.target, &cwd, &expand_ctx)?;
+    if args.refresh {
+        let _ =
+            execute_refresh_with_ssh(args, &cwd, &expand_ctx, None, None, DEFAULT_REFRESH_TIMEOUT)?;
+        return Ok(());
+    }
+
+    let raw_target = args.target.as_deref().unwrap_or(".");
+    let target = parse_plant_target(raw_target, &cwd, &expand_ctx)?;
 
     match target {
         PlantTarget::Local(local_path) => execute_local(args, &local_path, &expand_ctx, debug),
@@ -942,12 +1044,15 @@ mod tests {
         };
 
         let default_plant_args = |target: &str| PlantArgs {
-            target: target.to_string(),
+            target: Some(target.to_string()),
             name: None,
             sync_config: false,
             yes: true,
             use_main: false,
             no_use_main: false,
+            refresh: false,
+            all: false,
+            force: false,
         };
 
         // 1. Local repo without `origin` and with local-path `origin`: `repo` is absent.
@@ -1152,6 +1257,125 @@ mod tests {
             assert_eq!(
                 merged.get("devbox/static-remote").unwrap().repo.as_deref(),
                 Some("github.com/handwritten/static-remote")
+            );
+
+            // 4. `plant --refresh`: single-target vs `--all` exit behavior and `--force` overwrite.
+            let refresh_ssh = tmp.path().join("refresh-ssh");
+            fs::write(
+                &refresh_ssh,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *'/srv/api'*)\n\
+                     printf 'https://github.com/refreshed/api.git\\n'\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'/srv/no-origin'*)\n\
+                     exit 0\n\
+                     ;;\n\
+                   *'/srv/down'*)\n\
+                     echo 'ssh: connect to host devbox port 22: Connection refused' >&2\n\
+                     exit 255\n\
+                     ;;\n\
+                 esac\n\
+                 exit 1\n",
+            )
+            .unwrap();
+            let mut rperms = fs::metadata(&refresh_ssh).unwrap().permissions();
+            rperms.set_mode(0o755);
+            fs::set_permissions(&refresh_ssh, rperms).unwrap();
+
+            upsert_parcelle_in_toml_file(
+                &parcelles_path,
+                "devbox/down",
+                &ParcelleConfig::remote("user@devbox", "/srv/down"),
+            )
+            .unwrap();
+
+            let refresh_args = |target: Option<&str>, all: bool, force: bool| PlantArgs {
+                target: target.map(str::to_string),
+                name: None,
+                sync_config: false,
+                yes: true,
+                use_main: false,
+                no_use_main: false,
+                refresh: true,
+                all,
+                force,
+            };
+
+            // Unknown parcelle returns Err.
+            assert!(execute_refresh_with_ssh(
+                &refresh_args(Some("unknown/parcelle"), false, false),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .is_err());
+
+            // Explicit target against failing SSH (`devbox/down`) returns Err.
+            let down_err = execute_refresh_with_ssh(
+                &refresh_args(Some("devbox/down"), false, false),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert!(down_err.to_string().contains("devbox/down"));
+
+            // `--refresh --all` with the same failing SSH returns Ok and reports `devbox/down` in `unreachable`.
+            let all_summary = execute_refresh_with_ssh(
+                &refresh_args(None, true, false),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(all_summary.unreachable, vec!["devbox/down".to_string()]);
+
+            // Single-target `already_set` and `no_origin` both return Ok.
+            let already_summary = execute_refresh_with_ssh(
+                &refresh_args(Some("devbox/api"), false, false),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(already_summary.already_set, 1);
+
+            let no_origin_summary = execute_refresh_with_ssh(
+                &refresh_args(Some("devbox/no-origin"), false, false),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(no_origin_summary.no_origin, 1);
+
+            // Single-target `--force` overwrites `devbox/api` and returns Ok.
+            let force_summary = execute_refresh_with_ssh(
+                &refresh_args(Some("devbox/api"), false, true),
+                tmp.path(),
+                &ctx,
+                Some(&refresh_ssh),
+                Some(tmp.path()),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(force_summary.filled, 1);
+            let after_force = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(
+                after_force.get("devbox/api").unwrap().repo.as_deref(),
+                Some("github.com/refreshed/api")
             );
         }
     }

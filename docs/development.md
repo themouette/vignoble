@@ -25,6 +25,8 @@ You can keep the production release (`vignoble`, `cep`, `sarment`, `saisonnier`)
 | `.../target/debug/vignoble` | Local debug (`-debug`) | `~/.local/bin` | `vignoble-debug -> .../target/debug/vignoble`<br>`cep-debug -> vignoble-debug`<br>`sarment-debug -> vignoble-debug`<br>`saisonnier-debug -> vignoble-debug` |
 | `~/.local/bin/vignoble` *(or any other directory)* | Installed release (no suffix) | Same directory as `vignoble` | `cep -> vignoble`<br>`sarment -> vignoble`<br>`saisonnier -> vignoble` |
 
+Across all three build flavors (`Release`, `-dev`, and `-debug`), `vignoble postinstall` also backfills missing `repo` keys in `~/.config/vignoble/parcelles.toml` by probing local `origin` remotes and running at most one non-interactive, parallel 5-second SSH probe per remote parcelle missing `repo`. Unreachable hosts and timeouts never fail `postinstall` and are reported on a single summary line for retry on the next run (while agent plugin upgrades via `vignoble plugin upgrade` remain release-only).
+
 ### Setting Up Local `-dev` and `-debug` Links
 
 1. **Link the `-debug` suite (`vignoble-debug`, `cep-debug`, `sarment-debug`, `saisonnier-debug`):**
