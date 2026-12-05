@@ -2,11 +2,17 @@ import React, { useMemo } from "react";
 import type {
   HostReachability,
   HostSummary,
+  HostUpdateState,
   ParcelleEntry,
   ParcelleHostObservation,
 } from "./types";
 
-export type { HostReachability, HostSummary, ParcelleHostObservation };
+export type {
+  HostReachability,
+  HostSummary,
+  HostUpdateState,
+  ParcelleHostObservation,
+};
 
 interface HostBucket {
   hostKey: string;
@@ -150,12 +156,16 @@ export interface HostPanelProps {
   parcelles: readonly ParcelleEntry[];
   observations?: Readonly<Record<string, ParcelleHostObservation | undefined>>;
   activeHostKey?: string | null;
+  hostUpdates?: Readonly<Record<string, HostUpdateState | undefined>>;
+  onUpdateHost?: (host: HostSummary) => void;
 }
 
 export function HostPanel({
   parcelles,
   observations,
   activeHostKey,
+  hostUpdates,
+  onUpdateHost,
 }: HostPanelProps): React.ReactElement | null {
   const hosts = useMemo(
     () => summarizeHosts(parcelles, observations),
@@ -192,6 +202,9 @@ export function HostPanel({
           const formattedVersion = host.version
             ? `v${host.version.replace(/^v/, "")}`
             : null;
+          const updateState = hostUpdates?.[host.hostKey];
+          const isUpdating = Boolean(updateState?.updating);
+          const updateFeedback = updateState?.message?.trim() || null;
 
           return (
             <div
@@ -240,10 +253,38 @@ export function HostPanel({
                     ⚠️ {host.versionDrift}
                   </span>
                 )}
+                {!host.isLocal && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-secondary host-update-btn"
+                    disabled={isUpdating || !onUpdateHost}
+                    aria-label={`Update host ${host.hostKey}`}
+                    title={`Run 'vignoble update --yes' on ${host.hostKey}`}
+                    onClick={() => onUpdateHost?.(host)}
+                  >
+                    {isUpdating ? "Updating…" : "↻ Update"}
+                  </button>
+                )}
               </div>
-              {host.reachability === "unreachable" && host.error && (
-                <div className="host-panel-error" title={host.error}>
-                  {host.error}
+              {host.reachability === "unreachable" &&
+                host.error &&
+                host.error !== updateFeedback && (
+                  <div className="host-panel-error" title={host.error}>
+                    {host.error}
+                  </div>
+                )}
+              {updateFeedback && (
+                <div
+                  className={
+                    updateState?.result === "error"
+                      ? "host-panel-error host-update-feedback"
+                      : "host-panel-result host-update-feedback"
+                  }
+                  title={updateFeedback}
+                >
+                  {updateState?.result === "error"
+                    ? updateFeedback
+                    : `✔ ${updateFeedback}`}
                 </div>
               )}
             </div>
