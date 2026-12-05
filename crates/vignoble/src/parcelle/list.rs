@@ -47,6 +47,12 @@ pub struct ParcelleInventory {
     pub name: String,
     pub host: Option<String>,
     pub path: String,
+    #[serde(default)]
+    pub host_key: String,
+    #[serde(default)]
+    pub repo_key: String,
+    #[serde(default)]
+    pub repo_key_is_dirname_fallback: bool,
     pub planted: bool,
     pub is_current: bool,
     pub version: Option<String>,
@@ -245,10 +251,16 @@ fn error_inventory(
     auth_required: bool,
     error_msg: String,
 ) -> ParcelleInventory {
+    let host_key = target.config.host_key().0;
+    let repo_key = target.config.repo_key();
+    let repo_key_is_dirname_fallback = repo_key.is_dirname_fallback();
     ParcelleInventory {
         name: target.name.clone(),
         host: target.config.host.clone(),
         path: target.config.path.clone(),
+        host_key,
+        repo_key: repo_key.0,
+        repo_key_is_dirname_fallback,
         planted: target.planted,
         is_current: target.is_current,
         version: None,
@@ -307,11 +319,17 @@ fn project_state_to_inventory(
     } else {
         target.config.path.trim().to_string()
     };
+    let host_key = target.config.host_key().0;
+    let repo_key = target.config.repo_key();
+    let repo_key_is_dirname_fallback = repo_key.is_dirname_fallback();
 
     ParcelleInventory {
         name: target.name.clone(),
         host: target.config.host.clone(),
         path: resolved_path,
+        host_key,
+        repo_key: repo_key.0,
+        repo_key_is_dirname_fallback,
         planted: target.planted,
         is_current: is_local && target.is_current,
         version: state.version.or_else(|| Some(crate::VERSION.to_string())),
@@ -720,5 +738,141 @@ mod tests {
             render_inventory_human(&[]),
             "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n"
         );
+    }
+
+    fn build_four_parcelle_targets(local_web_ui_path: &Path) -> Vec<TargetParcelle> {
+        vec![
+            TargetParcelle {
+                name: "devbox/web-ui".to_string(),
+                config: ParcelleConfig {
+                    host: Some("user@devbox.corp".to_string()),
+                    path: "/srv/web-ui".to_string(),
+                    repo: Some("github.com/DataDog/web-ui".to_string()),
+                    host_alias: None,
+                },
+                planted: true,
+                is_current: false,
+            },
+            TargetParcelle {
+                name: "devbox/api".to_string(),
+                config: ParcelleConfig {
+                    host: Some("devbox".to_string()),
+                    path: "/srv/api".to_string(),
+                    repo: Some("github.com/DataDog/api".to_string()),
+                    host_alias: None,
+                },
+                planted: true,
+                is_current: false,
+            },
+            TargetParcelle {
+                name: "box/svc".to_string(),
+                config: ParcelleConfig {
+                    host: Some("user@prod-box.internal".to_string()),
+                    path: "/srv/svc".to_string(),
+                    repo: Some("github.com/DataDog/svc".to_string()),
+                    host_alias: Some("box".to_string()),
+                },
+                planted: true,
+                is_current: false,
+            },
+            TargetParcelle {
+                name: "web-ui".to_string(),
+                config: ParcelleConfig::local(local_web_ui_path.to_string_lossy().into_owned()),
+                planted: true,
+                is_current: true,
+            },
+        ]
+    }
+
+    fn build_four_parcelle_inventory() -> Vec<ParcelleInventory> {
+        let targets = build_four_parcelle_targets(Path::new("/Users/dev/web-ui"));
+        let make_state = |short_name: &str, path: &str, version: &str| StateInventoryPayload {
+            main_repo_root: path.to_string(),
+            version: Some(version.to_string()),
+            api_version: Some(API_VERSION),
+            config: StateConfigPayload::default(),
+            worktrees: vec![WorktreeView {
+                short_name: short_name.to_string(),
+                path: path.to_string(),
+                head_sha: "1111111".to_string(),
+                branch: Some("main".to_string()),
+                sync_status: Some("up_to_date".to_string()),
+                is_detached: false,
+                is_main: true,
+                is_current: false,
+                locked: None,
+                marker: None,
+                dirty: false,
+                attached: false,
+            }],
+            active: Vec::new(),
+            queued: Vec::new(),
+        };
+
+        let drift = Some("v0.3.0 → v0.6.2 available".to_string());
+        vec![
+            project_state_to_inventory(
+                &targets[0],
+                make_state("web-ui", "/srv/web-ui", "0.3.0"),
+                drift.clone(),
+                false,
+            ),
+            project_state_to_inventory(
+                &targets[1],
+                make_state("api", "/srv/api", "0.3.0"),
+                drift,
+                false,
+            ),
+            project_state_to_inventory(
+                &targets[2],
+                make_state("svc", "/srv/svc", "0.6.2"),
+                None,
+                false,
+            ),
+            project_state_to_inventory(
+                &targets[3],
+                make_state("web-ui", "/Users/dev/web-ui", "0.6.2"),
+                None,
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_parcelle_inventory_json_keys_and_fallback_flags() {
+        let parcelles = build_four_parcelle_inventory();
+        let envelope = ParcelleListResponse {
+            version: crate::VERSION.to_string(),
+            api_version: API_VERSION,
+            parcelles,
+        };
+        let json_val = serde_json::to_value(&envelope).unwrap();
+        let items = json_val["parcelles"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+
+        let expected = [
+            (
+                "devbox/web-ui",
+                "devbox",
+                "github.com/DataDog/web-ui",
+                false,
+            ),
+            ("devbox/api", "devbox", "github.com/DataDog/api", false),
+            ("box/svc", "box", "github.com/DataDog/svc", false),
+            ("web-ui", "local", "web-ui", true),
+        ];
+        for (item, (name, host_key, repo_key, is_fallback)) in items.iter().zip(expected.iter()) {
+            assert_eq!(item["name"], *name);
+            assert_eq!(item["host_key"], *host_key);
+            assert_eq!(item["repo_key"], *repo_key);
+            assert_eq!(item["repo_key_is_dirname_fallback"], *is_fallback);
+        }
+
+        let targets = build_four_parcelle_targets(Path::new("/Users/dev/web-ui"));
+        let err_inv = error_inventory(&targets[2], true, "auth required".to_string());
+        assert_eq!(err_inv.host_key, "box");
+        assert_eq!(err_inv.repo_key, "github.com/DataDog/svc");
+        assert!(!err_inv.repo_key_is_dirname_fallback);
+        assert!(err_inv.auth_required);
     }
 }
