@@ -13,7 +13,7 @@ A fast, Git-native workflow suite for managing long-living worktree pools (**`ce
 curl -fsSL https://raw.githubusercontent.com/themouette/vignoble/main/install.sh | bash
 ```
 
-Enable `cep cd` / `cep claim` and `vignoble visit` navigation and tab completions in your shell (`~/.zshrc` or `~/.bashrc`):
+Enable `cep cd` / `cep claim` and `vignoble visit` navigation and tab completions (including `<parcelle>:<cep>` for local parcelles and remote parcelles with a live SSH ControlMaster connection) in your shell (`~/.zshrc` or `~/.bashrc`):
 
 ```bash
 eval "$(vignoble shell-init --with-completion)"
