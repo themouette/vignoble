@@ -114,7 +114,7 @@ vignoble plant --use-main user@devbox:repos/ui      # Register a remote repo and
 vignoble plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
 vignoble plant --name work/ui .                     # Register with an explicit parcelle name
 vignoble uproot [web-ui]                            # Remove a registered parcelle from parcelles.toml (defaults to '.', accepts name, path, or host:path; alias: rm)
-vignoble ui                                         # Start the multi-parcelle web UI on a random port and open the browser
+vignoble ui                                         # Start the multi-parcelle web UI (grouped by repository or host) and open the browser
 vignoble update                                     # Self-update vignoble, refresh suite links, and upgrade installed plugins
 vignoble update -P devbox/web-ui                    # Update vignoble on a target remote parcelle over SSH (supports short names)
 vignoble update --all                               # Update vignoble across all unique remote parcelle hosts in parallel over SSH
