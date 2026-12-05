@@ -31,10 +31,12 @@ import {
   updateRunTitle,
   updateTaskLabels,
 } from "./api";
+import { HostPanel } from "./HostPanel";
 import { ParcellePicker } from "./ParcellePicker";
 import type {
   AppStateResponse,
   ParcelleEntry,
+  ParcelleHostObservation,
   QueuedTask,
   ResumeBranchAction,
   RunDetailResponse,
@@ -1030,6 +1032,10 @@ export function App(): React.ReactElement {
   const [state, setState] = useState<AppStateResponse | null>(null);
   const stateRef = useRef<AppStateResponse | null>(null);
   stateRef.current = state;
+  const [hostObservations, setHostObservations] = useState<
+    Record<string, ParcelleHostObservation>
+  >({});
+  const hostObservationSeqRef = useRef(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
@@ -1103,7 +1109,18 @@ export function App(): React.ReactElement {
     }
 
     try {
-      const next = await fetchAppState();
+      const next = await fetchAppState(targetId);
+      const obsSeq = ++hostObservationSeqRef.current;
+      setHostObservations((prev) => ({
+        ...prev,
+        [targetId]: {
+          reachability: "reachable",
+          version: next.version ?? null,
+          versionDrift: next.version_drift ?? null,
+          error: null,
+          seq: obsSeq,
+        },
+      }));
       if (
         seq !== loadStateSeqRef.current ||
         selectedParcelleIdRef.current !== targetId
@@ -1113,11 +1130,21 @@ export function App(): React.ReactElement {
       setState(next);
       setError(null);
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const obsSeq = ++hostObservationSeqRef.current;
+      setHostObservations((prev) => ({
+        ...prev,
+        [targetId]: {
+          reachability: "unreachable",
+          error: errMsg,
+          seq: obsSeq,
+        },
+      }));
       if (
         seq === loadStateSeqRef.current &&
         selectedParcelleIdRef.current === targetId
       ) {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(errMsg);
       }
     } finally {
       if (seq === loadStateSeqRef.current) {
@@ -1140,7 +1167,6 @@ export function App(): React.ReactElement {
       return;
     }
     loadParcellesInFlightRef.current = true;
-    const prevTargetId = selectedParcelleIdRef.current;
 
     try {
       const parcellesResp = await fetchParcelles();
@@ -1176,8 +1202,10 @@ export function App(): React.ReactElement {
         return;
       }
 
-      if (resolvedId !== currentTargetId || !prevTargetId) {
-        void loadState({ force: true });
+      if (resolvedId !== currentTargetId) {
+        setState(null);
+        setError(null);
+        setLoading(true);
       }
     } catch (err) {
       if (!selectedParcelleIdRef.current) {
@@ -1187,7 +1215,7 @@ export function App(): React.ReactElement {
     } finally {
       loadParcellesInFlightRef.current = false;
     }
-  }, [loadState]);
+  }, []);
 
   useEffect(() => {
     void loadParcelles();
@@ -1201,28 +1229,30 @@ export function App(): React.ReactElement {
   }, [loadParcelles]);
 
   useEffect(() => {
+    if (!parcellesLoaded || !selectedParcelleId) {
+      return;
+    }
+
     let cancelled = false;
     let timer: number | undefined;
 
-    const poll = async () => {
-      if (selectedParcelleIdRef.current) {
-        await loadState();
-      }
+    const poll = async (force: boolean) => {
+      await loadState({ force });
       if (!cancelled) {
         timer = window.setTimeout(() => {
-          void poll();
+          void poll(false);
         }, 2500);
       }
     };
 
-    void poll();
+    void poll(true);
     return () => {
       cancelled = true;
       if (timer !== undefined) {
         window.clearTimeout(timer);
       }
     };
-  }, [loadState]);
+  }, [parcellesLoaded, selectedParcelleId, loadState]);
 
   useEffect(() => {
     if (!state || selection) return;
@@ -1360,9 +1390,6 @@ export function App(): React.ReactElement {
     [parcelles, selectedParcelleId]
   );
 
-  const versionDriftBadge =
-    state?.version_drift ?? activeParcelle?.version_drift ?? null;
-
   const handleSelectParcelle = useCallback(
     (nextId: string) => {
       if (!nextId || nextId === selectedParcelleIdRef.current) return;
@@ -1390,10 +1417,8 @@ export function App(): React.ReactElement {
         nextSearch ? `?${nextSearch}` : ""
       }${window.location.hash}`;
       window.history.replaceState(null, "", nextUrl);
-
-      void loadState({ force: true });
     },
-    [parcelles, loadState]
+    [parcelles]
   );
 
   const handlePlantCurrentParcelle = async () => {
@@ -2086,18 +2111,6 @@ export function App(): React.ReactElement {
                       </span>
                     </span>
                   )}
-                  {versionDriftBadge && (
-                    <span
-                      className="badge badge-yellow version-drift-badge"
-                      title={
-                        activeParcelle
-                          ? `Run 'vignoble update --parcelle ${activeParcelle.id}'`
-                          : "Remote vignoble version drift detected"
-                      }
-                    >
-                      ⚠️ {versionDriftBadge}
-                    </span>
-                  )}
                 </div>
               ) : (
                 <span className="repo-badge">
@@ -2336,30 +2349,6 @@ export function App(): React.ReactElement {
         </section>
       )}
 
-      {versionDriftBadge && activeParcelle && (
-        <div className="version-drift-banner">
-          <span>
-            ⚠️ Remote <code>vignoble</code> on{" "}
-            <strong>{activeParcelle.name}</strong> is behind local (
-            <code>{versionDriftBadge}</code>). Run{" "}
-            <code>vignoble update --parcelle {activeParcelle.id}</code> to
-            upgrade.
-          </span>
-          <button
-            type="button"
-            className="btn btn-xs btn-secondary"
-            onClick={() => {
-              void navigator.clipboard.writeText(
-                `vignoble update --parcelle ${activeParcelle.id}`
-              );
-              notify("Copied update command to clipboard", "info");
-            }}
-          >
-            Copy Update Command
-          </button>
-        </div>
-      )}
-
       {error && (
         <div
           className={`error-banner ${
@@ -2445,6 +2434,15 @@ export function App(): React.ReactElement {
       <div className={`workspace mobile-pane-${mobilePane}`}>
         {/* Left Sidebar: Queue, Active Workers & Run History */}
         <aside className="sidebar">
+          <HostPanel
+            parcelles={parcelles}
+            observations={hostObservations}
+            activeHostKey={
+              activeParcelle?.host_key.trim() ||
+              activeParcelle?.host?.trim() ||
+              (activeParcelle ? "local" : null)
+            }
+          />
           <div className="sidebar-Search">
             <input
               type="search"

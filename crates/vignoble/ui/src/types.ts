@@ -149,6 +149,27 @@ export interface ParcellesResponse {
   api_version: number;
 }
 
+export type HostReachability = "reachable" | "unreachable" | "unknown";
+
+export interface ParcelleHostObservation {
+  reachability: "reachable" | "unreachable";
+  version?: string | null;
+  versionDrift?: string | null;
+  error?: string | null;
+  seq?: number;
+}
+
+export interface HostSummary {
+  hostKey: string;
+  hosts: string[];
+  isLocal: boolean;
+  parcelleIds: string[];
+  version: string | null;
+  versionDrift: string | null;
+  reachability: HostReachability;
+  error: string | null;
+}
+
 export interface AppStateResponse {
   repo_name: string;
   main_repo_root: string;
