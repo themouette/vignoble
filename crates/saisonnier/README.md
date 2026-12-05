@@ -107,7 +107,8 @@ saisonnier rm -a -f feature:auth
 # Claim free ceps for queued tasks and reconcile crashed sessions
 saisonnier tick
 
-# Target another local or remote parcelle (short name or full name)
+# Target another local or remote parcelle (short name, host key for the current repo, or full name)
+saisonnier enqueue -P devbox "Fix auth redirect"
 saisonnier enqueue -P web-ui "Fix auth redirect"
 saisonnier list -P devbox/web-ui
 ```

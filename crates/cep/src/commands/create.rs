@@ -14,7 +14,7 @@ pub struct CreateArgs {
     /// Optional worktree short name (defaults to an unused French grape variety)
     pub name: Option<String>,
 
-    /// Target parcelle (by full name, repo short name, or host prefix)
+    /// Target parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 

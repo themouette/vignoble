@@ -29,7 +29,7 @@ pub struct ReleaseArgs {
     /// Target worktree name, branch, path, or '<parcelle>:<cep>' (defaults to current worktree)
     pub target: Option<String>,
 
-    /// Target parcelle (by full name, repo short name, or host prefix)
+    /// Target parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 
