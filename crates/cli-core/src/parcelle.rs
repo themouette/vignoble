@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
 
 pub const VIGNOBLE_APP_NAME: &str = "vignoble";
@@ -1032,12 +1033,35 @@ pub fn load_completable_parcelles(
     Ok(parcelles)
 }
 
-/// Complete a parcelle name (or `<local-parcelle>:<cep>`) against `parcelles`.
+pub const REMOTE_COMPLETION_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Complete a parcelle name or `<parcelle>:<cep>` target against `parcelles`.
 pub fn complete_parcelle_input(
     parcelles: &BTreeMap<String, ParcelleConfig>,
     raw_input: &str,
     cwd: Option<&Path>,
     expand_ctx: Option<&PathExpandContext>,
+) -> Vec<String> {
+    complete_parcelle_input_with_ssh(
+        parcelles,
+        raw_input,
+        cwd,
+        expand_ctx,
+        None,
+        None,
+        REMOTE_COMPLETION_TIMEOUT,
+    )
+}
+
+/// Complete a parcelle name or `<parcelle>:<cep>` target with optional SSH overrides and a timeout.
+pub fn complete_parcelle_input_with_ssh(
+    parcelles: &BTreeMap<String, ParcelleConfig>,
+    raw_input: &str,
+    cwd: Option<&Path>,
+    expand_ctx: Option<&PathExpandContext>,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+    timeout: Duration,
 ) -> Vec<String> {
     if raw_input
         .chars()
@@ -1050,26 +1074,58 @@ pub fn complete_parcelle_input(
         if parcelle_prefix.is_empty() || cep_prefix.contains(':') {
             return Vec::new();
         }
-        let Ok((_, cfg)) =
-            resolve_parcelle_with_context(parcelles, parcelle_prefix, cwd, expand_ctx)
-        else {
+        let cwd_repo = cwd.and_then(|dir| cwd_repo_key(parcelles, dir, expand_ctx, false));
+        let Ok(resolution) = resolve_parcelle_in_repo(
+            parcelles,
+            parcelle_prefix,
+            cwd,
+            expand_ctx,
+            cwd_repo.as_ref(),
+        ) else {
             return Vec::new();
         };
-        if !cfg.is_local() {
-            return Vec::new();
-        }
+        let cfg = resolution.config;
         let raw_path = cfg.path.trim();
         if raw_path.is_empty() {
             return Vec::new();
         }
-        let local_path = match expand_ctx {
-            Some(ctx) => ctx.expand_path(raw_path),
-            None => PathBuf::from(raw_path),
-        };
-        let git = GitRunner::new(&local_path, false);
-        let Ok(worktrees) = git_core::worktree::list_worktrees(&git) else {
-            return Vec::new();
-        };
+        let worktrees =
+            if let Some(host) = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                let deadline = Instant::now() + timeout;
+                let quoted_dir = crate::ssh::quote_remote_target_dir(raw_path);
+                let remote_cmd = format!("cd -- {quoted_dir} && git worktree list --porcelain");
+                let mut builder = crate::ssh::SshCommandBuilder::new(host, remote_cmd)
+                    .mode(crate::ssh::SshMode::Background);
+                if let Some(prog) = ssh_program {
+                    builder = builder.ssh_program(prog);
+                }
+                if let Some(dir) = control_dir {
+                    builder = builder.control_dir(dir);
+                }
+                let check_budget = deadline.saturating_duration_since(Instant::now());
+                if !crate::ssh::ssh_control_master_live(&builder, check_budget) {
+                    return Vec::new();
+                }
+                let run_budget = deadline.saturating_duration_since(Instant::now());
+                let Some(output) = crate::ssh::run_ssh_bounded(&builder, run_budget) else {
+                    return Vec::new();
+                };
+                if !output.status.success() {
+                    return Vec::new();
+                }
+                let stdout = output.stdout_lossy();
+                git_core::worktree::parse_porcelain_worktrees(&stdout, None)
+            } else {
+                let local_path = match expand_ctx {
+                    Some(ctx) => ctx.expand_path(raw_path),
+                    None => PathBuf::from(raw_path),
+                };
+                let git = GitRunner::new(&local_path, false);
+                let Ok(worktrees) = git_core::worktree::list_worktrees(&git) else {
+                    return Vec::new();
+                };
+                worktrees
+            };
         let mut names: Vec<String> = worktrees
             .into_iter()
             .filter(|wt| !wt.short_name.is_empty() && wt.short_name.starts_with(cep_prefix))
@@ -2676,8 +2732,203 @@ host_alias = ""
         );
         // Ambiguous short name ("shared" appears in both devbox/shared and staging/shared) is not offered.
         assert!(complete_parcelle_input(&parcelles, "sha", None, None).is_empty());
-        // Remote parcelle with ':' returns empty without SSH.
+        // Remote parcelle with ':' returns empty when no ControlMaster socket is live.
         assert!(complete_parcelle_input(&parcelles, "devbox/api:", None, None).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = tempfile::tempdir().unwrap();
+            let mode_file = tmp.path().join("ssh-mode.txt");
+            let log_file = tmp.path().join("ssh-argv.log");
+            let pid_file = tmp.path().join("ssh-child.pid");
+            let fake_ssh = tmp.path().join("fake-ssh");
+            fs::write(
+                &fake_ssh,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "printf '%s\\n' \"$*\" >> '{}'\n",
+                        "mode=$(cat '{}' 2>/dev/null || echo 'closed')\n",
+                        "case \"$*\" in\n",
+                        "  *\"-O check\"*)\n",
+                        "    if [ \"$mode\" = \"closed\" ]; then\n",
+                        "      exit 255\n",
+                        "    fi\n",
+                        "    exit 0\n",
+                        "    ;;\n",
+                        "  *)\n",
+                        "    if [ \"$mode\" = \"timeout\" ]; then\n",
+                        "      printf '%s\\n' \"$$\" > '{}'\n",
+                        "      exec sleep 2\n",
+                        "    elif [ \"$mode\" = \"live\" ]; then\n",
+                        "      printf 'worktree /home/user/worktrees/web-ui/main\\nHEAD 1111111111111111111111111111111111111111\\nbranch refs/heads/main\\n\\nworktree /home/user/worktrees/web-ui/feature-x\\nHEAD 2222222222222222222222222222222222222222\\nbranch refs/heads/feature-x\\n\\n'\n",
+                        "      exit 0\n",
+                        "    fi\n",
+                        "    exit 1\n",
+                        "    ;;\n",
+                        "esac\n"
+                    ),
+                    log_file.display(),
+                    mode_file.display(),
+                    pid_file.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, perms).unwrap();
+
+            let mut remote_parcelles = BTreeMap::new();
+            remote_parcelles.insert(
+                "devbox/web-ui".to_string(),
+                ParcelleConfig::remote("user@devbox", "~/projects/web-ui"),
+            );
+
+            // 1. No live socket, no remote command.
+            fs::write(&mode_file, "closed").unwrap();
+            let _ = fs::remove_file(&log_file);
+            let closed_candidates = complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox/web-ui:",
+                None,
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(300),
+            );
+            assert!(closed_candidates.is_empty());
+            let closed_log = fs::read_to_string(&log_file).unwrap();
+            let closed_lines: Vec<&str> = closed_log.lines().collect();
+            assert_eq!(closed_lines.len(), 1);
+            assert!(closed_lines[0].contains("-O check"));
+            assert!(closed_lines[0].contains("BatchMode=yes"));
+            assert!(!closed_lines[0].contains("git worktree list"));
+
+            // 2. Hard timeout kills the hanging remote child process.
+            fs::write(&mode_file, "timeout").unwrap();
+            let _ = fs::remove_file(&log_file);
+            let _ = fs::remove_file(&pid_file);
+            let timeout_start = Instant::now();
+            let timeout_candidates = complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox/web-ui:",
+                None,
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(150),
+            );
+            assert!(timeout_candidates.is_empty());
+            assert!(timeout_start.elapsed() < Duration::from_millis(500));
+            let pid: u32 = fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(!crate::is_pid_alive(pid));
+
+            // 3. Never prompts & live completion filters by prefix.
+            fs::write(&mode_file, "live").unwrap();
+            let _ = fs::remove_file(&log_file);
+            let all_remote_candidates = complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox/web-ui:",
+                None,
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(300),
+            );
+            assert_eq!(
+                all_remote_candidates,
+                vec![
+                    "devbox/web-ui:feature-x".to_string(),
+                    "devbox/web-ui:main".to_string()
+                ]
+            );
+            let live_log = fs::read_to_string(&log_file).unwrap();
+            let live_lines: Vec<&str> = live_log.lines().collect();
+            assert_eq!(live_lines.len(), 2);
+            assert!(live_lines.iter().all(|line| line.contains("BatchMode=yes")));
+            assert!(live_lines[0].contains("-O check"));
+            assert!(live_lines[1].contains("git worktree list --porcelain"));
+
+            let filtered_remote_candidates = complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox/web-ui:f",
+                None,
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(300),
+            );
+            assert_eq!(
+                filtered_remote_candidates,
+                vec!["devbox/web-ui:feature-x".to_string()]
+            );
+
+            // 4. Multi-parcelle host `<host>:<cep>` completion disambiguates via `cwd` repository key.
+            let local_web_ui = tmp.path().join("local-web-ui");
+            fs::create_dir_all(&local_web_ui).unwrap();
+            let local_web_ui = local_web_ui.canonicalize().unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&local_web_ui)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success());
+            remote_parcelles.insert(
+                "devbox/web-ui".to_string(),
+                ParcelleConfig {
+                    host: Some("user@devbox".to_string()),
+                    path: "~/projects/web-ui".to_string(),
+                    repo: Some("github.com/DataDog/web-ui".to_string()),
+                    host_alias: None,
+                },
+            );
+            remote_parcelles.insert(
+                "devbox/api".to_string(),
+                ParcelleConfig {
+                    host: Some("user@devbox".to_string()),
+                    path: "~/projects/api".to_string(),
+                    repo: Some("github.com/DataDog/api".to_string()),
+                    host_alias: None,
+                },
+            );
+            remote_parcelles.insert(
+                "web-ui".to_string(),
+                ParcelleConfig {
+                    host: None,
+                    path: local_web_ui.to_string_lossy().into_owned(),
+                    repo: Some("github.com/DataDog/web-ui".to_string()),
+                    host_alias: None,
+                },
+            );
+            assert!(complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox:",
+                None,
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(300),
+            )
+            .is_empty());
+            let host_disambiguated = complete_parcelle_input_with_ssh(
+                &remote_parcelles,
+                "devbox:f",
+                Some(&local_web_ui),
+                None,
+                Some(&fake_ssh),
+                Some(tmp.path()),
+                Duration::from_millis(300),
+            );
+            assert_eq!(host_disambiguated, vec!["devbox:feature-x".to_string()]);
+        }
 
         let to_os =
             |items: &[&str]| -> Vec<OsString> { items.iter().map(OsString::from).collect() };
