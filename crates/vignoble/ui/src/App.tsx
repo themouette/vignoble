@@ -1110,7 +1110,7 @@ export function App(): React.ReactElement {
     }
 
     try {
-      const next = await fetchAppState();
+      const next = await fetchAppState(targetId);
       const obsSeq = ++hostObservationSeqRef.current;
       setHostObservations((prev) => ({
         ...prev,
@@ -1168,7 +1168,6 @@ export function App(): React.ReactElement {
       return;
     }
     loadParcellesInFlightRef.current = true;
-    const prevTargetId = selectedParcelleIdRef.current;
 
     try {
       const parcellesResp = await fetchParcelles();
@@ -1204,8 +1203,10 @@ export function App(): React.ReactElement {
         return;
       }
 
-      if (resolvedId !== currentTargetId || !prevTargetId) {
-        void loadState({ force: true });
+      if (resolvedId !== currentTargetId) {
+        setState(null);
+        setError(null);
+        setLoading(true);
       }
     } catch (err) {
       if (!selectedParcelleIdRef.current) {
@@ -1215,7 +1216,7 @@ export function App(): React.ReactElement {
     } finally {
       loadParcellesInFlightRef.current = false;
     }
-  }, [loadState]);
+  }, []);
 
   useEffect(() => {
     void loadParcelles();
@@ -1229,28 +1230,30 @@ export function App(): React.ReactElement {
   }, [loadParcelles]);
 
   useEffect(() => {
+    if (!parcellesLoaded || !selectedParcelleId) {
+      return;
+    }
+
     let cancelled = false;
     let timer: number | undefined;
 
-    const poll = async () => {
-      if (selectedParcelleIdRef.current) {
-        await loadState();
-      }
+    const poll = async (force: boolean) => {
+      await loadState({ force });
       if (!cancelled) {
         timer = window.setTimeout(() => {
-          void poll();
+          void poll(false);
         }, 2500);
       }
     };
 
-    void poll();
+    void poll(true);
     return () => {
       cancelled = true;
       if (timer !== undefined) {
         window.clearTimeout(timer);
       }
     };
-  }, [loadState]);
+  }, [parcellesLoaded, selectedParcelleId, loadState]);
 
   useEffect(() => {
     if (!state || selection) return;
@@ -1415,10 +1418,8 @@ export function App(): React.ReactElement {
         nextSearch ? `?${nextSearch}` : ""
       }${window.location.hash}`;
       window.history.replaceState(null, "", nextUrl);
-
-      void loadState({ force: true });
     },
-    [parcelles, loadState]
+    [parcelles]
   );
 
   const handlePlantCurrentParcelle = async () => {
