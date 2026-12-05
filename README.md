@@ -113,12 +113,14 @@ vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repo
 vignoble plant --use-main user@devbox:repos/ui      # Register a remote repo and enable main worktree pool fallback (cep.use-main-worktree=true)
 vignoble plant --sync-config user@devbox:repos/ui   # Register a remote repo and push local ~/.config/vignoble/repos/<repo>.toml
 vignoble plant --name work/ui .                     # Register with an explicit parcelle name
+vignoble plant --refresh --all                      # Backfill missing 'repo' keys from 'origin' across all registered parcelles (--force to overwrite)
+vignoble plant --refresh --force devbox/web-ui      # Re-read 'origin' and overwrite the recorded 'repo' key for one parcelle
 vignoble uproot [web-ui]                            # Remove a registered parcelle from parcelles.toml (defaults to '.', accepts name, path, or host:path; alias: rm)
 vignoble ui                                         # Start the multi-parcelle web UI on a random port and open the browser
-vignoble update                                     # Self-update vignoble, refresh suite links, and upgrade installed plugins
+vignoble update                                     # Self-update vignoble, refresh suite links, backfill missing parcelle repo keys, and upgrade plugins
 vignoble update -P devbox/web-ui                    # Update vignoble on a target remote parcelle over SSH (supports short names)
 vignoble update --all                               # Update vignoble across all unique remote parcelle hosts in parallel over SSH
-vignoble postinstall                                # Ensure cep, sarment, and saisonnier links exist next to vignoble
+vignoble postinstall                                # Ensure suite links exist and backfill missing parcelle repo keys (run once if your machine is already current)
 vignoble plugin install [agents]                    # Install skill & hooks for Pi, Claude Code, Codex, OpenCode, or Mistral Vibe
 vignoble plugin uninstall [agents]                  # Remove skill & hooks (interactive menu when omitted)
 vignoble plugin upgrade                             # Upgrade already-installed agent plugins to match current version

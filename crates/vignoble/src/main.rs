@@ -306,6 +306,9 @@ fn colored_after_help() -> String {
          \x20 {bin_name} plant .\n\n\
          \x20 # Register a remote SSH repository and push ~/.config/vignoble/repos/<repo>.toml\n\
          \x20 {bin_name} plant --use-main --sync-config user@devbox:~/projects/web-ui\n\n\
+         \x20 # Backfill missing repository keys or overwrite a stale key from 'origin'\n\
+         \x20 {bin_name} plant --refresh --all\n\
+         \x20 {bin_name} plant --refresh --force devbox/web-ui\n\n\
          \x20 # Visit a local or remote parcelle or cep (requires `eval \"$({bin_name} shell-init)\"`)\n\
          \x20 {bin_name} visit web-ui:syrah\n\
          \x20 {bin_name} visit --claim --create devbox/web-ui\n\n\
@@ -355,7 +358,7 @@ pub enum Commands {
     #[command(visible_alias = "ls")]
     List(ListArgs),
 
-    /// Register a repository in ~/.config/vignoble/parcelles.toml
+    /// Register a repository in ~/.config/vignoble/parcelles.toml or refresh repository keys
     Plant(PlantArgs),
 
     /// Remove a registered parcelle from ~/.config/vignoble/parcelles.toml
@@ -368,7 +371,7 @@ pub enum Commands {
     /// Update vignoble locally or on registered remote parcelles over SSH
     Update(UpdateArgs),
 
-    /// Ensure suite CLI links (sarment, cep, saisonnier) exist and refresh installed agent plugins
+    /// Ensure suite CLI links (sarment, cep, saisonnier) exist, backfill missing parcelle repository keys, and refresh installed agent plugins
     Postinstall(PostinstallArgs),
 
     /// Output shell integration wrappers for vignoble and cep and optional tab completions
