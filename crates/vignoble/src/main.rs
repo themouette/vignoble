@@ -11,7 +11,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use cli_core::{
     config::{discover_cascading_paths, PathExpandContext},
     parcelle::{
-        load_registered_parcelles, resolve_parcelle_with_context, ParcelleConfig, VIGNOBLE_APP_NAME,
+        cwd_repo_key, load_registered_parcelles, resolve_parcelle_in_repo, ParcelleConfig,
+        VIGNOBLE_APP_NAME,
     },
     ssh::{run_ssh_background, shell_quote, SshError, SshOutput},
     ui::{
@@ -576,8 +577,20 @@ fn execute_update(args: &UpdateArgs) -> Result<()> {
         let cwd = env::current_dir().ok();
         let expand_ctx = PathExpandContext::from_env()?;
         let registered = load_registered_parcelles(&expand_ctx)?;
-        let (resolved_name, cfg) =
-            resolve_parcelle_with_context(&registered, query, cwd.as_deref(), Some(&expand_ctx))?;
+        let cwd_repo = cwd
+            .as_deref()
+            .and_then(|dir| cwd_repo_key(&registered, dir, Some(&expand_ctx), false));
+        let resolution = resolve_parcelle_in_repo(
+            &registered,
+            query,
+            cwd.as_deref(),
+            Some(&expand_ctx),
+            cwd_repo.as_ref(),
+        )?;
+        if let Some(ref warning) = resolution.warning {
+            eprintln!("{warning}");
+        }
+        let (resolved_name, cfg) = (resolution.name, resolution.config);
 
         if cfg.is_local() {
             let updated = update::execute("vignoble", VERSION, args)?;
