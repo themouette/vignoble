@@ -1760,6 +1760,19 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     fs::create_dir_all(&home_dir).unwrap();
     fs::create_dir_all(&non_git_cwd).unwrap();
     init_repo(&planted_repo);
+    let add_origin = std::process::Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/ignored/by-static-config.git",
+        ])
+        .current_dir(&planted_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(add_origin.status.success());
     let canonical_planted_repo = planted_repo.canonicalize().unwrap();
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
@@ -1770,12 +1783,27 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
         &ParcelleConfig::local("~/planted-local"),
     )
     .unwrap();
-    upsert_parcelle_in_toml_file(
-        &parcelles_path,
-        "devbox/remote-ui",
-        &ParcelleConfig::remote("user@devbox", "/srv/remote-ui"),
+    let mut remote_cfg = ParcelleConfig::remote("user@devbox", "/srv/remote-ui");
+    remote_cfg.repo = Some("github.com/acme/remote-ui".to_string());
+    upsert_parcelle_in_toml_file(&parcelles_path, "devbox/remote-ui", &remote_cfg).unwrap();
+
+    let ssh_log = tmp.path().join("unexpected-ssh.log");
+    let fake_ssh = tmp.path().join("fake-ssh-must-not-run");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\necho \"SSH called: $*\" >> '{}'\nexit 1\n",
+            ssh_log.display()
+        ),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ssh, perms).unwrap();
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1786,6 +1814,7 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
         port,
     );
     state.expand_ctx = Some(expand_ctx);
+    state.ssh_program = Some(fake_ssh);
     let server_state = Arc::new(state);
 
     assert!(server_state.build_saisonnier_context().is_err());
@@ -1798,6 +1827,11 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
 
     let (code, body) = http_call(port, "GET", "/api/parcelles", Some("zero-repo-token"), None);
     assert_eq!(code, 200, "GET /api/parcelles failed: {}", body);
+    assert!(
+        !ssh_log.exists(),
+        "GET /api/parcelles must not invoke ssh, but logged: {:?}",
+        fs::read_to_string(&ssh_log).ok()
+    );
     let json_resp: Value = serde_json::from_str(&body).unwrap();
     let parcelles = json_resp["parcelles"].as_array().unwrap();
     assert_eq!(parcelles.len(), 2);
@@ -1806,6 +1840,9 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     assert_eq!(parcelles[0]["planted"], json!(true));
     assert_eq!(parcelles[0]["is_remote"], json!(true));
     assert_eq!(parcelles[0]["host"], json!("user@devbox"));
+    assert_eq!(parcelles[0]["host_key"], json!("devbox"));
+    assert_eq!(parcelles[0]["repo_key"], json!("github.com/acme/remote-ui"));
+    assert_eq!(parcelles[0]["repo_key_is_dirname_fallback"], json!(false));
 
     assert_eq!(parcelles[1]["id"], json!("planted-local"));
     assert_eq!(
@@ -1816,6 +1853,9 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     assert_eq!(parcelles[1]["planted"], json!(true));
     assert_eq!(parcelles[1]["is_remote"], json!(false));
     assert!(parcelles[1]["host"].is_null());
+    assert_eq!(parcelles[1]["host_key"], json!("local"));
+    assert_eq!(parcelles[1]["repo_key"], json!("planted-local"));
+    assert_eq!(parcelles[1]["repo_key_is_dirname_fallback"], json!(true));
 
     let (current_code, current_body) = http_call(
         port,
@@ -1907,9 +1947,18 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     assert_eq!(before_list[0]["name"], json!("unplanted-repo"));
     assert_eq!(before_list[0]["is_current"], json!(true));
     assert_eq!(before_list[0]["planted"], json!(false));
+    assert_eq!(before_list[0]["host_key"], json!("local"));
+    assert_eq!(
+        before_list[0]["repo_key"],
+        json!("github.com/owner/unplanted-repo")
+    );
+    assert_eq!(before_list[0]["repo_key_is_dirname_fallback"], json!(false));
     assert_eq!(before_list[1]["id"], json!("other-repo"));
     assert_eq!(before_list[1]["is_current"], json!(false));
     assert_eq!(before_list[1]["planted"], json!(true));
+    assert_eq!(before_list[1]["host_key"], json!("local"));
+    assert_eq!(before_list[1]["repo_key"], json!("other-repo"));
+    assert_eq!(before_list[1]["repo_key_is_dirname_fallback"], json!(true));
 
     let (plant_code, plant_body) = http_call(
         port,
@@ -1925,6 +1974,15 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     assert_eq!(plant_json["parcelle"]["id"], json!("unplanted-repo"));
     assert_eq!(plant_json["parcelle"]["is_current"], json!(true));
     assert_eq!(plant_json["parcelle"]["planted"], json!(true));
+    assert_eq!(plant_json["parcelle"]["host_key"], json!("local"));
+    assert_eq!(
+        plant_json["parcelle"]["repo_key"],
+        json!("github.com/owner/unplanted-repo")
+    );
+    assert_eq!(
+        plant_json["parcelle"]["repo_key_is_dirname_fallback"],
+        json!(false)
+    );
 
     let registered = load_registered_parcelles(&expand_ctx).unwrap();
     assert_eq!(
@@ -1948,6 +2006,12 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     assert_eq!(after_list[0]["id"], json!("unplanted-repo"));
     assert_eq!(after_list[0]["is_current"], json!(true));
     assert_eq!(after_list[0]["planted"], json!(true));
+    assert_eq!(after_list[0]["host_key"], json!("local"));
+    assert_eq!(
+        after_list[0]["repo_key"],
+        json!("github.com/owner/unplanted-repo")
+    );
+    assert_eq!(after_list[0]["repo_key_is_dirname_fallback"], json!(false));
 }
 
 #[cfg(unix)]
