@@ -23,7 +23,8 @@ function appendParcelleQuery(path: string, parcelleId: string | null): string {
     !parcelleId ||
     path === "/api/parcelles" ||
     path.startsWith("/api/parcelles?") ||
-    path === "/api/parcelles/plant"
+    path === "/api/parcelles/plant" ||
+    /[?&]parcelle=/.test(path)
   ) {
     return path;
   }
@@ -60,11 +61,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     path === "/api/parcelles" ||
     path.startsWith("/api/parcelles?") ||
     path === "/api/parcelles/plant";
-  if (activeParcelleId && !isParcelleEndpoint) {
-    headers.set("X-Vignoble-Parcelle", activeParcelleId);
+  const effectiveParcelleId = isParcelleEndpoint
+    ? null
+    : headers.get("X-Vignoble-Parcelle")?.trim() || activeParcelleId;
+  if (effectiveParcelleId) {
+    headers.set("X-Vignoble-Parcelle", effectiveParcelleId);
   }
 
-  const targetPath = appendParcelleQuery(path, activeParcelleId);
+  const targetPath = appendParcelleQuery(path, effectiveParcelleId);
   const response = await fetch(targetPath, {
     ...init,
     headers,
@@ -97,8 +101,17 @@ export async function plantCurrentParcelle(payload?: {
   });
 }
 
-export async function fetchAppState(): Promise<AppStateResponse> {
-  return request<AppStateResponse>("/api/state");
+export async function fetchAppState(
+  parcelleId?: string | null
+): Promise<AppStateResponse> {
+  const targetId =
+    parcelleId !== undefined ? parcelleId?.trim() || null : activeParcelleId;
+  return request<AppStateResponse>(
+    "/api/state",
+    targetId
+      ? { headers: { "X-Vignoble-Parcelle": targetId } }
+      : undefined
+  );
 }
 
 export async function fetchRunDetail(
