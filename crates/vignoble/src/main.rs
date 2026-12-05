@@ -508,6 +508,7 @@ fn run(cli: Cli) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteHostTarget {
+    pub host_key: String,
     pub host: String,
     pub parcelles: Vec<String>,
 }
@@ -559,7 +560,7 @@ fn ssh_command_failed(host: &str, output: &SshOutput) -> SshError {
     }
 }
 
-/// Collect unique remote SSH hosts across registered parcelles in deterministic order.
+/// Group remote parcelles by host key in BTreeMap order. Keep the first literal SSH host for each group.
 pub fn collect_unique_remote_hosts(
     registered: &BTreeMap<String, ParcelleConfig>,
 ) -> Vec<RemoteHostTarget> {
@@ -568,10 +569,12 @@ pub fn collect_unique_remote_hosts(
         let Some(host) = cfg.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) else {
             continue;
         };
-        if let Some(existing) = targets.iter_mut().find(|t| t.host == host) {
+        let host_key = cfg.host_key();
+        if let Some(existing) = targets.iter_mut().find(|t| t.host_key == host_key.as_str()) {
             existing.parcelles.push(name.clone());
         } else {
             targets.push(RemoteHostTarget {
+                host_key: host_key.as_str().to_string(),
                 host: host.to_string(),
                 parcelles: vec![name.clone()],
             });
@@ -1176,12 +1179,30 @@ mod tests {
             ParcelleConfig::local("/Users/dev/web-ui"),
         );
         registered.insert(
+            "a/svc".to_string(),
+            ParcelleConfig {
+                host: Some("user@10.0.0.5".to_string()),
+                path: "/srv/a".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        );
+        registered.insert(
+            "b/svc".to_string(),
+            ParcelleConfig {
+                host: Some("box.internal".to_string()),
+                path: "/srv/b".to_string(),
+                repo: None,
+                host_alias: Some("box".to_string()),
+            },
+        );
+        registered.insert(
             "devbox/web-ui".to_string(),
-            ParcelleConfig::remote("user@devbox", "/srv/web-ui"),
+            ParcelleConfig::remote("devbox", "/srv/web-ui"),
         );
         registered.insert(
             "devbox/api".to_string(),
-            ParcelleConfig::remote("user@devbox", "/srv/api"),
+            ParcelleConfig::remote("user@devbox.corp", "/srv/api"),
         );
         registered.insert(
             "staging/web".to_string(),
@@ -1193,10 +1214,17 @@ mod tests {
             hosts,
             vec![
                 RemoteHostTarget {
-                    host: "user@devbox".to_string(),
+                    host_key: "box".to_string(),
+                    host: "user@10.0.0.5".to_string(),
+                    parcelles: vec!["a/svc".to_string(), "b/svc".to_string()],
+                },
+                RemoteHostTarget {
+                    host_key: "devbox".to_string(),
+                    host: "user@devbox.corp".to_string(),
                     parcelles: vec!["devbox/api".to_string(), "devbox/web-ui".to_string()],
                 },
                 RemoteHostTarget {
+                    host_key: "staging".to_string(),
                     host: "user@staging".to_string(),
                     parcelles: vec!["staging/web".to_string()],
                 },
