@@ -6,6 +6,7 @@ use cli_core::{
         infer_local_parcelle_name, load_registered_parcelles, resolve_parcelle_with_context,
         validate_parcelle_name, ParcelleConfig,
     },
+    repo_url::resolve_origin_repo_key,
     version::API_VERSION,
 };
 use git_core::{
@@ -104,6 +105,9 @@ pub(super) struct ParcelleEntryView {
     pub(super) name: String,
     pub(super) host: Option<String>,
     pub(super) path: String,
+    pub(super) host_key: String,
+    pub(super) repo_key: String,
+    pub(super) repo_key_is_dirname_fallback: bool,
     pub(super) is_current: bool,
     pub(super) planted: bool,
     pub(super) is_remote: bool,
@@ -260,6 +264,15 @@ pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<Parcelle
         .into_iter()
         .map(|target| {
             let is_remote = target.config.is_remote();
+            let host_key = target.config.host_key().0;
+            let repo_key = if target.planted {
+                target.config.repo_key()
+            } else {
+                let target_path = Path::new(target.config.path.trim());
+                resolve_origin_repo_key(&GitRunner::new(target_path, false), target_path)
+            };
+            let repo_key_is_dirname_fallback = repo_key.is_dirname_fallback();
+            let repo_key = repo_key.0;
             let id = if target.planted {
                 target.name.clone()
             } else {
@@ -277,6 +290,9 @@ pub(super) fn collect_parcelles_response(state: &ServerState) -> Result<Parcelle
                 name,
                 host: target.config.host,
                 path: display_path,
+                host_key,
+                repo_key,
+                repo_key_is_dirname_fallback,
                 is_current: target.is_current,
                 planted: target.planted,
                 is_remote,

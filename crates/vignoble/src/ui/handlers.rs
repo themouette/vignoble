@@ -226,8 +226,8 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
         }
     };
 
-    let has_existing_repo = registered
-        .get(&name)
+    let existing_cfg = registered.get(&name);
+    let has_existing_repo = existing_cfg
         .and_then(|c| c.repo.as_deref())
         .is_some_and(|r| !r.trim().is_empty());
     let repo = if has_existing_repo {
@@ -241,7 +241,7 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
 
     let parcelles_path = writable_parcelles_toml_path(&expand_ctx);
     let mut cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
-    cfg.repo = repo;
+    cfg.repo = repo.clone();
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
     let updated = collect_parcelles_response(state)?;
@@ -250,17 +250,29 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
         .iter()
         .find(|p| p.id == name)
         .cloned()
-        .unwrap_or(ParcelleEntryView {
-            id: name.clone(),
-            name: name.clone(),
-            host: None,
-            path: repo_root.display().to_string(),
-            is_current: true,
-            planted: true,
-            is_remote: false,
-            version: Some(crate::VERSION.to_string()),
-            api_version: Some(API_VERSION),
-            version_drift: None,
+        .unwrap_or_else(|| {
+            let mut merged_cfg = existing_cfg.cloned().unwrap_or_else(|| cfg.clone());
+            if merged_cfg.repo.is_none() {
+                merged_cfg.repo = repo;
+            }
+            let host_key = merged_cfg.host_key().0;
+            let repo_key = merged_cfg.repo_key();
+            let repo_key_is_dirname_fallback = repo_key.is_dirname_fallback();
+            ParcelleEntryView {
+                id: name.clone(),
+                name: name.clone(),
+                host: None,
+                path: repo_root.display().to_string(),
+                host_key,
+                repo_key: repo_key.0,
+                repo_key_is_dirname_fallback,
+                is_current: true,
+                planted: true,
+                is_remote: false,
+                version: Some(crate::VERSION.to_string()),
+                api_version: Some(API_VERSION),
+                version_drift: None,
+            }
         });
 
     Ok(json!({
