@@ -203,6 +203,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("Follow-up held"));
     assert!(js_bundle.contains("Follow-up queued"));
     assert!(js_bundle.contains("--turn "));
+    assert!(js_bundle.contains("parcelle-picker"));
+    assert!(js_bundle.contains("parcelle-pivot-toggle"));
+    assert!(js_bundle.contains("derived from directory name"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -224,6 +227,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".turn-count-badge"));
     assert!(css_bundle.contains(".followup-badge"));
     assert!(css_bundle.contains(".pending-followup-banner"));
+    assert!(css_bundle.contains(".parcelle-picker"));
+    assert!(css_bundle.contains(".parcelle-pivot-toggle"));
+    assert!(css_bundle.contains(".parcelle-fallback-hint"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
