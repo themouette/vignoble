@@ -744,6 +744,17 @@ mod tests {
             other => panic!("expected List via ls alias, got {:?}", other),
         }
 
+        let plant_default = Cli::try_parse_from(["vignoble", "plant"]).unwrap();
+        match plant_default.command {
+            Some(Commands::Plant(args)) => {
+                assert_eq!(args.target.as_deref(), Some("."));
+                assert!(!args.refresh);
+                assert!(!args.all);
+                assert!(!args.force);
+            }
+            other => panic!("expected Plant, got {:?}", other),
+        }
+
         let plant_named = Cli::try_parse_from([
             "vignoble",
             "plant",
@@ -756,12 +767,62 @@ mod tests {
         .unwrap();
         match plant_named.command {
             Some(Commands::Plant(args)) => {
-                assert_eq!(args.target, "user@devbox:repos/web-ui");
+                assert_eq!(args.target.as_deref(), Some("user@devbox:repos/web-ui"));
                 assert_eq!(args.name.as_deref(), Some("work/web-ui"));
                 assert!(args.sync_config);
                 assert!(args.yes);
+                assert!(!args.refresh);
             }
             other => panic!("expected Plant, got {:?}", other),
+        }
+
+        let plant_refresh_single =
+            Cli::try_parse_from(["vignoble", "plant", "--refresh", "devbox/api"]).unwrap();
+        match plant_refresh_single.command {
+            Some(Commands::Plant(args)) => {
+                assert!(args.refresh);
+                assert!(!args.all);
+                assert!(!args.force);
+                assert_eq!(args.target.as_deref(), Some("devbox/api"));
+            }
+            other => panic!("expected Plant --refresh, got {:?}", other),
+        }
+
+        let plant_refresh_all_force =
+            Cli::try_parse_from(["vignoble", "plant", "--refresh", "--all", "--force"]).unwrap();
+        match plant_refresh_all_force.command {
+            Some(Commands::Plant(args)) => {
+                assert!(args.refresh);
+                assert!(args.all);
+                assert!(args.force);
+                assert!(args.target.is_none());
+            }
+            other => panic!("expected Plant --refresh --all --force, got {:?}", other),
+        }
+
+        for invalid_plant in [
+            &["vignoble", "plant", "--refresh"][..],
+            &["vignoble", "plant", "--refresh", "--all", "devbox/api"][..],
+            &["vignoble", "plant", "--all"][..],
+            &["vignoble", "plant", "--force"][..],
+            &["vignoble", "plant", ".", "--force"][..],
+            &[
+                "vignoble",
+                "plant",
+                "--refresh",
+                "--name",
+                "foo",
+                "devbox/api",
+            ][..],
+            &["vignoble", "plant", "--refresh", "--sync-config", "--all"][..],
+            &["vignoble", "plant", "--refresh", "--use-main", "--all"][..],
+            &["vignoble", "plant", "--refresh", "--no-use-main", "--all"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid_plant).is_err(),
+                "expected clap to reject {:?}",
+                invalid_plant
+            );
         }
 
         let uproot_rm = Cli::try_parse_from(["vignoble", "rm", "web-ui"]).unwrap();
