@@ -131,6 +131,9 @@ export interface ParcelleEntry {
   name: string;
   host: string | null;
   path: string;
+  host_key: string;
+  repo_key: string;
+  repo_key_is_dirname_fallback: boolean;
   is_current: boolean;
   planted: boolean;
   is_remote: boolean;
