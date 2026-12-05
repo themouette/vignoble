@@ -209,6 +209,11 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("host-panel"));
     assert!(js_bundle.contains("host-panel-row"));
     assert!(js_bundle.contains("host-reachability-badge"));
+    assert!(js_bundle.contains("host-update-btn"));
+    assert!(js_bundle.contains("host-update-feedback"));
+    assert!(js_bundle.contains("/api/hosts/"));
+    assert!(js_bundle.contains("Update host "));
+    assert!(js_bundle.contains("Updating"));
     assert!(!js_bundle.contains("version-drift-banner"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
@@ -237,6 +242,8 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".host-panel"));
     assert!(css_bundle.contains(".host-panel-row"));
     assert!(css_bundle.contains(".host-reachability-badge"));
+    assert!(css_bundle.contains(".host-update-btn"));
+    assert!(css_bundle.contains(".host-panel-result"));
     assert!(!css_bundle.contains(".version-drift-banner"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
