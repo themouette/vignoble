@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `vignoble`: `ui` parcelle picker is grouped by repository (current first) with a host toggle.
 - `vignoble`: `update --all` updates each host once, deduplicated by host key.
 - `vignoble` / `cep` / `saisonnier`: `-P <host>` picks the parcelle on that host for the current repository; warns when a single-parcelle host holds another repository.
 - `saisonnier`: Reopen existing `RunReceipt` sessions in place on same-branch continuations (`send`, `resume`, `unhold`, `enqueue -c`, `run -c`, and Web UI follow-ups) while preserving Turn 1's `start_sha` for cumulative session commits and status, and fork a new `RunReceipt` only when `-c <target> -b <new-branch>` targets a different branch.
