@@ -301,6 +301,7 @@ fn execute_with_args(ctx: &ExecutionContext, args: &ExecArgs) -> Result<()> {
         }
         cmd.env("VIGNOBLE_SAISONNIER", "1")
             .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+            .env_remove("CLICOLOR_FORCE")
             .env("SAISONNIER_RUN_ID", &receipt.run_id)
             .env("SAISONNIER_TASK_ID", &receipt.task_id)
             .env("SAISONNIER_STATUS", receipt.status.as_str())
@@ -998,6 +999,7 @@ pub fn execute_hook_with_options(
 
     cmd.env("VIGNOBLE_SAISONNIER", "1")
         .env_remove("VIGNOBLE_SAISONNIER_INTERNAL")
+        .env_remove("CLICOLOR_FORCE")
         .env("SAISONNIER_HOOK", hook_name)
         .env("SAISONNIER_RUN_ID", &receipt.run_id)
         .env("SAISONNIER_TASK_ID", &receipt.task_id)

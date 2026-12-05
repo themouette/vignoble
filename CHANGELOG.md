@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `saisonnier` / `cep`: Preserve ANSI colors on user-facing remote SSH `-P` / `--parcelle` relays when local `console::colors_enabled()` is true by prefixing the remote command with `CLICOLOR_FORCE=1`, while omitting `CLICOLOR_FORCE=1` when output is piped, `NO_COLOR` / `CLICOLOR=0` is set, or non-interactive `--print-path` / `api-oneshot` RPCs run, and stripping `CLICOLOR_FORCE` before spawning `tmux` sessions or coding-agent subprocesses.
 - `vignoble`: Add a hover-intent close delay and unclipped hover bridge to GitHub PR pill tooltips in `vignoble ui` so moving the pointer from a `#<number>` PR pill into its tooltip keeps the tooltip open while hovered.
 
 ## [0.6.2] - 2026-12-04

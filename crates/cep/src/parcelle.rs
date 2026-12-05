@@ -422,8 +422,14 @@ pub fn build_remote_cep_command(
     remote_repo_path: &str,
     cep_args: &[String],
     debug: bool,
+    force_color: bool,
 ) -> String {
-    let mut cmd = format!("cd {} && cep", quote_remote_target_dir(remote_repo_path));
+    let color_prefix = if force_color { "CLICOLOR_FORCE=1 " } else { "" };
+    let mut cmd = format!(
+        "cd {} && {}cep",
+        quote_remote_target_dir(remote_repo_path),
+        color_prefix
+    );
     if debug {
         cmd.push_str(" --debug");
     }
@@ -442,6 +448,25 @@ pub fn run_remote_cep_background(
     cep_args: &[String],
     debug: bool,
 ) -> Result<SshOutput> {
+    run_remote_cep_background_with_color(
+        host,
+        parcelle_name,
+        remote_repo_path,
+        cep_args,
+        debug,
+        false,
+    )
+}
+
+/// Run a non-interactive `cep` command on a remote parcelle over SSH with optional color forcing.
+pub fn run_remote_cep_background_with_color(
+    host: &str,
+    parcelle_name: &str,
+    remote_repo_path: &str,
+    cep_args: &[String],
+    debug: bool,
+    force_color: bool,
+) -> Result<SshOutput> {
     let trimmed_path = remote_repo_path.trim();
     if trimmed_path.is_empty() {
         return Err(CliError::Parcelle(format!(
@@ -450,7 +475,7 @@ pub fn run_remote_cep_background(
         .into());
     }
 
-    let remote_cmd = build_remote_cep_command(trimmed_path, cep_args, debug);
+    let remote_cmd = build_remote_cep_command(trimmed_path, cep_args, debug, force_color);
     let output = run_ssh_background(host, Some(parcelle_name), &remote_cmd, None)?;
     if !output.status.success() {
         let stderr = output.stderr_lossy();
@@ -710,12 +735,13 @@ where
     F: FnOnce(&ExecutionContext) -> Result<()>,
 {
     if let Some(host) = resolved.remote_host() {
-        let output = run_remote_cep_background(
+        let output = run_remote_cep_background_with_color(
             host,
             &resolved.name,
             &resolved.config.path,
             &remote_args,
             debug,
+            console::colors_enabled(),
         )?;
         if !output.stderr.is_empty() {
             eprint!("{}", output.stderr_lossy());
@@ -1211,5 +1237,20 @@ mod tests {
             "cep 'claim' '--print-path' '--create' '--branch' 'feat/login' '--base' 'origin/main' '--reason' 'fix '\\''quotes'\\'' & $(echo pwned)' 'syrah'"
         ));
         assert!(claim_script.contains("exec tmux -L 'vignoble' new-session -A -s"));
+
+        let cep_cmd_plain =
+            build_remote_cep_command("~/repos/api", &["list".to_string()], false, false);
+        assert_eq!(cep_cmd_plain, "cd \"$HOME\"/'repos/api' && cep 'list'");
+
+        let cep_cmd_color = build_remote_cep_command(
+            "/srv/my api",
+            &["detach".to_string(), "syrah".to_string()],
+            true,
+            true,
+        );
+        assert_eq!(
+            cep_cmd_color,
+            "cd '/srv/my api' && CLICOLOR_FORCE=1 cep --debug 'detach' 'syrah'"
+        );
     }
 }

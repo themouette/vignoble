@@ -78,7 +78,8 @@ pub fn resolve_compatible_term() -> String {
 }
 
 pub fn apply_compatible_term(cmd: &mut Command) {
-    cmd.env("TERM", resolve_compatible_term());
+    cmd.env("TERM", resolve_compatible_term())
+        .env_remove("CLICOLOR_FORCE");
 }
 
 pub fn socket_name() -> String {
@@ -1098,6 +1099,12 @@ mod tests {
             resolve_compatible_term_for(Some("xterm-kitty"), missing_infocmp.as_os_str()),
             "xterm-256color"
         );
+
+        let mut env_cmd = Command::new("tmux");
+        apply_compatible_term(&mut env_cmd);
+        assert!(env_cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("CLICOLOR_FORCE") && v.is_none()));
 
         // Live session protection vs dead-pane cleanup in `spawn_detached_exec_command_with_program`
         // and `spawn_or_reuse_detached_session_with_program`.
