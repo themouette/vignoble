@@ -1,3 +1,4 @@
+import React, { useMemo } from "react";
 import type {
   HostReachability,
   HostSummary,
@@ -143,4 +144,112 @@ export function summarizeHosts(
       error,
     };
   });
+}
+
+export interface HostPanelProps {
+  parcelles: readonly ParcelleEntry[];
+  observations?: Readonly<Record<string, ParcelleHostObservation | undefined>>;
+  activeHostKey?: string | null;
+}
+
+export function HostPanel({
+  parcelles,
+  observations,
+  activeHostKey,
+}: HostPanelProps): React.ReactElement | null {
+  const hosts = useMemo(
+    () => summarizeHosts(parcelles, observations),
+    [parcelles, observations]
+  );
+
+  if (hosts.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="host-panel" aria-label="Hosts">
+      <div className="host-panel-header">
+        <h3 className="host-panel-title">Hosts</h3>
+        <span className="count-pill">{hosts.length}</span>
+      </div>
+      <div className="host-panel-list">
+        {hosts.map((host) => {
+          const distinctHosts = host.hosts.filter((h) => h !== host.hostKey);
+          const isActiveHost =
+            activeHostKey != null && activeHostKey === host.hostKey;
+          const reachabilityTone =
+            host.reachability === "reachable"
+              ? "green"
+              : host.reachability === "unreachable"
+              ? "red"
+              : "grey";
+          const reachabilityLabel =
+            host.reachability === "reachable"
+              ? "reachable"
+              : host.reachability === "unreachable"
+              ? "unreachable"
+              : "not loaded";
+          const formattedVersion = host.version
+            ? `v${host.version.replace(/^v/, "")}`
+            : null;
+
+          return (
+            <div
+              key={host.hostKey}
+              className={`host-panel-row ${
+                isActiveHost ? "host-panel-row-active" : ""
+              }`}
+            >
+              <div className="host-panel-row-main">
+                <span className="host-panel-name">
+                  <span aria-hidden="true">{host.isLocal ? "💻" : "🌐"}</span>{" "}
+                  <strong>{host.hostKey}</strong>
+                </span>
+                {distinctHosts.length > 0 && (
+                  <span
+                    className="host-panel-targets"
+                    title={host.hosts.join(", ")}
+                  >
+                    ({distinctHosts.join(", ")})
+                  </span>
+                )}
+                {formattedVersion && (
+                  <code className="host-version">{formattedVersion}</code>
+                )}
+                <span
+                  className={`badge badge-${reachabilityTone} host-reachability-badge`}
+                  title={
+                    host.reachability === "unreachable" && host.error
+                      ? host.error
+                      : host.reachability === "unknown"
+                      ? "Select a parcelle on this host to load its state"
+                      : undefined
+                  }
+                >
+                  {reachabilityLabel}
+                </span>
+                {host.versionDrift && (
+                  <span
+                    className="badge badge-yellow host-drift-badge"
+                    title={
+                      host.isLocal
+                        ? "Run 'vignoble update'"
+                        : `Run 'vignoble update --host ${host.hostKey}'`
+                    }
+                  >
+                    ⚠️ {host.versionDrift}
+                  </span>
+                )}
+              </div>
+              {host.reachability === "unreachable" && host.error && (
+                <div className="host-panel-error" title={host.error}>
+                  {host.error}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
 }
