@@ -391,6 +391,11 @@ _vignoble_try_complete_parcelles() {
 
     case "$cmd" in
         vignoble__subcmd__list|vignoble__subcmd__uproot|vignoble__subcmd__visit)
+            case "$raw_prev" in
+                --by|--host|--repo)
+                    return 1
+                    ;;
+            esac
             case "$raw_cur" in
                 -*)
                     return 1
