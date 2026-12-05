@@ -131,9 +131,17 @@ pre {
   min-width: 0;
 }
 
+.parcelle-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .parcelle-select {
   width: auto;
-  max-width: min(240px, 100%);
+  max-width: min(320px, 100%);
   padding: 2px 8px;
   font-size: 12px;
   font-weight: 600;
@@ -157,9 +165,56 @@ pre {
   box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.25);
 }
 
+.parcelle-select optgroup,
 .parcelle-select option {
   background: var(--bg-surface);
   color: var(--text-primary);
+}
+
+.parcelle-pivot-toggle {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 1px;
+  gap: 1px;
+}
+
+.parcelle-pivot-btn {
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.parcelle-pivot-btn:hover {
+  color: var(--text-primary);
+}
+
+.parcelle-pivot-btn-active {
+  background: rgba(139, 92, 246, 0.28);
+  color: #ede9fe;
+}
+
+.parcelle-fallback-hint {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  white-space: nowrap;
 }
 
 .version-drift-badge,
