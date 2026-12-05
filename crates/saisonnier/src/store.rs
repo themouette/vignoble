@@ -266,6 +266,12 @@ pub struct RunTurn {
     pub task_id: String,
     pub kind: TurnKind,
     pub cep: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parcelle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub prompt_file: PathBuf,
@@ -355,6 +361,9 @@ impl RunReceipt {
                 TurnKind::Run
             },
             cep: self.cep.clone(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: self.model.clone(),
             prompt_file: self.prompt_file.clone(),
             log_path: self.log_path.clone(),
@@ -1741,8 +1750,59 @@ mod tests {
         assert_eq!(synthesized[0].task_id, "20261129-0001-abcdef");
         assert_eq!(synthesized[0].kind, TurnKind::Run);
         assert_eq!(synthesized[0].cep, "syrah");
+        assert_eq!(synthesized[0].parcelle, None);
+        assert_eq!(synthesized[0].host_key, None);
+        assert_eq!(synthesized[0].repo_key, None);
         assert_eq!(synthesized[0].start_sha, "0000000");
         assert_eq!(synthesized[0].status, RunStatus::Running);
+
+        let legacy_with_turns_json = r#"{
+            "schema_version": 1,
+            "run_id": "20261129-0002-abcdef",
+            "task_id": "20261129-0001-abcdef",
+            "cep": "syrah",
+            "branch": "saisonnier/run",
+            "base": null,
+            "start_sha": "0000000",
+            "end_sha": null,
+            "profile": "pi",
+            "prompt_file": "/tmp/p.md",
+            "log_path": "/tmp/l.log",
+            "session_path": "/tmp/s.jsonl",
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "tmux_session": "",
+            "started_at": "2026-11-29T00:00:00Z",
+            "finished_at": null,
+            "exit_code": null,
+            "status": "running",
+            "summary": null,
+            "turns": [
+                {
+                    "turn_id": "20261129-0002-abcdef",
+                    "task_id": "20261129-0001-abcdef",
+                    "kind": "run",
+                    "cep": "syrah",
+                    "prompt_file": "/tmp/p.md",
+                    "log_path": "/tmp/l.log",
+                    "start_sha": "0000000",
+                    "end_sha": null,
+                    "started_at": "2026-11-29T00:00:00Z",
+                    "finished_at": null,
+                    "exit_code": null,
+                    "status": "running",
+                    "summary": null
+                }
+            ]
+        }"#;
+        let legacy_with_turns: RunReceipt = serde_json::from_str(legacy_with_turns_json).unwrap();
+        assert_eq!(legacy_with_turns.turns.len(), 1);
+        assert_eq!(legacy_with_turns.turns[0].parcelle, None);
+        assert_eq!(legacy_with_turns.turns[0].host_key, None);
+        assert_eq!(legacy_with_turns.turns[0].repo_key, None);
+        let reserialized_turn = serde_json::to_value(&legacy_with_turns.turns[0]).unwrap();
+        assert!(reserialized_turn.get("parcelle").is_none());
+        assert!(reserialized_turn.get("host_key").is_none());
+        assert!(reserialized_turn.get("repo_key").is_none());
 
         let mut interactive_legacy = receipt.clone();
         interactive_legacy.interactive = true;
@@ -2422,6 +2482,9 @@ mod tests {
             task_id: turn2_task_id.to_string(),
             kind: TurnKind::Send,
             cep: "merlot".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: Some("opus".to_string()),
             prompt_file: turn2_prompt.clone(),
             log_path: turn2_log.clone(),
@@ -2438,6 +2501,9 @@ mod tests {
             task_id: turn2_task_id.to_string(),
             kind: TurnKind::Resume,
             cep: "merlot".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: None,
             prompt_file: outside_file.clone(),
             log_path: outside_file.clone(),
