@@ -299,9 +299,13 @@ fn colored_after_help() -> String {
          More usage examples:\n\n\
          \x20 # List all ceps and worker status across local and remote parcelles\n\
          \x20 {bin_name}\n\
+         \x20 {bin_name} list --by host\n\
+         \x20 {bin_name} list --by repo\n\
          \x20 {bin_name} list --json\n\n\
-         \x20 # Filter inventory to a single parcelle by full name, short name, or host:path\n\
-         \x20 {bin_name} list web-ui\n\n\
+         \x20 # Filter inventory by parcelle, host key, or repository key\n\
+         \x20 {bin_name} list web-ui\n\
+         \x20 {bin_name} list --host devbox\n\
+         \x20 {bin_name} list --repo github.com/owner/web-ui\n\n\
          \x20 # Register the current Git repository in ~/.config/vignoble/parcelles.toml\n\
          \x20 {bin_name} plant .\n\n\
          \x20 # Register a remote SSH repository and push ~/.config/vignoble/repos/<repo>.toml\n\
@@ -725,6 +729,7 @@ fn spawn_postinstall_from_new_binary(yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parcelle::list::ListGroupBy;
     use clap::CommandFactory;
 
     #[test]
@@ -739,10 +744,44 @@ mod tests {
         match ls_filtered.command {
             Some(Commands::List(args)) => {
                 assert_eq!(args.parcelle.as_deref(), Some("web-ui"));
+                assert_eq!(args.by, None);
+                assert_eq!(args.host, None);
+                assert_eq!(args.repo, None);
                 assert!(args.json);
             }
             other => panic!("expected List via ls alias, got {:?}", other),
         }
+
+        let ls_by_host =
+            Cli::try_parse_from(["vignoble", "list", "--by", "host", "--host", "devbox"]).unwrap();
+        match ls_by_host.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(args.by, Some(ListGroupBy::Host));
+                assert_eq!(args.host.as_deref(), Some("devbox"));
+                assert_eq!(args.repo, None);
+            }
+            other => panic!("expected List with --by host, got {:?}", other),
+        }
+
+        let ls_by_repo = Cli::try_parse_from([
+            "vignoble",
+            "list",
+            "--by",
+            "repo",
+            "--repo",
+            "github.com/DataDog/web-ui",
+        ])
+        .unwrap();
+        match ls_by_repo.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(args.by, Some(ListGroupBy::Repo));
+                assert_eq!(args.repo.as_deref(), Some("github.com/DataDog/web-ui"));
+                assert_eq!(args.host, None);
+            }
+            other => panic!("expected List with --by repo, got {:?}", other),
+        }
+
+        assert!(Cli::try_parse_from(["vignoble", "list", "--by", "invalid"]).is_err());
 
         let plant_named = Cli::try_parse_from([
             "vignoble",

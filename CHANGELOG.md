@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `vignoble`: `list --by host|repo`, `--host`, `--repo`; version and drift shown once per host.
 - `vignoble`: parcelle entries accept `repo` and `host_alias`; `vignoble plant` records the repository key from `origin`.
 - `saisonnier` / `vignoble`: Report blocking worktree branch collisions (`main worktree`, `locked`, or `uncommitted changes`) across `saisonnier tick` (`stderr` skip notes and `TickOutcome`), `saisonnier list` (`↳ waiting: ...`), `saisonnier inspect` (`Blocked:` metadata and `--json` `blocked_reason`), and `vignoble ui` (`blocked_reason` on queued tasks, `⏳ branch in use` badges, `⏳ Waiting on branch` inspector banner, and skip reasons in `/api/tick`, `/api/tasks/:id/run-now`, and `/api/tasks/:id/unhold` responses).
 - `saisonnier`: Add multi-turn session history (`TurnKind`, `RunTurn`, and `RunReceipt.turns` with lossless Turn 1 synthesis for pre-existing receipts), `Turns (N)` and `Pending follow-up` sections in `saisonnier inspect`, `-t` / `--turn <N|turn-id>` in `saisonnier logs` (with shell completions across Bash, Zsh, and Fish), and attached follow-up task resolution in `saisonnier list`, `saisonnier wait`, and `saisonnier cancel`.
