@@ -15,6 +15,7 @@ use cli_core::{
         normalize_registered_local_paths, upsert_parcelle_in_toml_file, validate_parcelle_name,
         writable_parcelles_toml_path, ParcelleConfig,
     },
+    repo_url::normalize_repo_url,
     version::API_VERSION,
 };
 use git_core::GitRunner;
@@ -225,8 +226,22 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
         }
     };
 
+    let has_existing_repo = registered
+        .get(&name)
+        .and_then(|c| c.repo.as_deref())
+        .is_some_and(|r| !r.trim().is_empty());
+    let repo = if has_existing_repo {
+        None
+    } else {
+        git.git(&["remote", "get-url", "origin"])
+            .ok()
+            .and_then(|url| normalize_repo_url(&url))
+            .map(|k| k.0)
+    };
+
     let parcelles_path = writable_parcelles_toml_path(&expand_ctx);
-    let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    let mut cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    cfg.repo = repo;
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
     let updated = collect_parcelles_response(state)?;

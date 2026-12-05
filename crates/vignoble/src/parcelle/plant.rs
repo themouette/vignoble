@@ -9,7 +9,11 @@ use cli_core::{
         validate_parcelle_name, validate_parcelle_token, validate_ssh_host,
         writable_parcelles_toml_path, ParcelleConfig, VIGNOBLE_APP_NAME,
     },
-    ssh::{quote_remote_target_dir, run_ssh_background, shell_quote, SshError},
+    repo_url::normalize_repo_url,
+    ssh::{
+        quote_remote_target_dir, run_ssh_background, run_ssh_background_with_builder, shell_quote,
+        SshCommandBuilder, SshError, SshMode,
+    },
     ui::{color_str, prompt_yes_no, GREEN_TICK_SYMBOL},
 };
 use git_core::{
@@ -64,6 +68,7 @@ pub struct RemoteProbeResult {
     pub has_vignoble: bool,
     pub has_tmux: bool,
     pub use_main_worktree: Option<bool>,
+    pub origin_url: Option<String>,
 }
 
 /// Parse a `vignoble plant` target into a local filesystem path or a remote `host:path` specification.
@@ -153,7 +158,8 @@ pub fn build_remote_probe_script(remote_path: &str) -> String {
            has_tmux=1\n\
          fi\n\
          use_main=$(git -C \"$repo_root\" config --bool --get cep.use-main-worktree 2>/dev/null || echo unset)\n\
-         printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=%s\\nHAS_TMUX=%s\\nUSE_MAIN=%s\\n' \"$repo_root\" \"$has_vignoble\" \"$has_tmux\" \"$use_main\""
+         origin_url=$(git -C \"$repo_root\" remote get-url origin 2>/dev/null || true)\n\
+         printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=%s\\nHAS_TMUX=%s\\nUSE_MAIN=%s\\nORIGIN_URL=%s\\n' \"$repo_root\" \"$has_vignoble\" \"$has_tmux\" \"$use_main\" \"$origin_url\""
     )
 }
 
@@ -166,6 +172,7 @@ fn parse_remote_probe_output(
     let mut has_vignoble = false;
     let mut has_tmux = false;
     let mut use_main_worktree = None;
+    let mut origin_url: Option<String> = None;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
@@ -184,6 +191,11 @@ fn parse_remote_probe_output(
                 "false" => Some(false),
                 _ => None,
             };
+        } else if let Some(val) = trimmed.strip_prefix("ORIGIN_URL=") {
+            let url = val.trim();
+            if !url.is_empty() {
+                origin_url = Some(url.to_string());
+            }
         }
     }
 
@@ -200,16 +212,22 @@ fn parse_remote_probe_output(
         has_vignoble,
         has_tmux,
         use_main_worktree,
+        origin_url,
     })
 }
 
-fn probe_remote_repo(
+fn probe_remote_repo_with_ssh(
     host: &str,
     remote_path: &str,
     parcelle_hint: Option<&str>,
+    ssh_program: Option<&Path>,
 ) -> Result<RemoteProbeResult> {
     let script = build_remote_probe_script(remote_path);
-    let output = run_ssh_background(host, parcelle_hint, &script, None)?;
+    let mut builder = SshCommandBuilder::new(host, &script).mode(SshMode::Background);
+    if let Some(prog) = ssh_program {
+        builder = builder.ssh_program(prog);
+    }
+    let output = run_ssh_background_with_builder(&builder, parcelle_hint, None)?;
     if !output.status.success() {
         let stderr = output.stderr_lossy().trim().to_string();
         if matches!(output.status.code(), Some(10..=12)) && !stderr.is_empty() {
@@ -599,8 +617,22 @@ fn execute_local(
         set_use_main_worktree_config(&git, enabled)?;
     }
 
+    let has_existing_repo = registered
+        .get(&name)
+        .and_then(|c| c.repo.as_deref())
+        .is_some_and(|r| !r.trim().is_empty());
+    let repo = if has_existing_repo {
+        None
+    } else {
+        git.git(&["remote", "get-url", "origin"])
+            .ok()
+            .and_then(|url| normalize_repo_url(&url))
+            .map(|k| k.0)
+    };
+
     let parcelles_path = writable_parcelles_toml_path(expand_ctx);
-    let cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    let mut cfg = ParcelleConfig::local(repo_root.to_string_lossy().into_owned());
+    cfg.repo = repo;
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
     println!(
@@ -616,11 +648,12 @@ fn execute_local(
     Ok(())
 }
 
-fn execute_remote(
+fn execute_remote_with_ssh(
     args: &PlantArgs,
     host: &str,
     remote_path: &str,
     expand_ctx: &PathExpandContext,
+    ssh_program: Option<&Path>,
 ) -> Result<()> {
     let custom_name = match &args.name {
         Some(raw_name) => {
@@ -631,7 +664,7 @@ fn execute_remote(
         None => None,
     };
 
-    let probe = probe_remote_repo(host, remote_path, custom_name.as_deref())?;
+    let probe = probe_remote_repo_with_ssh(host, remote_path, custom_name.as_deref(), ssh_program)?;
     let canonical_remote_root = probe.repo_root.clone();
 
     let name = match custom_name {
@@ -677,7 +710,11 @@ fn execute_remote(
             shell_quote(&canonical_remote_root),
             val
         );
-        let set_out = run_ssh_background(host, Some(&name), &set_cmd, None)?;
+        let mut builder = SshCommandBuilder::new(host, &set_cmd).mode(SshMode::Background);
+        if let Some(prog) = ssh_program {
+            builder = builder.ssh_program(prog);
+        }
+        let set_out = run_ssh_background_with_builder(&builder, Some(&name), None)?;
         if !set_out.status.success() {
             return Err(SshError::CommandFailed {
                 host: host.to_string(),
@@ -688,8 +725,23 @@ fn execute_remote(
         }
     }
 
+    let has_existing_repo = registered
+        .get(&name)
+        .and_then(|c| c.repo.as_deref())
+        .is_some_and(|r| !r.trim().is_empty());
+    let repo = if has_existing_repo {
+        None
+    } else {
+        probe
+            .origin_url
+            .as_deref()
+            .and_then(normalize_repo_url)
+            .map(|k| k.0)
+    };
+
     let parcelles_path = writable_parcelles_toml_path(expand_ctx);
-    let cfg = ParcelleConfig::remote(host.to_string(), canonical_remote_root.clone());
+    let mut cfg = ParcelleConfig::remote(host.to_string(), canonical_remote_root.clone());
+    cfg.repo = repo;
     upsert_parcelle_in_toml_file(&parcelles_path, &name, &cfg)?;
 
     println!(
@@ -704,6 +756,15 @@ fn execute_remote(
     }
 
     Ok(())
+}
+
+fn execute_remote(
+    args: &PlantArgs,
+    host: &str,
+    remote_path: &str,
+    expand_ctx: &PathExpandContext,
+) -> Result<()> {
+    execute_remote_with_ssh(args, host, remote_path, expand_ctx, None)
 }
 
 pub fn execute(args: &PlantArgs, debug: bool) -> Result<()> {
@@ -799,8 +860,14 @@ mod tests {
             "'/srv/repos/web ui'"
         );
 
+        let script = build_remote_probe_script("~/projects/web-ui");
+        assert!(script.contains(
+            "origin_url=$(git -C \"$repo_root\" remote get-url origin 2>/dev/null || true)"
+        ));
+        assert!(script.contains("ORIGIN_URL=%s"));
+
         let parsed = parse_remote_probe_output(
-            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=0\nUSE_MAIN=unset\n",
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=0\nUSE_MAIN=unset\nORIGIN_URL=\n",
             "user@devbox",
             "~/projects/web-ui",
         )
@@ -812,24 +879,30 @@ mod tests {
                 has_vignoble: true,
                 has_tmux: false,
                 use_main_worktree: None,
+                origin_url: None,
             }
         );
 
         let parsed_true = parse_remote_probe_output(
-            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=true\n",
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=true\nORIGIN_URL=git@github.com:owner/web-ui.git\n",
             "user@devbox",
             "~/projects/web-ui",
         )
         .unwrap();
         assert_eq!(parsed_true.use_main_worktree, Some(true));
+        assert_eq!(
+            parsed_true.origin_url.as_deref(),
+            Some("git@github.com:owner/web-ui.git")
+        );
 
         let parsed_false = parse_remote_probe_output(
-            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=false\n",
+            "REPO_ROOT=/home/user/projects/web-ui\nHAS_VIGNOBLE=1\nHAS_TMUX=1\nUSE_MAIN=false\nORIGIN_URL=   \n",
             "user@devbox",
             "~/projects/web-ui",
         )
         .unwrap();
         assert_eq!(parsed_false.use_main_worktree, Some(false));
+        assert_eq!(parsed_false.origin_url, None);
 
         assert!(parse_remote_probe_output(
             "HAS_VIGNOBLE=1\nHAS_TMUX=1\n",
@@ -837,6 +910,250 @@ mod tests {
             "~/projects/web-ui"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_plant_records_origin_repo_key_and_preserves_existing_repo_across_local_and_remote() {
+        use cli_core::parcelle::{default_parcelles_toml_path, load_parcelles_from_toml_file};
+        use std::process::Command;
+
+        let tmp = tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let ctx = PathExpandContext::for_home(&home);
+        let parcelles_path = default_parcelles_toml_path(&ctx);
+
+        let init_repo = |dir: &Path, origin: Option<&str>| {
+            fs::create_dir_all(dir).unwrap();
+            let run = |args: &[&str]| {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {:?} failed", args);
+            };
+            run(&["init", "-b", "main"]);
+            if let Some(url) = origin {
+                run(&["remote", "add", "origin", url]);
+            }
+        };
+
+        let default_plant_args = |target: &str| PlantArgs {
+            target: target.to_string(),
+            name: None,
+            sync_config: false,
+            yes: true,
+            use_main: false,
+            no_use_main: false,
+        };
+
+        // 1. Local repo without `origin` and with local-path `origin`: `repo` is absent.
+        let no_origin_repo = tmp.path().join("no-origin");
+        init_repo(&no_origin_repo, None);
+        execute_local(
+            &default_plant_args(no_origin_repo.to_str().unwrap()),
+            &no_origin_repo,
+            &ctx,
+            false,
+        )
+        .unwrap();
+
+        let local_origin_repo = tmp.path().join("local-origin");
+        init_repo(&local_origin_repo, Some("/srv/git/local-origin.git"));
+        execute_local(
+            &default_plant_args(local_origin_repo.to_str().unwrap()),
+            &local_origin_repo,
+            &ctx,
+            false,
+        )
+        .unwrap();
+
+        let loaded = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+        assert_eq!(loaded.get("no-origin").unwrap().repo, None);
+        assert_eq!(loaded.get("local-origin").unwrap().repo, None);
+
+        // 2. Local repo with GitHub `origin`: `repo` is normalized and stored.
+        let github_repo = tmp.path().join("web-ui");
+        init_repo(&github_repo, Some("git@GitHub.com:Owner/web-ui.git"));
+        execute_local(
+            &default_plant_args(github_repo.to_str().unwrap()),
+            &github_repo,
+            &ctx,
+            false,
+        )
+        .unwrap();
+
+        let loaded = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+        assert_eq!(
+            loaded.get("web-ui").unwrap().repo.as_deref(),
+            Some("github.com/Owner/web-ui")
+        );
+
+        // Re-planting `web-ui` after changing its `origin` URL keeps the existing `repo`.
+        let set_origin = Command::new("git")
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/other/fork.git",
+            ])
+            .current_dir(&github_repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(set_origin.status.success());
+
+        execute_local(
+            &default_plant_args(github_repo.to_str().unwrap()),
+            &github_repo,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        let loaded = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+        assert_eq!(
+            loaded.get("web-ui").unwrap().repo.as_deref(),
+            Some("github.com/Owner/web-ui")
+        );
+
+        // 3. Hand-written `repo` in `config.toml` is preserved and not shadowed in `parcelles.toml` on local re-plant.
+        let static_local = tmp.path().join("static-local");
+        init_repo(&static_local, Some("https://github.com/probed/origin.git"));
+        let canonical_static_local = static_local.canonicalize().unwrap();
+        let cfg_dir = home.join(".config/vignoble");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("config.toml"),
+            format!(
+                "[parcelle.\"static-local\"]\npath = {:?}\nrepo = \"github.com/handwritten/static-local\"\n\n\
+                 [parcelle.\"devbox/static-remote\"]\nhost = \"user@devbox\"\npath = \"/srv/static-remote\"\nrepo = \"github.com/handwritten/static-remote\"\n",
+                canonical_static_local.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        execute_local(
+            &default_plant_args(static_local.to_str().unwrap()),
+            &static_local,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        let parcelles_only = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+        assert_eq!(
+            parcelles_only.get("static-local").unwrap().repo,
+            None,
+            "parcelles.toml must not shadow config.toml repo"
+        );
+        let merged = load_registered_parcelles(&ctx).unwrap();
+        assert_eq!(
+            merged.get("static-local").unwrap().repo.as_deref(),
+            Some("github.com/handwritten/static-local")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ssh_log = tmp.path().join("ssh.log");
+            let fake_ssh = tmp.path().join("fake-ssh");
+            let origin_env_file = tmp.path().join("remote-origin.txt");
+            let root_env_file = tmp.path().join("remote-root.txt");
+
+            fs::write(
+                &fake_ssh,
+                format!(
+                    "#!/bin/sh\n\
+                     printf 'call\\n' >> \"{log}\"\n\
+                     root=$(cat \"{root}\")\n\
+                     origin=$(cat \"{origin}\")\n\
+                     printf 'REPO_ROOT=%s\\nHAS_VIGNOBLE=1\\nHAS_TMUX=1\\nUSE_MAIN=true\\nORIGIN_URL=%s\\n' \"$root\" \"$origin\"\n",
+                    log = ssh_log.display(),
+                    root = root_env_file.display(),
+                    origin = origin_env_file.display(),
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, perms).unwrap();
+
+            // Remote plant with a GitHub `origin` issues exactly 1 SSH call and records `repo`.
+            fs::write(&root_env_file, "/srv/api").unwrap();
+            fs::write(&origin_env_file, "ssh://git@github.com:22/owner/api.git").unwrap();
+            execute_remote_with_ssh(
+                &default_plant_args("user@devbox:/srv/api"),
+                "user@devbox",
+                "/srv/api",
+                &ctx,
+                Some(&fake_ssh),
+            )
+            .unwrap();
+
+            let ssh_calls = fs::read_to_string(&ssh_log).unwrap();
+            assert_eq!(ssh_calls.lines().count(), 1, "expected exactly 1 SSH call");
+            let parcelles_only = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(
+                parcelles_only.get("devbox/api").unwrap().repo.as_deref(),
+                Some("github.com/owner/api")
+            );
+
+            // Re-planting `devbox/api` with a different remote `origin` keeps the recorded `repo`.
+            fs::write(&origin_env_file, "https://github.com/other/api-fork.git").unwrap();
+            execute_remote_with_ssh(
+                &default_plant_args("user@devbox:/srv/api"),
+                "user@devbox",
+                "/srv/api",
+                &ctx,
+                Some(&fake_ssh),
+            )
+            .unwrap();
+            let parcelles_only = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(
+                parcelles_only.get("devbox/api").unwrap().repo.as_deref(),
+                Some("github.com/owner/api")
+            );
+
+            // Remote plant without `origin` leaves `repo` unset.
+            fs::write(&root_env_file, "/srv/no-origin").unwrap();
+            fs::write(&origin_env_file, "").unwrap();
+            execute_remote_with_ssh(
+                &default_plant_args("user@devbox:/srv/no-origin"),
+                "user@devbox",
+                "/srv/no-origin",
+                &ctx,
+                Some(&fake_ssh),
+            )
+            .unwrap();
+            let parcelles_only = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(parcelles_only.get("devbox/no-origin").unwrap().repo, None);
+
+            // Remote re-plant when `config.toml` already defines `repo` does not shadow it in `parcelles.toml`.
+            fs::write(&root_env_file, "/srv/static-remote").unwrap();
+            fs::write(&origin_env_file, "https://github.com/probed/remote.git").unwrap();
+            execute_remote_with_ssh(
+                &default_plant_args("user@devbox:/srv/static-remote"),
+                "user@devbox",
+                "/srv/static-remote",
+                &ctx,
+                Some(&fake_ssh),
+            )
+            .unwrap();
+            let parcelles_only = load_parcelles_from_toml_file(&parcelles_path, &ctx).unwrap();
+            assert_eq!(
+                parcelles_only.get("devbox/static-remote").unwrap().repo,
+                None
+            );
+            let merged = load_registered_parcelles(&ctx).unwrap();
+            assert_eq!(
+                merged.get("devbox/static-remote").unwrap().repo.as_deref(),
+                Some("github.com/handwritten/static-remote")
+            );
+        }
     }
 
     #[test]
