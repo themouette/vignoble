@@ -8,7 +8,7 @@ use cep::commands::list::{
     WorktreeColumnWidths, WorktreeRowInput,
 };
 pub use cep::parcelle::{discover_target_parcelles, ResolvedParcelle as TargetParcelle};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use cli_core::{
     config::PathExpandContext,
     parcelle::{load_registered_parcelles, RepoKey},
@@ -20,16 +20,27 @@ use git_core::GitRunner;
 use saisonnier::commands::ExecutionContext as SaisonnierContext;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     env,
     ffi::OsStr,
     path::{Path, PathBuf},
     thread,
 };
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ListGroupBy {
+    Host,
+    Repo,
+}
+
 #[derive(Args, Debug, Clone, Default)]
 pub struct ListArgs {
     /// Optional parcelle filter (name, short name, local path, or '[user@]host:path')
     pub parcelle: Option<String>,
+
+    /// Group parcelles by host or repository key
+    #[arg(long = "by", value_enum, value_name = "GROUP")]
+    pub by: Option<ListGroupBy>,
 
     /// Filter parcelles by host key (e.g. 'devbox' or 'local')
     #[arg(long = "host", value_name = "HOST")]
@@ -545,7 +556,11 @@ fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
     })
 }
 
-fn format_parcelle_header(parcelle: &ParcelleInventory) -> String {
+fn format_parcelle_header_with_options(
+    parcelle: &ParcelleInventory,
+    show_version_drift: bool,
+    show_fallback_hint: bool,
+) -> String {
     let prefix = if parcelle.is_current {
         color_str("@", "green")
     } else {
@@ -558,6 +573,16 @@ fn format_parcelle_header(parcelle: &ParcelleInventory) -> String {
     };
 
     let mut header = format!("{} {}  {}", prefix, name, location);
+
+    if show_fallback_hint && parcelle.repo_key_is_dirname_fallback {
+        header.push_str(&format!(
+            "  {}",
+            color_str(
+                &format!("{} (derived from directory name)", parcelle.repo_key),
+                "grey"
+            )
+        ));
+    }
 
     if parcelle.is_current && !parcelle.planted {
         header.push_str(&format!(
@@ -581,18 +606,135 @@ fn format_parcelle_header(parcelle: &ParcelleInventory) -> String {
         ));
     }
 
-    if let Some(badge) = &parcelle.version_drift {
-        header.push_str(&format!(
-            "  {}",
-            color_str(&format!("({})", badge), "orange")
-        ));
+    if show_version_drift {
+        if let Some(badge) = &parcelle.version_drift {
+            header.push_str(&format!(
+                "  {}",
+                color_str(&format!("({})", badge), "orange")
+            ));
+        }
     }
 
     header
 }
 
+fn format_host_group_header(host_key: &str, group_parcelles: &[&ParcelleInventory]) -> String {
+    let mut header = color_str(host_key, "bold");
+
+    let mut literal_hosts: Vec<&str> = Vec::new();
+    for parcelle in group_parcelles {
+        if let Some(host) = parcelle
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            if !literal_hosts.contains(&host) {
+                literal_hosts.push(host);
+            }
+        }
+    }
+    if !literal_hosts.is_empty() {
+        header.push_str(&format!(
+            "  {}",
+            color_str(&format!("[{}]", literal_hosts.join(", ")), "grey")
+        ));
+    }
+
+    let host_version = group_parcelles.iter().find_map(|p| {
+        p.version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    });
+    let host_drift = group_parcelles.iter().find_map(|p| {
+        p.version_drift
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+    });
+
+    match (host_version, host_drift) {
+        (Some(ver), Some(drift)) => {
+            let clean_ver = ver.trim_start_matches('v');
+            if !drift.contains(clean_ver) {
+                header.push_str(&format!(
+                    "  {}",
+                    color_str(&format!("v{clean_ver}"), "grey")
+                ));
+            }
+            header.push_str(&format!("  {}", color_str(&format!("({drift})"), "orange")));
+        }
+        (None, Some(drift)) => {
+            header.push_str(&format!("  {}", color_str(&format!("({drift})"), "orange")));
+        }
+        (Some(ver), None) => {
+            let clean_ver = ver.trim_start_matches('v');
+            header.push_str(&format!(
+                "  {}",
+                color_str(&format!("v{clean_ver}"), "grey")
+            ));
+        }
+        (None, None) => {}
+    }
+
+    header
+}
+
+fn format_repo_group_header(repo_key: &str, is_dirname_fallback: bool) -> String {
+    let mut header = color_str(repo_key, "bold");
+    if is_dirname_fallback {
+        header.push_str(&format!(
+            "  {}",
+            color_str("(derived from directory name)", "grey")
+        ));
+    }
+    header
+}
+
+fn render_parcelle_block(
+    out: &mut String,
+    parcelle: &ParcelleInventory,
+    rows: &[FormattedWorktreeRow],
+    widths: &WorktreeColumnWidths,
+    show_version_drift: bool,
+    show_fallback_hint: bool,
+) {
+    out.push_str(&format_parcelle_header_with_options(
+        parcelle,
+        show_version_drift,
+        show_fallback_hint,
+    ));
+    out.push('\n');
+
+    if let Some(err) = &parcelle.error {
+        let colored_err = if parcelle.auth_required {
+            color_str(err, "orange")
+        } else {
+            color_str(err, "red")
+        };
+        out.push_str(&format!("  {}\n", colored_err));
+        return;
+    }
+
+    for row in rows {
+        out.push_str(&format!(
+            "{}\n",
+            format_worktree_row_line(row, widths, "  ")
+        ));
+    }
+}
+
 /// Render the collected parcelle inventory as human-readable terminal text.
 pub fn render_inventory_human(parcelles: &[ParcelleInventory]) -> String {
+    render_inventory_human_grouped(parcelles, None)
+}
+
+/// Render the collected parcelle inventory with optional host or repository grouping.
+pub fn render_inventory_human_grouped(
+    parcelles: &[ParcelleInventory],
+    by: Option<ListGroupBy>,
+) -> String {
     if parcelles.is_empty() {
         return "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n".to_string();
     }
@@ -605,28 +747,84 @@ pub fn render_inventory_human(parcelles: &[ParcelleInventory]) -> String {
     let widths = WorktreeColumnWidths::from_rows(all_rows.iter().flatten());
 
     let mut out = String::new();
-    for (idx, (parcelle, rows)) in parcelles.iter().zip(all_rows.iter()).enumerate() {
-        if idx > 0 {
-            out.push('\n');
+    match by {
+        None => {
+            let mut seen_drift_hosts: HashSet<&str> = HashSet::new();
+            for (idx, (parcelle, rows)) in parcelles.iter().zip(all_rows.iter()).enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                let show_drift = parcelle.version_drift.is_some()
+                    && seen_drift_hosts.insert(parcelle.host_key.as_str());
+                render_parcelle_block(&mut out, parcelle, rows, &widths, show_drift, true);
+            }
         }
-        out.push_str(&format_parcelle_header(parcelle));
-        out.push('\n');
+        Some(ListGroupBy::Host) => {
+            let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+            for (idx, parcelle) in parcelles.iter().enumerate() {
+                let key = parcelle.host_key.as_str();
+                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                    indices.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
 
-        if let Some(err) = &parcelle.error {
-            let colored_err = if parcelle.auth_required {
-                color_str(err, "orange")
-            } else {
-                color_str(err, "red")
-            };
-            out.push_str(&format!("  {}\n", colored_err));
-            continue;
+            for (group_idx, (host_key, indices)) in groups.into_iter().enumerate() {
+                if group_idx > 0 {
+                    out.push('\n');
+                }
+                let group_parcelles: Vec<&ParcelleInventory> =
+                    indices.iter().map(|&i| &parcelles[i]).collect();
+                out.push_str(&format_host_group_header(host_key, &group_parcelles));
+                out.push('\n');
+                for idx in indices {
+                    render_parcelle_block(
+                        &mut out,
+                        &parcelles[idx],
+                        &all_rows[idx],
+                        &widths,
+                        false,
+                        true,
+                    );
+                }
+            }
         }
+        Some(ListGroupBy::Repo) => {
+            let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+            for (idx, parcelle) in parcelles.iter().enumerate() {
+                let key = parcelle.repo_key.as_str();
+                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                    indices.push(idx);
+                } else {
+                    groups.push((key, vec![idx]));
+                }
+            }
 
-        for row in rows {
-            out.push_str(&format!(
-                "{}\n",
-                format_worktree_row_line(row, &widths, "  ")
-            ));
+            let mut seen_drift_hosts: HashSet<&str> = HashSet::new();
+            for (group_idx, (repo_key, indices)) in groups.into_iter().enumerate() {
+                if group_idx > 0 {
+                    out.push('\n');
+                }
+                let is_fallback = indices
+                    .iter()
+                    .any(|&i| parcelles[i].repo_key_is_dirname_fallback);
+                out.push_str(&format_repo_group_header(repo_key, is_fallback));
+                out.push('\n');
+                for idx in indices {
+                    let parcelle = &parcelles[idx];
+                    let show_drift = parcelle.version_drift.is_some()
+                        && seen_drift_hosts.insert(parcelle.host_key.as_str());
+                    render_parcelle_block(
+                        &mut out,
+                        parcelle,
+                        &all_rows[idx],
+                        &widths,
+                        show_drift,
+                        false,
+                    );
+                }
+            }
         }
     }
 
@@ -657,7 +855,7 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
         return Ok(());
     }
 
-    print!("{}", render_inventory_human(&parcelles));
+    print!("{}", render_inventory_human_grouped(&parcelles, args.by));
     Ok(())
 }
 
@@ -938,6 +1136,66 @@ mod tests {
         assert_eq!(err_inv.repo_key, "github.com/DataDog/svc");
         assert!(!err_inv.repo_key_is_dirname_fallback);
         assert!(err_inv.auth_required);
+
+        // Verify human output across the default, `--by host`, and `--by repo` layouts.
+        // Version drift appears once per host key.
+        // Fallback repository keys show `(derived from directory name)`.
+        // The `--by host` header lists all merged SSH host strings.
+        let default_out = render_inventory_human(&envelope.parcelles);
+        assert_eq!(
+            default_out.matches("v0.3.0 → v0.6.2 available").count(),
+            1,
+            "default layout must deduplicate version drift per host_key:\n{default_out}"
+        );
+        assert!(default_out.contains("web-ui (derived from directory name)"));
+        assert_eq!(
+            default_out.matches("derived from directory name").count(),
+            1
+        );
+
+        let by_host_out =
+            render_inventory_human_grouped(&envelope.parcelles, Some(ListGroupBy::Host));
+        assert_eq!(
+            by_host_out.matches("v0.3.0 → v0.6.2 available").count(),
+            1,
+            "--by host layout must print version/drift once on the host header:\n{by_host_out}"
+        );
+        assert_eq!(by_host_out.matches("0.3.0").count(), 1);
+        assert!(
+            by_host_out.contains("[user@devbox.corp, devbox]"),
+            "--by host header for devbox must list both merged SSH host strings:\n{by_host_out}"
+        );
+        assert!(by_host_out.contains("[user@prod-box.internal]"));
+        assert!(by_host_out.contains("web-ui (derived from directory name)"));
+        assert_eq!(
+            by_host_out.matches("derived from directory name").count(),
+            1
+        );
+        let host_first_line = by_host_out.lines().next().unwrap();
+        assert!(host_first_line.contains("devbox"));
+        assert!(host_first_line.contains("user@devbox.corp"));
+        assert!(host_first_line.contains("v0.3.0 → v0.6.2 available"));
+
+        let by_repo_out =
+            render_inventory_human_grouped(&envelope.parcelles, Some(ListGroupBy::Repo));
+        assert_eq!(
+            by_repo_out.matches("v0.3.0 → v0.6.2 available").count(),
+            1,
+            "--by repo layout must deduplicate version drift per host_key:\n{by_repo_out}"
+        );
+        assert!(by_repo_out.contains("github.com/DataDog/web-ui"));
+        assert!(by_repo_out.contains("github.com/DataDog/api"));
+        assert!(by_repo_out.contains("github.com/DataDog/svc"));
+        assert!(
+            by_repo_out
+                .lines()
+                .any(|l| l.contains("web-ui") && l.contains("(derived from directory name)")),
+            "--by repo header for local fallback key must include hint:\n{by_repo_out}"
+        );
+        assert_eq!(
+            by_repo_out.matches("derived from directory name").count(),
+            1
+        );
     }
 
     #[cfg(unix)]
@@ -969,7 +1227,7 @@ mod tests {
 
         let all_targets = build_four_parcelle_targets(&local_web_ui);
 
-        // 1. `--host devbox` probes only `devbox/web-ui` and `devbox/api` and never calls SSH for `box/svc` or local `web-ui`.
+        // 1. `--host devbox` probes only `devbox/web-ui` and `devbox/api`.
         let devbox_targets = filter_target_parcelles(all_targets.clone(), Some("devbox"), None);
         assert_eq!(devbox_targets.len(), 2);
         let devbox_inv = collect_parcelles_inventory_with_ssh(
@@ -988,14 +1246,13 @@ mod tests {
         assert!(!logged.contains("prod-box"));
         assert_eq!(logged.lines().count(), 2);
 
-        // 2. `--repo` (both canonical key and full remote URL) probes only `devbox/web-ui`.
+        // 2. `--repo` probes only `devbox/web-ui` for both canonical keys and remote URLs.
         fs::write(&ssh_log, "").unwrap();
         for repo_query in [
             "github.com/DataDog/web-ui",
             "https://github.com/DataDog/web-ui.git",
         ] {
-            let repo_targets =
-                filter_target_parcelles(all_targets.clone(), None, Some(repo_query));
+            let repo_targets = filter_target_parcelles(all_targets.clone(), None, Some(repo_query));
             assert_eq!(repo_targets.len(), 1);
             assert_eq!(repo_targets[0].name, "devbox/web-ui");
         }
@@ -1015,10 +1272,9 @@ mod tests {
         assert!(!repo_logged.contains("prod-box"));
         assert_eq!(repo_logged.lines().count(), 1);
 
-        // 3. `--host local --repo web-ui` matches only the local fallback parcelle with zero SSH invocations.
+        // 3. `--host local --repo web-ui` matches only the local parcelle without SSH calls.
         fs::write(&ssh_log, "").unwrap();
-        let local_targets =
-            filter_target_parcelles(all_targets, Some("local"), Some("web-ui"));
+        let local_targets = filter_target_parcelles(all_targets, Some("local"), Some("web-ui"));
         assert_eq!(local_targets.len(), 1);
         assert_eq!(local_targets[0].name, "web-ui");
         let local_inv = collect_parcelles_inventory_with_ssh(
