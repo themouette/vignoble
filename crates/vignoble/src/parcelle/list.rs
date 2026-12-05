@@ -11,7 +11,8 @@ pub use cep::parcelle::{discover_target_parcelles, ResolvedParcelle as TargetPar
 use clap::Args;
 use cli_core::{
     config::PathExpandContext,
-    parcelle::load_registered_parcelles,
+    parcelle::{load_registered_parcelles, RepoKey},
+    repo_url::normalize_repo_url,
     ui::{color_str, AGENT_WORKING_SYMBOL},
     version::API_VERSION,
 };
@@ -29,6 +30,14 @@ use std::{
 pub struct ListArgs {
     /// Optional parcelle filter (name, short name, local path, or '[user@]host:path')
     pub parcelle: Option<String>,
+
+    /// Filter parcelles by host key (e.g. 'devbox' or 'local')
+    #[arg(long = "host", value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Filter parcelles by repository key or remote URL (e.g. 'github.com/owner/repo')
+    #[arg(long = "repo", value_name = "REPO")]
+    pub repo: Option<String>,
 
     /// Output machine-readable JSON
     #[arg(long = "json")]
@@ -208,11 +217,56 @@ fn canonicalize_or_keep(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Filter target parcelles by static host key and repository key before collection.
+pub fn filter_target_parcelles(
+    targets: Vec<TargetParcelle>,
+    host: Option<&str>,
+    repo: Option<&str>,
+) -> Vec<TargetParcelle> {
+    let host_filter = host.map(str::trim).filter(|h| !h.is_empty());
+    let repo_filter = repo
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| normalize_repo_url(r).unwrap_or_else(|| RepoKey::new(r)));
+
+    if host_filter.is_none() && repo_filter.is_none() {
+        return targets;
+    }
+
+    targets
+        .into_iter()
+        .filter(|target| {
+            if let Some(h) = host_filter {
+                if target.config.host_key().as_str() != h {
+                    return false;
+                }
+            }
+            if let Some(ref r) = repo_filter {
+                if &target.config.repo_key() != r {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 /// Collect inventory across all target parcelles in parallel while preserving target order.
 pub fn collect_parcelles_inventory(
     targets: &[TargetParcelle],
     process_cwd: &Path,
     debug: bool,
+) -> Vec<ParcelleInventory> {
+    collect_parcelles_inventory_with_ssh(targets, process_cwd, debug, None, None)
+}
+
+/// Collect inventory across target parcelles with optional SSH binary and control directory overrides.
+pub fn collect_parcelles_inventory_with_ssh(
+    targets: &[TargetParcelle],
+    process_cwd: &Path,
+    debug: bool,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
 ) -> Vec<ParcelleInventory> {
     let current_worktree_root = GitRunner::new(process_cwd, false)
         .ensure_git_repository()
@@ -224,7 +278,9 @@ pub fn collect_parcelles_inventory(
             .iter()
             .map(|target| {
                 let current_wt = current_worktree_root.as_deref();
-                s.spawn(move || collect_single_parcelle(target, current_wt, debug))
+                s.spawn(move || {
+                    collect_single_parcelle(target, current_wt, debug, ssh_program, control_dir)
+                })
             })
             .collect();
 
@@ -349,9 +405,11 @@ fn collect_single_parcelle(
     target: &TargetParcelle,
     current_worktree_root: Option<&Path>,
     debug: bool,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
 ) -> ParcelleInventory {
     if target.config.is_remote() {
-        collect_remote_parcelle(target, debug)
+        collect_remote_parcelle(target, debug, ssh_program, control_dir)
     } else {
         match collect_local_parcelle(target, current_worktree_root, debug) {
             Ok(inv) => inv,
@@ -388,7 +446,12 @@ fn collect_local_parcelle(
     ))
 }
 
-fn collect_remote_parcelle(target: &TargetParcelle, debug: bool) -> ParcelleInventory {
+fn collect_remote_parcelle(
+    target: &TargetParcelle,
+    debug: bool,
+    ssh_program: Option<&Path>,
+    control_dir: Option<&Path>,
+) -> ParcelleInventory {
     let rpc = match dispatch_parcelle_rpc_with_ssh(
         &target.config,
         &target.name,
@@ -396,8 +459,8 @@ fn collect_remote_parcelle(target: &TargetParcelle, debug: bool) -> ParcelleInve
         "/api/state",
         &[],
         debug,
-        None,
-        None,
+        ssh_program,
+        control_dir,
     ) {
         Ok(resp) => resp,
         Err(ParcelleRpcError::AuthRequired(msg)) => {
@@ -581,6 +644,7 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
         args.parcelle.as_deref(),
         debug,
     )?;
+    let targets = filter_target_parcelles(targets, args.host.as_deref(), args.repo.as_deref());
     let parcelles = collect_parcelles_inventory(&targets, &cwd, debug);
 
     if args.json {
@@ -874,5 +938,100 @@ mod tests {
         assert_eq!(err_inv.repo_key, "github.com/DataDog/svc");
         assert!(!err_inv.repo_key_is_dirname_fallback);
         assert!(err_inv.auth_required);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_static_host_and_repo_filters_skip_ssh_for_filtered_out_parcelles() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let local_web_ui = tmp.path().join("web-ui");
+        init_git_repo(&local_web_ui);
+
+        let ssh_log = tmp.path().join("ssh.log");
+        let control_dir = tmp.path().join("ssh-ctrl");
+        fs::create_dir_all(&control_dir).unwrap();
+        let fake_ssh = tmp.path().join("fake-ssh.sh");
+        fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 printf '{{\"repo_name\":\"remote\",\"main_repo_root\":\"/srv/remote\",\"version\":\"0.3.0\",\"api_version\":1,\"worktrees\":[]}}\\n'\n",
+                ssh_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ssh, perms).unwrap();
+
+        let all_targets = build_four_parcelle_targets(&local_web_ui);
+
+        // 1. `--host devbox` probes only `devbox/web-ui` and `devbox/api` and never calls SSH for `box/svc` or local `web-ui`.
+        let devbox_targets = filter_target_parcelles(all_targets.clone(), Some("devbox"), None);
+        assert_eq!(devbox_targets.len(), 2);
+        let devbox_inv = collect_parcelles_inventory_with_ssh(
+            &devbox_targets,
+            &local_web_ui,
+            false,
+            Some(&fake_ssh),
+            Some(&control_dir),
+        );
+        assert_eq!(devbox_inv.len(), 2);
+        assert_eq!(devbox_inv[0].name, "devbox/web-ui");
+        assert_eq!(devbox_inv[1].name, "devbox/api");
+        let logged = fs::read_to_string(&ssh_log).unwrap();
+        assert!(logged.contains("user@devbox.corp"));
+        assert!(logged.contains("devbox"));
+        assert!(!logged.contains("prod-box"));
+        assert_eq!(logged.lines().count(), 2);
+
+        // 2. `--repo` (both canonical key and full remote URL) probes only `devbox/web-ui`.
+        fs::write(&ssh_log, "").unwrap();
+        for repo_query in [
+            "github.com/DataDog/web-ui",
+            "https://github.com/DataDog/web-ui.git",
+        ] {
+            let repo_targets =
+                filter_target_parcelles(all_targets.clone(), None, Some(repo_query));
+            assert_eq!(repo_targets.len(), 1);
+            assert_eq!(repo_targets[0].name, "devbox/web-ui");
+        }
+        let repo_targets =
+            filter_target_parcelles(all_targets.clone(), None, Some("github.com/DataDog/web-ui"));
+        let repo_inv = collect_parcelles_inventory_with_ssh(
+            &repo_targets,
+            &local_web_ui,
+            false,
+            Some(&fake_ssh),
+            Some(&control_dir),
+        );
+        assert_eq!(repo_inv.len(), 1);
+        assert_eq!(repo_inv[0].name, "devbox/web-ui");
+        let repo_logged = fs::read_to_string(&ssh_log).unwrap();
+        assert!(repo_logged.contains("user@devbox.corp"));
+        assert!(!repo_logged.contains("prod-box"));
+        assert_eq!(repo_logged.lines().count(), 1);
+
+        // 3. `--host local --repo web-ui` matches only the local fallback parcelle with zero SSH invocations.
+        fs::write(&ssh_log, "").unwrap();
+        let local_targets =
+            filter_target_parcelles(all_targets, Some("local"), Some("web-ui"));
+        assert_eq!(local_targets.len(), 1);
+        assert_eq!(local_targets[0].name, "web-ui");
+        let local_inv = collect_parcelles_inventory_with_ssh(
+            &local_targets,
+            &local_web_ui,
+            false,
+            Some(&fake_ssh),
+            Some(&control_dir),
+        );
+        assert_eq!(local_inv.len(), 1);
+        assert_eq!(local_inv[0].host_key, "local");
+        assert_eq!(local_inv[0].repo_key, "web-ui");
+        assert!(local_inv[0].repo_key_is_dirname_fallback);
+        assert!(fs::read_to_string(&ssh_log).unwrap().is_empty());
     }
 }
