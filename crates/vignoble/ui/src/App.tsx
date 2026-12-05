@@ -27,6 +27,7 @@ import {
   setRunSeen,
   triggerTick,
   unholdTask,
+  updateHost,
   updateRunLabels,
   updateRunTitle,
   updateTaskLabels,
@@ -35,6 +36,8 @@ import { HostPanel } from "./HostPanel";
 import { ParcellePicker } from "./ParcellePicker";
 import type {
   AppStateResponse,
+  HostSummary,
+  HostUpdateState,
   ParcelleEntry,
   ParcelleHostObservation,
   QueuedTask,
@@ -1036,6 +1039,9 @@ export function App(): React.ReactElement {
   const [hostObservations, setHostObservations] = useState<
     Record<string, ParcelleHostObservation>
   >({});
+  const [hostUpdates, setHostUpdates] = useState<
+    Record<string, HostUpdateState>
+  >({});
   const hostObservationSeqRef = useRef(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -1445,6 +1451,72 @@ export function App(): React.ReactElement {
       setBusyAction(null);
     }
   };
+
+  const handleUpdateHost = useCallback(
+    async (host: HostSummary) => {
+      if (host.isLocal) return;
+      const hostKey = host.hostKey;
+      setHostUpdates((prev) => ({
+        ...prev,
+        [hostKey]: {
+          updating: true,
+          result: undefined,
+          message: null,
+        },
+      }));
+      try {
+        const res = await updateHost(hostKey);
+        const obsSeq = ++hostObservationSeqRef.current;
+        const targetParcelleIds =
+          res.parcelles && res.parcelles.length > 0
+            ? res.parcelles
+            : host.parcelleIds;
+        setHostObservations((prev) => {
+          const next = { ...prev };
+          for (const parcelleId of targetParcelleIds) {
+            const prevObs = prev[parcelleId];
+            next[parcelleId] = {
+              reachability: "reachable",
+              version: res.version ?? prevObs?.version ?? host.version ?? null,
+              versionDrift: null,
+              error: null,
+              seq: obsSeq,
+            };
+          }
+          return next;
+        });
+        setHostUpdates((prev) => ({
+          ...prev,
+          [hostKey]: {
+            updating: false,
+            result: "success",
+            message: res.message,
+          },
+        }));
+        notify(res.message, "success");
+        const currentId = selectedParcelleIdRef.current;
+        if (
+          currentId &&
+          (targetParcelleIds.includes(currentId) ||
+            host.parcelleIds.includes(currentId))
+        ) {
+          void loadState({ force: true });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setHostUpdates((prev) => ({
+          ...prev,
+          [hostKey]: {
+            updating: false,
+            result: "error",
+            message: errMsg,
+          },
+        }));
+        notify(errMsg, "error");
+      }
+    },
+    [loadState, notify]
+  );
 
   const selectedTask: QueuedTask | null = useMemo(() => {
     if (!state || !selection || selection.kind !== "task") return null;
@@ -2443,6 +2515,8 @@ export function App(): React.ReactElement {
               activeParcelle?.host?.trim() ||
               (activeParcelle ? "local" : null)
             }
+            hostUpdates={hostUpdates}
+            onUpdateHost={(host) => void handleUpdateHost(host)}
           />
           <div className="sidebar-Search">
             <input

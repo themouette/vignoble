@@ -173,6 +173,22 @@ export interface HostSummary {
   error: string | null;
 }
 
+export interface HostUpdateResponse {
+  ok: boolean;
+  host_key: string;
+  host: string;
+  parcelles: string[];
+  version?: string | null;
+  output?: string;
+  message: string;
+}
+
+export interface HostUpdateState {
+  updating: boolean;
+  result?: "success" | "error";
+  message?: string | null;
+}
+
 export interface AppStateResponse {
   repo_name: string;
   main_repo_root: string;

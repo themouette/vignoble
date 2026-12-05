@@ -1,5 +1,6 @@
 import type {
   AppStateResponse,
+  HostUpdateResponse,
   ParcelleEntry,
   ParcellesResponse,
   QueuedTask,
@@ -18,12 +19,19 @@ export function getActiveParcelleId(): string | null {
   return activeParcelleId;
 }
 
-function appendParcelleQuery(path: string, parcelleId: string | null): string {
-  if (
-    !parcelleId ||
+function isHostOrParcelleEndpoint(path: string): boolean {
+  return (
     path === "/api/parcelles" ||
     path.startsWith("/api/parcelles?") ||
     path === "/api/parcelles/plant" ||
+    path.startsWith("/api/hosts/")
+  );
+}
+
+function appendParcelleQuery(path: string, parcelleId: string | null): string {
+  if (
+    !parcelleId ||
+    isHostOrParcelleEndpoint(path) ||
     /[?&]parcelle=/.test(path)
   ) {
     return path;
@@ -57,11 +65,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers.set("X-Vignoble-Token", token);
   }
-  const isParcelleEndpoint =
-    path === "/api/parcelles" ||
-    path.startsWith("/api/parcelles?") ||
-    path === "/api/parcelles/plant";
-  const effectiveParcelleId = isParcelleEndpoint
+  const effectiveParcelleId = isHostOrParcelleEndpoint(path)
     ? null
     : headers.get("X-Vignoble-Parcelle")?.trim() || activeParcelleId;
   if (effectiveParcelleId) {
@@ -99,6 +103,18 @@ export async function plantCurrentParcelle(payload?: {
     method: "POST",
     body: JSON.stringify(payload ?? {}),
   });
+}
+
+export async function updateHost(
+  hostKey: string
+): Promise<HostUpdateResponse> {
+  return request<HostUpdateResponse>(
+    `/api/hosts/${encodeURIComponent(hostKey.trim())}/update`,
+    {
+      method: "POST",
+      body: JSON.stringify({}),
+    }
+  );
 }
 
 export async function fetchAppState(
