@@ -426,6 +426,9 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert_eq!(detail_turns.len(), 1);
     assert_eq!(detail_turns[0]["index"], 1);
     assert_eq!(detail_turns[0]["prompt"], "Edited prompt from UI");
+    assert!(detail_turns[0]["turn"].get("parcelle").is_none());
+    assert_eq!(detail_turns[0]["turn"]["host_key"], "local");
+    assert_eq!(detail_turns[0]["turn"]["repo_key"], "my-repo");
     assert_eq!(detail_turns[0]["commits"].as_array().unwrap().len(), 1);
     assert!(detail_turns[0]["diff"]
         .as_str()

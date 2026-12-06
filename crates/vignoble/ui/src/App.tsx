@@ -39,6 +39,7 @@ import type {
   RunDetailResponse,
   RunReceipt,
   RunStatus,
+  RunTurn,
   RunView,
   SelectionTarget,
   TurnDetailView,
@@ -3933,6 +3934,15 @@ function ResumeResultBox({
   );
 }
 
+function formatTurnProvenance(turn: RunTurn | null | undefined): string | null {
+  if (!turn) return null;
+  const parts: string[] = [];
+  if (turn.host_key) parts.push(turn.host_key);
+  if (turn.repo_key) parts.push(turn.repo_key);
+  if (turn.parcelle) parts.push(turn.parcelle);
+  return parts.length > 0 ? parts.join(" • ") : null;
+}
+
 function RunInspector({
   runId,
   detail,
@@ -4087,6 +4097,12 @@ function RunInspector({
     typeof selectedTurn === "number"
       ? turns.find((t) => t.index === selectedTurn) ?? null
       : null;
+  const metadataTurn: RunTurn | null =
+    activeTurnDetail?.turn ??
+    turns[turns.length - 1]?.turn ??
+    receipt.turns?.[receipt.turns.length - 1] ??
+    null;
+  const activeTurnProvenance = formatTurnProvenance(activeTurnDetail?.turn);
   const displayedCommits = activeTurnDetail
     ? activeTurnDetail.commits
     : detail.commits;
@@ -4739,6 +4755,7 @@ function RunInspector({
           {turns.map((t) => {
             const turnMeta = statusMeta(t.turn.status);
             const isActive = selectedTurn === t.index;
+            const turnProvenance = formatTurnProvenance(t.turn);
             return (
               <button
                 key={t.turn.turn_id}
@@ -4747,13 +4764,16 @@ function RunInspector({
                   isActive ? "turn-selector-pill-active" : ""
                 }`}
                 aria-pressed={isActive}
-                title={`Turn ${t.index} (${t.turn.kind} • ${turnMeta.label} • ${t.duration_label})`}
+                title={`Turn ${t.index} (${t.turn.kind} • ${turnMeta.label} • ${
+                  t.duration_label
+                }${turnProvenance ? ` • ${turnProvenance}` : ""})`}
                 onClick={() => setSelectedTurn(t.index)}
               >
                 <span>{turnMeta.badge}</span>
                 <span>Turn {t.index}</span>
                 <span className="turn-pill-meta">
-                  ({t.commits.length}c • {t.duration_label})
+                  ({t.commits.length}c • {t.duration_label}
+                  {turnProvenance ? ` • ${turnProvenance}` : ""})
                 </span>
               </button>
             );
@@ -5233,7 +5253,8 @@ function RunInspector({
                   <h3>
                     Turn {activeTurnDetail.index} Prompt (
                     {activeTurnDetail.turn.kind} •{" "}
-                    {activeTurnDetail.duration_label})
+                    {activeTurnDetail.duration_label}
+                    {activeTurnProvenance ? ` • ${activeTurnProvenance}` : ""})
                   </h3>
                   <button
                     type="button"
@@ -5253,27 +5274,31 @@ function RunInspector({
                 </pre>
               </div>
             ) : turns.length > 1 ? (
-              turns.map((t) => (
-                <div key={t.turn.turn_id} className="panel-card">
-                  <div className="panel-card-header">
-                    <h3>
-                      Turn {t.index} Prompt ({t.turn.kind} • {t.duration_label})
-                    </h3>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-secondary"
-                      onClick={() =>
-                        copyText(t.prompt, `Turn ${t.index} prompt`)
-                      }
-                    >
-                      Copy Prompt
-                    </button>
+              turns.map((t) => {
+                const turnProvenance = formatTurnProvenance(t.turn);
+                return (
+                  <div key={t.turn.turn_id} className="panel-card">
+                    <div className="panel-card-header">
+                      <h3>
+                        Turn {t.index} Prompt ({t.turn.kind} • {t.duration_label}
+                        {turnProvenance ? ` • ${turnProvenance}` : ""})
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        onClick={() =>
+                          copyText(t.prompt, `Turn ${t.index} prompt`)
+                        }
+                      >
+                        Copy Prompt
+                      </button>
+                    </div>
+                    <pre className="code-block prompt-block">
+                      {renderLinkedText(t.prompt)}
+                    </pre>
                   </div>
-                  <pre className="code-block prompt-block">
-                    {renderLinkedText(t.prompt)}
-                  </pre>
-                </div>
-              ))
+                );
+              })
             ) : (
               <div className="panel-card">
                 <div className="panel-card-header">
@@ -5335,6 +5360,24 @@ function RunInspector({
                     {activeTurnDetail ? activeTurnDetail.turn.cep : receipt.cep}
                   </code>
                 </div>
+                {metadataTurn?.host_key && (
+                  <div>
+                    <span className="kv-key">Host</span>
+                    <code>{metadataTurn.host_key}</code>
+                  </div>
+                )}
+                {metadataTurn?.repo_key && (
+                  <div>
+                    <span className="kv-key">Repository</span>
+                    <code>{metadataTurn.repo_key}</code>
+                  </div>
+                )}
+                {metadataTurn?.parcelle && (
+                  <div>
+                    <span className="kv-key">Parcelle</span>
+                    <code>{metadataTurn.parcelle}</code>
+                  </div>
+                )}
                 <div>
                   <span className="kv-key">Branch</span>
                   <code>{receipt.branch}</code>
