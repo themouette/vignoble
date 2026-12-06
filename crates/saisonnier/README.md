@@ -80,7 +80,7 @@ saisonnier logs -f <cep|branch|run-id>
 saisonnier logs --turn 1 <cep|branch|run-id>
 saisonnier logs --raw -n 100 <cep|branch|run-id>
 
-# Inspect a queued task or session receipt, cumulative commits, chronological Turns (N) breakdown, and pending follow-ups
+# Inspect a queued task or session receipt, cumulative commits, chronological Turns (N) breakdown (with host, repository, and parcelle location), and pending follow-ups
 saisonnier inspect <cep|branch|task-or-run-id>
 
 # Resume a past run on its original branch (recreating deleted local branches at end_sha by default) or attach to an active run (streams live logs for active one-shot runs; auto-selects when omitted; detach with Ctrl-\, /detach, or saisonnier detach)
@@ -153,4 +153,14 @@ path = "projects/web-ui"
 ```
 
 `[saisonnier.profiles.<name>.env]` entries merge key-by-key across cascading configuration files without clearing the profile's built-in `run`, `interactive`, `resume`, `session_file`, `model`, or default `env` settings (such as `PI_CLIPBOARD_OSC52 = "1"` on `pi`). Environment values support `{run_id}`, `{prompt_file}`, `{branch}`, `{base}`, `{cep}`, `{path}`, `{session_path}`, `{session_id}`, and `{model}` placeholders, so you can scope settings like `PI_AUTOMODE_SETTINGS_JSON` strictly to `saisonnier` workers without redefining `profiles.pi.run`. Managed `tmux -L vignoble` sessions automatically configure `extended-keys on` (`csi-u`), `set-clipboard on`, `allow-passthrough on`, and `terminal-features` (`*:clipboard`, `xterm-kitty:extkeys`, `screen*:extkeys`, `tmux*:extkeys`) so modified keys and OSC 52 clipboard copies pass through to your attached terminal.
+
+## Turn Location
+
+Each recorded session turn (`RunTurn` in `<git-common-dir>/vignoble/runs/<run-id>.json`) records where it ran:
+
+- `repo_key` — Computed on the machine running the turn from its `origin` remote URL (`<host>/<owner>/<name>`, or the repository directory name when no remote URL is configured).
+- `host_key` and `parcelle` — When a command is dispatched with `-P <parcelle>` or from `vignoble ui`, `saisonnier` and `vignoble` forward the caller's parcelle name and host key to the remote command via `VIGNOBLE_PARCELLE` and `VIGNOBLE_HOST_KEY`. Turns started directly on a machine without `-P` record `host_key = "local"` and no `parcelle`.
+
+`saisonnier inspect` and the `vignoble ui` turn selector and receipt metadata display the recorded host, repository, and parcelle for each turn (omitted for turns recorded before this metadata existed).
+
 
