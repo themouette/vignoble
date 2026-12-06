@@ -212,7 +212,7 @@ pub struct Cli {
     )]
     pub filter: Vec<String>,
 
-    /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
+    /// Target local or remote parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 
@@ -381,6 +381,30 @@ impl Commands {
             Commands::Tick(a) => a.parcelle = None,
         }
     }
+
+    fn set_parcelle(&mut self, name: String) {
+        match self {
+            Commands::List(a) => a.parcelle = Some(name),
+            Commands::Run(a) => a.parcelle = Some(name),
+            Commands::Enqueue(a) => a.parcelle = Some(name),
+            Commands::Edit(a) => a.parcelle = Some(name),
+            Commands::Hold(a) => a.parcelle = Some(name),
+            Commands::Unhold(a) => a.parcelle = Some(name),
+            Commands::Label(a) => {
+                a.clear_parcelle();
+                a.parcelle = Some(name);
+            }
+            Commands::Cancel(a) => a.parcelle = Some(name),
+            Commands::Clean(a) => a.parcelle = Some(name),
+            Commands::Logs(a) => a.parcelle = Some(name),
+            Commands::Inspect(a) => a.parcelle = Some(name),
+            Commands::Resume(a) => a.parcelle = Some(name),
+            Commands::Detach(_) => {}
+            Commands::Send(a) => a.parcelle = Some(name),
+            Commands::Wait(a) => a.parcelle = Some(name),
+            Commands::Tick(a) => a.parcelle = Some(name),
+        }
+    }
 }
 
 pub fn build_cli() -> clap::Command {
@@ -528,8 +552,15 @@ fn build_local_context(debug: bool) -> Result<ExecutionContext> {
 }
 
 enum ResolvedParcelleContext {
-    Local(ExecutionContext),
-    Remote(ExecutionContext),
+    Local {
+        ctx: ExecutionContext,
+        warning: Option<String>,
+    },
+    Remote {
+        resolved_name: String,
+        ctx: ExecutionContext,
+        warning: Option<String>,
+    },
 }
 
 fn resolve_parcelle_context(parcelle_query: &str, debug: bool) -> Result<ResolvedParcelleContext> {
@@ -538,40 +569,52 @@ fn resolve_parcelle_context(parcelle_query: &str, debug: bool) -> Result<Resolve
     let main_root = git.main_repo_root().ok();
     let config = EffectiveConfig::load(&cwd, main_root.as_deref())?;
     let expand_ctx = cli_core::config::PathExpandContext::from_env().ok();
-    let (resolved_name, parcelle_cfg) = cli_core::parcelle::resolve_parcelle_with_context(
+    let cwd_repo =
+        cli_core::parcelle::cwd_repo_key(&config.parcelles, &cwd, expand_ctx.as_ref(), debug);
+    let resolution = cli_core::parcelle::resolve_parcelle_in_repo(
         &config.parcelles,
         parcelle_query,
         Some(&cwd),
         expand_ctx.as_ref(),
+        cwd_repo.as_ref(),
     )?;
-    if parcelle_cfg.is_local() {
-        let target_path = PathBuf::from(&parcelle_cfg.path);
+    let resolved_name = resolution.name.to_string();
+    let warning = resolution.warning;
+    if resolution.config.is_local() {
+        let target_path = PathBuf::from(&resolution.config.path);
         let local_ctx = ExecutionContext::load_with_context(
             &target_path,
-            Some(resolved_name),
+            Some(&resolved_name),
             expand_ctx.as_ref(),
             debug,
         )?;
-        Ok(ResolvedParcelleContext::Local(local_ctx))
+        Ok(ResolvedParcelleContext::Local {
+            ctx: local_ctx,
+            warning,
+        })
     } else {
         let repo_name =
             resolve_repo_name(&cwd, main_root.as_deref()).unwrap_or_else(|| "repo".to_string());
         let store = VignobleStore::from_git_common_dir(&PathBuf::new());
-        Ok(ResolvedParcelleContext::Remote(ExecutionContext {
-            git,
-            main_repo_root: main_root.unwrap_or(cwd),
-            repo_name,
-            store,
-            config,
-        }))
+        Ok(ResolvedParcelleContext::Remote {
+            resolved_name,
+            ctx: ExecutionContext {
+                git,
+                main_repo_root: main_root.unwrap_or(cwd),
+                repo_name,
+                store,
+                config,
+            },
+            warning,
+        })
     }
 }
 
 fn resolve_local_completion_store(parcelle_query: Option<&str>) -> Result<Option<VignobleStore>> {
     if let Some(query) = parcelle_query.map(str::trim).filter(|s| !s.is_empty()) {
         match resolve_parcelle_context(query, false)? {
-            ResolvedParcelleContext::Local(ctx) => Ok(Some(ctx.store)),
-            ResolvedParcelleContext::Remote(_) => Ok(None),
+            ResolvedParcelleContext::Local { ctx, .. } => Ok(Some(ctx.store)),
+            ResolvedParcelleContext::Remote { .. } => Ok(None),
         }
     } else {
         Ok(Some(build_local_context(false)?.store))
@@ -602,11 +645,27 @@ pub fn run(cli: Cli) -> Result<()> {
 
     let mut ctx = if let Some(parcelle_query) = command.parcelle_query()? {
         match resolve_parcelle_context(&parcelle_query, cli.debug)? {
-            ResolvedParcelleContext::Local(local_ctx) => {
+            ResolvedParcelleContext::Local {
+                ctx: local_ctx,
+                warning,
+            } => {
+                if let Some(ref w) = warning {
+                    eprintln!("{w}");
+                }
                 command.clear_parcelle();
                 local_ctx
             }
-            ResolvedParcelleContext::Remote(remote_ctx) => remote_ctx,
+            ResolvedParcelleContext::Remote {
+                resolved_name,
+                ctx: remote_ctx,
+                warning,
+            } => {
+                if let Some(ref w) = warning {
+                    eprintln!("{w}");
+                }
+                command.set_parcelle(resolved_name);
+                remote_ctx
+            }
         }
     } else {
         build_local_context(cli.debug)?
@@ -1090,6 +1149,13 @@ mod tests {
                 cmd.parcelle_query().unwrap().as_deref(),
                 Some("web-ui"),
                 "expected parcelle 'web-ui' for {:?}",
+                argv
+            );
+            cmd.set_parcelle("devbox/web-ui".to_string());
+            assert_eq!(
+                cmd.parcelle_query().unwrap().as_deref(),
+                Some("devbox/web-ui"),
+                "expected rewritten parcelle 'devbox/web-ui' for {:?}",
                 argv
             );
             cmd.clear_parcelle();

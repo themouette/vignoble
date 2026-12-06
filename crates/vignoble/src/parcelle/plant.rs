@@ -7,10 +7,11 @@ use cli_core::{
     config::PathExpandContext,
     error::CliError,
     parcelle::{
-        derive_local_parcelle_name, derive_remote_parcelle_name, has_explicit_local_prefix,
-        load_registered_parcelles, normalize_registered_local_paths, resolve_parcelle_with_context,
-        upsert_parcelle_in_toml_file, validate_parcelle_name, validate_parcelle_token,
-        validate_ssh_host, writable_parcelles_toml_path, ParcelleConfig, VIGNOBLE_APP_NAME,
+        cwd_repo_key, derive_local_parcelle_name, derive_remote_parcelle_name,
+        has_explicit_local_prefix, load_registered_parcelles, normalize_registered_local_paths,
+        resolve_parcelle_in_repo, upsert_parcelle_in_toml_file, validate_parcelle_name,
+        validate_parcelle_token, validate_ssh_host, writable_parcelles_toml_path, ParcelleConfig,
+        VIGNOBLE_APP_NAME,
     },
     repo_url::normalize_repo_url,
     ssh::{
@@ -837,8 +838,18 @@ pub fn execute_refresh_with_ssh(
         .into());
     };
 
-    let (resolved_name, cfg) =
-        resolve_parcelle_with_context(&registered, raw_target, Some(cwd), Some(expand_ctx))?;
+    let cwd_repo = cwd_repo_key(&registered, cwd, Some(expand_ctx), false);
+    let resolution = resolve_parcelle_in_repo(
+        &registered,
+        raw_target,
+        Some(cwd),
+        Some(expand_ctx),
+        cwd_repo.as_ref(),
+    )?;
+    if let Some(ref warning) = resolution.warning {
+        eprintln!("{warning}");
+    }
+    let (resolved_name, cfg) = (resolution.name, resolution.config);
     let mut single_target = BTreeMap::new();
     single_target.insert(resolved_name.to_string(), cfg.clone());
 

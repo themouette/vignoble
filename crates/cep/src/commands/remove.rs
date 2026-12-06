@@ -13,7 +13,7 @@ pub struct RemoveArgs {
     #[arg(value_name = "TARGET", required = true, num_args = 1..)]
     pub targets: Vec<String>,
 
-    /// Target parcelle (by full name, repo short name, or host prefix)
+    /// Target parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path')
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 

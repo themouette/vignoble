@@ -6,7 +6,7 @@ use git_core::worktree::{is_main_worktree_pooled, set_use_main_worktree_config};
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct MainArgs {
-    /// Target parcelle name (defaults to the current repository)
+    /// Target parcelle (by full name, repo short name, host key for the current repository, name prefix, local path, or '[user@]host:path'; defaults to the current repository)
     #[arg(short = 'P', long = "parcelle")]
     pub parcelle: Option<String>,
 

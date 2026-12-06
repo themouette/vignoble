@@ -48,10 +48,10 @@ vignoble ui
 
 ```bash
 cep                           # List all worktrees (including detached/unclaimed)
-cep list -P web-ui            # List worktrees in another local or remote parcelle
+cep list -P web-ui            # List worktrees in another local or remote parcelle (-P <host> picks the current repo on <host>)
 cep create                    # Create a detached worktree with a random grape name (e.g. 'syrah')
 cep claim -b feat/auth        # Claim a free worktree and check out 'feat/auth'
-cep claim --create -P devbox/web-ui # Claim or create a worktree on a local or remote parcelle
+cep claim --create -P devbox  # Claim or create a worktree on a local or remote parcelle (e.g. -P devbox or -P devbox/web-ui)
 cep cd syrah                  # Jump by worktree name, branch name, path, '-', or '<parcelle>[:<cep>]'
 cep detach                    # Detach HEAD to free the branch while keeping your claim
 cep release                   # Detach HEAD, unlock the worktree, and trigger `saisonnier tick` (pass --no-tick to skip)
@@ -97,16 +97,16 @@ saisonnier wait [<target>...] [-f <filter>]   # Wait until matched queued/active
 saisonnier logs -f [-t <turn>] <cep|branch|run-id> # View or follow (-f) session or per-turn (-t / --turn <N|turn-id>) output logs (pass --raw to disable Markdown)
 saisonnier inspect <cep|branch|id>            # Inspect a task or session receipt, cumulative commits, Turns (N) breakdown, and pending follow-ups
 saisonnier tick                               # Claim available ceps for queued tasks and reconcile crashed runs
-saisonnier enqueue -P web-ui "Fix bug"        # Target another local or remote parcelle via -P / --parcelle
+saisonnier enqueue -P devbox "Fix bug"        # Target another local or remote parcelle via -P / --parcelle (-P <host> picks the current repo on <host>)
 ```
 
 ### `vignoble` — Parcelle Registry, Inventory, Web UI & Suite Management
 
 ```bash
 vignoble                                            # List ceps and worker status across current, local, and remote parcelles
-vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
+vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full name, short name, or host key for the current repo) as JSON
 vignoble visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
-vignoble visit --claim --create devbox/web-ui       # Claim a free cep (creating one if needed) and switch into it
+vignoble visit --claim --create devbox              # Claim a free cep (creating one if needed) on <host> for the current repo and switch into it
 vignoble plant .                                    # Register the current Git repository (and its normalized 'origin' repo key) in ~/.config/vignoble/parcelles.toml
 vignoble plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
 vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
