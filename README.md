@@ -103,8 +103,12 @@ saisonnier enqueue -P devbox "Fix bug"        # Target another local or remote p
 ### `vignoble` — Parcelle Registry, Inventory, Web UI & Suite Management
 
 ```bash
-vignoble                                            # List ceps and worker status across current, local, and remote parcelles
-vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full name, short name, or host key for the current repo) as JSON
+vignoble                                            # List ceps and worker status across current, local, and remote parcelles (version/drift shown once per host, fallback repo keys marked '(derived from directory name)')
+vignoble list --by host                             # Group parcelles by host key (shows merged SSH host strings and host version/drift once per host; surfaces host_alias collisions)
+vignoble list --by repo                             # Group parcelles by repository key ('<host>/<owner>/<name>' or directory-name fallback)
+vignoble list --host devbox                         # Static filter by host key before SSH collection (never contacts filtered-out hosts)
+vignoble list --repo github.com/owner/web-ui        # Static filter by repository key or remote URL before SSH collection
+vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full name, short name, or host key for the current repo) as JSON (includes host_key, repo_key, repo_key_is_dirname_fallback)
 vignoble visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
 vignoble visit --claim --create devbox              # Claim a free cep (creating one if needed) on <host> for the current repo and switch into it
 vignoble plant .                                    # Register the current Git repository (and its normalized 'origin' repo key) in ~/.config/vignoble/parcelles.toml
