@@ -2,7 +2,10 @@ use crate::{
     config::{CommandSpec, EffectiveConfig},
     store::RunReceipt,
 };
-use cli_core::config::PathExpandContext;
+use cli_core::{
+    config::PathExpandContext,
+    repo_url::{is_valid_github_segment, resolve_origin_github_repo},
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -1955,75 +1958,6 @@ fn summarize_arg_str(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn is_valid_github_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
-        && segment
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-}
-
-pub fn parse_github_owner_repo(remote_url: &str) -> Option<(String, String)> {
-    let trimmed = remote_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let path_part = if let Some((_, rest)) = trimmed.split_once("://") {
-        let (authority, after_host) = rest.split_once('/')?;
-        let host_port = authority
-            .rsplit_once('@')
-            .map(|(_, hp)| hp)
-            .unwrap_or(authority);
-        let host = host_port
-            .split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host_port);
-        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
-        {
-            return None;
-        }
-        after_host
-    } else if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
-        let host = before_colon
-            .rsplit_once('@')
-            .map(|(_, h)| h)
-            .unwrap_or(before_colon);
-        if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com")
-        {
-            return None;
-        }
-        after_colon
-    } else {
-        return None;
-    };
-
-    let cleaned = path_part.trim_matches('/');
-    let mut parts = cleaned.split('/');
-    let owner = parts.next()?;
-    let raw_repo = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let repo = raw_repo
-        .strip_suffix(".git")
-        .or_else(|| raw_repo.strip_suffix(".GIT"))
-        .unwrap_or(raw_repo);
-
-    if !is_valid_github_segment(owner) || !is_valid_github_segment(repo) {
-        return None;
-    }
-
-    Some((owner.to_string(), repo.to_string()))
-}
-
-pub fn resolve_origin_github_repo(git: &git_core::GitRunner) -> Option<(String, String)> {
-    let url = git.git(&["remote", "get-url", "origin"]).ok()?;
-    parse_github_owner_repo(&url)
-}
-
 fn push_unique_pr_url(
     out: &mut Vec<String>,
     seen_lower: &mut HashSet<String>,
@@ -3280,6 +3214,15 @@ mod tests {
                 "https://github.com/themouette/vignoble/pull/456".to_string(),
             ]
         );
+
+        let mixed = concat!(
+            "External reference https://github.com/other-org/other-repo/pull/999\n",
+            "Target PR https://github.com/TheMouette/Vignoble/pulls/55/files\n",
+        );
+        assert_eq!(
+            extract_pr_urls_from_text(mixed, Some(("themouette", "vignoble"))),
+            vec!["https://github.com/TheMouette/Vignoble/pull/55".to_string()]
+        );
     }
 
     #[test]
@@ -3345,36 +3288,6 @@ mod tests {
                 "https://github.com/themouette/vignoble/pull/105".to_string(),
                 "https://github.com/themouette/vignoble/pull/106".to_string(),
             ]
-        );
-    }
-
-    #[test]
-    fn test_parse_github_owner_repo_and_origin_filtering() {
-        assert_eq!(
-            parse_github_owner_repo("git@github.com:TheMouette/Vignoble.git"),
-            Some(("TheMouette".to_string(), "Vignoble".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("https://github.com/themouette/vignoble.git/"),
-            Some(("themouette".to_string(), "vignoble".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("ssh://git@github.com/themouette/vignoble"),
-            Some(("themouette".to_string(), "vignoble".to_string()))
-        );
-        assert_eq!(
-            parse_github_owner_repo("https://gitlab.com/themouette/vignoble.git"),
-            None
-        );
-        assert_eq!(parse_github_owner_repo("/tmp/local/repo.git"), None);
-
-        let mixed = concat!(
-            "External reference https://github.com/other-org/other-repo/pull/999\n",
-            "Target PR https://github.com/TheMouette/Vignoble/pulls/55/files\n",
-        );
-        assert_eq!(
-            extract_pr_urls_from_text(mixed, Some(("themouette", "vignoble"))),
-            vec!["https://github.com/TheMouette/Vignoble/pull/55".to_string()]
         );
     }
 
