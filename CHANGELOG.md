@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `vignoble`: `ui` host panel shows version, drift and reachability once per host; parcelle state loads on demand.
 - `vignoble`: `update --host <h>` updates one machine.
 - `vignoble`: `list --by host|repo`, `--host`, `--repo`; version and drift shown once per host.
 - `vignoble` / `cep`: `<parcelle>:<cep>` completion lists remote ceps when an SSH ControlMaster connection is live.

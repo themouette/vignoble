@@ -206,6 +206,10 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(js_bundle.contains("parcelle-picker"));
     assert!(js_bundle.contains("parcelle-pivot-toggle"));
     assert!(js_bundle.contains("derived from directory name"));
+    assert!(js_bundle.contains("host-panel"));
+    assert!(js_bundle.contains("host-panel-row"));
+    assert!(js_bundle.contains("host-reachability-badge"));
+    assert!(!js_bundle.contains("version-drift-banner"));
     let (css_code, css_bundle) = http_call(port, "GET", "/app.css", None, None);
     assert_eq!(css_code, 200);
     assert!(css_bundle.contains(".summary-toggle"));
@@ -230,6 +234,10 @@ resume = "printf '%s|%s|%s|%s|%s\n' '{{cep}}' '{{branch}}' \"$SAISONNIER_SESSION
     assert!(css_bundle.contains(".parcelle-picker"));
     assert!(css_bundle.contains(".parcelle-pivot-toggle"));
     assert!(css_bundle.contains(".parcelle-fallback-hint"));
+    assert!(css_bundle.contains(".host-panel"));
+    assert!(css_bundle.contains(".host-panel-row"));
+    assert!(css_bundle.contains(".host-reachability-badge"));
+    assert!(!css_bundle.contains(".version-drift-banner"));
 
     // 2. Unauthenticated, bad Host, and cross-origin API requests fail with 403.
     let (unauth_code, _) = http_call(port, "GET", "/api/state", None, None);
@@ -1854,6 +1862,8 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     assert_eq!(parcelles[0]["host_key"], json!("devbox"));
     assert_eq!(parcelles[0]["repo_key"], json!("github.com/acme/remote-ui"));
     assert_eq!(parcelles[0]["repo_key_is_dirname_fallback"], json!(false));
+    assert!(parcelles[0].get("version_drift").is_some());
+    assert!(parcelles[0]["version_drift"].is_null());
 
     assert_eq!(parcelles[1]["id"], json!("planted-local"));
     assert_eq!(
@@ -1867,6 +1877,8 @@ fn test_ui_server_zero_repo_startup_and_get_parcelles() {
     assert_eq!(parcelles[1]["host_key"], json!("local"));
     assert_eq!(parcelles[1]["repo_key"], json!("planted-local"));
     assert_eq!(parcelles[1]["repo_key_is_dirname_fallback"], json!(true));
+    assert!(parcelles[1].get("version_drift").is_some());
+    assert!(parcelles[1]["version_drift"].is_null());
 
     let (current_code, current_body) = http_call(
         port,

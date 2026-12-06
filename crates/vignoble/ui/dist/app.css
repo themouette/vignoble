@@ -217,7 +217,6 @@ pre {
   white-space: nowrap;
 }
 
-.version-drift-badge,
 .plant-parcelle-btn {
   white-space: nowrap;
 }
@@ -576,6 +575,96 @@ pre {
   display: flex;
   flex-direction: column;
   min-height: 0;
+}
+
+.host-panel {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(18, 21, 31, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.host-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.host-panel-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+
+.host-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.host-panel-row {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.host-panel-row-active {
+  border-color: rgba(139, 92, 246, 0.5);
+}
+
+.host-panel-row-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.host-panel-name {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.host-panel-targets {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-version {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.host-reachability-badge,
+.host-drift-badge {
+  white-space: nowrap;
+}
+
+.host-panel-error {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: #fca5a5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sidebar-Search {
@@ -2224,19 +2313,6 @@ pre {
   color: var(--text-muted);
   font-size: 12px;
   text-align: center;
-}
-
-.version-drift-banner {
-  background: rgba(234, 179, 8, 0.14);
-  border-bottom: 1px solid rgba(234, 179, 8, 0.4);
-  color: #fde047;
-  padding: 8px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  font-size: 12px;
 }
 
 .error-banner {
