@@ -7,7 +7,10 @@ use crate::{
         ExecutionContext,
     },
     parcelle,
-    store::{generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind},
+    store::{
+        generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind,
+        TurnLocation,
+    },
     tmux,
 };
 use anyhow::{bail, Result};
@@ -257,14 +260,15 @@ pub fn execute_with_program(
         );
         let turn_id = generate_sortable_id();
         let prompt_file = ctx.store.write_prompt(&turn_id, &prompt)?;
+        let turn_location = TurnLocation::from_context(ctx);
         latest.turns.push(RunTurn {
             turn_id,
             task_id: latest.task_id.clone(),
             kind: TurnKind::Send,
             cep: target_cep.clone(),
-            parcelle: None,
-            host_key: None,
-            repo_key: None,
+            parcelle: turn_location.parcelle,
+            host_key: turn_location.host_key,
+            repo_key: turn_location.repo_key,
             model: latest.model.clone(),
             prompt_file: prompt_file.clone(),
             log_path: latest.log_path.clone(),
