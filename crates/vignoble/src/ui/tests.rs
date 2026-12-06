@@ -1617,7 +1617,9 @@ fn test_dispatch_parcelle_api_remote_healthy_drift_legacy_and_incompatible_api()
     assert!(logged.contains("-o ControlMaster=auto"));
     assert!(logged.contains("-o BatchMode=yes"));
     assert!(logged.contains("devbox /bin/sh -c "));
-    assert!(logged.contains("vignoble api --cwd"));
+    assert!(logged.contains(
+        "VIGNOBLE_PARCELLE='\\''devbox/web-ui'\\'' VIGNOBLE_HOST_KEY='\\''devbox'\\'' vignoble api --cwd"
+    ));
     assert!(logged.contains("/work/web-ui"));
     assert!(logged.contains(" -- "));
     assert!(logged.contains("POST"));
@@ -2073,7 +2075,9 @@ fn test_ui_server_parcelle_routing_local_remote_and_security_boundary() {
         .contains("v0.0.1 → v"));
 
     let ssh_logged = fs::read_to_string(&ssh_log).unwrap();
-    assert!(ssh_logged.contains("vignoble api --cwd"));
+    assert!(ssh_logged.contains(
+        "VIGNOBLE_PARCELLE='\\''devbox/remote-app'\\'' VIGNOBLE_HOST_KEY='\\''devbox'\\'' vignoble api --cwd"
+    ));
     assert!(ssh_logged.contains("/srv/remote-app"));
     assert!(ssh_logged.contains("/api/state"));
 

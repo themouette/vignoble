@@ -1705,7 +1705,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
 
     let plain_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
     assert!(plain_ssh_logged.contains("&& cep "));
-    assert!(plain_ssh_logged.contains("&& saisonnier "));
+    assert!(plain_ssh_logged.contains(
+        "&& VIGNOBLE_PARCELLE='\\''devbox/api'\\'' VIGNOBLE_HOST_KEY='\\''devbox'\\'' saisonnier "
+    ));
     assert!(!plain_ssh_logged.contains("CLICOLOR_FORCE=1"));
 
     fs::write(&ssh_log, "").unwrap();
@@ -1731,7 +1733,9 @@ fn test_parcelle_claim_visit_detach_and_release_on_remote_parcelle() {
 
     let color_ssh_logged = fs::read_to_string(&ssh_log).unwrap();
     assert!(color_ssh_logged.contains("&& CLICOLOR_FORCE=1 cep "));
-    assert!(color_ssh_logged.contains("&& CLICOLOR_FORCE=1 saisonnier "));
+    assert!(color_ssh_logged.contains(
+        "&& CLICOLOR_FORCE=1 VIGNOBLE_PARCELLE='\\''devbox/api'\\'' VIGNOBLE_HOST_KEY='\\''devbox'\\'' saisonnier "
+    ));
 
     let json_saisonnier_out = parcelle_cmd()
         .env("CLICOLOR_FORCE", "1")

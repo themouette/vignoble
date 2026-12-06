@@ -270,7 +270,12 @@ pub fn dispatch_parcelle_rpc_with_ssh(
         let trimmed_endpoint = endpoint.trim();
         let _ = parse_oneshot_endpoint(trimmed_endpoint)?;
 
-        let mut remote_cmd = String::from("vignoble api");
+        let host_key = parcelle.host_key();
+        let mut remote_cmd = format!(
+            "VIGNOBLE_PARCELLE={} VIGNOBLE_HOST_KEY={} vignoble api",
+            shell_quote(parcelle_name),
+            shell_quote(host_key.as_str())
+        );
         if debug {
             remote_cmd.push_str(" --debug");
         }

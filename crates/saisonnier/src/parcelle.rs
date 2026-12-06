@@ -26,8 +26,14 @@ pub fn relay_command(
         );
     };
 
-    let remote_cmd =
-        build_remote_command(&parcelle.path, saisonnier_args, console::colors_enabled());
+    let host_key = parcelle.host_key();
+    let remote_cmd = build_remote_command(
+        &parcelle.path,
+        resolved_name,
+        host_key.as_str(),
+        saisonnier_args,
+        console::colors_enabled(),
+    );
     let status = run_ssh_interactive(
         host,
         &remote_cmd,
@@ -45,13 +51,21 @@ pub fn relay_command(
     Ok(())
 }
 
-fn build_remote_command(path: &str, saisonnier_args: &[String], force_color: bool) -> String {
+fn build_remote_command(
+    path: &str,
+    parcelle_name: &str,
+    host_key: &str,
+    saisonnier_args: &[String],
+    force_color: bool,
+) -> String {
     let quoted_args: Vec<String> = saisonnier_args.iter().map(|a| shell_quote(a)).collect();
     let color_prefix = if force_color { "CLICOLOR_FORCE=1 " } else { "" };
     format!(
-        "cd {} && {}saisonnier {}",
+        "cd {} && {}VIGNOBLE_PARCELLE={} VIGNOBLE_HOST_KEY={} saisonnier {}",
         quote_remote_target_dir(path),
         color_prefix,
+        shell_quote(parcelle_name),
+        shell_quote(host_key),
         quoted_args.join(" ")
     )
 }
@@ -106,22 +120,35 @@ mod tests {
             "--prompt".to_string(),
             "Fix 'auth' & spaces".to_string(),
         ];
-        let cmd = build_remote_command("/home/user/my repo", &args, false);
+        let cmd = build_remote_command(
+            "/home/user/my repo",
+            "devbox/web-ui",
+            "devbox",
+            &args,
+            false,
+        );
         assert_eq!(
             cmd,
-            "cd '/home/user/my repo' && saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
+            "cd '/home/user/my repo' && VIGNOBLE_PARCELLE='devbox/web-ui' VIGNOBLE_HOST_KEY='devbox' saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
         );
 
-        let color_cmd = build_remote_command("/home/user/my repo", &args, true);
+        let color_cmd =
+            build_remote_command("/home/user/my repo", "devbox/web-ui", "devbox", &args, true);
         assert_eq!(
             color_cmd,
-            "cd '/home/user/my repo' && CLICOLOR_FORCE=1 saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
+            "cd '/home/user/my repo' && CLICOLOR_FORCE=1 VIGNOBLE_PARCELLE='devbox/web-ui' VIGNOBLE_HOST_KEY='devbox' saisonnier 'edit' '20261127-123' '--prompt' 'Fix '\\''auth'\\'' & spaces'"
         );
 
-        let tilde_cmd = build_remote_command("~/projects/my repo", &["list".to_string()], false);
+        let tilde_cmd = build_remote_command(
+            "~/projects/my repo",
+            "devbox/web-ui",
+            "devbox",
+            &["list".to_string()],
+            false,
+        );
         assert_eq!(
             tilde_cmd,
-            "cd \"$HOME\"/'projects/my repo' && saisonnier 'list'"
+            "cd \"$HOME\"/'projects/my repo' && VIGNOBLE_PARCELLE='devbox/web-ui' VIGNOBLE_HOST_KEY='devbox' saisonnier 'list'"
         );
 
         let cancel_args = crate::commands::cancel::build_forwarded_cancel_args(
@@ -134,10 +161,10 @@ mod tests {
                 parcelle: Some("devbox".to_string()),
             },
         );
-        let cancel_cmd = build_remote_command("/srv/repo", &cancel_args, false);
+        let cancel_cmd = build_remote_command("/srv/repo", "devbox", "devbox", &cancel_args, false);
         assert_eq!(
             cancel_cmd,
-            "cd '/srv/repo' && saisonnier 'cancel' '--no-release' '--no-tick' '--filter' 'feature:auth' '--' 'syrah'"
+            "cd '/srv/repo' && VIGNOBLE_PARCELLE='devbox' VIGNOBLE_HOST_KEY='devbox' saisonnier 'cancel' '--no-release' '--no-tick' '--filter' 'feature:auth' '--' 'syrah'"
         );
     }
 }

@@ -1273,9 +1273,31 @@ mod tests {
             .expect("expected receipt for ready task");
         assert_eq!(receipt.branch, "feat/ready");
         assert_eq!(receipt.turns.len(), 1);
-        assert_eq!(receipt.turns[0].parcelle, None);
-        assert_eq!(receipt.turns[0].host_key.as_deref(), Some("local"));
         assert_eq!(receipt.turns[0].repo_key.as_deref(), Some("my-repo"));
+        if std::env::var("SAISONNIER_TEST_SUBPROC_TICK_ENV").as_deref() == Ok("1") {
+            assert_eq!(receipt.turns[0].parcelle.as_deref(), Some("devbox/web-ui"));
+            assert_eq!(receipt.turns[0].host_key.as_deref(), Some("devbox"));
+        } else {
+            assert_eq!(receipt.turns[0].parcelle, None);
+            assert_eq!(receipt.turns[0].host_key.as_deref(), Some("local"));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::tick::tests::test_tick_defers_transient_branch_collisions_and_runs_subsequent_ready_tasks",
+                    "--nocapture",
+                ])
+                .env("SAISONNIER_TEST_SUBPROC_TICK_ENV", "1")
+                .env("VIGNOBLE_PARCELLE", "devbox/web-ui")
+                .env("VIGNOBLE_HOST_KEY", "devbox")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "subprocess tick env test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]
