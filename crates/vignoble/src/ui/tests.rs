@@ -1852,6 +1852,19 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     for repo in [&current_repo, &other_repo] {
         init_repo(repo);
     }
+    let add_origin = std::process::Command::new("git")
+        .args([
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/unplanted-repo.git",
+        ])
+        .current_dir(&current_repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(add_origin.status.success());
 
     let expand_ctx = PathExpandContext::for_home(&home_dir);
     let parcelles_path = default_parcelles_toml_path(&expand_ctx);
@@ -1914,7 +1927,12 @@ fn test_ui_server_unplanted_current_repo_and_plant_endpoint() {
     assert_eq!(plant_json["parcelle"]["planted"], json!(true));
 
     let registered = load_registered_parcelles(&expand_ctx).unwrap();
-    assert!(registered.contains_key("unplanted-repo"));
+    assert_eq!(
+        registered
+            .get("unplanted-repo")
+            .and_then(|c| c.repo.as_deref()),
+        Some("github.com/owner/unplanted-repo")
+    );
 
     let (after_code, after_body) = http_call(
         port,

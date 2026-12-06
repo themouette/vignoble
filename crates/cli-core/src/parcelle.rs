@@ -3,16 +3,54 @@ use crate::config::{
     load_toml_file, PathExpandContext,
 };
 use crate::error::{CliError, Result};
+pub use crate::repo_url::RepoKey;
 use git_core::GitRunner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Key, Table, Value as TomlValue};
 
 pub const VIGNOBLE_APP_NAME: &str = "vignoble";
 pub const PARCELLES_FILE_NAME: &str = "parcelles.toml";
+pub const LOCAL_HOST_KEY: &str = "local";
+
+/// Canonical host group identifier (`host_alias`, short SSH host label, or `"local"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostKey(pub String);
+
+impl HostKey {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn local() -> Self {
+        Self(LOCAL_HOST_KEY.to_string())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.0 == LOCAL_HOST_KEY
+    }
+}
+
+impl fmt::Display for HostKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for HostKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -20,6 +58,10 @@ pub struct ParcelleConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_alias: Option<String>,
 }
 
 impl ParcelleConfig {
@@ -27,6 +69,8 @@ impl ParcelleConfig {
         Self {
             host: None,
             path: path.into(),
+            repo: None,
+            host_alias: None,
         }
     }
 
@@ -34,6 +78,8 @@ impl ParcelleConfig {
         Self {
             host: Some(host.into()),
             path: path.into(),
+            repo: None,
+            host_alias: None,
         }
     }
 
@@ -44,6 +90,43 @@ impl ParcelleConfig {
     pub fn is_local(&self) -> bool {
         !self.is_remote()
     }
+
+    /// Return the host group key (`host_alias`, short label of `host`, or `"local"`).
+    pub fn host_key(&self) -> HostKey {
+        if let Some(alias) = self
+            .host_alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            return HostKey::new(alias);
+        }
+        if let Some(host) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            let label = short_host_label(host);
+            if !label.is_empty() {
+                return HostKey::new(label);
+            }
+        }
+        HostKey::local()
+    }
+
+    /// Return the repository key (`repo` when set, or the directory basename of `path`).
+    pub fn repo_key(&self) -> RepoKey {
+        if let Some(repo) = self
+            .repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            return RepoKey::new(repo);
+        }
+        RepoKey::dirname_fallback(Path::new(self.path.trim()))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,6 +134,8 @@ impl ParcelleConfig {
 pub struct PartialParcelleConfig {
     pub host: Option<String>,
     pub path: Option<String>,
+    pub repo: Option<String>,
+    pub host_alias: Option<String>,
 }
 
 /// Reject empty tokens, tokens that start with `-`, and tokens with whitespace or control characters.
@@ -725,6 +810,22 @@ pub fn apply_partial_parcelles(
             } else if !existing.is_remote() {
                 existing.path = expand_ctx.expand_str(&existing.path);
             }
+            if let Some(repo_raw) = p.repo {
+                let trimmed = repo_raw.trim();
+                existing.repo = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            if let Some(alias_raw) = p.host_alias {
+                let trimmed = alias_raw.trim();
+                existing.host_alias = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
             continue;
         }
 
@@ -739,6 +840,14 @@ pub fn apply_partial_parcelles(
             .host
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty());
+        let repo = p
+            .repo
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let host_alias = p
+            .host_alias
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty());
         let resolved_path = if host.is_some() {
             path_raw
         } else {
@@ -749,6 +858,8 @@ pub fn apply_partial_parcelles(
             ParcelleConfig {
                 host,
                 path: resolved_path,
+                repo,
+                host_alias,
             },
         );
     }
@@ -971,6 +1082,12 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             "Invalid parcelle '{name}': path cannot be empty."
         )));
     }
+    let repo_trimmed = cfg.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let host_alias_trimmed = cfg
+        .host_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
 
     let mut doc = if path.exists() {
         let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
@@ -1010,6 +1127,24 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             }
         }
         existing_table["path"] = value(path_trimmed);
+        let has_existing_repo = existing_table
+            .get("repo")
+            .and_then(Item::as_str)
+            .is_some_and(|r| !r.trim().is_empty());
+        if !has_existing_repo {
+            if let Some(repo) = repo_trimmed {
+                existing_table["repo"] = value(repo);
+            }
+        }
+        let has_existing_host_alias = existing_table
+            .get("host_alias")
+            .and_then(Item::as_str)
+            .is_some_and(|a| !a.trim().is_empty());
+        if !has_existing_host_alias {
+            if let Some(alias) = host_alias_trimmed {
+                existing_table["host_alias"] = value(alias);
+            }
+        }
     } else {
         let mut entry_table = Table::new();
         entry_table.set_implicit(false);
@@ -1017,8 +1152,91 @@ pub fn upsert_parcelle_in_toml_file(path: &Path, name: &str, cfg: &ParcelleConfi
             entry_table["host"] = value(host);
         }
         entry_table["path"] = value(path_trimmed);
+        if let Some(repo) = repo_trimmed {
+            entry_table["repo"] = value(repo);
+        }
+        if let Some(alias) = host_alias_trimmed {
+            entry_table["host_alias"] = value(alias);
+        }
         let key = quoted_toml_key(name);
         parent_table.insert_formatted(&key, Item::Table(entry_table));
+    }
+
+    atomic_write_file(path, doc.to_string().as_bytes())
+}
+
+/// Set `repo` on one or more parcelle entries in a TOML file in a single read-modify-write pass.
+/// Skip entries that already have a non-empty `repo` unless `force` is true.
+pub fn set_parcelle_repo_in_toml_file<S: AsRef<str>>(
+    path: &Path,
+    updates: &[(S, RepoKey)],
+    force: bool,
+) -> Result<()> {
+    let mut normalized_updates: Vec<(&str, &str)> = Vec::new();
+    for (raw_name, repo_key) in updates {
+        let name = raw_name.as_ref();
+        validate_parcelle_name(name)?;
+        let repo_trimmed = repo_key.as_str().trim();
+        if !repo_trimmed.is_empty() {
+            normalized_updates.push((name, repo_trimmed));
+        }
+    }
+    if normalized_updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut doc = if path.exists() {
+        let raw = fs::read_to_string(path).map_err(|e| CliError::ConfigLoad {
+            path: path.display().to_string(),
+            error: e.to_string(),
+        })?;
+        raw.parse::<DocumentMut>()
+            .map_err(|e| CliError::ConfigLoad {
+                path: path.display().to_string(),
+                error: e.to_string(),
+            })?
+    } else {
+        DocumentMut::new()
+    };
+
+    if !doc.contains_key("parcelle") {
+        let mut parent = Table::new();
+        parent.set_implicit(true);
+        doc.insert("parcelle", Item::Table(parent));
+    }
+    let Some(parent_table) = doc["parcelle"].as_table_mut() else {
+        return Err(CliError::ConfigWrite {
+            path: path.display().to_string(),
+            error: "'parcelle' key in TOML document is not a table".to_string(),
+        });
+    };
+    parent_table.set_implicit(true);
+
+    let mut changed = false;
+    for (name, repo_trimmed) in normalized_updates {
+        if let Some(existing_table) = parent_table.get_mut(name).and_then(Item::as_table_mut) {
+            let has_existing_repo = existing_table
+                .get("repo")
+                .and_then(Item::as_str)
+                .is_some_and(|r| !r.trim().is_empty());
+            if has_existing_repo && !force {
+                continue;
+            }
+            existing_table.set_implicit(false);
+            existing_table["repo"] = value(repo_trimmed);
+            changed = true;
+        } else {
+            let mut entry_table = Table::new();
+            entry_table.set_implicit(false);
+            entry_table["repo"] = value(repo_trimmed);
+            let key = quoted_toml_key(name);
+            parent_table.insert_formatted(&key, Item::Table(entry_table));
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(());
     }
 
     atomic_write_file(path, doc.to_string().as_bytes())
@@ -1066,6 +1284,132 @@ mod tests {
         let remote = ParcelleConfig::remote("user@devbox", "/home/user/web-ui");
         assert!(remote.is_remote());
         assert!(!remote.is_local());
+
+        let host_cases = &[
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("work-cluster"),
+                "/home/user/web-ui",
+                "work-cluster",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("  trimmed-alias  "),
+                "/home/user/web-ui",
+                "trimmed-alias",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                Some("   "),
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("user@devbox.corp"),
+                None,
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "devbox/web-ui",
+                Some("devbox"),
+                None,
+                "/home/user/web-ui",
+                "devbox",
+                false,
+            ),
+            (
+                "192.168.1.50/api",
+                Some("ubuntu@192.168.1.50"),
+                None,
+                "/srv/api",
+                "192.168.1.50",
+                false,
+            ),
+            ("web-ui", None, None, "/Users/dev/web-ui", "local", true),
+            (
+                "work/web-ui",
+                None,
+                None,
+                "/Users/dev/work/web-ui",
+                "local",
+                true,
+            ),
+            (
+                "work/web-ui",
+                Some("   "),
+                Some(""),
+                "/Users/dev/work/web-ui",
+                "local",
+                true,
+            ),
+        ];
+
+        for &(parcelle_name, host, host_alias, path, expected_host_key, expected_is_local) in
+            host_cases
+        {
+            let cfg = ParcelleConfig {
+                host: host.map(str::to_string),
+                path: path.to_string(),
+                repo: None,
+                host_alias: host_alias.map(str::to_string),
+            };
+            let mut map = BTreeMap::new();
+            map.insert(parcelle_name.to_string(), cfg);
+            let stored = map.get(parcelle_name).unwrap();
+            let hk = stored.host_key();
+            assert_eq!(
+                hk,
+                HostKey::new(expected_host_key),
+                "unexpected host_key for parcelle '{parcelle_name}'"
+            );
+            assert_eq!(hk.as_str(), expected_host_key);
+            assert_eq!(hk.to_string(), expected_host_key);
+            assert_eq!(hk.as_ref(), expected_host_key);
+            assert_eq!(hk.is_local(), expected_is_local);
+        }
+        assert_eq!(HostKey::local().as_str(), "local");
+        assert!(HostKey::local().is_local());
+
+        let repo_cases: &[(Option<&str>, &str, &str, bool)] = &[
+            (
+                Some("github.com/owner/web-ui"),
+                "/Users/dev/checkout-dir",
+                "github.com/owner/web-ui",
+                false,
+            ),
+            (
+                Some("  gitlab.com/group/sub/api  "),
+                "/srv/api",
+                "gitlab.com/group/sub/api",
+                false,
+            ),
+            (None, "/Users/dev/work/web-ui", "web-ui", true),
+            (Some(""), "/home/user/projects/api/", "api", true),
+            (Some("   "), "  ~/work/my-service  ", "my-service", true),
+            (None, "/", "repo", true),
+        ];
+
+        for &(repo, path, expected_repo_key, expected_fallback) in repo_cases {
+            let cfg = ParcelleConfig {
+                host: None,
+                path: path.to_string(),
+                repo: repo.map(str::to_string),
+                host_alias: None,
+            };
+            let rk = cfg.repo_key();
+            assert_eq!(rk, RepoKey::new(expected_repo_key));
+            assert_eq!(rk.as_str(), expected_repo_key);
+            assert_eq!(rk.is_dirname_fallback(), expected_fallback);
+        }
     }
 
     #[test]
@@ -1518,6 +1862,112 @@ mod tests {
         assert!(!after_remove.contains_key("devbox.1/web-ui.next"));
         assert!(after_remove.contains_key("local-repo"));
         assert!(after_remove.contains_key("web-ui"));
+
+        // Verify no-op behavior when `set_parcelle_repo_in_toml_file` has no applicable updates.
+        let untouched_path = tmp.path().join("untouched-parcelles.toml");
+        set_parcelle_repo_in_toml_file::<&str>(&untouched_path, &[], false).unwrap();
+        set_parcelle_repo_in_toml_file(&untouched_path, &[("web-ui", RepoKey::new("   "))], false)
+            .unwrap();
+        assert!(!untouched_path.exists());
+
+        // Fixture with custom key ordering and comments for never-clobber and byte-equal preservation checks.
+        let formatted_path = tmp.path().join("formatted-parcelles.toml");
+        let initial_fixture = concat!(
+            "# Top comment\n",
+            "[parcelle.\"devbox/pinned\"]\n",
+            "# Pinned comment\n",
+            "host_alias = \"work-box\"\n",
+            "repo = \"github.com/custom/pinned\"\n",
+            "path = \"/srv/pinned\"\n",
+            "host = \"user@devbox\"\n",
+            "\n",
+            "[parcelle.\"devbox/unfilled\"]\n",
+            "# Unfilled comment\n",
+            "path = \"/srv/unfilled\"\n",
+            "host = \"user@devbox\"\n",
+        );
+        fs::write(&formatted_path, initial_fixture).unwrap();
+
+        // Upserting `devbox/pinned` with a different `repo` leaves the existing `repo` and key order intact.
+        upsert_parcelle_in_toml_file(
+            &formatted_path,
+            "devbox/pinned",
+            &ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "/srv/pinned".to_string(),
+                repo: Some("github.com/other/clobber".to_string()),
+                host_alias: Some("ignored-alias".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&formatted_path).unwrap(),
+            initial_fixture
+        );
+
+        // `set_parcelle_repo_in_toml_file` with `force = false` on an already-set entry is a no-op.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[("devbox/pinned", RepoKey::new("github.com/other/clobber"))],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&formatted_path).unwrap(),
+            initial_fixture
+        );
+
+        // Batched `set_parcelle_repo_in_toml_file(..., force = false)` skips `devbox/pinned`,
+        // fills `devbox/unfilled`, and creates `[parcelle."static/from-config"]` with a quoted key.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[
+                ("devbox/pinned", RepoKey::new("github.com/other/clobber")),
+                (
+                    "devbox/unfilled",
+                    RepoKey::new("  github.com/owner/unfilled  "),
+                ),
+                (
+                    "static/from-config",
+                    RepoKey::new("github.com/owner/static"),
+                ),
+            ],
+            false,
+        )
+        .unwrap();
+        let after_batch = fs::read_to_string(&formatted_path).unwrap();
+        let expected_after_batch = concat!(
+            "# Top comment\n",
+            "[parcelle.\"devbox/pinned\"]\n",
+            "# Pinned comment\n",
+            "host_alias = \"work-box\"\n",
+            "repo = \"github.com/custom/pinned\"\n",
+            "path = \"/srv/pinned\"\n",
+            "host = \"user@devbox\"\n",
+            "\n",
+            "[parcelle.\"devbox/unfilled\"]\n",
+            "# Unfilled comment\n",
+            "path = \"/srv/unfilled\"\n",
+            "host = \"user@devbox\"\n",
+            "repo = \"github.com/owner/unfilled\"\n",
+            "\n",
+            "[parcelle.\"static/from-config\"]\n",
+            "repo = \"github.com/owner/static\"\n",
+        );
+        assert_eq!(after_batch, expected_after_batch);
+
+        // `force = true` overwrites an existing `repo` while keeping custom key order and comments.
+        set_parcelle_repo_in_toml_file(
+            &formatted_path,
+            &[("devbox/pinned", RepoKey::new("github.com/forced/pinned"))],
+            true,
+        )
+        .unwrap();
+        let after_force = fs::read_to_string(&formatted_path).unwrap();
+        assert_eq!(
+            after_force,
+            expected_after_batch.replace("github.com/custom/pinned", "github.com/forced/pinned")
+        );
     }
 
     #[test]
@@ -1533,39 +1983,66 @@ mod tests {
 [parcelle.static-box]
 host = "user@static-box"
 path = "~/remote/static-repo"
+repo = "github.com/owner/static-repo"
+host_alias = "static-primary"
 
 [parcelle."shared/repo"]
 host = "user@old-host"
 path = "/srv/old-path"
+repo = "github.com/owner/old-repo"
+host_alias = "old-alias"
+
+[parcelle."cleared/meta"]
+host = "user@clear-box"
+path = "/srv/clear-repo"
+repo = "github.com/owner/clear-repo"
+host_alias = "clear-alias"
 "#,
         )
         .unwrap();
 
         let parcelles_path = default_parcelles_toml_path(&ctx);
-        upsert_parcelle_in_toml_file(
+        fs::write(
             &parcelles_path,
-            "shared/repo",
-            &ParcelleConfig::remote("user@new-host", "/srv/new-path"),
-        )
-        .unwrap();
-        upsert_parcelle_in_toml_file(
-            &parcelles_path,
-            "local-only",
-            &ParcelleConfig::local("~/local-only"),
+            r#"
+[parcelle."shared/repo"]
+host = "user@new-host"
+path = "/srv/new-path"
+repo = "  github.com/owner/new-repo  "
+host_alias = "  new-alias  "
+
+[parcelle."local-only"]
+path = "~/local-only"
+
+[parcelle."cleared/meta"]
+repo = "   "
+host_alias = ""
+"#,
         )
         .unwrap();
 
         let merged = load_registered_parcelles(&ctx).unwrap();
         assert_eq!(
             merged.get("static-box"),
-            Some(&ParcelleConfig::remote(
-                "user@static-box",
-                "~/remote/static-repo"
-            ))
+            Some(&ParcelleConfig {
+                host: Some("user@static-box".to_string()),
+                path: "~/remote/static-repo".to_string(),
+                repo: Some("github.com/owner/static-repo".to_string()),
+                host_alias: Some("static-primary".to_string()),
+            })
         );
         assert_eq!(
             merged.get("shared/repo"),
-            Some(&ParcelleConfig::remote("user@new-host", "/srv/new-path"))
+            Some(&ParcelleConfig {
+                host: Some("user@new-host".to_string()),
+                path: "/srv/new-path".to_string(),
+                repo: Some("github.com/owner/new-repo".to_string()),
+                host_alias: Some("new-alias".to_string()),
+            })
+        );
+        assert_eq!(
+            merged.get("cleared/meta"),
+            Some(&ParcelleConfig::remote("user@clear-box", "/srv/clear-repo"))
         );
         assert_eq!(
             merged.get("local-only"),
@@ -1635,7 +2112,21 @@ path = "/srv/old-path"
         let mut parcelles = BTreeMap::new();
         parcelles.insert(
             "devbox/web-ui".to_string(),
-            ParcelleConfig::remote("user@devbox", "~/remote-repo"),
+            ParcelleConfig {
+                host: Some("user@devbox".to_string()),
+                path: "~/remote-repo".to_string(),
+                repo: Some("github.com/owner/web-ui".to_string()),
+                host_alias: Some("work-box".to_string()),
+            },
+        );
+        parcelles.insert(
+            "keep/meta".to_string(),
+            ParcelleConfig {
+                host: Some("user@keep".to_string()),
+                path: "/srv/keep".to_string(),
+                repo: Some("github.com/owner/keep".to_string()),
+                host_alias: Some("keep-alias".to_string()),
+            },
         );
 
         let mut partial = BTreeMap::new();
@@ -1644,6 +2135,35 @@ path = "/srv/old-path"
             PartialParcelleConfig {
                 host: Some(String::new()),
                 path: None,
+                repo: Some("   ".to_string()),
+                host_alias: Some(String::new()),
+            },
+        );
+        partial.insert(
+            "keep/meta".to_string(),
+            PartialParcelleConfig {
+                host: None,
+                path: Some("/srv/keep-v2".to_string()),
+                repo: None,
+                host_alias: None,
+            },
+        );
+        partial.insert(
+            "initial/trimmed".to_string(),
+            PartialParcelleConfig {
+                host: Some(" user@init ".to_string()),
+                path: Some(" /srv/init ".to_string()),
+                repo: Some(" github.com/owner/init ".to_string()),
+                host_alias: Some(" init-box ".to_string()),
+            },
+        );
+        partial.insert(
+            "initial/blank-meta".to_string(),
+            PartialParcelleConfig {
+                host: Some("   ".to_string()),
+                path: Some("~/blank-meta".to_string()),
+                repo: Some("  ".to_string()),
+                host_alias: Some(String::new()),
             },
         );
         partial.insert(
@@ -1651,6 +2171,8 @@ path = "/srv/old-path"
             PartialParcelleConfig {
                 host: Some("user@host".to_string()),
                 path: None,
+                repo: Some("github.com/owner/incomplete".to_string()),
+                host_alias: Some("incomplete-box".to_string()),
             },
         );
 
@@ -1660,6 +2182,30 @@ path = "/srv/old-path"
             parcelles.get("devbox/web-ui"),
             Some(&ParcelleConfig::local(
                 tmp.path().join("remote-repo").to_string_lossy()
+            ))
+        );
+        assert_eq!(
+            parcelles.get("keep/meta"),
+            Some(&ParcelleConfig {
+                host: Some("user@keep".to_string()),
+                path: "/srv/keep-v2".to_string(),
+                repo: Some("github.com/owner/keep".to_string()),
+                host_alias: Some("keep-alias".to_string()),
+            })
+        );
+        assert_eq!(
+            parcelles.get("initial/trimmed"),
+            Some(&ParcelleConfig {
+                host: Some("user@init".to_string()),
+                path: "/srv/init".to_string(),
+                repo: Some("github.com/owner/init".to_string()),
+                host_alias: Some("init-box".to_string()),
+            })
+        );
+        assert_eq!(
+            parcelles.get("initial/blank-meta"),
+            Some(&ParcelleConfig::local(
+                tmp.path().join("blank-meta").to_string_lossy()
             ))
         );
         assert!(!parcelles.contains_key("incomplete"));

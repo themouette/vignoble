@@ -107,7 +107,7 @@ vignoble                                            # List ceps and worker statu
 vignoble list web-ui --json                         # Filter inventory to a single parcelle (by full or short name) as JSON
 vignoble visit web-ui:syrah                         # Switch into a local cep (cd) or remote cep (ssh -t + tmux)
 vignoble visit --claim --create devbox/web-ui       # Claim a free cep (creating one if needed) and switch into it
-vignoble plant .                                    # Register the current Git repository in ~/.config/vignoble/parcelles.toml
+vignoble plant .                                    # Register the current Git repository (and its normalized 'origin' repo key) in ~/.config/vignoble/parcelles.toml
 vignoble plant ~/personal/web-ui                    # Register another local repo (disambiguates duplicate basenames as '<parent>/<repo>')
 vignoble plant user@devbox:~/projects/web-ui        # Register a remote SSH repository as '<short-host>/<repo>' (e.g. 'devbox/web-ui')
 vignoble plant --use-main user@devbox:repos/ui      # Register a remote repo and enable main worktree pool fallback (cep.use-main-worktree=true)
