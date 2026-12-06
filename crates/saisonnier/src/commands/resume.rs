@@ -4,7 +4,10 @@ use crate::{
         resolve_run_target, ExecutionContext,
     },
     parcelle,
-    store::{generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind},
+    store::{
+        generate_sortable_id, now_iso8601_utc, RunReceipt, RunStatus, RunTurn, TurnKind,
+        TurnLocation,
+    },
     tmux,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -274,11 +277,15 @@ pub fn execute_with_options_and_program(
             }
             let turn_start_sha = git_core::worktree::worktree_head_sha(&ctx.git, &claimed.cep.path)
                 .unwrap_or_else(|_| resolve_resume_commit_ref(&ctx.git, &prev_receipt));
+            let turn_location = TurnLocation::from_context(ctx);
             receipt.turns.push(RunTurn {
                 turn_id,
                 task_id: receipt.task_id.clone(),
                 kind: TurnKind::Resume,
                 cep: claimed.cep.short_name.clone(),
+                parcelle: turn_location.parcelle,
+                host_key: turn_location.host_key,
+                repo_key: turn_location.repo_key,
                 model: turn_model,
                 prompt_file: receipt.prompt_file.clone(),
                 log_path: turn_log_path.clone(),

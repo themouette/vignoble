@@ -266,6 +266,12 @@ pub struct RunTurn {
     pub task_id: String,
     pub kind: TurnKind,
     pub cep: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parcelle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     pub prompt_file: PathBuf,
@@ -296,6 +302,56 @@ impl RunTurn {
         self.elapsed_secs(now_unix_secs)
             .map(format_duration)
             .unwrap_or_else(|| "-".to_string())
+    }
+}
+
+pub(crate) fn sanitize_dispatch_value(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+fn sanitize_turn_env_value(raw: Option<&str>) -> Option<String> {
+    sanitize_dispatch_value(raw).map(str::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnLocation {
+    pub parcelle: Option<String>,
+    pub host_key: Option<String>,
+    pub repo_key: Option<String>,
+}
+
+impl TurnLocation {
+    pub fn from_env_and_repo_with(
+        parcelle_env: Option<&str>,
+        host_key_env: Option<&str>,
+        fallback_parcelle: Option<&str>,
+        git: &git_core::GitRunner,
+        repo_root: &Path,
+    ) -> Self {
+        let parcelle = sanitize_turn_env_value(parcelle_env)
+            .or_else(|| sanitize_turn_env_value(fallback_parcelle));
+        let host_key = sanitize_turn_env_value(host_key_env)
+            .or_else(|| Some(cli_core::parcelle::LOCAL_HOST_KEY.to_string()));
+        let repo_key =
+            Some(cli_core::repo_url::resolve_origin_repo_key(git, repo_root).to_string());
+        Self {
+            parcelle,
+            host_key,
+            repo_key,
+        }
+    }
+
+    pub fn from_context(ctx: &crate::commands::ExecutionContext) -> Self {
+        let parcelle_env = std::env::var("VIGNOBLE_PARCELLE").ok();
+        let host_key_env = std::env::var("VIGNOBLE_HOST_KEY").ok();
+        Self::from_env_and_repo_with(
+            parcelle_env.as_deref(),
+            host_key_env.as_deref(),
+            ctx.config.active_parcelle.as_deref(),
+            &ctx.git,
+            &ctx.main_repo_root,
+        )
     }
 }
 
@@ -355,6 +411,9 @@ impl RunReceipt {
                 TurnKind::Run
             },
             cep: self.cep.clone(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: self.model.clone(),
             prompt_file: self.prompt_file.clone(),
             log_path: self.log_path.clone(),
@@ -1741,8 +1800,59 @@ mod tests {
         assert_eq!(synthesized[0].task_id, "20261129-0001-abcdef");
         assert_eq!(synthesized[0].kind, TurnKind::Run);
         assert_eq!(synthesized[0].cep, "syrah");
+        assert_eq!(synthesized[0].parcelle, None);
+        assert_eq!(synthesized[0].host_key, None);
+        assert_eq!(synthesized[0].repo_key, None);
         assert_eq!(synthesized[0].start_sha, "0000000");
         assert_eq!(synthesized[0].status, RunStatus::Running);
+
+        let legacy_with_turns_json = r#"{
+            "schema_version": 1,
+            "run_id": "20261129-0002-abcdef",
+            "task_id": "20261129-0001-abcdef",
+            "cep": "syrah",
+            "branch": "saisonnier/run",
+            "base": null,
+            "start_sha": "0000000",
+            "end_sha": null,
+            "profile": "pi",
+            "prompt_file": "/tmp/p.md",
+            "log_path": "/tmp/l.log",
+            "session_path": "/tmp/s.jsonl",
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "tmux_session": "",
+            "started_at": "2026-11-29T00:00:00Z",
+            "finished_at": null,
+            "exit_code": null,
+            "status": "running",
+            "summary": null,
+            "turns": [
+                {
+                    "turn_id": "20261129-0002-abcdef",
+                    "task_id": "20261129-0001-abcdef",
+                    "kind": "run",
+                    "cep": "syrah",
+                    "prompt_file": "/tmp/p.md",
+                    "log_path": "/tmp/l.log",
+                    "start_sha": "0000000",
+                    "end_sha": null,
+                    "started_at": "2026-11-29T00:00:00Z",
+                    "finished_at": null,
+                    "exit_code": null,
+                    "status": "running",
+                    "summary": null
+                }
+            ]
+        }"#;
+        let legacy_with_turns: RunReceipt = serde_json::from_str(legacy_with_turns_json).unwrap();
+        assert_eq!(legacy_with_turns.turns.len(), 1);
+        assert_eq!(legacy_with_turns.turns[0].parcelle, None);
+        assert_eq!(legacy_with_turns.turns[0].host_key, None);
+        assert_eq!(legacy_with_turns.turns[0].repo_key, None);
+        let reserialized_turn = serde_json::to_value(&legacy_with_turns.turns[0]).unwrap();
+        assert!(reserialized_turn.get("parcelle").is_none());
+        assert!(reserialized_turn.get("host_key").is_none());
+        assert!(reserialized_turn.get("repo_key").is_none());
 
         let mut interactive_legacy = receipt.clone();
         interactive_legacy.interactive = true;
@@ -1761,6 +1871,56 @@ mod tests {
         assert_eq!(
             normalize_title(Some("  Custom title  ")),
             Some("Custom title".to_string())
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-local-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let fallback_loc = TurnLocation::from_env_and_repo_with(None, None, None, &git, &repo_dir);
+        assert_eq!(
+            fallback_loc,
+            TurnLocation {
+                parcelle: None,
+                host_key: Some("local".to_string()),
+                repo_key: Some("my-local-repo".to_string()),
+            }
+        );
+
+        git.git(&["remote", "add", "origin", "git@github.com:owner/repo.git"])
+            .unwrap();
+        let remote_loc = TurnLocation::from_env_and_repo_with(
+            Some("  devbox/web-ui  "),
+            Some("  devbox  "),
+            Some("ignored-fallback"),
+            &git,
+            &repo_dir,
+        );
+        assert_eq!(
+            remote_loc,
+            TurnLocation {
+                parcelle: Some("devbox/web-ui".to_string()),
+                host_key: Some("devbox".to_string()),
+                repo_key: Some("github.com/owner/repo".to_string()),
+            }
+        );
+
+        let sanitized_loc = TurnLocation::from_env_and_repo_with(
+            Some("bad\nparcelle"),
+            Some("   "),
+            Some("work/web-ui"),
+            &git,
+            &repo_dir,
+        );
+        assert_eq!(
+            sanitized_loc,
+            TurnLocation {
+                parcelle: Some("work/web-ui".to_string()),
+                host_key: Some("local".to_string()),
+                repo_key: Some("github.com/owner/repo".to_string()),
+            }
         );
     }
 
@@ -2422,6 +2582,9 @@ mod tests {
             task_id: turn2_task_id.to_string(),
             kind: TurnKind::Send,
             cep: "merlot".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: Some("opus".to_string()),
             prompt_file: turn2_prompt.clone(),
             log_path: turn2_log.clone(),
@@ -2438,6 +2601,9 @@ mod tests {
             task_id: turn2_task_id.to_string(),
             kind: TurnKind::Resume,
             cep: "merlot".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: None,
             prompt_file: outside_file.clone(),
             log_path: outside_file.clone(),

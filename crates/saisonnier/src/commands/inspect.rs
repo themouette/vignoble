@@ -306,6 +306,39 @@ fn format_queued_task_inspect_with_blocked(
     lines.join("\n")
 }
 
+fn format_turn_location(turn: &RunTurn) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(host) = turn
+        .host_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("host:{}", host));
+    }
+    if let Some(repo) = turn
+        .repo_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("repo:{}", repo));
+    }
+    if let Some(parcelle) = turn
+        .parcelle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("parcelle:{}", parcelle));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
     let mut lines = vec![format!(
         "\n{}",
@@ -319,6 +352,9 @@ fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
             None => format!("{}..(in progress)", short_sha(&turn.start_sha)),
         };
         let duration = color_str(&turn.duration_label(now_unix_secs), "grey");
+        let location = format_turn_location(turn)
+            .map(|loc| format!("  {}", color_str(&format!("[{}]", loc), "grey")))
+            .unwrap_or_default();
         let prompt_preview = fs::read_to_string(&turn.prompt_file)
             .ok()
             .map(|text| first_line_preview(&text, 60))
@@ -326,7 +362,7 @@ fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
             .map(|p| format!("  \"{}\"", p))
             .unwrap_or_default();
         lines.push(format!(
-            "  #{} {} {}  [{}]  {}  {}  ({})  {}{}",
+            "  #{} {} {}  [{}]  {}  {}  ({})  {}{}{}",
             idx + 1,
             badge,
             color_str(&turn.turn_id, "cyan"),
@@ -335,6 +371,7 @@ fn format_run_turns_section(turns: &[RunTurn], now_unix_secs: u64) -> String {
             color_str(&turn.cep, "green"),
             commit_range,
             duration,
+            location,
             prompt_preview
         ));
     }
@@ -503,6 +540,9 @@ mod tests {
             task_id: "20261204-0101-task2".to_string(),
             kind: crate::store::TurnKind::Send,
             cep: "merlot".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
             model: Some("opus".to_string()),
             prompt_file: p2,
             log_path: tmp.path().join("turn2.log"),
@@ -522,15 +562,29 @@ mod tests {
         assert!(turns_rendered.contains("20261204-0100-run1"));
         assert!(turns_rendered.contains("[run]"));
         assert!(turns_rendered.contains("1111111..2222222"));
-        assert!(turns_rendered.contains("15s"));
-        assert!(turns_rendered.contains("\"Implement initial feature\""));
+        assert!(turns_rendered.contains("15s  \"Implement initial feature\""));
         assert!(turns_rendered.contains("#2"));
         assert!(turns_rendered.contains("20261204-0101-turn2"));
         assert!(turns_rendered.contains("[send]"));
         assert!(turns_rendered.contains("merlot"));
         assert!(turns_rendered.contains("2222222..3333333"));
-        assert!(turns_rendered.contains("45s"));
-        assert!(turns_rendered.contains("\"Address code review feedback\""));
+        assert!(turns_rendered.contains("45s  \"Address code review feedback\""));
+        assert!(!turns_rendered.contains("host:"));
+        assert!(!turns_rendered.contains("repo:"));
+        assert!(!turns_rendered.contains("parcelle:"));
+
+        receipt.turns[0].host_key = Some("local".to_string());
+        receipt.turns[0].repo_key = Some("github.com/owner/web-ui".to_string());
+        receipt.turns[1].parcelle = Some("devbox/web-ui".to_string());
+        receipt.turns[1].host_key = Some("devbox".to_string());
+        receipt.turns[1].repo_key = Some("github.com/owner/web-ui".to_string());
+        let turns = receipt.effective_turns();
+        let located_rendered = format_run_turns_section(&turns, 100);
+        assert!(located_rendered
+            .contains("[host:local repo:github.com/owner/web-ui]  \"Implement initial feature\""));
+        assert!(located_rendered.contains(
+            "[host:devbox repo:github.com/owner/web-ui parcelle:devbox/web-ui]  \"Address code review feedback\""
+        ));
 
         let mut pending = QueuedTask::sample_for_test("20261204-0102-next", "Final polish prompt");
         pending.continue_from = Some(receipt.run_id.clone());
@@ -554,6 +608,12 @@ mod tests {
         .unwrap();
         assert_eq!(run_json["kind"], "run");
         assert_eq!(run_json["turns"].as_array().unwrap().len(), 2);
+        assert!(run_json["turns"][0].get("parcelle").is_none());
+        assert_eq!(run_json["turns"][0]["host_key"], "local");
+        assert_eq!(run_json["turns"][0]["repo_key"], "github.com/owner/web-ui");
+        assert_eq!(run_json["turns"][1]["parcelle"], "devbox/web-ui");
+        assert_eq!(run_json["turns"][1]["host_key"], "devbox");
+        assert_eq!(run_json["turns"][1]["repo_key"], "github.com/owner/web-ui");
         assert_eq!(run_json["pending_tasks"].as_array().unwrap().len(), 1);
         assert_eq!(
             run_json["pending_tasks"][0]["task_id"],
