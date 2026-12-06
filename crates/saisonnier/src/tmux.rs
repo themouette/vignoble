@@ -31,12 +31,14 @@ fn infocmp_supports_term(infocmp_program: &OsStr, term: &str) -> Option<bool> {
     if !is_valid_term_name(term) {
         return Some(false);
     }
-    Command::new(infocmp_program)
-        .args(["--", term])
+    let mut cmd = Command::new(infocmp_program);
+    cmd.args(["--", term])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    cli_core::ssh::spawn_with_etxtbsy_retry(&mut cmd)
+        .ok()?
+        .wait()
         .ok()
         .map(|status| status.success())
 }

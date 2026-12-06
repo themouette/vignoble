@@ -641,7 +641,8 @@ fn is_executable_file_busy(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
 }
 
-fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+/// Spawn `cmd`, retrying briefly when `ETXTBSY` (`ExecutableFileBusy`) occurs in concurrent tests.
+pub fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     let mut attempts = 0;
     loop {
         match cmd.spawn() {
