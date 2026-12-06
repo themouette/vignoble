@@ -6,7 +6,7 @@ use crate::{
     parcelle,
     store::{
         generate_sortable_id, generate_uuid_v4, normalize_title, now_iso8601_utc, QueuedTask,
-        RunReceipt, RunStatus, RunTurn, TurnKind, SCHEMA_VERSION,
+        RunReceipt, RunStatus, RunTurn, TurnKind, TurnLocation, SCHEMA_VERSION,
     },
     template::{current_user, render_branch_template},
     tmux,
@@ -948,6 +948,7 @@ pub(crate) fn claim_and_prepare_task(
             None
         };
         let started_at = now_iso8601_utc();
+        let turn_location = TurnLocation::from_context(ctx);
 
         let receipt = if let Some(mut parent) = same_session_parent {
             let prev_kind = parent
@@ -972,6 +973,9 @@ pub(crate) fn claim_and_prepare_task(
                 task_id: task.task_id.clone(),
                 kind: turn_kind,
                 cep: cep.short_name.clone(),
+                parcelle: turn_location.parcelle,
+                host_key: turn_location.host_key,
+                repo_key: turn_location.repo_key,
                 model: model.clone(),
                 prompt_file: prompt_file.clone(),
                 log_path: log_path.clone(),
@@ -1020,6 +1024,9 @@ pub(crate) fn claim_and_prepare_task(
                     TurnKind::Run
                 },
                 cep: cep.short_name.clone(),
+                parcelle: turn_location.parcelle,
+                host_key: turn_location.host_key,
+                repo_key: turn_location.repo_key,
                 model: model.clone(),
                 prompt_file: prompt_file.clone(),
                 log_path: log_path.clone(),
@@ -1265,6 +1272,32 @@ mod tests {
             .unwrap()
             .expect("expected receipt for ready task");
         assert_eq!(receipt.branch, "feat/ready");
+        assert_eq!(receipt.turns.len(), 1);
+        assert_eq!(receipt.turns[0].repo_key.as_deref(), Some("my-repo"));
+        if std::env::var("SAISONNIER_TEST_SUBPROC_TICK_ENV").as_deref() == Ok("1") {
+            assert_eq!(receipt.turns[0].parcelle.as_deref(), Some("devbox/web-ui"));
+            assert_eq!(receipt.turns[0].host_key.as_deref(), Some("devbox"));
+        } else {
+            assert_eq!(receipt.turns[0].parcelle, None);
+            assert_eq!(receipt.turns[0].host_key.as_deref(), Some("local"));
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::tick::tests::test_tick_defers_transient_branch_collisions_and_runs_subsequent_ready_tasks",
+                    "--nocapture",
+                ])
+                .env("SAISONNIER_TEST_SUBPROC_TICK_ENV", "1")
+                .env("VIGNOBLE_PARCELLE", "devbox/web-ui")
+                .env("VIGNOBLE_HOST_KEY", "devbox")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "subprocess tick env test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]
@@ -1315,7 +1348,11 @@ mod tests {
 
     #[test]
     fn test_claim_and_prepare_recreates_deleted_continuation_branch_at_parent_end_sha() {
-        let (tmp, _repo_dir, ctx) = setup_test_context();
+        let (tmp, _repo_dir, mut ctx) = setup_test_context();
+        ctx.git
+            .git(&["remote", "add", "origin", "git@github.com:owner/repo.git"])
+            .unwrap();
+        ctx.config.active_parcelle = Some("devbox/web-ui".to_string());
         let base_sha = ctx.git.git(&["rev-parse", "main"]).unwrap();
 
         let syrah_dir = tmp.path().join("syrah");
@@ -1367,7 +1404,19 @@ mod tests {
         assert_eq!(claimed.receipt.start_sha, base_sha);
         assert_eq!(claimed.receipt.turns.len(), 2);
         assert_eq!(claimed.receipt.turns[0].start_sha, base_sha);
+        assert_eq!(claimed.receipt.turns[0].parcelle, None);
+        assert_eq!(claimed.receipt.turns[0].host_key, None);
+        assert_eq!(claimed.receipt.turns[0].repo_key, None);
         assert_eq!(claimed.receipt.turns[1].start_sha, end_sha);
+        assert_eq!(
+            claimed.receipt.turns[1].parcelle.as_deref(),
+            Some("devbox/web-ui")
+        );
+        assert_eq!(claimed.receipt.turns[1].host_key.as_deref(), Some("local"));
+        assert_eq!(
+            claimed.receipt.turns[1].repo_key.as_deref(),
+            Some("github.com/owner/repo")
+        );
         assert_eq!(ctx.git.git(&["rev-parse", "feat/cont"]).unwrap(), end_sha);
     }
 

@@ -53,6 +53,9 @@ export interface RunTurn {
   task_id: string;
   kind: TurnKind;
   cep: string;
+  parcelle?: string | null;
+  host_key?: string | null;
+  repo_key?: string | null;
   model?: string | null;
   prompt_file: string;
   log_path: string;

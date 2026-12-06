@@ -448,17 +448,51 @@ fn build_exec_shell_command_with_options(
     interactive: bool,
     model: Option<&str>,
 ) -> String {
+    let parcelle_env = std::env::var("VIGNOBLE_PARCELLE").ok();
+    let host_key_env = std::env::var("VIGNOBLE_HOST_KEY").ok();
+    build_exec_shell_command_with_env(
+        exe_path,
+        run_id,
+        resume,
+        interactive,
+        model,
+        parcelle_env.as_deref(),
+        host_key_env.as_deref(),
+    )
+}
+
+fn build_exec_shell_command_with_env(
+    exe_path: &Path,
+    run_id: &str,
+    resume: bool,
+    interactive: bool,
+    model: Option<&str>,
+    parcelle_env: Option<&str>,
+    host_key_env: Option<&str>,
+) -> String {
     let resolved_exe =
         cli_core::version::resolve_suite_subtool_exe(Some(exe_path), None, "saisonnier");
     let exe_str = resolved_exe.to_string_lossy();
     let is_saisonnier_bin =
         cli_core::version::invoked_tool_name(&resolved_exe) == Some("saisonnier");
 
-    let mut cmd = if is_saisonnier_bin {
-        format!("{} exec", shell_quote(&exe_str))
+    let mut cmd = String::new();
+    if let Some(p) = crate::store::sanitize_dispatch_value(parcelle_env) {
+        cmd.push_str("VIGNOBLE_PARCELLE=");
+        cmd.push_str(&shell_quote(p));
+        cmd.push(' ');
+    }
+    if let Some(h) = crate::store::sanitize_dispatch_value(host_key_env) {
+        cmd.push_str("VIGNOBLE_HOST_KEY=");
+        cmd.push_str(&shell_quote(h));
+        cmd.push(' ');
+    }
+
+    if is_saisonnier_bin {
+        cmd.push_str(&format!("{} exec", shell_quote(&exe_str)));
     } else {
-        format!("{} saisonnier exec", shell_quote(&exe_str))
-    };
+        cmd.push_str(&format!("{} saisonnier exec", shell_quote(&exe_str)));
+    }
 
     if interactive {
         cmd.push_str(" --interactive");
@@ -856,6 +890,30 @@ mod tests {
                 Some("opus:high")
             ),
             "'/usr/local/bin/saisonnier-dev' exec --resume --model 'opus:high' 'run-123'"
+        );
+        assert_eq!(
+            build_exec_shell_command_with_env(
+                Path::new("/usr/local/bin/vignoble"),
+                "run-123",
+                false,
+                false,
+                None,
+                Some("devbox/web-ui"),
+                Some("devbox")
+            ),
+            "VIGNOBLE_PARCELLE='devbox/web-ui' VIGNOBLE_HOST_KEY='devbox' '/usr/local/bin/vignoble' saisonnier exec 'run-123'"
+        );
+        assert_eq!(
+            build_exec_shell_command_with_env(
+                Path::new("/usr/local/bin/saisonnier"),
+                "run-123",
+                true,
+                false,
+                Some("sonnet"),
+                Some("bad\nval"),
+                Some("   ")
+            ),
+            "'/usr/local/bin/saisonnier' exec --resume --model 'sonnet' 'run-123'"
         );
     }
 

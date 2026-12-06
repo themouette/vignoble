@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `saisonnier` / `vignoble`: session turns record host, repository and parcelle; shown in `inspect` and the UI.
 - `vignoble`: `postinstall` backfills missing parcelle repository keys; new `plant --refresh [<parcelle>|--all] [--force]`.
 - `vignoble`: parcelle entries accept `repo` and `host_alias`; `vignoble plant` records the repository key from `origin`.
 - `saisonnier` / `vignoble`: Report blocking worktree branch collisions (`main worktree`, `locked`, or `uncommitted changes`) across `saisonnier tick` (`stderr` skip notes and `TickOutcome`), `saisonnier list` (`↳ waiting: ...`), `saisonnier inspect` (`Blocked:` metadata and `--json` `blocked_reason`), and `vignoble ui` (`blocked_reason` on queued tasks, `⏳ branch in use` badges, `⏳ Waiting on branch` inspector banner, and skip reasons in `/api/tick`, `/api/tasks/:id/run-now`, and `/api/tasks/:id/unhold` responses).

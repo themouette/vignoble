@@ -533,6 +533,7 @@ pub struct EffectiveConfig {
     pub hooks: HooksConfig,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub parcelles: BTreeMap<String, ParcelleConfig>,
+    pub active_parcelle: Option<String>,
 }
 
 impl Default for EffectiveConfig {
@@ -561,6 +562,7 @@ impl Default for EffectiveConfig {
             hooks: HooksConfig::default(),
             profiles: BTreeMap::new(),
             parcelles: BTreeMap::new(),
+            active_parcelle: None,
         };
         let defaults_partial: PartialConfig =
             toml::from_str(DEFAULTS_TOML).expect("Built-in defaults.toml must be valid TOML");
@@ -749,7 +751,11 @@ impl EffectiveConfig {
         parcelle_name: Option<&str>,
         expand_ctx: Option<&PathExpandContext>,
     ) -> CliResult<Self> {
-        let mut config = EffectiveConfig::default();
+        let mut config = EffectiveConfig {
+            active_parcelle: crate::store::sanitize_dispatch_value(parcelle_name)
+                .map(str::to_string),
+            ..EffectiveConfig::default()
+        };
         let repo_name = resolve_repo_name(cwd, main_repo_root);
         let inferred_parcelle = if parcelle_name.is_none() {
             expand_ctx.and_then(|ctx| infer_local_parcelle_name(main_repo_root.unwrap_or(cwd), ctx))
