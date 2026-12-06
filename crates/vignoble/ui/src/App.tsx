@@ -31,6 +31,7 @@ import {
   updateRunTitle,
   updateTaskLabels,
 } from "./api";
+import { ParcellePicker } from "./ParcellePicker";
 import type {
   AppStateResponse,
   ParcelleEntry,
@@ -2058,28 +2059,11 @@ export function App(): React.ReactElement {
               </span>
               {parcelles.length > 0 ? (
                 <div className="parcelle-selector-group">
-                  <select
-                    className="parcelle-select"
-                    aria-label="Select parcelle"
-                    value={selectedParcelleId ?? ""}
-                    onChange={(e) => handleSelectParcelle(e.target.value)}
-                  >
-                    {parcelles.map((p) => {
-                      const prefix = p.is_current
-                        ? "📍 "
-                        : p.is_remote
-                        ? "🌐 "
-                        : "🌿 ";
-                      const suffix = p.host ? ` (${p.host})` : "";
-                      return (
-                        <option key={p.id} value={p.id}>
-                          {prefix}
-                          {p.name}
-                          {suffix}
-                        </option>
-                      );
-                    })}
-                  </select>
+                  <ParcellePicker
+                    parcelles={parcelles}
+                    selectedParcelleId={selectedParcelleId}
+                    onSelectParcelle={handleSelectParcelle}
+                  />
                   {activeParcelle?.is_current && !activeParcelle.planted && (
                     <span className="plant-parcelle-wrapper">
                       <button
