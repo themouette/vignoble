@@ -305,6 +305,56 @@ impl RunTurn {
     }
 }
 
+pub(crate) fn sanitize_dispatch_value(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+fn sanitize_turn_env_value(raw: Option<&str>) -> Option<String> {
+    sanitize_dispatch_value(raw).map(str::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnLocation {
+    pub parcelle: Option<String>,
+    pub host_key: Option<String>,
+    pub repo_key: Option<String>,
+}
+
+impl TurnLocation {
+    pub fn from_env_and_repo_with(
+        parcelle_env: Option<&str>,
+        host_key_env: Option<&str>,
+        fallback_parcelle: Option<&str>,
+        git: &git_core::GitRunner,
+        repo_root: &Path,
+    ) -> Self {
+        let parcelle = sanitize_turn_env_value(parcelle_env)
+            .or_else(|| sanitize_turn_env_value(fallback_parcelle));
+        let host_key = sanitize_turn_env_value(host_key_env)
+            .or_else(|| Some(cli_core::parcelle::LOCAL_HOST_KEY.to_string()));
+        let repo_key =
+            Some(cli_core::repo_url::resolve_origin_repo_key(git, repo_root).to_string());
+        Self {
+            parcelle,
+            host_key,
+            repo_key,
+        }
+    }
+
+    pub fn from_context(ctx: &crate::commands::ExecutionContext) -> Self {
+        let parcelle_env = std::env::var("VIGNOBLE_PARCELLE").ok();
+        let host_key_env = std::env::var("VIGNOBLE_HOST_KEY").ok();
+        Self::from_env_and_repo_with(
+            parcelle_env.as_deref(),
+            host_key_env.as_deref(),
+            ctx.config.active_parcelle.as_deref(),
+            &ctx.git,
+            &ctx.main_repo_root,
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunReceipt {
     pub schema_version: u32,
@@ -1821,6 +1871,56 @@ mod tests {
         assert_eq!(
             normalize_title(Some("  Custom title  ")),
             Some("Custom title".to_string())
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-local-repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git = git_core::GitRunner::new(&repo_dir, false);
+        git.git(&["init", "-b", "main"]).unwrap();
+
+        let fallback_loc = TurnLocation::from_env_and_repo_with(None, None, None, &git, &repo_dir);
+        assert_eq!(
+            fallback_loc,
+            TurnLocation {
+                parcelle: None,
+                host_key: Some("local".to_string()),
+                repo_key: Some("my-local-repo".to_string()),
+            }
+        );
+
+        git.git(&["remote", "add", "origin", "git@github.com:owner/repo.git"])
+            .unwrap();
+        let remote_loc = TurnLocation::from_env_and_repo_with(
+            Some("  devbox/web-ui  "),
+            Some("  devbox  "),
+            Some("ignored-fallback"),
+            &git,
+            &repo_dir,
+        );
+        assert_eq!(
+            remote_loc,
+            TurnLocation {
+                parcelle: Some("devbox/web-ui".to_string()),
+                host_key: Some("devbox".to_string()),
+                repo_key: Some("github.com/owner/repo".to_string()),
+            }
+        );
+
+        let sanitized_loc = TurnLocation::from_env_and_repo_with(
+            Some("bad\nparcelle"),
+            Some("   "),
+            Some("work/web-ui"),
+            &git,
+            &repo_dir,
+        );
+        assert_eq!(
+            sanitized_loc,
+            TurnLocation {
+                parcelle: Some("work/web-ui".to_string()),
+                host_key: Some("local".to_string()),
+                repo_key: Some("github.com/owner/repo".to_string()),
+            }
         );
     }
 
