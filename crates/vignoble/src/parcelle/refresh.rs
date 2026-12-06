@@ -6,14 +6,17 @@ use cli_core::{
         writable_parcelles_toml_path, ParcelleConfig, RepoKey,
     },
     repo_url::normalize_repo_url,
-    ssh::{quote_remote_target_dir, HostConcurrencyLimiter, SshCommandBuilder, SshMode},
+    ssh::{
+        quote_remote_target_dir, spawn_with_etxtbsy_retry, HostConcurrencyLimiter,
+        SshCommandBuilder, SshMode,
+    },
 };
 use git_core::GitRunner;
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -76,25 +79,6 @@ pub fn build_remote_origin_probe_command(remote_path: &str) -> String {
     format!(
         "target_dir={quoted}; cd \"$target_dir\" 2>/dev/null && git rev-parse --git-dir >/dev/null 2>&1 && {{ git remote get-url origin 2>/dev/null || true; }}"
     )
-}
-
-fn is_executable_file_busy(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
-}
-
-fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<Child> {
-    let mut attempts = 0;
-    loop {
-        match cmd.spawn() {
-            Ok(child) => return Ok(child),
-            // Retry when a concurrent test thread briefly holds a write descriptor across fork().
-            Err(err) if is_executable_file_busy(&err) && attempts < 10 => {
-                attempts += 1;
-                thread::sleep(Duration::from_millis(5 * attempts));
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 fn run_ssh_probe_bounded(
@@ -392,6 +376,7 @@ mod tests {
     #[test]
     fn test_refresh_repo_keys_bounded_non_fatal_no_fallback_and_force_overwrite() {
         use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
 
         let tmp = tempdir().unwrap();
         let home = tmp.path().join("home");
