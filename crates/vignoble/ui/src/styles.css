@@ -667,6 +667,19 @@ pre {
   white-space: nowrap;
 }
 
+.host-panel-result {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: #86efac;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-update-btn {
+  margin-left: auto;
+}
+
 .sidebar-Search {
   padding: 12px;
   border-bottom: 1px solid var(--border-subtle);

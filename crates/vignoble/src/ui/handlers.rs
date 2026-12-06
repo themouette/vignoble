@@ -16,6 +16,8 @@ use cli_core::{
         writable_parcelles_toml_path, ParcelleConfig,
     },
     repo_url::normalize_repo_url,
+    ssh::{format_ssh_auth_required, SshError},
+    update::UpdateArgs,
     version::API_VERSION,
 };
 use git_core::GitRunner;
@@ -40,7 +42,11 @@ use saisonnier::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::ffi::OsStr;
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Debug, Deserialize, Default)]
 struct PlantParcelleRequest {
@@ -285,6 +291,104 @@ fn handle_plant_current_parcelle(req: &HttpRequest, state: &ServerState) -> Resu
     }))
 }
 
+struct HostUpdateGuard {
+    updating_hosts: Arc<Mutex<HashSet<String>>>,
+    host_key: String,
+}
+
+impl HostUpdateGuard {
+    fn acquire(updating_hosts: &Arc<Mutex<HashSet<String>>>, host_key: &str) -> Result<Self> {
+        let mut active = updating_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !active.insert(host_key.to_string()) {
+            bail!("An update for host '{}' is already in progress.", host_key);
+        }
+        Ok(Self {
+            updating_hosts: Arc::clone(updating_hosts),
+            host_key: host_key.to_string(),
+        })
+    }
+}
+
+impl Drop for HostUpdateGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .updating_hosts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.host_key);
+    }
+}
+
+fn handle_update_host(raw_host_key: &str, state: &ServerState) -> Result<Value> {
+    let requested_host = raw_host_key.trim();
+    if requested_host.is_empty() {
+        bail!("Invalid host key: value cannot be empty.");
+    }
+    if requested_host == "local" {
+        bail!("Unknown remote host 'local': run 'vignoble update' locally.");
+    }
+
+    let expand_ctx = state
+        .path_expand_context()
+        .map_err(|_| anyhow::anyhow!("Could not load registered hosts"))?;
+    let registered = load_registered_parcelles(&expand_ctx)
+        .map_err(|_| anyhow::anyhow!("Could not load registered hosts"))?;
+    let targets = crate::collect_unique_remote_hosts(&registered);
+    let Some(target) = targets.iter().find(|t| t.host_key == requested_host) else {
+        bail!("Unknown host '{}'.", requested_host);
+    };
+
+    let _guard = HostUpdateGuard::acquire(&state.updating_hosts, &target.host_key)?;
+    let update_args = UpdateArgs {
+        yes: true,
+        ..Default::default()
+    };
+    let output = match crate::update_remote_host_with_ssh(
+        target,
+        &update_args,
+        state.ssh_program.as_deref(),
+        state.ssh_control_dir.as_deref(),
+    ) {
+        Ok(out) => out,
+        Err(SshError::AuthRequired { .. }) => {
+            let first_parcelle = target
+                .parcelles
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&target.host_key);
+            bail!("{}", format_ssh_auth_required(first_parcelle));
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let stdout = output.stdout_lossy().trim().to_string();
+    let stderr = output.stderr_lossy().trim().to_string();
+    let detail = if !stdout.is_empty() {
+        stdout.lines().last().unwrap_or(&stdout).trim().to_string()
+    } else if !stderr.is_empty() {
+        stderr.lines().last().unwrap_or(&stderr).trim().to_string()
+    } else {
+        String::new()
+    };
+    let message = if detail.is_empty() {
+        format!("Updated host '{}'", target.host_key)
+    } else {
+        format!("Updated host '{}': {}", target.host_key, detail)
+    };
+
+    Ok(json!({
+        "ok": true,
+        "host_key": target.host_key,
+        "host": target.host,
+        "parcelles": target.parcelles,
+        "version": crate::VERSION,
+        "output": stdout,
+        "message": message,
+    }))
+}
+
 pub(super) fn dispatch_api(
     req: &HttpRequest,
     api_segments: &[&str],
@@ -295,6 +399,7 @@ pub(super) fn dispatch_api(
             return Ok(serde_json::to_value(collect_parcelles_response(state)?)?)
         }
         ("POST", ["parcelles", "plant"]) => return handle_plant_current_parcelle(req, state),
+        ("POST", ["hosts", host_key, "update"]) => return handle_update_host(host_key, state),
         _ => {}
     }
 
