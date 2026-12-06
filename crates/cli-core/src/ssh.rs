@@ -1,7 +1,7 @@
 use crate::parcelle::validate_ssh_host;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{
@@ -517,6 +517,37 @@ impl SshCommandBuilder {
         cmd.args(args);
         Ok(cmd)
     }
+
+    /// Build the OpenSSH arguments that check if a ControlMaster socket is live.
+    pub fn build_control_check_args(&self) -> Result<Vec<String>> {
+        validate_ssh_host(&self.host).map_err(|e| SshError::InvalidHost(e.to_string()))?;
+
+        let control_path = match &self.control_dir {
+            Some(dir) => dir.join("%C"),
+            None => ssh_control_path()?,
+        };
+
+        Ok(vec![
+            "-O".to_string(),
+            "check".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={}", control_path.display()),
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            self.host.clone(),
+        ])
+    }
+
+    /// Build the OpenSSH command that checks if a ControlMaster socket is live.
+    pub fn build_control_check_command(&self) -> Result<Command> {
+        let args = self.build_control_check_args()?;
+        let mut cmd = match &self.ssh_program {
+            Some(prog) => Command::new(prog),
+            None => Command::new("ssh"),
+        };
+        cmd.args(args);
+        Ok(cmd)
+    }
 }
 
 type HostSlot = Arc<(Mutex<usize>, Condvar)>;
@@ -693,6 +724,94 @@ pub fn run_ssh_background_with_builder(
         stdout: output.stdout,
         stderr: output.stderr,
     })
+}
+
+/// Return true when an OpenSSH ControlMaster socket for the builder host responds before the timeout.
+pub fn ssh_control_master_live(builder: &SshCommandBuilder, timeout: Duration) -> bool {
+    if timeout.is_zero() {
+        return false;
+    }
+    let Ok(mut cmd) = builder.build_control_check_command() else {
+        return false;
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let Ok(mut child) = spawn_with_etxtbsy_retry(&mut cmd) else {
+        return false;
+    };
+
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep((deadline - now).min(POLL_SLICE));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Run a non-interactive SSH command and kill the child process if the timeout expires.
+pub fn run_ssh_bounded(builder: &SshCommandBuilder, timeout: Duration) -> Option<SshOutput> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let mut cmd = builder.build_command().ok()?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd).ok()?;
+
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                let mut stderr = Vec::new();
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_end(&mut stderr);
+                }
+                return Some(SshOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep((deadline - now).min(POLL_SLICE));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// Run an interactive or relay SSH command that inherits stdout and stderr.
@@ -880,6 +999,26 @@ mod tests {
         let invalid = SshCommandBuilder::new("-oProxyCommand=evil", "true").build_args();
         assert!(matches!(invalid, Err(SshError::InvalidHost(_))));
 
+        let check_args = SshCommandBuilder::new("user@devbox", "vignoble api")
+            .control_dir(&control_dir)
+            .build_control_check_args()
+            .unwrap();
+        assert_eq!(
+            check_args,
+            vec![
+                "-O",
+                "check",
+                "-o",
+                "ControlPath=/tmp/vignoble-ssh-501/%C",
+                "-o",
+                "BatchMode=yes",
+                "user@devbox",
+            ]
+        );
+        let invalid_check =
+            SshCommandBuilder::new("-oProxyCommand=evil", "true").build_control_check_args();
+        assert!(matches!(invalid_check, Err(SshError::InvalidHost(_))));
+
         assert_eq!(quote_remote_target_dir("~"), "\"$HOME\"");
         assert_eq!(
             quote_remote_target_dir("~/projects/web ui"),
@@ -914,6 +1053,76 @@ mod tests {
             let tmux_term_out = tmp.path().join("tmux-term.txt");
             let tmux_args_out = tmp.path().join("tmux-args.txt");
             let supported_file = tmp.path().join("supported-terms.txt");
+
+            let check_mode_file = tmp.path().join("check-mode.txt");
+            let bounded_pid_file = tmp.path().join("bounded.pid");
+            let fake_ssh = bin_dir.join("fake-ssh-check");
+            fs::write(
+                &fake_ssh,
+                format!(
+                    concat!(
+                        "#!/bin/sh\n",
+                        "mode=$(cat '{}' 2>/dev/null || echo 'closed')\n",
+                        "case \"$*\" in\n",
+                        "  *\"-O check\"*)\n",
+                        "    if [ \"$mode\" = \"live\" ]; then exit 0; fi\n",
+                        "    exit 255\n",
+                        "    ;;\n",
+                        "  *hang*)\n",
+                        "    printf '%s\\n' \"$$\" > '{}'\n",
+                        "    exec sleep 2\n",
+                        "    ;;\n",
+                        "  *)\n",
+                        "    printf 'bounded-out'\n",
+                        "    printf 'bounded-err' >&2\n",
+                        "    exit 0\n",
+                        "    ;;\n",
+                        "esac\n"
+                    ),
+                    check_mode_file.display(),
+                    bounded_pid_file.display()
+                ),
+            )
+            .unwrap();
+            let mut ssh_perms = fs::metadata(&fake_ssh).unwrap().permissions();
+            ssh_perms.set_mode(0o755);
+            fs::set_permissions(&fake_ssh, ssh_perms).unwrap();
+
+            let check_builder = SshCommandBuilder::new("user@devbox", "fast-cmd")
+                .control_dir(tmp.path())
+                .ssh_program(&fake_ssh)
+                .mode(SshMode::Background);
+            fs::write(&check_mode_file, "closed").unwrap();
+            assert!(!ssh_control_master_live(
+                &check_builder,
+                Duration::from_millis(200)
+            ));
+            fs::write(&check_mode_file, "live").unwrap();
+            assert!(ssh_control_master_live(
+                &check_builder,
+                Duration::from_millis(200)
+            ));
+            assert!(!ssh_control_master_live(&check_builder, Duration::ZERO));
+
+            let bounded_out = run_ssh_bounded(&check_builder, Duration::from_millis(200)).unwrap();
+            assert!(bounded_out.status.success());
+            assert_eq!(bounded_out.stdout_lossy(), "bounded-out");
+            assert_eq!(bounded_out.stderr_lossy(), "bounded-err");
+            assert!(run_ssh_bounded(&check_builder, Duration::ZERO).is_none());
+
+            let hang_builder = SshCommandBuilder::new("user@devbox", "hang")
+                .control_dir(tmp.path())
+                .ssh_program(&fake_ssh)
+                .mode(SshMode::Background);
+            let hang_start = Instant::now();
+            assert!(run_ssh_bounded(&hang_builder, Duration::from_millis(100)).is_none());
+            assert!(hang_start.elapsed() < Duration::from_millis(500));
+            let pid: u32 = fs::read_to_string(&bounded_pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(!crate::is_pid_alive(pid));
 
             let fake_infocmp = bin_dir.join("infocmp");
             fs::write(
@@ -1086,12 +1295,11 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            assert!(guard1.is_interrupted());
-            assert!(guard2.is_interrupted());
-
             let sleep_start = Instant::now();
             assert!(guard1.sleep(Duration::from_secs(5)));
             assert!(sleep_start.elapsed() < Duration::from_secs(1));
+            assert!(guard1.is_interrupted());
+            assert!(guard2.is_interrupted());
 
             // Dropping guard1 while guard2 is still active keeps the custom SIGINT handler installed.
             drop(guard1);
@@ -1102,6 +1310,7 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
+            assert!(guard3.sleep(Duration::from_secs(1)));
             assert!(guard3.is_interrupted());
 
             let guard4 = SigintGuard::install();
