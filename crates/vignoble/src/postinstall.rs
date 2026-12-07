@@ -571,7 +571,7 @@ mod tests {
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
                    *'/srv/down'*) exit 255 ;;\n\
-                   *'/srv/slow'*) sleep 5; exit 0 ;;\n\
+                   *'/srv/slow'*) exec sleep 5 ;;\n\
                  esac\n\
                  exit 1\n",
             )
@@ -579,6 +579,8 @@ mod tests {
             let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&fake_ssh, perms).unwrap();
+            // macOS Endpoint Security scans a new script on first execution and exceeds the 100ms timeout.
+            let _ = Command::new(&fake_ssh).status();
 
             let parcelles_path = default_parcelles_toml_path(&ctx);
             upsert_parcelle_in_toml_file(

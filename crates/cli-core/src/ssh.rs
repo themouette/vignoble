@@ -643,9 +643,17 @@ fn is_executable_file_busy(err: &std::io::Error) -> bool {
 
 /// Spawn `cmd`, retrying briefly when `ETXTBSY` (`ExecutableFileBusy`) occurs in concurrent tests.
 pub fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    // Lock pipe creation and process spawn so a concurrent fork on macOS
+    // does not inherit a pipe write descriptor before FD_CLOEXEC applies.
+    static SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let lock = SPAWN_LOCK.get_or_init(|| Mutex::new(()));
     let mut attempts = 0;
     loop {
-        match cmd.spawn() {
+        let res = {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+        };
+        match res {
             Ok(child) => return Ok(child),
             // On Linux, a concurrent thread that calls fork() while a test writes a fake ssh script
             // briefly inherits the open write descriptor until execve() closes O_CLOEXEC.

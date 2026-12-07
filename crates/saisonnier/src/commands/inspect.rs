@@ -509,7 +509,8 @@ mod tests {
             &config,
             Some(blocked_reason.as_str()),
         );
-        assert!(blocked_rendered.contains(
+        let blocked_plain = console::strip_ansi_codes(&blocked_rendered);
+        assert!(blocked_plain.contains(
             "  Blocked:     branch 'main' is checked out in worktree 'my-repo' (main worktree)"
         ));
         let blocked_json = serde_json::to_value(InspectOutput::Queued {
@@ -557,21 +558,22 @@ mod tests {
 
         let turns = receipt.effective_turns();
         let turns_rendered = format_run_turns_section(&turns, 100);
-        assert!(turns_rendered.contains("Turns (2):"));
-        assert!(turns_rendered.contains("#1"));
-        assert!(turns_rendered.contains("20261204-0100-run1"));
-        assert!(turns_rendered.contains("[run]"));
-        assert!(turns_rendered.contains("1111111..2222222"));
-        assert!(turns_rendered.contains("15s  \"Implement initial feature\""));
-        assert!(turns_rendered.contains("#2"));
-        assert!(turns_rendered.contains("20261204-0101-turn2"));
-        assert!(turns_rendered.contains("[send]"));
-        assert!(turns_rendered.contains("merlot"));
-        assert!(turns_rendered.contains("2222222..3333333"));
-        assert!(turns_rendered.contains("45s  \"Address code review feedback\""));
-        assert!(!turns_rendered.contains("host:"));
-        assert!(!turns_rendered.contains("repo:"));
-        assert!(!turns_rendered.contains("parcelle:"));
+        let turns_plain = console::strip_ansi_codes(&turns_rendered);
+        assert!(turns_plain.contains("Turns (2):"));
+        assert!(turns_plain.contains("#1"));
+        assert!(turns_plain.contains("20261204-0100-run1"));
+        assert!(turns_plain.contains("[run]"));
+        assert!(turns_plain.contains("1111111..2222222"));
+        assert!(turns_plain.contains("15s  \"Implement initial feature\""));
+        assert!(turns_plain.contains("#2"));
+        assert!(turns_plain.contains("20261204-0101-turn2"));
+        assert!(turns_plain.contains("[send]"));
+        assert!(turns_plain.contains("merlot"));
+        assert!(turns_plain.contains("2222222..3333333"));
+        assert!(turns_plain.contains("45s  \"Address code review feedback\""));
+        assert!(!turns_plain.contains("host:"));
+        assert!(!turns_plain.contains("repo:"));
+        assert!(!turns_plain.contains("parcelle:"));
 
         receipt.turns[0].host_key = Some("local".to_string());
         receipt.turns[0].repo_key = Some("github.com/owner/web-ui".to_string());
@@ -580,9 +582,10 @@ mod tests {
         receipt.turns[1].repo_key = Some("github.com/owner/web-ui".to_string());
         let turns = receipt.effective_turns();
         let located_rendered = format_run_turns_section(&turns, 100);
-        assert!(located_rendered
+        let located_plain = console::strip_ansi_codes(&located_rendered);
+        assert!(located_plain
             .contains("[host:local repo:github.com/owner/web-ui]  \"Implement initial feature\""));
-        assert!(located_rendered.contains(
+        assert!(located_plain.contains(
             "[host:devbox repo:github.com/owner/web-ui parcelle:devbox/web-ui]  \"Address code review feedback\""
         ));
 

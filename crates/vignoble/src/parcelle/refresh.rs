@@ -503,8 +503,7 @@ mod tests {
                      exit 255\n\
                      ;;\n\
                    *'/srv/slow'*)\n\
-                     sleep 5\n\
-                     exit 0\n\
+                     exec sleep 5\n\
                      ;;\n\
                    *'/srv/preset-config'*)\n\
                      printf 'git@github.com:probed/preset-config.git\\n'\n\
@@ -519,6 +518,9 @@ mod tests {
         let mut perms = fs::metadata(&fake_ssh).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake_ssh, perms).unwrap();
+        // macOS Endpoint Security scans a new script on first execution and exceeds the 150ms timeout.
+        let _ = Command::new(&fake_ssh).status();
+        let _ = fs::remove_file(&ssh_log);
 
         let mut registered = load_registered_parcelles(&ctx).unwrap();
         // Inject a parcelle with an unsafe host token to verify validation rejects it before SSH.
@@ -531,7 +533,7 @@ mod tests {
         let summary = refresh_repo_keys_with_ssh(
             &registered,
             false,
-            Duration::from_millis(150),
+            Duration::from_millis(400),
             &ctx,
             Some(&fake_ssh),
             Some(tmp.path()),

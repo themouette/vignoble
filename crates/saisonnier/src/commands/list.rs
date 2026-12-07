@@ -703,8 +703,9 @@ mod tests {
         assert_eq!(standalone, vec![&ready_task]);
 
         let r1_rendered = format_recent_run_lines(&recent[0], 100);
-        assert!(r1_rendered.contains("(2 turns)"));
-        assert!(r1_rendered.contains(
+        let r1_plain = console::strip_ansi_codes(&r1_rendered);
+        assert!(r1_plain.contains("(2 turns)"));
+        assert!(r1_plain.contains(
             "    ↳ • 20261204-0010-followup1  queued follow-up  \"Add follow-up tests\""
         ));
 
