@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `saisonnier` / `vignoble`: Add live in-place `--watch` (`-w`) and `--watch-interval <secs>` (default 10s, minimum 1s; implies `--watch`) refreshing in the alternate screen buffer (restoring the main screen and printing the final unclamped frame on `Ctrl+C`, with remote SSH TTY allocation on `saisonnier -P <parcelle> --watch`), add compact `--short` (`-s`) priority-ordered summaries with terminal-safe middle-ellipsized previews (`"head…tail"`), add `--status <status[,status...]>` (`running`, `working`, `blocked`, `waiting`, `paused`, `completed`, `no_changes` / `no-changes`, `dirty`, `failed`, `crashed`, `cancelled` / `canceled`, `queued`, `ready`, `held` / `hold`, `needs_fix` / `needs-fix` / `error`), `--attention` (`--needs-attention`), and `--unread` (`-u`) filtering applied before `--limit` truncation (retaining parent runs for actionable attached follow-ups), project `recent` runs and task/run metadata into `vignoble list` with `-f` / `--filter`, `-n` / `--limit <N>` (default 20), and `-a` / `--all`, and update Bash, Zsh, and Fish tab completions.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

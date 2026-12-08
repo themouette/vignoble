@@ -26,6 +26,9 @@ saisonnier resume             # 4. Attach to the session (or run `vignoble ui` t
 ```bash
 # Show queued tasks, active workers, and recent multi-turn sessions (with turn counts and attached follow-ups)
 saisonnier
+saisonnier -s
+saisonnier --watch --short
+saisonnier --watch --watch-interval 5
 
 # Start an interactive session in tmux and attach immediately (prompt is optional; pass -c / --continue-from to reopen a prior session in place on the same branch, or combine -c with -b <new-branch> to fork a new session)
 saisonnier run "Add unit tests for token refresh"
@@ -68,8 +71,12 @@ saisonnier edit <task-id> --unhold
 saisonnier label <cep|branch|task-or-run-id> +feature:ui,api -old
 saisonnier label -f feature:auth +stage:review -wip
 
-# Filter queued tasks, active workers, and recent runs by label or hold state
-# (repeated -f flags combine with AND; comma-separated values -f key:v1,v2 match any with OR)
+# Filter queued tasks, active workers, and recent runs by attention, unread state, status, label, or hold state
+# (filters are applied before --limit truncation; repeated -f flags combine with AND; comma-separated -f key:v1,v2 and --status values match any with OR)
+saisonnier --attention
+saisonnier --unread
+saisonnier --status blocked,waiting,needs-fix
+saisonnier --status failed,dirty,crashed -n 10
 saisonnier -f feature:auth,ui -f -env:prod
 saisonnier list -f feature:auth,ui -f -env:prod
 saisonnier list --held

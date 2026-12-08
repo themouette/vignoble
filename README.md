@@ -75,7 +75,10 @@ sarment rm feat/a feat/b      # Delete one or more local branches (skips branche
 
 ```bash
 # Task & Queue Management
-saisonnier [-f <filter>]                      # Show queued tasks, active workers, and recent multi-turn sessions (with attached follow-ups)
+saisonnier [-s] [-w] [--attention] [-u] [--status <status>] [-f <filter>] # Show queued tasks, active workers, and recent multi-turn sessions (with attached follow-ups)
+saisonnier -s -w                              # Live-watch a compact priority-ordered summary in-place (--watch-interval <secs>, default 10s)
+saisonnier --attention                        # Show only items needing user input or action (alias: --needs-attention; -u / --unread for unread runs)
+saisonnier --status blocked,waiting,needs-fix # Filter by status (running, working, blocked, waiting, paused, completed, no_changes, dirty, failed, crashed, cancelled, queued, ready, held, needs_fix)
 saisonnier run [-c <target>] ["Add token refresh tests"] # Start an interactive worker or continue a session in place (-c -b <new-branch> to fork)
 saisonnier enqueue "Add token refresh tests"  # Queue an autonomous task and drain onto a free cep
 saisonnier enqueue -c <target> "Address review" # Continue an existing session in place on its branch (or pass -b <new-branch> to fork)
@@ -104,6 +107,9 @@ saisonnier enqueue -P devbox "Fix bug"        # Target another local or remote p
 
 ```bash
 vignoble                                            # List ceps and worker status across current, local, and remote parcelles (version/drift shown once per host, fallback repo keys marked '(derived from directory name)')
+vignoble -s -w                                      # Live-watch a compact per-parcelle summary in-place (--short / -s, --watch / -w, --watch-interval <secs>)
+vignoble --attention                                # Show only parcelles and items needing user input or action (-u / --unread for unread finished runs)
+vignoble --status blocked,waiting,needs-fix -f feature:auth # Filter active runs, queued tasks, and recent runs across parcelles by status and label (-n / --limit <N>, -a / --all)
 vignoble list --by host                             # Group parcelles by host key (shows merged SSH host strings and host version/drift once per host; surfaces host_alias collisions)
 vignoble list --by repo                             # Group parcelles by repository key ('<host>/<owner>/<name>' or directory-name fallback)
 vignoble list --host devbox                         # Static filter by host key before SSH collection (never contacts filtered-out hosts)
