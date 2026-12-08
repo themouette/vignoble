@@ -17,6 +17,7 @@ use cli_core::{
     version::API_VERSION,
 };
 use git_core::GitRunner;
+pub use saisonnier::commands::list::StatusFilter;
 use saisonnier::{
     commands::ExecutionContext as SaisonnierContext,
     store::{Labels, RunStatus},
@@ -36,7 +37,7 @@ pub enum ListGroupBy {
     Repo,
 }
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 pub struct ListArgs {
     /// Optional parcelle filter (name, short name, local path, or '[user@]host:path')
     pub parcelle: Option<String>,
@@ -56,6 +57,105 @@ pub struct ListArgs {
     /// Output machine-readable JSON
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Continuously refresh the output in-place until Ctrl+C
+    #[arg(short = 'w', long = "watch", conflicts_with = "json")]
+    pub watch: bool,
+
+    /// Refresh interval in seconds for --watch (default: 10, implies --watch)
+    #[arg(
+        long = "watch-interval",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with = "json"
+    )]
+    pub watch_interval: Option<u64>,
+
+    /// Filter displayed items by status (comma-separated or repeated)
+    #[arg(
+        long = "status",
+        value_name = "STATUS",
+        value_delimiter = ',',
+        ignore_case = true
+    )]
+    pub status: Vec<StatusFilter>,
+
+    /// Show only items that need user attention or action
+    #[arg(long = "attention", visible_alias = "needs-attention")]
+    pub attention: bool,
+
+    /// Show only finished runs marked unread
+    #[arg(short = 'u', long = "unread")]
+    pub unread: bool,
+
+    /// Compact summary view
+    #[arg(short = 's', long = "short", conflicts_with = "json")]
+    pub short: bool,
+
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
+
+    /// Maximum number of recent runs to display per parcelle
+    #[arg(short = 'n', long = "limit", default_value_t = 20)]
+    pub limit: usize,
+
+    /// Show all recent runs per parcelle (ignores --limit)
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+}
+
+impl Default for ListArgs {
+    fn default() -> Self {
+        Self {
+            parcelle: None,
+            by: None,
+            host: None,
+            repo: None,
+            json: false,
+            watch: false,
+            watch_interval: None,
+            status: Vec::new(),
+            attention: false,
+            unread: false,
+            short: false,
+            filter: Vec::new(),
+            limit: 20,
+            all: false,
+        }
+    }
+}
+
+impl ListArgs {
+    pub fn is_watching(&self) -> bool {
+        self.watch || self.watch_interval.is_some()
+    }
+
+    pub fn effective_watch_interval_secs(&self) -> u64 {
+        self.watch_interval.unwrap_or(10).max(1)
+    }
+
+    pub fn has_item_filters(&self) -> bool {
+        !self.status.is_empty() || self.attention || self.unread || !self.filter.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.json && self.watch {
+            anyhow::bail!("'--watch' cannot be used with '--json'");
+        }
+        if self.json && self.watch_interval.is_some() {
+            anyhow::bail!("'--watch-interval' cannot be used with '--json'");
+        }
+        if self.json && self.short {
+            anyhow::bail!("'--short' cannot be used with '--json'");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

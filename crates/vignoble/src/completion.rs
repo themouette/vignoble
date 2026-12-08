@@ -461,8 +461,9 @@ _vignoble_try_complete_parcelles() {
                     out.push_str(&rewritten);
                     out.push('\n');
                 } else {
-                    let rewritten =
-                        line.replace(":PARCELLE:_default", ":PARCELLE:_vignoble_complete_parcelles");
+                    let rewritten = line
+                        .replace(":PARCELLE:_default", ":PARCELLE:_vignoble_complete_parcelles")
+                        .replace(":FILTER:_default", ":FILTER:_saisonnier_complete_labels");
                     out.push_str(&rewritten);
                     out.push('\n');
                 }

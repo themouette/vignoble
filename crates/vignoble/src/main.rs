@@ -360,6 +360,56 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Continuously refresh the list output in-place until Ctrl+C
+    #[arg(short = 'w', long = "watch")]
+    pub watch: bool,
+
+    /// Refresh interval in seconds for --watch (default: 10, implies --watch)
+    #[arg(
+        long = "watch-interval",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub watch_interval: Option<u64>,
+
+    /// Filter displayed items by status (comma-separated or repeated)
+    #[arg(
+        long = "status",
+        value_name = "STATUS",
+        value_delimiter = ',',
+        ignore_case = true
+    )]
+    pub status: Vec<list::StatusFilter>,
+
+    /// Show only items that need user attention or action
+    #[arg(long = "attention", visible_alias = "needs-attention")]
+    pub attention: bool,
+
+    /// Show only finished runs marked unread
+    #[arg(short = 'u', long = "unread")]
+    pub unread: bool,
+
+    /// Compact summary view
+    #[arg(short = 's', long = "short")]
+    pub short: bool,
+
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
+
+    /// Maximum number of recent runs to display per parcelle
+    #[arg(short = 'n', long = "limit", value_name = "LIMIT")]
+    pub limit: Option<usize>,
+
+    /// Show all recent runs per parcelle (ignores --limit)
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+
     /// Turn on debug output
     #[arg(long = "debug", env = "VIGNOBLE_DEBUG", global = true)]
     pub debug: bool,
@@ -465,12 +515,133 @@ fn main() {
     exit_on_cli_result(run(cli), debug);
 }
 
+impl Commands {
+    fn subcommand_display_name(&self) -> String {
+        match self {
+            Commands::List(_) => "list".to_string(),
+            Commands::Plant(_) => "plant".to_string(),
+            Commands::Uproot(_) => "uproot".to_string(),
+            Commands::Visit(_) => "visit".to_string(),
+            Commands::Update(_) => "update".to_string(),
+            Commands::Postinstall(_) => "postinstall".to_string(),
+            Commands::ShellInit { .. } => "shell-init".to_string(),
+            Commands::Plugin { .. } => "plugin".to_string(),
+            Commands::Ui(_) => "ui".to_string(),
+            Commands::AgentState { .. } => "agent-state".to_string(),
+            Commands::Api(_) => "api".to_string(),
+            Commands::External(args) => args
+                .first()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "external".to_string()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_top_level_list_flags(
+        &mut self,
+        watch: bool,
+        watch_interval: Option<u64>,
+        mut status: Vec<list::StatusFilter>,
+        attention: bool,
+        unread: bool,
+        short: bool,
+        mut filter: Vec<String>,
+        limit: Option<usize>,
+        all: bool,
+    ) -> Result<()> {
+        let first_used_flag = if watch {
+            Some("--watch")
+        } else if watch_interval.is_some() {
+            Some("--watch-interval")
+        } else if !status.is_empty() {
+            Some("--status")
+        } else if attention {
+            Some("--attention")
+        } else if unread {
+            Some("--unread")
+        } else if short {
+            Some("--short")
+        } else if !filter.is_empty() {
+            Some("--filter")
+        } else if limit.is_some() {
+            Some("--limit")
+        } else if all {
+            Some("--all")
+        } else {
+            None
+        };
+        let Some(flag_name) = first_used_flag else {
+            if let Commands::List(args) = self {
+                args.validate()?;
+            }
+            return Ok(());
+        };
+        match self {
+            Commands::List(args) => {
+                if watch {
+                    args.watch = true;
+                }
+                if args.watch_interval.is_none() {
+                    args.watch_interval = watch_interval;
+                }
+                if !status.is_empty() {
+                    status.append(&mut args.status);
+                    args.status = status;
+                }
+                if attention {
+                    args.attention = true;
+                }
+                if unread {
+                    args.unread = true;
+                }
+                if short {
+                    args.short = true;
+                }
+                if !filter.is_empty() {
+                    filter.append(&mut args.filter);
+                    args.filter = filter;
+                }
+                if let Some(n) = limit {
+                    args.limit = n;
+                }
+                if all {
+                    args.all = true;
+                }
+                args.validate()?;
+                Ok(())
+            }
+            other => anyhow::bail!(
+                "'{}' cannot be used with 'vignoble {}'",
+                flag_name,
+                other.subcommand_display_name()
+            ),
+        }
+    }
+}
+
+impl Cli {
+    pub fn into_resolved_command(self) -> Result<(bool, Commands)> {
+        let mut command = self
+            .command
+            .unwrap_or_else(|| Commands::List(ListArgs::default()));
+        command.apply_top_level_list_flags(
+            self.watch,
+            self.watch_interval,
+            self.status,
+            self.attention,
+            self.unread,
+            self.short,
+            self.filter,
+            self.limit,
+            self.all,
+        )?;
+        Ok((self.debug, command))
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
-    let debug = cli.debug;
-    match cli
-        .command
-        .unwrap_or_else(|| Commands::List(ListArgs::default()))
-    {
+    let (debug, command) = cli.into_resolved_command()?;
+    match command {
         Commands::List(ref args) => list::execute(args, debug),
         Commands::Plant(ref args) => plant::execute(args, debug),
         Commands::Uproot(ref args) => uproot::execute(args),
