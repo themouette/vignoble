@@ -423,6 +423,272 @@ pub fn middle_ellipsis_preview(text: &str, max_width: usize) -> String {
     format!("{head}…{tail}")
 }
 
+/// Convert Unix epoch seconds to `(year, month, day, hour, minute, second)` in UTC.
+pub fn unix_secs_to_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3_600) as u32;
+    let minute = ((rem % 3_600) / 60) as u32;
+    let second = (rem % 60) as u32;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32, hour, minute, second)
+}
+
+/// Format the `--watch` header line with the refresh interval, sanitized command label, and UTC timestamp.
+pub fn format_watch_header(interval_secs: u64, command_label: &str, unix_secs: u64) -> String {
+    let clean_label = sanitize_single_line_preview(command_label);
+    let (year, month, day, hour, minute, second) = unix_secs_to_ymdhms(unix_secs);
+    let ts = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        year, month, day, hour, minute, second
+    );
+    format!(
+        "{}   {}   {}",
+        color_str(
+            &format!("Every {}s: {}", interval_secs.max(1), clean_label),
+            "bold"
+        ),
+        color_str(&ts, "grey"),
+        color_str("(Ctrl+C to exit)", "grey"),
+    )
+}
+
+/// Resolve terminal height to a safe row count (`24` when `raw_rows` is `0`, clamped to at least `2`).
+pub fn resolve_terminal_rows(raw_rows: u16) -> usize {
+    let rows = if raw_rows == 0 { 24 } else { raw_rows as usize };
+    rows.max(2)
+}
+
+/// Clamp `frame` to fit within `raw_rows` terminal rows and append a dim `… (N more lines)` footer when truncated.
+pub fn clamp_watch_frame(frame: &str, raw_rows: u16) -> Vec<String> {
+    let rows = resolve_terminal_rows(raw_rows);
+    let lines: Vec<&str> = frame.lines().collect();
+    if lines.len() <= rows {
+        return lines.into_iter().map(str::to_string).collect();
+    }
+    let keep = rows - 1;
+    let omitted = lines.len() - keep;
+    let mut clamped: Vec<String> = lines[..keep].iter().map(|l| (*l).to_string()).collect();
+    clamped.push(color_str(&format!("… ({} more lines)", omitted), "grey"));
+    clamped
+}
+
+/// Format clamped watch lines for an in-place alternate-screen repaint without a trailing newline on the final line.
+pub fn format_alt_screen_repaint(clamped_lines: &[String]) -> String {
+    if clamped_lines.is_empty() {
+        return "\x1b[H\x1b[K\x1b[J".to_string();
+    }
+    let mut out = String::from("\x1b[H");
+    for (idx, line) in clamped_lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push_str("\x1b[K");
+    }
+    out.push_str("\x1b[J");
+    out
+}
+
+/// Enter the terminal alternate screen buffer and hide the cursor while active, restoring both on drop.
+pub struct AltScreenGuard {
+    active: bool,
+}
+
+impl AltScreenGuard {
+    pub fn enter() -> io::Result<Self> {
+        Self::enter_if_tty(io::stdout().is_terminal())
+    }
+
+    pub fn enter_if_tty(is_tty: bool) -> io::Result<Self> {
+        let mut stdout = io::stdout();
+        Self::enter_writer(&mut stdout, is_tty)
+    }
+
+    pub fn enter_writer<W: Write>(writer: &mut W, is_tty: bool) -> io::Result<Self> {
+        if is_tty {
+            writer.write_all(b"\x1b[?1049h\x1b[?25l")?;
+            writer.flush()?;
+        }
+        Ok(Self { active: is_tty })
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn leave_writer<W: Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        if self.active {
+            self.active = false;
+            writer.write_all(b"\x1b[?25h\x1b[?1049l")?;
+            writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut stdout = io::stdout();
+            let _ = stdout.write_all(b"\x1b[?25h\x1b[?1049l");
+            let _ = stdout.flush();
+        }
+    }
+}
+
+/// Run a live refresh loop on `stdout` every `interval_secs` seconds until interrupted by `SIGINT`.
+pub fn run_watch_loop<F, E>(
+    interval_secs: u64,
+    command_label: &str,
+    render_frame: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> std::result::Result<String, E>,
+    E: std::fmt::Display,
+{
+    let sigint = crate::ssh::SigintGuard::install();
+    let is_tty = io::stdout().is_terminal();
+    let mut stdout = io::stdout();
+    run_watch_loop_with(
+        &mut stdout,
+        is_tty,
+        || termimad::terminal_size().1,
+        std::time::Duration::from_secs(interval_secs.max(1)),
+        command_label,
+        &sigint,
+        None,
+        render_frame,
+    )
+}
+
+/// Run a watch loop against a custom `Write` sink with explicit TTY, row-size, signal, and tick-count controls.
+#[allow(clippy::too_many_arguments)]
+pub fn run_watch_loop_with<W, R, F, E>(
+    writer: &mut W,
+    is_tty: bool,
+    mut terminal_rows: R,
+    interval: std::time::Duration,
+    command_label: &str,
+    sigint: &crate::ssh::SigintGuard,
+    max_ticks: Option<usize>,
+    mut render_frame: F,
+) -> io::Result<()>
+where
+    W: Write,
+    R: FnMut() -> u16,
+    F: FnMut() -> std::result::Result<String, E>,
+    E: std::fmt::Display,
+{
+    if max_ticks == Some(0) {
+        return Ok(());
+    }
+
+    let mut alt_guard = match AltScreenGuard::enter_writer(writer, is_tty) {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    let interval_secs = interval.as_secs().max(1);
+    let mut ticks = 0usize;
+
+    let final_body = loop {
+        let body = match render_frame() {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                let clean_err = sanitize_single_line_preview(&err.to_string());
+                format!("{}\n", color_str(&format!("Error: {}", clean_err), "red"))
+            }
+        };
+
+        if is_tty {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let header = format_watch_header(interval_secs, command_label, now_secs);
+            let body_trimmed = body.trim_end_matches('\n');
+            let full_frame = if body_trimmed.is_empty() {
+                header
+            } else {
+                format!("{header}\n\n{body_trimmed}")
+            };
+            let clamped = clamp_watch_frame(&full_frame, terminal_rows());
+            let repaint = format_alt_screen_repaint(&clamped);
+            let write_res = writer
+                .write_all(repaint.as_bytes())
+                .and_then(|()| writer.flush());
+            if let Err(err) = write_res {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    let _ = alt_guard.leave_writer(writer);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        } else {
+            let mut write_res = writer.write_all(body.as_bytes());
+            if write_res.is_ok() && !body.is_empty() && !body.ends_with('\n') {
+                write_res = writer.write_all(b"\n");
+            }
+            if write_res.is_ok() {
+                write_res = writer.flush();
+            }
+            if let Err(err) = write_res {
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+
+        ticks += 1;
+        if max_ticks.is_some_and(|max| ticks >= max) {
+            break body;
+        }
+        if sigint.is_interrupted() || sigint.sleep(interval) {
+            break body;
+        }
+    };
+
+    let was_alt_screen = alt_guard.is_active();
+    if let Err(err) = alt_guard.leave_writer(writer) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(err);
+    }
+
+    if was_alt_screen {
+        let mut write_res = writer.write_all(final_body.as_bytes());
+        if write_res.is_ok() && !final_body.is_empty() && !final_body.ends_with('\n') {
+            write_res = writer.write_all(b"\n");
+        }
+        if write_res.is_ok() {
+            write_res = writer.flush();
+        }
+        if let Err(err) = write_res {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+
+    Ok(())
+}
+
 /// Prompt the user with `<question> (yes/no/quit)` on stdout.
 /// Returns `Ok(true)` for yes (or empty input), `Ok(false)` for no, or exits 0 on quit.
 pub fn prompt_yes_no(question: &str) -> io::Result<bool> {
