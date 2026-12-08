@@ -12,10 +12,106 @@ use crate::{
     tmux,
 };
 use anyhow::Result;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[clap(rename_all = "snake_case")]
+pub enum StatusFilter {
+    Running,
+    Working,
+    Blocked,
+    Waiting,
+    Paused,
+    Completed,
+    #[value(name = "no_changes", alias = "no-changes")]
+    NoChanges,
+    Dirty,
+    Failed,
+    Crashed,
+    #[value(name = "cancelled", alias = "canceled")]
+    Cancelled,
+    Queued,
+    Ready,
+    #[value(name = "held", alias = "hold")]
+    Held,
+    #[value(name = "needs_fix", aliases = ["needs-fix", "error"])]
+    NeedsFix,
+}
+
+impl StatusFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Waiting => "waiting",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::NoChanges => "no_changes",
+            Self::Dirty => "dirty",
+            Self::Failed => "failed",
+            Self::Crashed => "crashed",
+            Self::Cancelled => "cancelled",
+            Self::Queued => "queued",
+            Self::Ready => "ready",
+            Self::Held => "held",
+            Self::NeedsFix => "needs_fix",
+        }
+    }
+
+    /// Return true when an active run (`RunStatus::Running`) with `marker` matches this filter.
+    pub fn matches_active(self, marker: Option<&str>) -> bool {
+        let parsed = resolve_active_marker(marker);
+        match self {
+            Self::Running => true,
+            Self::Working => parsed == AgentMarker::Working,
+            Self::Blocked => parsed == AgentMarker::Blocked,
+            Self::Waiting => parsed == AgentMarker::Waiting,
+            _ => false,
+        }
+    }
+
+    /// Return true when a stopped run (`status != RunStatus::Running`) matches this filter.
+    pub fn matches_stopped(self, status: RunStatus) -> bool {
+        matches!(
+            (self, status),
+            (Self::Paused | Self::Held, RunStatus::Paused)
+                | (Self::Completed, RunStatus::Completed)
+                | (Self::NoChanges, RunStatus::NoChanges)
+                | (Self::Dirty, RunStatus::Dirty)
+                | (Self::Failed, RunStatus::Failed)
+                | (Self::Crashed, RunStatus::Crashed)
+                | (Self::Cancelled, RunStatus::Cancelled)
+        )
+    }
+
+    /// Return true when a queued task with `hold` and `last_error` matches this filter.
+    pub fn matches_queued_state(self, hold: bool, last_error: Option<&str>) -> bool {
+        let has_error = last_error.map(str::trim).is_some_and(|s| !s.is_empty());
+        match self {
+            Self::Queued => true,
+            Self::Ready => !hold,
+            Self::Held => hold,
+            Self::NeedsFix => has_error,
+            _ => false,
+        }
+    }
+
+    /// Return true when `task` matches this filter.
+    pub fn matches_queued(self, task: &QueuedTask) -> bool {
+        self.matches_queued_state(task.hold, task.last_error.as_deref())
+    }
+}
+
+fn resolve_active_marker(marker: Option<&str>) -> AgentMarker {
+    match marker.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => AgentMarker::from_raw(raw),
+        None => AgentMarker::Working,
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct ListArgs {
@@ -531,10 +627,7 @@ fn format_commit_state(receipt: &RunReceipt) -> String {
 }
 
 fn marker_attention_priority(marker: Option<&str>) -> u8 {
-    marker
-        .map(AgentMarker::from_raw)
-        .unwrap_or(AgentMarker::Working)
-        .attention_priority()
+    resolve_active_marker(marker).attention_priority()
 }
 
 fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {

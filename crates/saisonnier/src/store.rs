@@ -5,7 +5,7 @@ use cli_core::ui::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -507,6 +507,33 @@ impl RunReceipt {
         self.elapsed_secs(now_unix_secs)
             .map(format_duration)
             .unwrap_or_else(|| "-".to_string())
+    }
+
+    /// Resolve the run title or the first non-empty line of `prompt_file`, sanitized and middle-truncated to `max_width`.
+    pub fn display_title_or_prompt_preview(&self, max_width: usize) -> Option<String> {
+        const MAX_PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
+
+        if let Some(ref title) = self.title {
+            let sanitized = cli_core::ui::sanitize_single_line_preview(title);
+            if !sanitized.is_empty() {
+                return Some(cli_core::ui::middle_ellipsis_preview(&sanitized, max_width));
+            }
+        }
+
+        let file = File::open(&self.prompt_file).ok()?;
+        let mut reader = BufReader::new(file.take(MAX_PROMPT_PREVIEW_BYTES));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).ok()?;
+            if bytes_read == 0 {
+                return None;
+            }
+            let sanitized = cli_core::ui::sanitize_single_line_preview(&line);
+            if !sanitized.is_empty() {
+                return Some(cli_core::ui::middle_ellipsis_preview(&sanitized, max_width));
+            }
+        }
     }
 
     #[cfg(test)]
