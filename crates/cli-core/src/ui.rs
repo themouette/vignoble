@@ -259,6 +259,170 @@ pub fn render_markdown(text: &str) -> String {
     render_markdown_with_style(text, styled, width)
 }
 
+/// Strip ANSI escape codes and control characters, collapse whitespace to single spaces, and remove trailing `"..."`.
+pub fn sanitize_single_line_preview(text: &str) -> String {
+    let stripped = console::strip_ansi_codes(text);
+    let mut normalized = String::with_capacity(stripped.len());
+    let mut pending_space = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+        } else if ch.is_control() {
+            continue;
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(ch);
+        }
+    }
+    let mut out = normalized.as_str();
+    while let Some(without_dots) = out.strip_suffix("...") {
+        out = without_dots.trim_end();
+    }
+    out.to_string()
+}
+
+fn is_cluster_continuation_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'
+            | '\u{200d}'
+            | '\u{20e3}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{1f3fb}'..='\u{1f3ff}'
+            | '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    ) || {
+        let mut buf = [0u8; 4];
+        console::measure_text_width(c.encode_utf8(&mut buf)) == 0
+    }
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+}
+
+fn is_cluster_boundary(s: &str, byte_idx: usize) -> bool {
+    if byte_idx == 0 || byte_idx == s.len() {
+        return s.is_char_boundary(byte_idx);
+    }
+    if !s.is_char_boundary(byte_idx) {
+        return false;
+    }
+    let Some(prev_ch) = s[..byte_idx].chars().next_back() else {
+        return true;
+    };
+    let Some(next_ch) = s[byte_idx..].chars().next() else {
+        return true;
+    };
+    if prev_ch == '\u{200d}' || is_cluster_continuation_char(next_ch) {
+        return false;
+    }
+    if is_regional_indicator(prev_ch) && is_regional_indicator(next_ch) {
+        let preceding_ri_count = s[..byte_idx]
+            .chars()
+            .rev()
+            .take_while(|&c| is_regional_indicator(c))
+            .count();
+        if preceding_ri_count % 2 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_cluster_boundaries(s: &str) -> Vec<usize> {
+    let mut bounds = Vec::with_capacity(s.len() + 1);
+    bounds.push(0);
+    for (idx, _) in s.char_indices().skip(1) {
+        if is_cluster_boundary(s, idx) {
+            bounds.push(idx);
+        }
+    }
+    if bounds.last().copied() != Some(s.len()) {
+        bounds.push(s.len());
+    }
+    bounds
+}
+
+fn clean_head_slice(mut head: &str) -> &str {
+    head = head.trim_end();
+    while let Some(without_dots) = head.strip_suffix("...") {
+        head = without_dots.trim_end();
+    }
+    head
+}
+
+/// Sanitize `text` and middle-truncate it with `'…'` so its terminal display width never exceeds `max_width`.
+pub fn middle_ellipsis_preview(text: &str, max_width: usize) -> String {
+    let s = sanitize_single_line_preview(text);
+    if s.is_empty() || max_width == 0 {
+        return String::new();
+    }
+    let total_width = console::measure_text_width(&s);
+    if total_width <= max_width {
+        return s;
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+
+    let budget = max_width - 1;
+    let head_budget = budget.div_ceil(2);
+    let boundaries = collect_cluster_boundaries(&s);
+
+    let mut head_end = 0;
+    for &end in &boundaries {
+        if console::measure_text_width(&s[..end]) <= head_budget {
+            head_end = end;
+        } else {
+            break;
+        }
+    }
+
+    let head_initial = clean_head_slice(&s[..head_end]);
+    let head_initial_width = console::measure_text_width(head_initial);
+    let tail_budget = budget.saturating_sub(head_initial_width);
+
+    let mut tail_start = s.len();
+    for &start in boundaries.iter().rev() {
+        if start < head_end {
+            break;
+        }
+        if console::measure_text_width(&s[start..]) <= tail_budget {
+            tail_start = start;
+        } else {
+            break;
+        }
+    }
+
+    let tail = s[tail_start..].trim_start();
+    let tail_width = console::measure_text_width(tail);
+    let remaining_for_head = budget.saturating_sub(tail_width);
+
+    for &end in &boundaries {
+        if end > tail_start {
+            break;
+        }
+        if console::measure_text_width(&s[..end]) <= remaining_for_head {
+            head_end = end;
+        } else {
+            break;
+        }
+    }
+
+    let head = clean_head_slice(&s[..head_end]);
+    format!("{head}…{tail}")
+}
+
 /// Prompt the user with `<question> (yes/no/quit)` on stdout.
 /// Returns `Ok(true)` for yes (or empty input), `Ok(false)` for no, or exits 0 on quit.
 pub fn prompt_yes_no(question: &str) -> io::Result<bool> {
