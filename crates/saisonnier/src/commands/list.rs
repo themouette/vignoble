@@ -106,11 +106,43 @@ impl StatusFilter {
     }
 }
 
-fn resolve_active_marker(marker: Option<&str>) -> AgentMarker {
+pub fn resolve_active_marker(marker: Option<&str>) -> AgentMarker {
     match marker.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => AgentMarker::from_raw(raw),
         None => AgentMarker::Working,
     }
+}
+
+/// Return true when an active run (`RunStatus::Running`) requires user attention.
+pub fn active_needs_attention(marker: Option<&str>) -> bool {
+    resolve_active_marker(marker) != AgentMarker::Working
+}
+
+/// Return true when a stopped run (`status != RunStatus::Running`) is unread or requires action.
+pub fn stopped_needs_attention(status: RunStatus, seen: bool) -> bool {
+    if status == RunStatus::Running {
+        return false;
+    }
+    !seen
+        || matches!(
+            status,
+            RunStatus::Failed
+                | RunStatus::Crashed
+                | RunStatus::Dirty
+                | RunStatus::Paused
+                | RunStatus::NoChanges
+        )
+}
+
+/// Return true when a queued task has a launch error or is ready and blocked by a branch collision.
+pub fn queued_needs_attention(
+    hold: bool,
+    last_error: Option<&str>,
+    blocked_reason: Option<&str>,
+) -> bool {
+    let has_error = last_error.map(str::trim).is_some_and(|s| !s.is_empty());
+    let is_blocked_ready = !hold && blocked_reason.map(str::trim).is_some_and(|s| !s.is_empty());
+    has_error || is_blocked_ready
 }
 
 #[derive(Args, Debug, Clone)]
@@ -361,30 +393,11 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         }
     }
 
-    if !args.all {
-        truncate_recent_runs(&mut recent, args.limit);
-    }
-
-    if args.json {
-        let report = StatusReport {
-            queued,
-            active,
-            recent,
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
-    }
-
-    sort_active_runs_by_attention(&mut active);
-
-    let standalone_queued = filter_standalone_queued(&queued, &active, &recent);
-
-    if standalone_queued.is_empty() && active.is_empty() && recent.is_empty() {
-        println!("No queued tasks, active saisonniers, or past runs.");
-        return Ok(());
-    }
-
-    let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+    let worktrees = if queued.is_empty() {
+        Vec::new()
+    } else {
+        list_worktrees(&ctx.git).unwrap_or_default()
+    };
     let blocked_reasons: std::collections::HashMap<String, String> = queued
         .iter()
         .filter_map(|task| {
@@ -393,22 +406,44 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         })
         .collect();
 
+    let mut filtered = filter_and_limit_list_views(queued, active, recent, args, &blocked_reasons);
+
+    if args.json {
+        let report = StatusReport {
+            queued: filtered.queued_for_json,
+            active: filtered.active,
+            recent: filtered.recent,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    sort_active_runs_by_attention(&mut filtered.active);
+
+    if filtered.standalone_queued.is_empty()
+        && filtered.active.is_empty()
+        && filtered.recent.is_empty()
+    {
+        println!("No queued tasks, active saisonniers, or past runs.");
+        return Ok(());
+    }
+
     let mut printed_section = false;
 
-    if !active.is_empty() {
+    if !filtered.active.is_empty() {
         println!("{}", color_str("Active saisonniers:", "bold"));
-        for item in &active {
+        for item in &filtered.active {
             println!("{}", format_active_run_lines(item));
         }
         printed_section = true;
     }
 
-    if !standalone_queued.is_empty() {
+    if !filtered.standalone_queued.is_empty() {
         if printed_section {
             println!();
         }
         println!("{}", color_str("Queued tasks:", "bold"));
-        for task in &standalone_queued {
+        for task in &filtered.standalone_queued {
             let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
             println!(
                 "{}",
@@ -418,12 +453,12 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         printed_section = true;
     }
 
-    if !recent.is_empty() {
+    if !filtered.recent.is_empty() {
         if printed_section {
             println!();
         }
         println!("{}", color_str("Recent runs:", "bold"));
-        for item in &recent {
+        for item in &filtered.recent {
             println!(
                 "{}",
                 format_recent_run_lines_with_blocked(item, now, &blocked_reasons)
@@ -432,6 +467,116 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+struct FilteredListViews {
+    queued_for_json: Vec<QueuedTask>,
+    standalone_queued: Vec<QueuedTask>,
+    active: Vec<ActiveRunView>,
+    recent: Vec<RecentRunView>,
+}
+
+fn active_run_matches_filters(item: &ActiveRunView, args: &ListArgs) -> bool {
+    if args.unread {
+        return false;
+    }
+    if args.attention {
+        let self_attention = active_needs_attention(item.marker.as_deref());
+        let followup_attention = item
+            .pending_tasks
+            .iter()
+            .any(|t| queued_needs_attention(t.hold, t.last_error.as_deref(), None));
+        if !self_attention && !followup_attention {
+            return false;
+        }
+    }
+    args.status.is_empty()
+        || args.status.iter().any(|f| {
+            f.matches_active(item.marker.as_deref())
+                || item.pending_tasks.iter().any(|t| f.matches_queued(t))
+        })
+}
+
+fn recent_run_matches_filters(
+    item: &RecentRunView,
+    args: &ListArgs,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+) -> bool {
+    if args.unread && item.receipt.seen {
+        return false;
+    }
+    if args.attention {
+        let self_attention = stopped_needs_attention(item.receipt.status, item.receipt.seen);
+        let followup_attention = item.pending_tasks.iter().any(|t| {
+            let blocked = blocked_reasons.get(&t.task_id).map(String::as_str);
+            queued_needs_attention(t.hold, t.last_error.as_deref(), blocked)
+        });
+        if !self_attention && !followup_attention {
+            return false;
+        }
+    }
+    args.status.is_empty()
+        || args.status.iter().any(|f| {
+            f.matches_stopped(item.receipt.status)
+                || item.pending_tasks.iter().any(|t| f.matches_queued(t))
+        })
+}
+
+fn queued_task_matches_filters(
+    task: &QueuedTask,
+    args: &ListArgs,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+) -> bool {
+    if args.unread {
+        return false;
+    }
+    if args.attention {
+        let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
+        if !queued_needs_attention(task.hold, task.last_error.as_deref(), blocked) {
+            return false;
+        }
+    }
+    args.status.is_empty() || args.status.iter().any(|f| f.matches_queued(task))
+}
+
+fn filter_and_limit_list_views(
+    queued: Vec<QueuedTask>,
+    mut active: Vec<ActiveRunView>,
+    mut recent: Vec<RecentRunView>,
+    args: &ListArgs,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+) -> FilteredListViews {
+    if args.has_status_or_attention_filters() {
+        active.retain(|item| active_run_matches_filters(item, args));
+        recent.retain(|item| recent_run_matches_filters(item, args, blocked_reasons));
+    }
+
+    if !args.all {
+        truncate_recent_runs(&mut recent, args.limit);
+    }
+
+    let standalone_queued: Vec<QueuedTask> = filter_standalone_queued(&queued, &active, &recent)
+        .into_iter()
+        .filter(|task| queued_task_matches_filters(task, args, blocked_reasons))
+        .cloned()
+        .collect();
+
+    let queued_for_json = if args.has_status_or_attention_filters() {
+        queued
+            .iter()
+            .filter(|task| queued_task_matches_filters(task, args, blocked_reasons))
+            .cloned()
+            .collect()
+    } else {
+        queued
+    };
+
+    FilteredListViews {
+        queued_for_json,
+        standalone_queued,
+        active,
+        recent,
+    }
 }
 
 fn truncate_recent_runs(recent: &mut Vec<RecentRunView>, limit: usize) {
