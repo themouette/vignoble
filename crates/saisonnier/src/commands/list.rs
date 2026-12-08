@@ -7,15 +7,22 @@ use crate::{
     parcelle,
     store::{
         first_line_preview, format_duration, format_labels_display, now_unix_secs,
-        parse_label_filters, short_sha, Labels, QueuedTask, RunReceipt, RunStatus,
+        parse_label_filters, short_sha, LabelFilter, Labels, QueuedTask, RunReceipt, RunStatus,
     },
     tmux,
 };
 use anyhow::Result;
 use clap::{Args, ValueEnum};
-use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL};
+use cli_core::ui::{
+    color_str, middle_ellipsis_preview, sanitize_single_line_preview, AgentMarker,
+    AGENT_BLOCKED_SYMBOL, AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL,
+    RUN_UNREAD_SYMBOL,
+};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
+use std::io::IsTerminal;
+
+pub const SHORT_PREVIEW_MAX_WIDTH: usize = 44;
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 #[clap(rename_all = "snake_case")]
@@ -143,6 +150,135 @@ pub fn queued_needs_attention(
     let has_error = last_error.map(str::trim).is_some_and(|s| !s.is_empty());
     let is_blocked_ready = !hold && blocked_reason.map(str::trim).is_some_and(|s| !s.is_empty());
     has_error || is_blocked_ready
+}
+
+/// Resolve a sanitized single-line preview source from `title` or the first non-empty line of `prompt`.
+pub fn resolve_task_preview_source(title: Option<&str>, prompt: &str) -> String {
+    if let Some(title) = title {
+        let sanitized = sanitize_single_line_preview(title);
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    for line in prompt.lines() {
+        let sanitized = sanitize_single_line_preview(line);
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
+    String::new()
+}
+
+/// Format the branch column for a queued task in `--short` mode, falling back to `(auto #<last-4>)`.
+pub fn format_short_task_branch(branch: Option<&str>, task_id: &str) -> String {
+    if let Some(b) = branch
+        .map(sanitize_single_line_preview)
+        .filter(|s| !s.is_empty())
+    {
+        return b;
+    }
+    let clean_id = sanitize_single_line_preview(task_id);
+    let char_count = clean_id.chars().count();
+    let suffix: String = clean_id
+        .chars()
+        .skip(char_count.saturating_sub(4))
+        .collect();
+    if suffix.is_empty() {
+        "(auto)".to_string()
+    } else {
+        format!("(auto #{suffix})")
+    }
+}
+
+/// Build the remote `saisonnier list` argument vector and determine whether to allocate an SSH TTY.
+pub fn build_forwarded_list_args(args: &ListArgs, stdout_is_tty: bool) -> (Vec<String>, bool) {
+    let mut forwarded = vec!["list".to_string()];
+    if args.json {
+        forwarded.push("--json".to_string());
+    }
+    if args.watch {
+        forwarded.push("--watch".to_string());
+    }
+    if let Some(interval) = args.watch_interval {
+        forwarded.push("--watch-interval".to_string());
+        forwarded.push(interval.to_string());
+    }
+    if !args.status.is_empty() {
+        let joined = args
+            .status
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        forwarded.push("--status".to_string());
+        forwarded.push(joined);
+    }
+    if args.attention {
+        forwarded.push("--attention".to_string());
+    }
+    if args.unread {
+        forwarded.push("--unread".to_string());
+    }
+    if args.short {
+        forwarded.push("--short".to_string());
+    }
+    if args.all {
+        forwarded.push("--all".to_string());
+    } else {
+        forwarded.push("--limit".to_string());
+        forwarded.push(args.limit.to_string());
+    }
+    for filter in &args.filter {
+        forwarded.push("--filter".to_string());
+        forwarded.push(filter.clone());
+    }
+    if args.held {
+        forwarded.push("--held".to_string());
+    }
+    if args.ready {
+        forwarded.push("--ready".to_string());
+    }
+    let allocate_tty = args.is_watching() && stdout_is_tty;
+    (forwarded, allocate_tty)
+}
+
+fn format_watch_command_label(args: &ListArgs) -> String {
+    let mut label = String::from("saisonnier list");
+    if args.short {
+        label.push_str(" --short");
+    }
+    if args.attention {
+        label.push_str(" --attention");
+    }
+    if args.unread {
+        label.push_str(" --unread");
+    }
+    if !args.status.is_empty() {
+        let joined = args
+            .status
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        label.push_str(" --status ");
+        label.push_str(&joined);
+    }
+    if args.held {
+        label.push_str(" --held");
+    }
+    if args.ready {
+        label.push_str(" --ready");
+    }
+    if args.all {
+        label.push_str(" --all");
+    } else if args.limit != 20 {
+        label.push_str(&format!(" --limit {}", args.limit));
+    }
+    for filter in &args.filter {
+        label.push_str(" --filter ");
+        label.push_str(filter);
+    }
+    label
 }
 
 #[derive(Args, Debug, Clone)]
@@ -311,29 +447,50 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
     let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
-        let mut forwarded = vec!["list".to_string()];
-        if args.json {
-            forwarded.push("--json".to_string());
-        }
-        if args.all {
-            forwarded.push("--all".to_string());
-        } else {
-            forwarded.push("--limit".to_string());
-            forwarded.push(args.limit.to_string());
-        }
-        for filter in &args.filter {
-            forwarded.push("--filter".to_string());
-            forwarded.push(filter.clone());
-        }
-        if args.held {
-            forwarded.push("--held".to_string());
-        }
-        if args.ready {
-            forwarded.push("--ready".to_string());
-        }
-        return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, false);
+        let (forwarded, allocate_tty) =
+            build_forwarded_list_args(args, std::io::stdout().is_terminal());
+        return parcelle::relay_command(&ctx.config, parcelle_name, &forwarded, None, allocate_tty);
     }
 
+    if args.json {
+        let snapshot = collect_list_snapshot(ctx, args, &label_filters)?;
+        let report = StatusReport {
+            queued: snapshot.filtered.queued_for_json,
+            active: snapshot.filtered.active,
+            recent: snapshot.filtered.recent,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if args.is_watching() {
+        let interval_secs = args.effective_watch_interval_secs();
+        let command_label = format_watch_command_label(args);
+        cli_core::ui::run_watch_loop(interval_secs, &command_label, || {
+            render_list_frame(ctx, args, &label_filters)
+        })?;
+        return Ok(());
+    }
+
+    let frame = render_list_frame(ctx, args, &label_filters)?;
+    print!("{frame}");
+    if !frame.is_empty() && !frame.ends_with('\n') {
+        println!();
+    }
+    Ok(())
+}
+
+struct ListSnapshot {
+    filtered: FilteredListViews,
+    blocked_reasons: std::collections::HashMap<String, String>,
+    now: u64,
+}
+
+fn collect_list_snapshot(
+    ctx: &ExecutionContext,
+    args: &ListArgs,
+    label_filters: &[LabelFilter],
+) -> Result<ListSnapshot> {
     {
         let _lock = ctx.store.acquire_tick_lock()?;
         reconcile_running_receipts(ctx)?;
@@ -346,7 +503,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
             ready_only: args.ready,
         },
         &[],
-        &label_filters,
+        label_filters,
     )?;
     let queued = resolved.tasks;
     let receipts = resolved.runs;
@@ -406,67 +563,564 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
         })
         .collect();
 
-    let mut filtered = filter_and_limit_list_views(queued, active, recent, args, &blocked_reasons);
+    let filtered = filter_and_limit_list_views(queued, active, recent, args, &blocked_reasons);
+    Ok(ListSnapshot {
+        filtered,
+        blocked_reasons,
+        now,
+    })
+}
 
-    if args.json {
-        let report = StatusReport {
-            queued: filtered.queued_for_json,
-            active: filtered.active,
-            recent: filtered.recent,
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+fn render_list_frame(
+    ctx: &ExecutionContext,
+    args: &ListArgs,
+    label_filters: &[LabelFilter],
+) -> Result<String> {
+    let mut snapshot = collect_list_snapshot(ctx, args, label_filters)?;
+    sort_active_runs_by_attention(&mut snapshot.filtered.active);
+    if args.short {
+        Ok(render_short_output(
+            &ctx.repo_name,
+            &snapshot.filtered.active,
+            &snapshot.filtered.standalone_queued,
+            &snapshot.filtered.recent,
+            &ctx.config,
+            &snapshot.blocked_reasons,
+            snapshot.now,
+        ))
+    } else {
+        Ok(render_standard_output(
+            &snapshot.filtered.active,
+            &snapshot.filtered.standalone_queued,
+            &snapshot.filtered.recent,
+            &ctx.config,
+            &snapshot.blocked_reasons,
+            snapshot.now,
+        ))
+    }
+}
+
+fn render_standard_output(
+    active: &[ActiveRunView],
+    standalone_queued: &[QueuedTask],
+    recent: &[RecentRunView],
+    config: &EffectiveConfig,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+    now: u64,
+) -> String {
+    if standalone_queued.is_empty() && active.is_empty() && recent.is_empty() {
+        return "No queued tasks, active saisonniers, or past runs.\n".to_string();
     }
 
-    sort_active_runs_by_attention(&mut filtered.active);
-
-    if filtered.standalone_queued.is_empty()
-        && filtered.active.is_empty()
-        && filtered.recent.is_empty()
-    {
-        println!("No queued tasks, active saisonniers, or past runs.");
-        return Ok(());
-    }
-
+    let mut out = String::new();
     let mut printed_section = false;
 
-    if !filtered.active.is_empty() {
-        println!("{}", color_str("Active saisonniers:", "bold"));
-        for item in &filtered.active {
-            println!("{}", format_active_run_lines(item));
+    if !active.is_empty() {
+        out.push_str(&color_str("Active saisonniers:", "bold"));
+        out.push('\n');
+        for item in active {
+            out.push_str(&format_active_run_lines(item));
+            out.push('\n');
         }
         printed_section = true;
     }
 
-    if !filtered.standalone_queued.is_empty() {
+    if !standalone_queued.is_empty() {
         if printed_section {
-            println!();
+            out.push('\n');
         }
-        println!("{}", color_str("Queued tasks:", "bold"));
-        for task in &filtered.standalone_queued {
+        out.push_str(&color_str("Queued tasks:", "bold"));
+        out.push('\n');
+        for task in standalone_queued {
             let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
-            println!(
-                "{}",
-                format_queued_task_line_with_blocked(task, &ctx.config, blocked)
-            );
+            out.push_str(&format_queued_task_line_with_blocked(task, config, blocked));
+            out.push('\n');
         }
         printed_section = true;
     }
 
-    if !filtered.recent.is_empty() {
+    if !recent.is_empty() {
         if printed_section {
-            println!();
+            out.push('\n');
         }
-        println!("{}", color_str("Recent runs:", "bold"));
-        for item in &filtered.recent {
-            println!(
-                "{}",
-                format_recent_run_lines_with_blocked(item, now, &blocked_reasons)
-            );
+        out.push_str(&color_str("Recent runs:", "bold"));
+        out.push('\n');
+        for item in recent {
+            out.push_str(&format_recent_run_lines_with_blocked(
+                item,
+                now,
+                blocked_reasons,
+            ));
+            out.push('\n');
         }
     }
 
-    Ok(())
+    out
+}
+
+struct ShortCell {
+    plain_width: usize,
+    colored: String,
+}
+
+impl ShortCell {
+    fn new(plain: &str, color: Option<&str>) -> Self {
+        let plain_width = console::measure_text_width(plain);
+        let colored = match color {
+            Some(c) if !plain.is_empty() => color_str(plain, c),
+            _ => plain.to_string(),
+        };
+        Self {
+            plain_width,
+            colored,
+        }
+    }
+
+    fn from_precolored(plain: &str, colored: String) -> Self {
+        Self {
+            plain_width: console::measure_text_width(plain),
+            colored,
+        }
+    }
+}
+
+fn pad_cell_right(cell: &ShortCell, target_width: usize) -> String {
+    let pad = target_width.saturating_sub(cell.plain_width);
+    if pad == 0 {
+        cell.colored.clone()
+    } else {
+        format!("{}{}", cell.colored, " ".repeat(pad))
+    }
+}
+
+struct ShortRow {
+    icon: ShortCell,
+    cep: ShortCell,
+    branch: ShortCell,
+    status: ShortCell,
+    detail: ShortCell,
+    preview: ShortCell,
+    tail: ShortCell,
+    sub_rows: Vec<String>,
+}
+
+fn format_short_attached_followup_line(task: &QueuedTask, blocked_reason: Option<&str>) -> String {
+    let last_error = task
+        .last_error
+        .as_deref()
+        .map(sanitize_single_line_preview)
+        .filter(|s| !s.is_empty());
+    let blocked = if task.hold {
+        None
+    } else {
+        blocked_reason
+            .map(sanitize_single_line_preview)
+            .filter(|s| !s.is_empty())
+    };
+    let (badge, status_label) = if last_error.is_some() {
+        (
+            color_str(AGENT_WARNING_SYMBOL, "orange"),
+            color_str("needs fix", "orange"),
+        )
+    } else if blocked.is_some() {
+        (
+            color_str(AGENT_WARNING_SYMBOL, "orange"),
+            color_str("blocked", "orange"),
+        )
+    } else if task.hold {
+        (color_str("⏸", "yellow"), color_str("held", "yellow"))
+    } else {
+        ("•".to_string(), "queued".to_string())
+    };
+    let preview_raw = resolve_task_preview_source(task.title.as_deref(), &task.prompt);
+    let preview = middle_ellipsis_preview(&preview_raw, SHORT_PREVIEW_MAX_WIDTH);
+    let mut out = format!(
+        "    ↳ {} follow-up ({})  {}",
+        badge,
+        status_label,
+        color_str(&format!("\"{}\"", preview), "grey"),
+    );
+    if let Some(err) = last_error {
+        out.push_str(&format!(
+            "\n      {}",
+            color_str(&format!("↳ {}", err), "red")
+        ));
+    } else if let Some(reason) = blocked {
+        out.push_str(&format!(
+            "\n      {}",
+            color_str(&format!("↳ waiting: {}", reason), "orange")
+        ));
+    }
+    out
+}
+
+fn resolve_task_profile_label(task: &QueuedTask, config: &EffectiveConfig) -> String {
+    let effective_profile = task
+        .profile
+        .as_deref()
+        .or(config.default_profile.as_deref());
+    let profile = effective_profile.unwrap_or("(unset)");
+    let resolved_model = effective_profile
+        .and_then(|p| config.resolve_model(p, task.model.as_deref(), None))
+        .or_else(|| {
+            task.model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    match resolved_model.as_deref() {
+        Some(model) => format!("{}:{}", profile, model),
+        None => profile.to_string(),
+    }
+}
+
+/// Render the compact `--short` view with a priority status summary header and display-width-aligned columns.
+pub fn render_short_output(
+    repo_name: &str,
+    active: &[ActiveRunView],
+    standalone_queued: &[QueuedTask],
+    recent: &[RecentRunView],
+    config: &EffectiveConfig,
+    blocked_reasons: &std::collections::HashMap<String, String>,
+    now: u64,
+) -> String {
+    let mut active_indices: Vec<usize> = (0..active.len()).collect();
+    active_indices.sort_by(|&a, &b| {
+        marker_attention_priority(active[a].marker.as_deref())
+            .cmp(&marker_attention_priority(active[b].marker.as_deref()))
+            .then_with(|| active[b].receipt.run_id.cmp(&active[a].receipt.run_id))
+    });
+
+    let mut queued_indices: Vec<usize> = (0..standalone_queued.len()).collect();
+    queued_indices.sort_by_key(|&idx| {
+        let task = &standalone_queued[idx];
+        let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
+        if queued_needs_attention(task.hold, task.last_error.as_deref(), blocked) {
+            0u8
+        } else if !task.hold {
+            1u8
+        } else {
+            2u8
+        }
+    });
+
+    let mut blocked_count = 0usize;
+    let mut waiting_count = 0usize;
+    let mut working_count = 0usize;
+    let mut warning_count = 0usize;
+    let mut queued_count = 0usize;
+    let mut held_count = 0usize;
+    let mut unread_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for item in active {
+        match resolve_active_marker(item.marker.as_deref()) {
+            AgentMarker::Blocked => blocked_count += 1,
+            AgentMarker::Waiting => waiting_count += 1,
+            AgentMarker::Working => working_count += 1,
+            AgentMarker::Warning | AgentMarker::Custom(_) => warning_count += 1,
+        }
+        for task in &item.pending_tasks {
+            if queued_needs_attention(task.hold, task.last_error.as_deref(), None) {
+                warning_count += 1;
+            }
+        }
+    }
+
+    for task in standalone_queued {
+        let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
+        if queued_needs_attention(task.hold, task.last_error.as_deref(), blocked) {
+            warning_count += 1;
+        } else if task.hold {
+            held_count += 1;
+        } else {
+            queued_count += 1;
+        }
+    }
+
+    for item in recent {
+        if !item.receipt.seen {
+            unread_count += 1;
+        }
+        match item.receipt.status {
+            RunStatus::Dirty | RunStatus::Crashed => warning_count += 1,
+            RunStatus::Paused => held_count += 1,
+            RunStatus::Failed => failed_count += 1,
+            RunStatus::Running
+            | RunStatus::Completed
+            | RunStatus::NoChanges
+            | RunStatus::Cancelled => {}
+        }
+        for task in &item.pending_tasks {
+            let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
+            if queued_needs_attention(task.hold, task.last_error.as_deref(), blocked) {
+                warning_count += 1;
+            }
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if blocked_count > 0 {
+        summary_parts.push(format!("{AGENT_BLOCKED_SYMBOL} {blocked_count}"));
+    }
+    if waiting_count > 0 {
+        summary_parts.push(format!("{AGENT_WAITING_SYMBOL} {waiting_count}"));
+    }
+    if working_count > 0 {
+        summary_parts.push(format!("{AGENT_WORKING_SYMBOL} {working_count}"));
+    }
+    if warning_count > 0 {
+        summary_parts.push(format!(
+            "{} {warning_count}",
+            color_str(AGENT_WARNING_SYMBOL, "orange")
+        ));
+    }
+    if queued_count > 0 {
+        summary_parts.push(format!("• {queued_count}"));
+    }
+    if held_count > 0 {
+        summary_parts.push(format!("{} {held_count}", color_str("⏸", "yellow")));
+    }
+    if unread_count > 0 {
+        summary_parts.push(format!("{RUN_UNREAD_SYMBOL} {unread_count}"));
+    }
+    if failed_count > 0 {
+        summary_parts.push(format!("{} {failed_count}", color_str("✖", "red")));
+    }
+
+    let summary_label = if summary_parts.is_empty() {
+        color_str("idle", "grey")
+    } else {
+        summary_parts.join("  ")
+    };
+    let clean_repo = sanitize_single_line_preview(repo_name);
+    let mut out = format!("{} ({})\n", color_str(&clean_repo, "bold"), summary_label);
+
+    let mut rows: Vec<ShortRow> =
+        Vec::with_capacity(active.len() + standalone_queued.len() + recent.len());
+
+    for idx in active_indices {
+        let item = &active[idx];
+        let r = &item.receipt;
+        let marker_str = item
+            .marker
+            .as_deref()
+            .map(sanitize_single_line_preview)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| AGENT_WORKING_SYMBOL.to_string());
+        let icon = ShortCell::new(&marker_str, None);
+        let cep = ShortCell::new(&sanitize_single_line_preview(&r.cep), Some("green"));
+        let branch = ShortCell::new(&sanitize_single_line_preview(&r.branch), None);
+        let status = ShortCell::new("running", Some(r.status.color()));
+        let profile_label = match r.model.as_deref() {
+            Some(model) => format!("{}:{}", r.profile, model),
+            None => r.profile.clone(),
+        };
+        let detail = ShortCell::new(
+            &format!("[{}]", sanitize_single_line_preview(&profile_label)),
+            None,
+        );
+        let preview_text = r
+            .display_title_or_prompt_preview(SHORT_PREVIEW_MAX_WIDTH)
+            .map(|p| format!("\"{p}\""))
+            .unwrap_or_default();
+        let preview = ShortCell::new(&preview_text, Some("grey"));
+        let elapsed = item
+            .elapsed_secs
+            .map(format_duration)
+            .unwrap_or_else(|| "-".to_string());
+        let tail = if item.attached {
+            ShortCell::from_precolored(
+                &format!("👀 {elapsed}"),
+                format!(
+                    "{} {}",
+                    color_str("👀", "cyan"),
+                    color_str(&elapsed, "grey")
+                ),
+            )
+        } else {
+            ShortCell::new(&elapsed, Some("grey"))
+        };
+        let sub_rows = item
+            .pending_tasks
+            .iter()
+            .map(|t| format_short_attached_followup_line(t, None))
+            .collect();
+        rows.push(ShortRow {
+            icon,
+            cep,
+            branch,
+            status,
+            detail,
+            preview,
+            tail,
+            sub_rows,
+        });
+    }
+
+    for idx in queued_indices {
+        let task = &standalone_queued[idx];
+        let last_error = task
+            .last_error
+            .as_deref()
+            .map(sanitize_single_line_preview)
+            .filter(|s| !s.is_empty());
+        let blocked = if task.hold {
+            None
+        } else {
+            blocked_reasons
+                .get(&task.task_id)
+                .map(|s| sanitize_single_line_preview(s))
+                .filter(|s| !s.is_empty())
+        };
+        let (icon, status) = if last_error.is_some() {
+            (
+                ShortCell::new(AGENT_WARNING_SYMBOL, Some("orange")),
+                ShortCell::new("needs fix", Some("orange")),
+            )
+        } else if blocked.is_some() {
+            (
+                ShortCell::new(AGENT_WARNING_SYMBOL, Some("orange")),
+                ShortCell::new("blocked", Some("orange")),
+            )
+        } else if task.hold {
+            (
+                ShortCell::new("⏸", Some("yellow")),
+                ShortCell::new("held", Some("yellow")),
+            )
+        } else {
+            (ShortCell::new("•", None), ShortCell::new("queued", None))
+        };
+        let cep = ShortCell::new("-", Some("grey"));
+        let branch_str = format_short_task_branch(task.branch.as_deref(), &task.task_id);
+        let branch = ShortCell::new(&branch_str, Some("yellow"));
+        let profile_label = resolve_task_profile_label(task, config);
+        let detail = ShortCell::new(
+            &format!("[{}]", sanitize_single_line_preview(&profile_label)),
+            None,
+        );
+        let preview_raw = resolve_task_preview_source(task.title.as_deref(), &task.prompt);
+        let preview_text = if preview_raw.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\"{}\"",
+                middle_ellipsis_preview(&preview_raw, SHORT_PREVIEW_MAX_WIDTH)
+            )
+        };
+        let preview = ShortCell::new(&preview_text, Some("grey"));
+        let tail = ShortCell::new("", None);
+        let mut sub_rows = Vec::new();
+        if let Some(err) = last_error {
+            sub_rows.push(format!("    {}", color_str(&format!("↳ {}", err), "red")));
+        } else if let Some(reason) = blocked {
+            sub_rows.push(format!(
+                "    {}",
+                color_str(&format!("↳ waiting: {}", reason), "orange")
+            ));
+        }
+        rows.push(ShortRow {
+            icon,
+            cep,
+            branch,
+            status,
+            detail,
+            preview,
+            tail,
+            sub_rows,
+        });
+    }
+
+    for item in recent {
+        let r = &item.receipt;
+        let badge_plain = r.status.badge();
+        let badge_colored = color_str(badge_plain, r.status.color());
+        let icon = if !r.seen {
+            ShortCell::from_precolored(
+                &format!("{RUN_UNREAD_SYMBOL} {badge_plain}"),
+                format!("{RUN_UNREAD_SYMBOL} {badge_colored}"),
+            )
+        } else {
+            ShortCell::from_precolored(badge_plain, badge_colored)
+        };
+        let cep = ShortCell::new(&sanitize_single_line_preview(&r.cep), Some("green"));
+        let branch = ShortCell::new(&sanitize_single_line_preview(&r.branch), None);
+        let status = ShortCell::new(r.status.as_str(), Some(r.status.color()));
+        let detail = ShortCell::new(&format!("({})", format_commit_state(r)), None);
+        let preview_text = r
+            .display_title_or_prompt_preview(SHORT_PREVIEW_MAX_WIDTH)
+            .map(|p| format!("\"{p}\""))
+            .unwrap_or_default();
+        let preview = ShortCell::new(&preview_text, Some("grey"));
+        let duration = r.duration_label(now);
+        let tail = ShortCell::new(&duration, Some("grey"));
+        let sub_rows = item
+            .pending_tasks
+            .iter()
+            .map(|t| {
+                let blocked = blocked_reasons.get(&t.task_id).map(String::as_str);
+                format_short_attached_followup_line(t, blocked)
+            })
+            .collect();
+        rows.push(ShortRow {
+            icon,
+            cep,
+            branch,
+            status,
+            detail,
+            preview,
+            tail,
+            sub_rows,
+        });
+    }
+
+    let icon_w = rows.iter().map(|r| r.icon.plain_width).max().unwrap_or(0);
+    let cep_w = rows.iter().map(|r| r.cep.plain_width).max().unwrap_or(0);
+    let branch_w = rows.iter().map(|r| r.branch.plain_width).max().unwrap_or(0);
+    let status_w = rows.iter().map(|r| r.status.plain_width).max().unwrap_or(0);
+    let detail_w = rows.iter().map(|r| r.detail.plain_width).max().unwrap_or(0);
+    let preview_w = rows
+        .iter()
+        .map(|r| r.preview.plain_width)
+        .max()
+        .unwrap_or(0);
+
+    for row in &rows {
+        let has_tail = row.tail.plain_width > 0;
+        let has_preview = row.preview.plain_width > 0;
+        let icon_col = pad_cell_right(&row.icon, icon_w);
+        let cep_col = pad_cell_right(&row.cep, cep_w);
+        let branch_col = pad_cell_right(&row.branch, branch_w);
+        let status_col = pad_cell_right(&row.status, status_w);
+        let detail_col = if has_preview || has_tail {
+            pad_cell_right(&row.detail, detail_w)
+        } else {
+            row.detail.colored.clone()
+        };
+        let mut line = format!("  {icon_col} {cep_col}  {branch_col}  {status_col}  {detail_col}");
+        if has_preview || has_tail {
+            let preview_col = if has_tail {
+                pad_cell_right(&row.preview, preview_w)
+            } else {
+                row.preview.colored.clone()
+            };
+            line.push_str("  ");
+            line.push_str(&preview_col);
+        }
+        if has_tail {
+            line.push_str("  ");
+            line.push_str(&row.tail.colored);
+        }
+        out.push_str(&line);
+        out.push('\n');
+        for sub in &row.sub_rows {
+            out.push_str(sub);
+            out.push('\n');
+        }
+    }
+
+    out
 }
 
 struct FilteredListViews {
@@ -713,7 +1367,7 @@ fn format_attached_followup_line(task: &QueuedTask, blocked_reason: Option<&str>
     let last_error = task
         .last_error
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_single_line_preview)
         .filter(|s| !s.is_empty());
     let badge = if last_error.is_some() {
         color_str("⚠ [needs fix]", "orange")
@@ -727,13 +1381,8 @@ fn format_attached_followup_line(task: &QueuedTask, blocked_reason: Option<&str>
     } else {
         "queued follow-up".to_string()
     };
-    let preview_source = task
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or(&task.prompt);
-    let preview = first_line_preview(preview_source, 60);
+    let preview_source = resolve_task_preview_source(task.title.as_deref(), &task.prompt);
+    let preview = first_line_preview(&preview_source, 60);
     let mut out = format!(
         "    ↳ {} {}  {}  {}",
         badge,
@@ -747,7 +1396,10 @@ fn format_attached_followup_line(task: &QueuedTask, blocked_reason: Option<&str>
             color_str(&format!("↳ {}", err), "red")
         ));
     } else if !task.hold {
-        if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(reason) = blocked_reason
+            .map(sanitize_single_line_preview)
+            .filter(|s| !s.is_empty())
+        {
             out.push_str(&format!(
                 "\n      {}",
                 color_str(&format!("↳ waiting: {}", reason), "orange")
@@ -767,29 +1419,17 @@ fn format_queued_task_line_with_blocked(
     config: &EffectiveConfig,
     blocked_reason: Option<&str>,
 ) -> String {
-    let branch = task.branch.as_deref().unwrap_or("(auto)");
-    let effective_profile = task
-        .profile
+    let branch_clean = task
+        .branch
         .as_deref()
-        .or(config.default_profile.as_deref());
-    let profile = effective_profile.unwrap_or("(unset)");
-    let resolved_model = effective_profile
-        .and_then(|p| config.resolve_model(p, task.model.as_deref(), None))
-        .or_else(|| {
-            task.model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        });
-    let profile_label = match resolved_model.as_deref() {
-        Some(model) => format!("{}:{}", profile, model),
-        None => profile.to_string(),
-    };
+        .map(sanitize_single_line_preview)
+        .filter(|s| !s.is_empty());
+    let branch = branch_clean.as_deref().unwrap_or("(auto)");
+    let profile_label = resolve_task_profile_label(task, config);
     let last_error = task
         .last_error
         .as_deref()
-        .map(str::trim)
+        .map(sanitize_single_line_preview)
         .filter(|s| !s.is_empty());
     let badge = if last_error.is_some() {
         color_str("⚠ [needs fix]", "orange")
@@ -804,13 +1444,8 @@ fn format_queued_task_line_with_blocked(
         String::new()
     };
     let labels_suffix = format_labels_suffix(&task.labels);
-    let preview_source = task
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or(&task.prompt);
-    let preview = first_line_preview(preview_source, 60);
+    let preview_source = resolve_task_preview_source(task.title.as_deref(), &task.prompt);
+    let preview = first_line_preview(&preview_source, 60);
     let mut out = format!(
         "  {} {}  {}  [{}]{}{}  {}",
         badge,
@@ -827,7 +1462,10 @@ fn format_queued_task_line_with_blocked(
             color_str(&format!("↳ {}", err), "red")
         ));
     } else if !task.hold {
-        if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(reason) = blocked_reason
+            .map(sanitize_single_line_preview)
+            .filter(|s| !s.is_empty())
+        {
             out.push_str(&format!(
                 "\n    {}",
                 color_str(&format!("↳ waiting: {}", reason), "orange")
