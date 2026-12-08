@@ -203,6 +203,39 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    /// Continuously refresh the list output in-place until Ctrl+C
+    #[arg(short = 'w', long = "watch")]
+    pub watch: bool,
+
+    /// Refresh interval in seconds for --watch (default: 10, implies --watch)
+    #[arg(
+        long = "watch-interval",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub watch_interval: Option<u64>,
+
+    /// Filter displayed items by status (comma-separated or repeated)
+    #[arg(
+        long = "status",
+        value_name = "STATUS",
+        value_delimiter = ',',
+        ignore_case = true
+    )]
+    pub status: Vec<list::StatusFilter>,
+
+    /// Show only items that need user attention or action
+    #[arg(long = "attention", visible_alias = "needs-attention")]
+    pub attention: bool,
+
+    /// Show only finished runs marked unread
+    #[arg(short = 'u', long = "unread")]
+    pub unread: bool,
+
+    /// Compact summary view
+    #[arg(short = 's', long = "short")]
+    pub short: bool,
+
     /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
@@ -280,6 +313,27 @@ pub enum Commands {
 }
 
 impl Commands {
+    fn subcommand_name(&self) -> &'static str {
+        match self {
+            Commands::List(_) => "list",
+            Commands::Run(_) => "run",
+            Commands::Enqueue(_) => "enqueue",
+            Commands::Edit(_) => "edit",
+            Commands::Hold(_) => "hold",
+            Commands::Unhold(_) => "unhold",
+            Commands::Label(_) => "label",
+            Commands::Cancel(_) => "cancel",
+            Commands::Clean(_) => "clean",
+            Commands::Logs(_) => "logs",
+            Commands::Inspect(_) => "inspect",
+            Commands::Resume(_) => "resume",
+            Commands::Detach(_) => "detach",
+            Commands::Send(_) => "send",
+            Commands::Wait(_) => "wait",
+            Commands::Tick(_) => "tick",
+        }
+    }
+
     fn parcelle_query(&self) -> Result<Option<String>> {
         Ok(match self {
             Commands::List(a) => a.parcelle.clone(),
@@ -359,6 +413,68 @@ impl Commands {
         top_filter.append(target);
         *target = top_filter;
         Ok(())
+    }
+
+    fn apply_top_level_list_flags(
+        &mut self,
+        watch: bool,
+        watch_interval: Option<u64>,
+        mut status: Vec<list::StatusFilter>,
+        attention: bool,
+        unread: bool,
+        short: bool,
+    ) -> Result<()> {
+        let first_used_flag = if watch {
+            Some("--watch")
+        } else if watch_interval.is_some() {
+            Some("--watch-interval")
+        } else if !status.is_empty() {
+            Some("--status")
+        } else if attention {
+            Some("--attention")
+        } else if unread {
+            Some("--unread")
+        } else if short {
+            Some("--short")
+        } else {
+            None
+        };
+        let Some(flag_name) = first_used_flag else {
+            if let Commands::List(args) = self {
+                args.validate()?;
+            }
+            return Ok(());
+        };
+        match self {
+            Commands::List(args) => {
+                if watch {
+                    args.watch = true;
+                }
+                if args.watch_interval.is_none() {
+                    args.watch_interval = watch_interval;
+                }
+                if !status.is_empty() {
+                    status.append(&mut args.status);
+                    args.status = status;
+                }
+                if attention {
+                    args.attention = true;
+                }
+                if unread {
+                    args.unread = true;
+                }
+                if short {
+                    args.short = true;
+                }
+                args.validate()?;
+                Ok(())
+            }
+            other => anyhow::bail!(
+                "'{}' cannot be used with 'saisonnier {}'",
+                flag_name,
+                other.subcommand_name()
+            ),
+        }
     }
 
     fn clear_parcelle(&mut self) {
@@ -632,19 +748,34 @@ pub fn execute_complete_labels(args: &CompleteLabelsArgs) -> Result<()> {
     Ok(())
 }
 
+impl Cli {
+    pub fn into_resolved_command(self) -> Result<(bool, Commands)> {
+        let mut command = self
+            .command
+            .unwrap_or_else(|| Commands::List(ListArgs::default()));
+        command.apply_top_level_parcelle(self.parcelle);
+        command.apply_top_level_filter(self.filter)?;
+        command.apply_top_level_list_flags(
+            self.watch,
+            self.watch_interval,
+            self.status,
+            self.attention,
+            self.unread,
+            self.short,
+        )?;
+        Ok((self.debug, command))
+    }
+}
+
 pub fn run(cli: Cli) -> Result<()> {
-    let mut command = cli
-        .command
-        .unwrap_or_else(|| Commands::List(ListArgs::default()));
-    command.apply_top_level_parcelle(cli.parcelle);
-    command.apply_top_level_filter(cli.filter)?;
+    let (debug, mut command) = cli.into_resolved_command()?;
 
     if let Commands::Detach(args) = &command {
         return detach::execute(args);
     }
 
     let mut ctx = if let Some(parcelle_query) = command.parcelle_query()? {
-        match resolve_parcelle_context(&parcelle_query, cli.debug)? {
+        match resolve_parcelle_context(&parcelle_query, debug)? {
             ResolvedParcelleContext::Local {
                 ctx: local_ctx,
                 warning,
@@ -668,7 +799,7 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
     } else {
-        build_local_context(cli.debug)?
+        build_local_context(debug)?
     };
 
     match command {

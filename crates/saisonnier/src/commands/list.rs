@@ -119,6 +119,40 @@ pub struct ListArgs {
     #[arg(long = "json")]
     pub json: bool,
 
+    /// Continuously refresh the output in-place until Ctrl+C
+    #[arg(short = 'w', long = "watch", conflicts_with = "json")]
+    pub watch: bool,
+
+    /// Refresh interval in seconds for --watch (default: 10, implies --watch)
+    #[arg(
+        long = "watch-interval",
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(1..),
+        conflicts_with = "json"
+    )]
+    pub watch_interval: Option<u64>,
+
+    /// Filter displayed items by status (comma-separated or repeated)
+    #[arg(
+        long = "status",
+        value_name = "STATUS",
+        value_delimiter = ',',
+        ignore_case = true
+    )]
+    pub status: Vec<StatusFilter>,
+
+    /// Show only items that need user attention or action
+    #[arg(long = "attention", visible_alias = "needs-attention")]
+    pub attention: bool,
+
+    /// Show only finished runs marked unread
+    #[arg(short = 'u', long = "unread")]
+    pub unread: bool,
+
+    /// Compact summary view
+    #[arg(short = 's', long = "short", conflicts_with = "json")]
+    pub short: bool,
+
     /// Maximum number of recent runs to display
     #[arg(short = 'n', long = "limit", default_value_t = 20)]
     pub limit: usize,
@@ -137,11 +171,17 @@ pub struct ListArgs {
     pub filter: Vec<String>,
 
     /// Show only queued tasks that are currently on hold
-    #[arg(long = "held", conflicts_with = "ready")]
+    #[arg(
+        long = "held",
+        conflicts_with_all = ["ready", "status", "attention", "unread"]
+    )]
     pub held: bool,
 
     /// Show only queued tasks that are ready to run (not on hold)
-    #[arg(long = "ready", conflicts_with = "held")]
+    #[arg(
+        long = "ready",
+        conflicts_with_all = ["held", "status", "attention", "unread"]
+    )]
     pub ready: bool,
 
     /// Target local or remote parcelle configured in parcelles.toml or [parcelle.<name>]
@@ -153,6 +193,12 @@ impl Default for ListArgs {
     fn default() -> Self {
         Self {
             json: false,
+            watch: false,
+            watch_interval: None,
+            status: Vec::new(),
+            attention: false,
+            unread: false,
+            short: false,
             limit: 20,
             all: false,
             filter: Vec::new(),
@@ -160,6 +206,47 @@ impl Default for ListArgs {
             ready: false,
             parcelle: None,
         }
+    }
+}
+
+impl ListArgs {
+    pub fn is_watching(&self) -> bool {
+        self.watch || self.watch_interval.is_some()
+    }
+
+    pub fn effective_watch_interval_secs(&self) -> u64 {
+        self.watch_interval.unwrap_or(10).max(1)
+    }
+
+    pub fn has_status_or_attention_filters(&self) -> bool {
+        !self.status.is_empty() || self.attention || self.unread
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.json && self.watch {
+            anyhow::bail!("'--watch' cannot be used with '--json'");
+        }
+        if self.json && self.watch_interval.is_some() {
+            anyhow::bail!("'--watch-interval' cannot be used with '--json'");
+        }
+        if self.json && self.short {
+            anyhow::bail!("'--short' cannot be used with '--json'");
+        }
+        if self.held && self.ready {
+            anyhow::bail!("'--held' cannot be used with '--ready'");
+        }
+        if (self.held || self.ready) && self.has_status_or_attention_filters() {
+            let legacy_flag = if self.held { "--held" } else { "--ready" };
+            let conflicting = if !self.status.is_empty() {
+                "--status"
+            } else if self.attention {
+                "--attention"
+            } else {
+                "--unread"
+            };
+            anyhow::bail!("'{legacy_flag}' cannot be used with '{conflicting}'");
+        }
+        Ok(())
     }
 }
 
@@ -188,6 +275,7 @@ pub struct StatusReport {
 }
 
 pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
+    args.validate()?;
     let label_filters = parse_label_filters(&args.filter)?;
 
     if let Some(ref parcelle_name) = args.parcelle {
