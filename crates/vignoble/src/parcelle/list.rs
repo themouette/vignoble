@@ -17,7 +17,10 @@ use cli_core::{
     version::API_VERSION,
 };
 use git_core::GitRunner;
-use saisonnier::commands::ExecutionContext as SaisonnierContext;
+use saisonnier::{
+    commands::ExecutionContext as SaisonnierContext,
+    store::{Labels, RunStatus},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -85,6 +88,8 @@ pub struct ParcelleInventory {
     pub worktrees: Vec<CepView>,
     pub active: Vec<ActiveRunSummary>,
     pub queued: Vec<QueuedTaskSummary>,
+    #[serde(default)]
+    pub recent: Vec<RecentRunSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,13 +113,50 @@ pub struct CepView {
     pub active_run: Option<ActiveRunSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_recent_run_status() -> RunStatus {
+    RunStatus::Completed
+}
+
+fn normalize_duration_label(label: Option<String>) -> Option<String> {
+    label
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && d != "-")
+}
+
+fn deserialize_duration_label<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_duration_label(opt))
+}
+
+fn deserialize_active_pending_task<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<QueuedTaskSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut opt = Option::<QueuedTaskSummary>::deserialize(deserializer)?;
+    if let Some(ref mut task) = opt {
+        task.blocked_reason = None;
+    }
+    Ok(opt)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActiveRunSummary {
+    #[serde(default)]
     pub run_id: String,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub prompt_preview: Option<String>,
+    #[serde(default)]
     pub cep: String,
     #[serde(default)]
     pub branch: String,
@@ -128,14 +170,19 @@ pub struct ActiveRunSummary {
     pub marker: Option<String>,
     #[serde(default)]
     pub elapsed_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_duration_label")]
     pub duration_label: Option<String>,
     #[serde(default)]
     pub attached: bool,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default, deserialize_with = "deserialize_active_pending_task")]
+    pub pending_task: Option<QueuedTaskSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueuedTaskSummary {
+    #[serde(default)]
     pub task_id: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -149,6 +196,71 @@ pub struct QueuedTaskSummary {
     pub effective_profile: Option<String>,
     #[serde(default)]
     pub effective_model: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub labels: Labels,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentRunSummary {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt_preview: Option<String>,
+    #[serde(default)]
+    pub cep: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_recent_run_status")]
+    pub status: RunStatus,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default)]
+    pub start_sha: String,
+    #[serde(default)]
+    pub end_sha: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_duration_label")]
+    pub duration_label: Option<String>,
+    #[serde(default)]
+    pub turn_count: usize,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default)]
+    pub pending_task: Option<QueuedTaskSummary>,
+}
+
+impl Default for RecentRunSummary {
+    fn default() -> Self {
+        Self {
+            run_id: String::new(),
+            task_id: String::new(),
+            title: None,
+            prompt_preview: None,
+            cep: String::new(),
+            branch: String::new(),
+            profile: String::new(),
+            model: None,
+            status: default_recent_run_status(),
+            seen: false,
+            start_sha: String::new(),
+            end_sha: None,
+            duration_label: None,
+            turn_count: 0,
+            labels: Labels::new(),
+            pending_task: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -173,6 +285,8 @@ pub(crate) struct StateInventoryPayload {
     pub active: Vec<ActiveRunSummary>,
     #[serde(default)]
     pub queued: Vec<QueuedTaskSummary>,
+    #[serde(default)]
+    pub recent: Vec<RecentRunSummary>,
 }
 
 impl From<AppStateResponse> for StateInventoryPayload {
@@ -184,6 +298,7 @@ impl From<AppStateResponse> for StateInventoryPayload {
                 run_id: r.receipt.run_id,
                 task_id: r.receipt.task_id,
                 title: r.receipt.title,
+                prompt_preview: r.prompt_preview,
                 cep: r.receipt.cep,
                 branch: r.receipt.branch,
                 profile: r.receipt.profile,
@@ -191,8 +306,21 @@ impl From<AppStateResponse> for StateInventoryPayload {
                 tmux_session: r.receipt.tmux_session,
                 marker: r.marker,
                 elapsed_secs: r.elapsed_secs,
-                duration_label: Some(r.duration_label).filter(|d| !d.is_empty() && d != "-"),
+                duration_label: normalize_duration_label(Some(r.duration_label)),
                 attached: r.attached,
+                labels: r.receipt.labels,
+                pending_task: r.pending_task.map(|q| QueuedTaskSummary {
+                    task_id: q.task.task_id,
+                    title: q.task.title,
+                    prompt: q.task.prompt,
+                    branch: q.task.branch,
+                    hold: q.task.hold,
+                    effective_profile: q.effective_profile,
+                    effective_model: q.effective_model,
+                    last_error: q.task.last_error,
+                    blocked_reason: None,
+                    labels: q.task.labels,
+                }),
             })
             .collect();
 
@@ -207,6 +335,43 @@ impl From<AppStateResponse> for StateInventoryPayload {
                 hold: q.task.hold,
                 effective_profile: q.effective_profile,
                 effective_model: q.effective_model,
+                last_error: q.task.last_error,
+                blocked_reason: q.blocked_reason,
+                labels: q.task.labels,
+            })
+            .collect();
+
+        let recent = state
+            .recent
+            .into_iter()
+            .map(|r| RecentRunSummary {
+                run_id: r.receipt.run_id,
+                task_id: r.receipt.task_id,
+                title: r.receipt.title,
+                prompt_preview: r.prompt_preview,
+                cep: r.receipt.cep,
+                branch: r.receipt.branch,
+                profile: r.receipt.profile,
+                model: r.receipt.model,
+                status: r.receipt.status,
+                seen: r.receipt.seen,
+                start_sha: r.receipt.start_sha,
+                end_sha: r.receipt.end_sha,
+                duration_label: normalize_duration_label(Some(r.duration_label)),
+                turn_count: r.turn_count,
+                labels: r.receipt.labels,
+                pending_task: r.pending_task.map(|q| QueuedTaskSummary {
+                    task_id: q.task.task_id,
+                    title: q.task.title,
+                    prompt: q.task.prompt,
+                    branch: q.task.branch,
+                    hold: q.task.hold,
+                    effective_profile: q.effective_profile,
+                    effective_model: q.effective_model,
+                    last_error: q.task.last_error,
+                    blocked_reason: q.blocked_reason,
+                    labels: q.task.labels,
+                }),
             })
             .collect();
 
@@ -220,6 +385,7 @@ impl From<AppStateResponse> for StateInventoryPayload {
             worktrees: state.worktrees,
             active,
             queued,
+            recent,
         }
     }
 }
@@ -340,6 +506,7 @@ fn error_inventory(
         worktrees: Vec::new(),
         active: Vec::new(),
         queued: Vec::new(),
+        recent: Vec::new(),
     }
 }
 
@@ -349,8 +516,18 @@ fn project_state_to_inventory(
     version_drift: Option<String>,
     is_local: bool,
 ) -> ParcelleInventory {
-    let active = state.active;
+    let mut active = state.active;
+    for run in &mut active {
+        run.duration_label = normalize_duration_label(run.duration_label.take());
+        if let Some(ref mut pending) = run.pending_task {
+            pending.blocked_reason = None;
+        }
+    }
     let queued = state.queued;
+    let mut recent = state.recent;
+    for run in &mut recent {
+        run.duration_label = normalize_duration_label(run.duration_label.take());
+    }
     let is_main_pooled = state.config.use_main_worktree;
     let worktrees: Vec<CepView> = state
         .worktrees
@@ -409,6 +586,7 @@ fn project_state_to_inventory(
         worktrees,
         active,
         queued,
+        recent,
     }
 }
 
@@ -1069,6 +1247,7 @@ mod tests {
             }],
             active: Vec::new(),
             queued: Vec::new(),
+            recent: Vec::new(),
         };
 
         let drift = Some("v0.3.0 → v0.6.2 available".to_string());
