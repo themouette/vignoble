@@ -360,38 +360,8 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
-    /// Continuously refresh the list output in-place until Ctrl+C
-    #[arg(short = 'w', long = "watch")]
-    pub watch: bool,
-
-    /// Refresh interval in seconds for --watch (default: 10, implies --watch)
-    #[arg(
-        long = "watch-interval",
-        value_name = "SECS",
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    pub watch_interval: Option<u64>,
-
-    /// Filter displayed items by status (comma-separated or repeated)
-    #[arg(
-        long = "status",
-        value_name = "STATUS",
-        value_delimiter = ',',
-        ignore_case = true
-    )]
-    pub status: Vec<list::StatusFilter>,
-
-    /// Show only items that need user attention or action
-    #[arg(long = "attention", visible_alias = "needs-attention")]
-    pub attention: bool,
-
-    /// Show only finished runs marked unread
-    #[arg(short = 'u', long = "unread")]
-    pub unread: bool,
-
-    /// Compact summary view
-    #[arg(short = 's', long = "short")]
-    pub short: bool,
+    #[command(flatten)]
+    pub list_flags: saisonnier::commands::list::TopLevelListFlags,
 
     /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
@@ -536,41 +506,23 @@ impl Commands {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_top_level_list_flags(
         &mut self,
-        watch: bool,
-        watch_interval: Option<u64>,
-        mut status: Vec<list::StatusFilter>,
-        attention: bool,
-        unread: bool,
-        short: bool,
-        mut filter: Vec<String>,
+        top: saisonnier::commands::list::TopLevelListFlags,
+        filter: Vec<String>,
         limit: Option<usize>,
         all: bool,
     ) -> Result<()> {
-        let first_used_flag = if watch {
-            Some("--watch")
-        } else if watch_interval.is_some() {
-            Some("--watch-interval")
-        } else if !status.is_empty() {
-            Some("--status")
-        } else if attention {
-            Some("--attention")
-        } else if unread {
-            Some("--unread")
-        } else if short {
-            Some("--short")
-        } else if !filter.is_empty() {
-            Some("--filter")
-        } else if limit.is_some() {
-            Some("--limit")
-        } else if all {
-            Some("--all")
-        } else {
-            None
-        };
-        let Some(flag_name) = first_used_flag else {
+        let first_used = top.first_used_flag().or_else(|| {
+            [
+                (!filter.is_empty(), "--filter"),
+                (limit.is_some(), "--limit"),
+                (all, "--all"),
+            ]
+            .into_iter()
+            .find_map(|(used, name)| used.then_some(name))
+        });
+        let Some(flag_name) = first_used else {
             if let Commands::List(args) = self {
                 args.validate()?;
             }
@@ -578,37 +530,8 @@ impl Commands {
         };
         match self {
             Commands::List(args) => {
-                if watch {
-                    args.watch = true;
-                }
-                if args.watch_interval.is_none() {
-                    args.watch_interval = watch_interval;
-                }
-                if !status.is_empty() {
-                    status.append(&mut args.status);
-                    args.status = status;
-                }
-                if attention {
-                    args.attention = true;
-                }
-                if unread {
-                    args.unread = true;
-                }
-                if short {
-                    args.short = true;
-                }
-                if !filter.is_empty() {
-                    filter.append(&mut args.filter);
-                    args.filter = filter;
-                }
-                if let Some(n) = limit {
-                    args.limit = n;
-                }
-                if all {
-                    args.all = true;
-                }
-                args.validate()?;
-                Ok(())
+                args.merge_top_level(top, filter, limit, all);
+                args.validate()
             }
             other => anyhow::bail!(
                 "'{}' cannot be used with 'vignoble {}'",
@@ -624,17 +547,7 @@ impl Cli {
         let mut command = self
             .command
             .unwrap_or_else(|| Commands::List(ListArgs::default()));
-        command.apply_top_level_list_flags(
-            self.watch,
-            self.watch_interval,
-            self.status,
-            self.attention,
-            self.unread,
-            self.short,
-            self.filter,
-            self.limit,
-            self.all,
-        )?;
+        command.apply_top_level_list_flags(self.list_flags, self.filter, self.limit, self.all)?;
         Ok((self.debug, command))
     }
 }
@@ -1170,6 +1083,94 @@ mod tests {
             Cli::try_parse_from(["vignoble", "api", "--debug", "GET", "/api/state"]).unwrap();
         assert!(api_debug.debug);
         assert!(matches!(api_debug.command, Some(Commands::Api(_))));
+
+        let error_cases: &[&[&str]] = &[
+            &["vignoble", "list", "--watch", "--json"],
+            &["vignoble", "list", "-w", "--json"],
+            &["vignoble", "list", "--watch-interval", "5", "--json"],
+            &["vignoble", "list", "--short", "--json"],
+            &["vignoble", "list", "-s", "--json"],
+            &["vignoble", "list", "--watch-interval", "0"],
+            &["vignoble", "--watch-interval", "0"],
+            &["vignoble", "-w", "list", "--json"],
+            &["vignoble", "--watch-interval", "5", "list", "--json"],
+            &["vignoble", "-s", "list", "--json"],
+            &["vignoble", "-s", "cep"],
+            &["vignoble", "-w", "saisonnier"],
+            &["vignoble", "--attention", "sarment"],
+            &["vignoble", "-w", "ui"],
+            &["vignoble", "ui", "-w"],
+            &["vignoble", "-n", "5", "ui"],
+            &["vignoble", "-a", "plant"],
+            &["vignoble", "-f", "feature:auth", "visit", "web-ui"],
+            &["vignoble", "--status", "running", "update"],
+            &["vignoble", "--unread", "uproot", "web-ui"],
+            &["vignoble", "--watch-interval", "5", "shell-init"],
+        ];
+        for argv in error_cases {
+            let res = Cli::try_parse_from(*argv)
+                .map_err(anyhow::Error::from)
+                .and_then(|cli| cli.into_resolved_command());
+            assert!(res.is_err(), "expected error for {argv:?}, got {res:?}");
+        }
+
+        let (_, bare_default_cmd) = Cli::try_parse_from(["vignoble", "-s"])
+            .unwrap()
+            .into_resolved_command()
+            .unwrap();
+        let Commands::List(d_args) = bare_default_cmd else {
+            panic!("expected Commands::List");
+        };
+        assert!(d_args.short && d_args.limit == 20 && !d_args.all);
+
+        let (_, bare_forwarded) = Cli::try_parse_from([
+            "vignoble",
+            "-s",
+            "-w",
+            "--watch-interval",
+            "4",
+            "--status",
+            "blocked,needs-fix",
+            "--needs-attention",
+            "-u",
+            "-f",
+            "feature:auth",
+            "-n",
+            "5",
+            "-a",
+        ])
+        .unwrap()
+        .into_resolved_command()
+        .unwrap();
+        let Commands::List(args) = bare_forwarded else {
+            panic!("expected Commands::List");
+        };
+        assert!(args.short && args.watch && args.attention && args.unread && args.all);
+        assert_eq!(args.watch_interval, Some(4));
+        assert_eq!(
+            args.status,
+            vec![list::StatusFilter::Blocked, list::StatusFilter::NeedsFix]
+        );
+        assert_eq!(args.filter, vec!["feature:auth"]);
+        assert_eq!(args.limit, 5);
+
+        let (_, ls_forwarded) = Cli::try_parse_from([
+            "vignoble",
+            "ls",
+            "--attention",
+            "--status",
+            "no-changes",
+            "-n",
+            "10",
+        ])
+        .unwrap()
+        .into_resolved_command()
+        .unwrap();
+        let Commands::List(ls_args) = ls_forwarded else {
+            panic!("expected Commands::List via ls alias");
+        };
+        assert!(ls_args.attention && ls_args.limit == 10);
+        assert_eq!(ls_args.status, vec![list::StatusFilter::NoChanges]);
     }
 
     #[test]
