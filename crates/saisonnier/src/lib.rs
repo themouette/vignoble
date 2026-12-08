@@ -1336,6 +1336,23 @@ mod tests {
             })
         );
 
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "vignoble",
+                "complete-labels",
+                "--",
+                "feature:a",
+                "vignoble",
+                "list",
+                "-f",
+                "feature:a"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "feature:a".to_string(),
+                parcelle: None,
+            })
+        );
+
         assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier", "list"])).is_none());
         assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier"])).is_none());
     }

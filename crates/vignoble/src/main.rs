@@ -460,6 +460,10 @@ fn main() {
         cli_core::parcelle::execute_complete_parcelles(&raw_input);
         std::process::exit(0);
     }
+    if let Some(complete_args) = saisonnier::try_parse_internal_complete_labels(&args) {
+        let _ = saisonnier::execute_complete_labels(&complete_args);
+        std::process::exit(0);
+    }
     if let Some(first) = args.first() {
         match invoked_tool_name(Path::new(first)) {
             Some("sarment") => sarment::main_from_args(args),
