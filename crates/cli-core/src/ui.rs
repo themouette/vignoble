@@ -280,7 +280,7 @@ pub fn sanitize_single_line_preview(text: &str) -> String {
         }
     }
     let mut out = normalized.as_str();
-    while let Some(without_dots) = out.strip_suffix("...") {
+    while let Some(without_dots) = out.strip_suffix("...").or_else(|| out.strip_suffix('…')) {
         out = without_dots.trim_end();
     }
     out.to_string()
@@ -353,12 +353,26 @@ fn collect_cluster_boundaries(s: &str) -> Vec<usize> {
     bounds
 }
 
-fn clean_head_slice(mut head: &str) -> &str {
-    head = head.trim_end();
-    while let Some(without_dots) = head.strip_suffix("...") {
-        head = without_dots.trim_end();
+fn clean_head_slice(head: &str) -> &str {
+    let trimmed = head.trim_end();
+    let without_ellipsis =
+        trimmed.trim_end_matches(|c: char| c == '.' || c == '…' || c.is_whitespace());
+    if without_ellipsis.is_empty() {
+        trimmed
+    } else {
+        without_ellipsis
     }
-    head
+}
+
+fn clean_tail_slice(tail: &str) -> &str {
+    let trimmed = tail.trim_start();
+    let without_ellipsis =
+        trimmed.trim_start_matches(|c: char| c == '.' || c == '…' || c.is_whitespace());
+    if without_ellipsis.is_empty() {
+        trimmed
+    } else {
+        without_ellipsis
+    }
 }
 
 /// Sanitize `text` and middle-truncate it with `'…'` so its terminal display width never exceeds `max_width`.
@@ -404,7 +418,7 @@ pub fn middle_ellipsis_preview(text: &str, max_width: usize) -> String {
         }
     }
 
-    let tail = s[tail_start..].trim_start();
+    let tail = clean_tail_slice(&s[tail_start..]);
     let tail_width = console::measure_text_width(tail);
     let remaining_for_head = budget.saturating_sub(tail_width);
 
@@ -820,5 +834,241 @@ mod tests {
         assert!(styled.contains("Bold item"));
         assert!(styled.contains("code"));
         assert!(styled.contains("\x1b["));
+    }
+
+    #[test]
+    fn test_sanitize_and_middle_ellipsis_preview_invariants() {
+        let sanitize_cases = [
+            (
+                "\x1b[31mImplement\x1b[0m \x1b[1;32mOAuth2\x1b[0m...",
+                "Implement OAuth2",
+            ),
+            ("  line 1\r\n\t  line 2  ", "line 1 line 2"),
+            ("ab\x07cd\x00ef\x08gh\x7fij", "abcdefghij"),
+            ("pre-truncated preview...   ...", "pre-truncated preview"),
+            ("unicode ellipsis preview…  ...", "unicode ellipsis preview"),
+            ("   \r\n\t\x07\x1b[31m\x1b[0m...  ", ""),
+        ];
+        for (raw, expected) in sanitize_cases {
+            let actual = sanitize_single_line_preview(raw);
+            assert_eq!(actual, expected, "raw input: {raw:?}");
+            assert!(!actual.contains('\x1b'));
+            assert!(!actual.chars().any(char::is_control));
+            assert!(!actual.ends_with("..."));
+            assert!(!actual.ends_with('…'));
+        }
+
+        assert_eq!(middle_ellipsis_preview("hello world", 0), "");
+        assert_eq!(middle_ellipsis_preview("   \n\t  ", 10), "");
+        assert_eq!(middle_ellipsis_preview("a", 1), "a");
+        assert_eq!(middle_ellipsis_preview("ab", 1), "…");
+        assert_eq!(middle_ellipsis_preview("日本語", 1), "…");
+        assert_eq!(middle_ellipsis_preview("exact fit", 9), "exact fit");
+
+        let ascii = middle_ellipsis_preview(
+            "\x1b[36mAdd unit tests for refresh token endpoint...\x1b[0m",
+            26,
+        );
+        assert!(ascii.contains('…'));
+        assert!(ascii.starts_with("Add unit"));
+        assert!(ascii.ends_with("endpoint"));
+        assert!(!ascii.contains("...…"));
+        assert!(!ascii.ends_with("..."));
+        assert!(console::measure_text_width(&ascii) <= 26);
+
+        let samples = [
+            "Add unit tests for refresh token flow...",
+            "日本語のテキストを中間省略するテスト文字列",
+            "⚠️ warning ⚠️ alert ⚠️ check",
+            "👩‍💻 coding 👩‍💻 worker 👩‍💻 session",
+            "e\u{0301}clair cafe\u{0301} re\u{0301}sume\u{0301}",
+            "prefix... middle text suffix...",
+            "🇫🇷🇩🇪🇯🇵 flag sequence test",
+        ];
+        for sample in samples {
+            for max_width in 0..=30 {
+                let out = middle_ellipsis_preview(sample, max_width);
+                let width = console::measure_text_width(&out);
+                assert!(
+                    width <= max_width,
+                    "width {width} > max_width {max_width} for {sample:?} -> {out:?}"
+                );
+                assert!(!out.contains('\x1b'));
+                assert!(!out.chars().any(char::is_control));
+                assert!(!out.contains("...…"), "double ellipsis in {out:?}");
+                assert!(
+                    !out.contains("..…"),
+                    "adjacent dots before ellipsis in {out:?}"
+                );
+                assert!(
+                    !out.contains("…."),
+                    "adjacent dot after ellipsis in {out:?}"
+                );
+                assert!(!out.contains("……"), "adjacent unicode ellipses in {out:?}");
+                assert!(!out.ends_with("..."), "trailing '...' in {out:?}");
+                if let Some((head, tail)) = out.split_once('…') {
+                    assert_eq!(
+                        console::measure_text_width(head) + 1 + console::measure_text_width(tail),
+                        width
+                    );
+                    assert!(
+                        !head.ends_with('\u{200d}'),
+                        "head ended with dangling ZWJ in {out:?}"
+                    );
+                    if let Some(first_tail_char) = tail.chars().next() {
+                        assert!(
+                            !is_cluster_continuation_char(first_tail_char),
+                            "tail started with continuation char {first_tail_char:?} in {out:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_watch_loop_clamping_tty_and_non_tty_termination() {
+        assert_eq!(resolve_terminal_rows(0), 24);
+        assert_eq!(resolve_terminal_rows(1), 2);
+        assert_eq!(resolve_terminal_rows(30), 30);
+
+        let header = format_watch_header(10, "saisonnier\n\x1b[31mlist --short\x07", 0);
+        let plain_header = console::strip_ansi_codes(&header);
+        assert_eq!(
+            plain_header,
+            "Every 10s: saisonnier list --short   1970-01-01 00:00:00 UTC   (Ctrl+C to exit)"
+        );
+
+        let five_lines = "line 1\nline 2\nline 3\nline 4\nline 5";
+        let unclamped = clamp_watch_frame(five_lines, 5);
+        assert_eq!(unclamped.len(), 5);
+        assert_eq!(unclamped[4], "line 5");
+
+        let clamped = clamp_watch_frame(five_lines, 4);
+        assert_eq!(clamped.len(), 4);
+        assert_eq!(clamped[0], "line 1");
+        assert_eq!(clamped[1], "line 2");
+        assert_eq!(clamped[2], "line 3");
+        assert_eq!(console::strip_ansi_codes(&clamped[3]), "… (2 more lines)");
+
+        let repaint = format_alt_screen_repaint(&clamped);
+        assert!(repaint.starts_with("\x1b[Hline 1\x1b[K\n"));
+        assert!(repaint.ends_with("\x1b[K\x1b[J"));
+        assert!(!repaint.ends_with("\n\x1b[J"));
+
+        // Non-TTY watch loop: writes frames without alt-screen escapes, renders transient errors
+        // in-frame without aborting, and does not duplicate the final frame on exit.
+        let sigint = crate::ssh::SigintGuard::install();
+        let mut non_tty_buf = Vec::new();
+        let mut tick = 0usize;
+        run_watch_loop_with(
+            &mut non_tty_buf,
+            false,
+            || 24,
+            std::time::Duration::from_millis(1),
+            "saisonnier list",
+            &sigint,
+            Some(3),
+            || -> std::result::Result<String, &'static str> {
+                tick += 1;
+                match tick {
+                    1 => Ok("frame 1\n".to_string()),
+                    2 => Err("transient\r\n\x1b[31mlock error\x07"),
+                    _ => Ok("frame 3".to_string()),
+                }
+            },
+        )
+        .unwrap();
+        let non_tty_str = String::from_utf8(non_tty_buf).unwrap();
+        let non_tty_plain = console::strip_ansi_codes(&non_tty_str);
+        assert!(!non_tty_str.contains("\x1b[?1049h"));
+        assert!(!non_tty_str.contains("\x1b[H"));
+        assert_eq!(
+            non_tty_plain,
+            "frame 1\nError: transient lock error\nframe 3\n"
+        );
+
+        // Pre-triggered SigintGuard stops after the first rendered frame without waiting.
+        let triggered_guard = crate::ssh::SigintGuard::install();
+        triggered_guard.trigger();
+        let mut sigint_buf = Vec::new();
+        let mut sigint_ticks = 0usize;
+        run_watch_loop_with(
+            &mut sigint_buf,
+            false,
+            || 24,
+            std::time::Duration::from_secs(60),
+            "saisonnier list",
+            &triggered_guard,
+            None,
+            || -> std::result::Result<String, &'static str> {
+                sigint_ticks += 1;
+                Ok("single tick\n".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(sigint_ticks, 1);
+        assert_eq!(String::from_utf8(sigint_buf).unwrap(), "single tick\n");
+
+        // TTY watch loop: enters alt screen, clamps frame height, leaves alt screen first,
+        // and then prints the full unclamped final frame to stdout.
+        let tty_guard = crate::ssh::SigintGuard::install();
+        let mut tty_buf = Vec::new();
+        run_watch_loop_with(
+            &mut tty_buf,
+            true,
+            || 4,
+            std::time::Duration::from_millis(1),
+            "saisonnier list --short",
+            &tty_guard,
+            Some(1),
+            || -> std::result::Result<String, &'static str> {
+                Ok("row 1\nrow 2\nrow 3\nrow 4\n".to_string())
+            },
+        )
+        .unwrap();
+        let tty_str = String::from_utf8(tty_buf).unwrap();
+        assert!(tty_str.starts_with("\x1b[?1049h\x1b[?25l\x1b[H"));
+        let leave_idx = tty_str.find("\x1b[?25h\x1b[?1049l").unwrap();
+        let during_alt = console::strip_ansi_codes(&tty_str[..leave_idx]);
+        assert!(during_alt.contains("… (3 more lines)"));
+        assert!(!during_alt.contains("row 4"));
+        let after_leave = &tty_str[leave_idx + "\x1b[?25h\x1b[?1049l".len()..];
+        assert_eq!(after_leave, "row 1\nrow 2\nrow 3\nrow 4\n");
+
+        // BrokenPipe exits cleanly with Ok(()) in both non-TTY and TTY modes.
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut bp_writer = BrokenPipeWriter;
+        assert!(run_watch_loop_with(
+            &mut bp_writer,
+            false,
+            || 24,
+            std::time::Duration::from_millis(1),
+            "saisonnier list",
+            &sigint,
+            Some(2),
+            || -> std::result::Result<String, &'static str> { Ok("frame".to_string()) },
+        )
+        .is_ok());
+        assert!(run_watch_loop_with(
+            &mut bp_writer,
+            true,
+            || 24,
+            std::time::Duration::from_millis(1),
+            "saisonnier list",
+            &sigint,
+            Some(2),
+            || -> std::result::Result<String, &'static str> { Ok("frame".to_string()) },
+        )
+        .is_ok());
     }
 }

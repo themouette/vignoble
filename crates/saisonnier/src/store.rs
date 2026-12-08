@@ -2182,6 +2182,41 @@ mod tests {
         );
         assert_eq!(first_line_preview("1234567890", 5), "12345...");
         assert_eq!(first_line_preview("   \n\t ", 10), "");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        receipt.prompt_file = tmp.path().join("missing.prompt.md");
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        receipt.title = Some("   \n\t  ".to_string());
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        let prompt_path = tmp.path().join("run.prompt.md");
+        fs::write(
+            &prompt_path,
+            "\n   \n\t\x07\n  First prompt line with \x1b[32mANSI\x1b[0m...  \nSecond line ignored\n",
+        )
+        .unwrap();
+        receipt.prompt_file = prompt_path.clone();
+        assert_eq!(
+            receipt.display_title_or_prompt_preview(44),
+            Some("First prompt line with ANSI".to_string())
+        );
+
+        receipt.title = Some("  Explicit \x1b[1mrun title\x1b[0m  ".to_string());
+        assert_eq!(
+            receipt.display_title_or_prompt_preview(44),
+            Some("Explicit run title".to_string())
+        );
+
+        receipt.title = None;
+        fs::write(&prompt_path, "   \n\t  \n  ").unwrap();
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        let huge_single_line = "A".repeat(128 * 1024);
+        fs::write(&prompt_path, &huge_single_line).unwrap();
+        let bounded = receipt.display_title_or_prompt_preview(20).unwrap();
+        assert_eq!(console::measure_text_width(&bounded), 20);
+        assert!(bounded.contains('…'));
     }
 
     #[test]
