@@ -203,6 +203,9 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    #[command(flatten)]
+    pub list_flags: list::TopLevelListFlags,
+
     /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
     #[arg(
         short = 'f',
@@ -280,6 +283,27 @@ pub enum Commands {
 }
 
 impl Commands {
+    fn subcommand_name(&self) -> &'static str {
+        match self {
+            Commands::List(_) => "list",
+            Commands::Run(_) => "run",
+            Commands::Enqueue(_) => "enqueue",
+            Commands::Edit(_) => "edit",
+            Commands::Hold(_) => "hold",
+            Commands::Unhold(_) => "unhold",
+            Commands::Label(_) => "label",
+            Commands::Cancel(_) => "cancel",
+            Commands::Clean(_) => "clean",
+            Commands::Logs(_) => "logs",
+            Commands::Inspect(_) => "inspect",
+            Commands::Resume(_) => "resume",
+            Commands::Detach(_) => "detach",
+            Commands::Send(_) => "send",
+            Commands::Wait(_) => "wait",
+            Commands::Tick(_) => "tick",
+        }
+    }
+
     fn parcelle_query(&self) -> Result<Option<String>> {
         Ok(match self {
             Commands::List(a) => a.parcelle.clone(),
@@ -339,26 +363,36 @@ impl Commands {
             Commands::Cancel(a) => &mut a.filter,
             Commands::Clean(a) => &mut a.filter,
             Commands::Wait(a) => &mut a.filter,
-            Commands::Run(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier run'"),
-            Commands::Enqueue(_) => {
-                anyhow::bail!("'--filter' cannot be used with 'saisonnier enqueue'")
+            other => {
+                anyhow::bail!(
+                    "'--filter' cannot be used with 'saisonnier {}'",
+                    other.subcommand_name()
+                )
             }
-            Commands::Logs(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier logs'"),
-            Commands::Inspect(_) => {
-                anyhow::bail!("'--filter' cannot be used with 'saisonnier inspect'")
-            }
-            Commands::Resume(_) => {
-                anyhow::bail!("'--filter' cannot be used with 'saisonnier resume'")
-            }
-            Commands::Detach(_) => {
-                anyhow::bail!("'--filter' cannot be used with 'saisonnier detach'")
-            }
-            Commands::Send(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier send'"),
-            Commands::Tick(_) => anyhow::bail!("'--filter' cannot be used with 'saisonnier tick'"),
         };
         top_filter.append(target);
         *target = top_filter;
         Ok(())
+    }
+
+    fn apply_top_level_list_flags(&mut self, top: list::TopLevelListFlags) -> Result<()> {
+        let Some(flag_name) = top.first_used_flag() else {
+            if let Commands::List(args) = self {
+                args.validate()?;
+            }
+            return Ok(());
+        };
+        match self {
+            Commands::List(args) => {
+                args.merge_top_level(top);
+                args.validate()
+            }
+            other => anyhow::bail!(
+                "'{}' cannot be used with 'saisonnier {}'",
+                flag_name,
+                other.subcommand_name()
+            ),
+        }
     }
 
     fn clear_parcelle(&mut self) {
@@ -632,19 +666,27 @@ pub fn execute_complete_labels(args: &CompleteLabelsArgs) -> Result<()> {
     Ok(())
 }
 
+impl Cli {
+    pub fn into_resolved_command(self) -> Result<(bool, Commands)> {
+        let mut command = self
+            .command
+            .unwrap_or_else(|| Commands::List(ListArgs::default()));
+        command.apply_top_level_parcelle(self.parcelle);
+        command.apply_top_level_filter(self.filter)?;
+        command.apply_top_level_list_flags(self.list_flags)?;
+        Ok((self.debug, command))
+    }
+}
+
 pub fn run(cli: Cli) -> Result<()> {
-    let mut command = cli
-        .command
-        .unwrap_or_else(|| Commands::List(ListArgs::default()));
-    command.apply_top_level_parcelle(cli.parcelle);
-    command.apply_top_level_filter(cli.filter)?;
+    let (debug, mut command) = cli.into_resolved_command()?;
 
     if let Commands::Detach(args) = &command {
         return detach::execute(args);
     }
 
     let mut ctx = if let Some(parcelle_query) = command.parcelle_query()? {
-        match resolve_parcelle_context(&parcelle_query, cli.debug)? {
+        match resolve_parcelle_context(&parcelle_query, debug)? {
             ResolvedParcelleContext::Local {
                 ctx: local_ctx,
                 warning,
@@ -668,7 +710,7 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
     } else {
-        build_local_context(cli.debug)?
+        build_local_context(debug)?
     };
 
     match command {
@@ -1296,5 +1338,82 @@ mod tests {
 
         assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier", "list"])).is_none());
         assert!(try_parse_internal_complete_labels(&to_os_args(&["saisonnier"])).is_none());
+    }
+
+    #[test]
+    fn test_list_flags_conflicts_top_level_forwarding_and_non_list_rejection() {
+        let error_cases: &[&[&str]] = &[
+            &["saisonnier", "list", "--watch", "--json"],
+            &["saisonnier", "list", "-w", "--json"],
+            &["saisonnier", "list", "--watch-interval", "5", "--json"],
+            &["saisonnier", "list", "--short", "--json"],
+            &["saisonnier", "list", "-s", "--json"],
+            &["saisonnier", "list", "--held", "--status", "held"],
+            &["saisonnier", "list", "--ready", "--attention"],
+            &["saisonnier", "list", "--held", "--unread"],
+            &["saisonnier", "list", "--watch-interval", "0"],
+            &["saisonnier", "--watch-interval", "0"],
+            &["saisonnier", "-w", "list", "--json"],
+            &["saisonnier", "--watch-interval", "5", "list", "--json"],
+            &["saisonnier", "-s", "list", "--json"],
+            &["saisonnier", "--attention", "list", "--held"],
+            &["saisonnier", "--unread", "list", "--ready"],
+            &["saisonnier", "--status", "failed", "list", "--held"],
+            &["saisonnier", "-w", "run", "Prompt"],
+            &["saisonnier", "run", "-w", "Prompt"],
+            &["saisonnier", "--unread", "clean"],
+            &["saisonnier", "clean", "--unread"],
+            &["saisonnier", "-s", "cancel", "syrah"],
+            &["saisonnier", "--attention", "logs", "syrah"],
+            &["saisonnier", "--status", "running", "tick"],
+            &["saisonnier", "--watch-interval", "5", "wait"],
+        ];
+        for argv in error_cases {
+            let res = Cli::try_parse_from(*argv)
+                .map_err(anyhow::Error::from)
+                .and_then(|cli| cli.into_resolved_command());
+            assert!(res.is_err(), "expected error for {argv:?}, got {res:?}");
+        }
+
+        let (_, cmd) = Cli::try_parse_from([
+            "saisonnier",
+            "-s",
+            "-w",
+            "--watch-interval",
+            "4",
+            "--status",
+            "blocked,needs-fix",
+            "--needs-attention",
+            "-u",
+            "-f",
+            "feature:auth",
+            "-P",
+            "devbox/web-ui",
+        ])
+        .unwrap()
+        .into_resolved_command()
+        .unwrap();
+        let Commands::List(args) = cmd else {
+            panic!("expected Commands::List");
+        };
+        assert!(args.short && args.watch && args.attention && args.unread);
+        assert_eq!(args.watch_interval, Some(4));
+        assert_eq!(
+            args.status,
+            vec![list::StatusFilter::Blocked, list::StatusFilter::NeedsFix]
+        );
+        assert_eq!(args.filter, vec!["feature:auth"]);
+        assert_eq!(args.parcelle.as_deref(), Some("devbox/web-ui"));
+
+        let (_, ls_cmd) =
+            Cli::try_parse_from(["saisonnier", "ls", "--attention", "--status", "no-changes"])
+                .unwrap()
+                .into_resolved_command()
+                .unwrap();
+        let Commands::List(ls_args) = ls_cmd else {
+            panic!("expected Commands::List via ls alias");
+        };
+        assert!(ls_args.attention);
+        assert_eq!(ls_args.status, vec![list::StatusFilter::NoChanges]);
     }
 }
