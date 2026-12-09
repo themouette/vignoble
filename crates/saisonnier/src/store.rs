@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
-use cli_core::ui::{AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL};
+use cli_core::ui::{
+    unix_secs_to_ymdhms, AGENT_WAITING_SYMBOL, AGENT_WARNING_SYMBOL, AGENT_WORKING_SYMBOL,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -505,6 +507,33 @@ impl RunReceipt {
         self.elapsed_secs(now_unix_secs)
             .map(format_duration)
             .unwrap_or_else(|| "-".to_string())
+    }
+
+    /// Resolve the run title or the first non-empty line of `prompt_file`, sanitized and middle-truncated to `max_width`.
+    pub fn display_title_or_prompt_preview(&self, max_width: usize) -> Option<String> {
+        const MAX_PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
+
+        if let Some(ref title) = self.title {
+            let sanitized = cli_core::ui::sanitize_single_line_preview(title);
+            if !sanitized.is_empty() {
+                return Some(cli_core::ui::middle_ellipsis_preview(&sanitized, max_width));
+            }
+        }
+
+        let file = File::open(&self.prompt_file).ok()?;
+        let mut reader = BufReader::new(file.take(MAX_PROMPT_PREVIEW_BYTES));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes_read = reader.read_line(&mut line).ok()?;
+            if bytes_read == 0 {
+                return None;
+            }
+            let sanitized = cli_core::ui::sanitize_single_line_preview(&line);
+            if !sanitized.is_empty() {
+                return Some(cli_core::ui::middle_ellipsis_preview(&sanitized, max_width));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1550,27 +1579,6 @@ pub fn format_unix_millis_iso8601_utc(secs: u64, millis: u32) -> String {
     )
 }
 
-fn unix_secs_to_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = (rem / 3_600) as u32;
-    let minute = ((rem % 3_600) / 60) as u32;
-    let second = (rem % 60) as u32;
-
-    // Howard Hinnant's civil-from-days algorithm.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32, hour, minute, second)
-}
-
 pub fn parse_iso8601_utc_secs(ts: &str) -> Option<u64> {
     let trimmed = ts.strip_suffix('Z')?;
     let base = match trimmed.split_once('.') {
@@ -2174,6 +2182,41 @@ mod tests {
         );
         assert_eq!(first_line_preview("1234567890", 5), "12345...");
         assert_eq!(first_line_preview("   \n\t ", 10), "");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        receipt.prompt_file = tmp.path().join("missing.prompt.md");
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        receipt.title = Some("   \n\t  ".to_string());
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        let prompt_path = tmp.path().join("run.prompt.md");
+        fs::write(
+            &prompt_path,
+            "\n   \n\t\x07\n  First prompt line with \x1b[32mANSI\x1b[0m...  \nSecond line ignored\n",
+        )
+        .unwrap();
+        receipt.prompt_file = prompt_path.clone();
+        assert_eq!(
+            receipt.display_title_or_prompt_preview(44),
+            Some("First prompt line with ANSI".to_string())
+        );
+
+        receipt.title = Some("  Explicit \x1b[1mrun title\x1b[0m  ".to_string());
+        assert_eq!(
+            receipt.display_title_or_prompt_preview(44),
+            Some("Explicit run title".to_string())
+        );
+
+        receipt.title = None;
+        fs::write(&prompt_path, "   \n\t  \n  ").unwrap();
+        assert_eq!(receipt.display_title_or_prompt_preview(44), None);
+
+        let huge_single_line = "A".repeat(128 * 1024);
+        fs::write(&prompt_path, &huge_single_line).unwrap();
+        let bounded = receipt.display_title_or_prompt_preview(20).unwrap();
+        assert_eq!(console::measure_text_width(&bounded), 20);
+        assert!(bounded.contains('…'));
     }
 
     #[test]

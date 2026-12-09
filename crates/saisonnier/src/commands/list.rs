@@ -12,10 +12,106 @@ use crate::{
     tmux,
 };
 use anyhow::Result;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use cli_core::ui::{color_str, AgentMarker, AGENT_WORKING_SYMBOL, RUN_UNREAD_SYMBOL};
 use git_core::worktree::{list_agent_markers, list_worktrees};
 use serde::Serialize;
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[clap(rename_all = "snake_case")]
+pub enum StatusFilter {
+    Running,
+    Working,
+    Blocked,
+    Waiting,
+    Paused,
+    Completed,
+    #[value(name = "no_changes", alias = "no-changes")]
+    NoChanges,
+    Dirty,
+    Failed,
+    Crashed,
+    #[value(name = "cancelled", alias = "canceled")]
+    Cancelled,
+    Queued,
+    Ready,
+    #[value(name = "held", alias = "hold")]
+    Held,
+    #[value(name = "needs_fix", aliases = ["needs-fix", "error"])]
+    NeedsFix,
+}
+
+impl StatusFilter {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Waiting => "waiting",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::NoChanges => "no_changes",
+            Self::Dirty => "dirty",
+            Self::Failed => "failed",
+            Self::Crashed => "crashed",
+            Self::Cancelled => "cancelled",
+            Self::Queued => "queued",
+            Self::Ready => "ready",
+            Self::Held => "held",
+            Self::NeedsFix => "needs_fix",
+        }
+    }
+
+    /// Return true when an active run (`RunStatus::Running`) with `marker` matches this filter.
+    pub fn matches_active(self, marker: Option<&str>) -> bool {
+        let parsed = resolve_active_marker(marker);
+        match self {
+            Self::Running => true,
+            Self::Working => parsed == AgentMarker::Working,
+            Self::Blocked => parsed == AgentMarker::Blocked,
+            Self::Waiting => parsed == AgentMarker::Waiting,
+            _ => false,
+        }
+    }
+
+    /// Return true when a stopped run (`status != RunStatus::Running`) matches this filter.
+    pub fn matches_stopped(self, status: RunStatus) -> bool {
+        matches!(
+            (self, status),
+            (Self::Paused | Self::Held, RunStatus::Paused)
+                | (Self::Completed, RunStatus::Completed)
+                | (Self::NoChanges, RunStatus::NoChanges)
+                | (Self::Dirty, RunStatus::Dirty)
+                | (Self::Failed, RunStatus::Failed)
+                | (Self::Crashed, RunStatus::Crashed)
+                | (Self::Cancelled, RunStatus::Cancelled)
+        )
+    }
+
+    /// Return true when a queued task with `hold` and `last_error` matches this filter.
+    pub fn matches_queued_state(self, hold: bool, last_error: Option<&str>) -> bool {
+        let has_error = last_error.map(str::trim).is_some_and(|s| !s.is_empty());
+        match self {
+            Self::Queued => true,
+            Self::Ready => !hold,
+            Self::Held => hold,
+            Self::NeedsFix => has_error,
+            _ => false,
+        }
+    }
+
+    /// Return true when `task` matches this filter.
+    pub fn matches_queued(self, task: &QueuedTask) -> bool {
+        self.matches_queued_state(task.hold, task.last_error.as_deref())
+    }
+}
+
+fn resolve_active_marker(marker: Option<&str>) -> AgentMarker {
+    match marker.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => AgentMarker::from_raw(raw),
+        None => AgentMarker::Working,
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct ListArgs {
@@ -531,10 +627,7 @@ fn format_commit_state(receipt: &RunReceipt) -> String {
 }
 
 fn marker_attention_priority(marker: Option<&str>) -> u8 {
-    marker
-        .map(AgentMarker::from_raw)
-        .unwrap_or(AgentMarker::Working)
-        .attention_priority()
+    resolve_active_marker(marker).attention_priority()
 }
 
 fn sort_active_runs_by_attention(active: &mut [ActiveRunView]) {
@@ -731,5 +824,126 @@ mod tests {
             report_json["recent"][0]["turns"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn test_status_filter_value_enum_aliases_and_matching_predicates() {
+        let parse_cases = [
+            ("running", StatusFilter::Running, "running"),
+            ("RUNNING", StatusFilter::Running, "running"),
+            ("working", StatusFilter::Working, "working"),
+            ("blocked", StatusFilter::Blocked, "blocked"),
+            ("waiting", StatusFilter::Waiting, "waiting"),
+            ("paused", StatusFilter::Paused, "paused"),
+            ("completed", StatusFilter::Completed, "completed"),
+            ("no_changes", StatusFilter::NoChanges, "no_changes"),
+            ("no-changes", StatusFilter::NoChanges, "no_changes"),
+            ("dirty", StatusFilter::Dirty, "dirty"),
+            ("failed", StatusFilter::Failed, "failed"),
+            ("crashed", StatusFilter::Crashed, "crashed"),
+            ("cancelled", StatusFilter::Cancelled, "cancelled"),
+            ("canceled", StatusFilter::Cancelled, "cancelled"),
+            ("queued", StatusFilter::Queued, "queued"),
+            ("ready", StatusFilter::Ready, "ready"),
+            ("held", StatusFilter::Held, "held"),
+            ("hold", StatusFilter::Held, "held"),
+            ("needs_fix", StatusFilter::NeedsFix, "needs_fix"),
+            ("needs-fix", StatusFilter::NeedsFix, "needs_fix"),
+            ("error", StatusFilter::NeedsFix, "needs_fix"),
+        ];
+        for (input, expected, canonical) in parse_cases {
+            let parsed = StatusFilter::from_str(input, true).unwrap();
+            assert_eq!(parsed, expected, "input: {input}");
+            assert_eq!(parsed.as_str(), canonical);
+        }
+        assert!(StatusFilter::from_str("unknown_status", true).is_err());
+
+        // Active run matching normalizes None, empty, and whitespace markers to Working.
+        for empty_or_working in [None, Some(""), Some("   "), Some("🤖")] {
+            assert!(StatusFilter::Running.matches_active(empty_or_working));
+            assert!(StatusFilter::Working.matches_active(empty_or_working));
+            assert!(!StatusFilter::Blocked.matches_active(empty_or_working));
+            assert!(!StatusFilter::Waiting.matches_active(empty_or_working));
+            assert!(!StatusFilter::Completed.matches_active(empty_or_working));
+            assert!(!StatusFilter::Queued.matches_active(empty_or_working));
+        }
+        assert!(StatusFilter::Running.matches_active(Some("❓")));
+        assert!(StatusFilter::Blocked.matches_active(Some("❓")));
+        assert!(!StatusFilter::Working.matches_active(Some("❓")));
+        assert!(!StatusFilter::Waiting.matches_active(Some("❓")));
+
+        assert!(StatusFilter::Running.matches_active(Some("💬")));
+        assert!(StatusFilter::Waiting.matches_active(Some("💬")));
+        assert!(!StatusFilter::Working.matches_active(Some("💬")));
+        assert!(!StatusFilter::Blocked.matches_active(Some("💬")));
+
+        for other_marker in [Some("⚠️"), Some("🔧")] {
+            assert!(StatusFilter::Running.matches_active(other_marker));
+            assert!(!StatusFilter::Working.matches_active(other_marker));
+            assert!(!StatusFilter::Blocked.matches_active(other_marker));
+            assert!(!StatusFilter::Waiting.matches_active(other_marker));
+        }
+
+        // Stopped run matching (including both `paused` and `held` matching RunStatus::Paused).
+        let stopped_cases = [
+            (
+                RunStatus::Paused,
+                &[StatusFilter::Paused, StatusFilter::Held][..],
+            ),
+            (RunStatus::Completed, &[StatusFilter::Completed][..]),
+            (RunStatus::NoChanges, &[StatusFilter::NoChanges][..]),
+            (RunStatus::Dirty, &[StatusFilter::Dirty][..]),
+            (RunStatus::Failed, &[StatusFilter::Failed][..]),
+            (RunStatus::Crashed, &[StatusFilter::Crashed][..]),
+            (RunStatus::Cancelled, &[StatusFilter::Cancelled][..]),
+            (RunStatus::Running, &[][..]),
+        ];
+        let all_filters = [
+            StatusFilter::Running,
+            StatusFilter::Working,
+            StatusFilter::Blocked,
+            StatusFilter::Waiting,
+            StatusFilter::Paused,
+            StatusFilter::Completed,
+            StatusFilter::NoChanges,
+            StatusFilter::Dirty,
+            StatusFilter::Failed,
+            StatusFilter::Crashed,
+            StatusFilter::Cancelled,
+            StatusFilter::Queued,
+            StatusFilter::Ready,
+            StatusFilter::Held,
+            StatusFilter::NeedsFix,
+        ];
+        for (status, matching_filters) in stopped_cases {
+            for filter in all_filters {
+                assert_eq!(
+                    filter.matches_stopped(status),
+                    matching_filters.contains(&filter),
+                    "filter {filter:?} vs status {status:?}"
+                );
+            }
+        }
+
+        // Queued task matching.
+        let mut task = QueuedTask::sample_for_test("20261208-0001-q", "Prompt");
+        assert!(StatusFilter::Queued.matches_queued(&task));
+        assert!(StatusFilter::Ready.matches_queued(&task));
+        assert!(!StatusFilter::Held.matches_queued(&task));
+        assert!(!StatusFilter::NeedsFix.matches_queued(&task));
+        assert!(!StatusFilter::Running.matches_queued(&task));
+
+        task.hold = true;
+        task.last_error = Some("   ".to_string());
+        assert!(StatusFilter::Queued.matches_queued(&task));
+        assert!(!StatusFilter::Ready.matches_queued(&task));
+        assert!(StatusFilter::Held.matches_queued(&task));
+        assert!(!StatusFilter::NeedsFix.matches_queued(&task));
+
+        task.last_error = Some("Base ref does not resolve".to_string());
+        assert!(StatusFilter::Queued.matches_queued(&task));
+        assert!(!StatusFilter::Ready.matches_queued(&task));
+        assert!(StatusFilter::Held.matches_queued(&task));
+        assert!(StatusFilter::NeedsFix.matches_queued(&task));
     }
 }
