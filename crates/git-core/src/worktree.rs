@@ -442,11 +442,65 @@ pub fn set_history_path(git: &GitRunner, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn get_agent_marker(git: &GitRunner, worktree_name: &str) -> Option<String> {
-    let key = format!("cep.state.{}.marker", worktree_name);
+fn is_sticky_warning_marker(marker: &str) -> bool {
+    marker.trim() == "⚠️"
+}
+
+fn is_pid_zombie_local(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().starts_with('Z'))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+pub fn is_agent_pid_alive(pid: u32) -> bool {
+    is_pid_alive_local(pid) && !is_pid_zombie_local(pid)
+}
+
+fn raw_agent_pid(git: &GitRunner, worktree_name: &str) -> Option<u32> {
+    let key = format!("cep.state.{}.pid", worktree_name);
     git.git(&["config", "--get", &key])
         .ok()
-        .filter(|v| !v.is_empty())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 0)
+}
+
+pub fn get_agent_pid(git: &GitRunner, worktree_name: &str) -> Option<u32> {
+    raw_agent_pid(git, worktree_name).filter(|&pid| is_agent_pid_alive(pid))
+}
+
+pub fn get_agent_marker(git: &GitRunner, worktree_name: &str) -> Option<String> {
+    let key = format!("cep.state.{}.marker", worktree_name);
+    let marker = git
+        .git(&["config", "--get", &key])
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+    if !is_sticky_warning_marker(&marker) {
+        if let Some(pid) = raw_agent_pid(git, worktree_name) {
+            if !is_agent_pid_alive(pid) {
+                let _ = clear_agent_marker(git, worktree_name);
+                return None;
+            }
+        }
+    }
+    Some(marker)
 }
 
 pub fn list_agent_markers(git: &GitRunner) -> HashMap<String, String> {
@@ -458,7 +512,72 @@ pub fn list_agent_markers(git: &GitRunner) -> HashMap<String, String> {
     ]) else {
         return HashMap::new();
     };
-    parse_agent_markers(&out)
+    let mut markers = parse_agent_markers(&out);
+    if markers.is_empty() {
+        return markers;
+    }
+    let raw_pids = list_raw_agent_pids(git);
+    if raw_pids.is_empty() {
+        return markers;
+    }
+    let mut dead_names = Vec::new();
+    for (name, marker) in &markers {
+        if !is_sticky_warning_marker(marker) {
+            if let Some(&pid) = raw_pids.get(name) {
+                if !is_agent_pid_alive(pid) {
+                    dead_names.push(name.clone());
+                }
+            }
+        }
+    }
+    for name in dead_names {
+        markers.remove(&name);
+        let _ = clear_agent_marker(git, &name);
+    }
+    markers
+}
+
+fn list_raw_agent_pids(git: &GitRunner) -> HashMap<String, u32> {
+    let Ok(out) = git.git(&["config", "--null", "--get-regexp", r"^cep\.state\..+\.pid$"]) else {
+        return HashMap::new();
+    };
+    parse_agent_pids(&out)
+}
+
+pub fn list_agent_pids(git: &GitRunner) -> HashMap<String, u32> {
+    list_raw_agent_pids(git)
+        .into_iter()
+        .filter(|(_, pid)| is_agent_pid_alive(*pid))
+        .collect()
+}
+
+fn parse_agent_pids(output: &str) -> HashMap<String, u32> {
+    let mut pids = HashMap::new();
+    for record in output.split('\0') {
+        let Some((key, value)) = record.split_once('\n') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("cep.state.") else {
+            continue;
+        };
+        let Some(worktree_name) = rest.strip_suffix(".pid") else {
+            continue;
+        };
+        if worktree_name.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        if let Ok(pid) = value.parse::<u32>() {
+            if pid > 0 {
+                pids.insert(worktree_name.to_string(), pid);
+            } else {
+                pids.remove(worktree_name);
+            }
+        } else {
+            pids.remove(worktree_name);
+        }
+    }
+    pids
 }
 
 fn parse_agent_markers(output: &str) -> HashMap<String, String> {
@@ -486,16 +605,119 @@ fn parse_agent_markers(output: &str) -> HashMap<String, String> {
     markers
 }
 
-pub fn set_agent_marker(git: &GitRunner, worktree_name: &str, marker: &str) -> Result<()> {
+pub fn set_agent_marker_with_pid(
+    git: &GitRunner,
+    worktree_name: &str,
+    marker: &str,
+    pid: Option<u32>,
+) -> Result<()> {
     let key = format!("cep.state.{}.marker", worktree_name);
     git.git(&["config", &key, marker])?;
+    let pid_key = format!("cep.state.{}.pid", worktree_name);
+    if let Some(p) = pid.filter(|&p| p > 0 && !is_sticky_warning_marker(marker)) {
+        git.git(&["config", &pid_key, &p.to_string()])?;
+    } else {
+        let _ = git.git(&["config", "--unset-all", &pid_key]);
+    }
     Ok(())
+}
+
+pub fn set_agent_marker(git: &GitRunner, worktree_name: &str, marker: &str) -> Result<()> {
+    set_agent_marker_with_pid(git, worktree_name, marker, None)
 }
 
 pub fn clear_agent_marker(git: &GitRunner, worktree_name: &str) -> Result<()> {
     let key = format!("cep.state.{}.marker", worktree_name);
     let _ = git.git(&["config", "--unset-all", &key]);
+    let pid_key = format!("cep.state.{}.pid", worktree_name);
+    let _ = git.git(&["config", "--unset-all", &pid_key]);
     Ok(())
+}
+
+/// Describe why no worktree in `worktrees` can be auto-claimed from the pool.
+pub fn describe_pool_unavailability(git: &GitRunner, worktrees: &[WorktreeInfo]) -> Option<String> {
+    let mut linked_claimed: Vec<(String, String)> = Vec::new();
+    let mut linked_dirty: Vec<String> = Vec::new();
+    let mut main_wt: Option<&WorktreeInfo> = None;
+
+    for wt in worktrees {
+        if wt.is_main {
+            main_wt = Some(wt);
+            continue;
+        }
+        if let Some(ref reason) = wt.locked {
+            linked_claimed.push((wt.short_name.clone(), reason.trim().to_string()));
+        } else if is_worktree_dirty(git, &wt.path).unwrap_or(true) {
+            linked_dirty.push(wt.short_name.clone());
+        } else {
+            return None;
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if linked_claimed.len() == 1 {
+        let (name, reason) = &linked_claimed[0];
+        if reason.is_empty() || reason == "claimed" {
+            parts.push(format!("'{}' is claimed", name));
+        } else {
+            parts.push(format!("'{}' is claimed ({})", name, reason));
+        }
+    } else if linked_claimed.len() > 1 {
+        let names: Vec<&str> = linked_claimed.iter().map(|(n, _)| n.as_str()).collect();
+        parts.push(format!(
+            "{} linked worktrees claimed ({})",
+            linked_claimed.len(),
+            names.join(", ")
+        ));
+    }
+
+    if linked_dirty.len() == 1 {
+        parts.push(format!("'{}' has uncommitted changes", linked_dirty[0]));
+    } else if linked_dirty.len() > 1 {
+        parts.push(format!(
+            "{} linked worktrees have uncommitted changes ({})",
+            linked_dirty.len(),
+            linked_dirty.join(", ")
+        ));
+    }
+
+    if let Some(wt) = main_wt {
+        let main_pooled = is_main_worktree_pooled(git);
+        if !main_pooled {
+            parts.push(format!(
+                "main '{}' is not pooled (enable with 'cep main --enable')",
+                wt.short_name
+            ));
+        } else if let Some(ref reason) = wt.locked {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() || trimmed == "claimed" {
+                parts.push(format!("main '{}' is claimed", wt.short_name));
+            } else {
+                parts.push(format!("main '{}' is claimed ({})", wt.short_name, trimmed));
+            }
+        } else if is_worktree_dirty(git, &wt.path).unwrap_or(true) {
+            parts.push(format!("main '{}' has uncommitted changes", wt.short_name));
+        } else {
+            let marker = get_agent_marker(git, &wt.short_name)?;
+            if let Some(pid) = get_agent_pid(git, &wt.short_name) {
+                parts.push(format!(
+                    "main '{}' has active agent {} (pid {})",
+                    wt.short_name, marker, pid
+                ));
+            } else {
+                parts.push(format!(
+                    "main '{}' has active agent {}",
+                    wt.short_name, marker
+                ));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 pub fn get_pause_request(git: &GitRunner, worktree_name: &str) -> Option<String> {
@@ -1253,6 +1475,52 @@ detached
         let markers = list_agent_markers(&git);
         assert_eq!(markers.len(), 1);
         assert_eq!(markers.get("my repo").map(String::as_str), Some("🧪"));
+
+        let live_pid = std::process::id();
+        set_agent_marker_with_pid(&git, "syrah", "🤖", Some(live_pid)).unwrap();
+        assert_eq!(get_agent_marker(&git, "syrah").as_deref(), Some("🤖"));
+        assert_eq!(get_agent_pid(&git, "syrah"), Some(live_pid));
+        assert_eq!(list_agent_pids(&git).get("syrah"), Some(&live_pid));
+
+        // Dead PID auto-clears both marker and pid on read (except sticky ⚠️).
+        let dead_pid = i32::MAX as u32;
+        set_agent_marker_with_pid(&git, "syrah", "🤖", Some(dead_pid)).unwrap();
+        assert_eq!(get_agent_marker(&git, "syrah"), None);
+        assert_eq!(get_agent_pid(&git, "syrah"), None);
+        assert!(!list_agent_markers(&git).contains_key("syrah"));
+    }
+
+    #[test]
+    fn test_describe_pool_unavailability_reports_main_marker_pid_dirty_and_unpooled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("my-repo");
+        let git = init_test_repo(&repo_dir);
+
+        let worktrees = list_worktrees(&git).unwrap();
+        assert_eq!(
+            describe_pool_unavailability(&git, &worktrees).as_deref(),
+            Some("main 'my-repo' is not pooled (enable with 'cep main --enable')")
+        );
+
+        set_use_main_worktree_config(&git, true).unwrap();
+        assert_eq!(describe_pool_unavailability(&git, &worktrees), None);
+
+        let live_pid = std::process::id();
+        set_agent_marker_with_pid(&git, "my-repo", "🤖", Some(live_pid)).unwrap();
+        assert_eq!(
+            describe_pool_unavailability(&git, &worktrees).as_deref(),
+            Some(format!("main 'my-repo' has active agent 🤖 (pid {})", live_pid).as_str())
+        );
+
+        // Dead PID auto-clears so pooled main becomes eligible again.
+        set_agent_marker_with_pid(&git, "my-repo", "🤖", Some(i32::MAX as u32)).unwrap();
+        assert_eq!(describe_pool_unavailability(&git, &worktrees), None);
+
+        std::fs::write(repo_dir.join("dirty.txt"), "uncommitted\n").unwrap();
+        assert_eq!(
+            describe_pool_unavailability(&git, &worktrees).as_deref(),
+            Some("main 'my-repo' has uncommitted changes")
+        );
     }
 
     #[test]

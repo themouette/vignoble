@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `vignoble` / `cep` / `saisonnier`: Track the owning agent PID in `cep.state.<name>.pid` when `vignoble agent-state set` records an activity marker, automatically clear orphaned markers when the owning agent process is no longer alive, display the live agent PID on unlocked worktrees in `cep list` and `vignoble ui`, and surface why no free `cep` (including pooled `main`) is available across `saisonnier run`, `saisonnier enqueue`, `saisonnier resume`, `saisonnier list`, `saisonnier inspect`, `cep claim`, and `vignoble ui`.
+
 ## [0.7.1] - 2026-12-09
 
 ### Added

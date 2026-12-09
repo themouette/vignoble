@@ -1,7 +1,10 @@
 use anyhow::Result;
 use clap::Subcommand;
 use git_core::{
-    worktree::{clear_agent_marker, get_pause_request, list_worktrees, set_agent_marker},
+    worktree::{
+        clear_agent_marker, get_pause_request, is_agent_pid_alive, list_worktrees,
+        set_agent_marker_with_pid,
+    },
     GitRunner,
 };
 use std::{env, path::Path};
@@ -55,6 +58,68 @@ pub fn execute(cmd: &AgentStateCommand) -> Result<()> {
     execute_in_dir(&cwd, cmd)
 }
 
+fn is_transient_hook_shell_command(args_line: &str) -> bool {
+    args_line.contains("agent-state") && args_line.contains("vignoble")
+}
+
+fn query_process_ppid_and_args(pid: u32) -> Option<(u32, String)> {
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "ppid=,args=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let trimmed = line.trim();
+        let (ppid_str, args_str) = trimmed
+            .split_once(char::is_whitespace)
+            .map(|(p, a)| (p.trim(), a.trim()))
+            .unwrap_or((trimmed, ""));
+        let ppid = ppid_str.parse::<u32>().ok()?;
+        Some((ppid, args_str.to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Resolve the owning agent PID. Walks past transient `-c` hook shells that invoke `vignoble agent-state`.
+pub fn resolve_agent_owner_pid() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let mut pid = std::os::unix::process::parent_id();
+        if pid <= 1 {
+            return Some(std::process::id());
+        }
+        for _ in 0..4 {
+            let Some((ppid, args)) = query_process_ppid_and_args(pid) else {
+                break;
+            };
+            if is_transient_hook_shell_command(&args) && ppid > 1 {
+                pid = ppid;
+            } else {
+                break;
+            }
+        }
+        if is_agent_pid_alive(pid) {
+            Some(pid)
+        } else {
+            Some(std::process::id())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Some(std::process::id())
+    }
+}
+
 /// Agent lifecycle hooks run in arbitrary directories.
 /// Ignore non-repository directories so hooks never fail an agent turn.
 pub fn execute_in_dir(cwd: &Path, cmd: &AgentStateCommand) -> Result<()> {
@@ -63,7 +128,8 @@ pub fn execute_in_dir(cwd: &Path, cmd: &AgentStateCommand) -> Result<()> {
             let git = GitRunner::new(cwd, false);
             if let Ok(worktrees) = list_worktrees(&git) {
                 if let Some(current) = worktrees.into_iter().find(|wt| wt.is_current) {
-                    let _ = set_agent_marker(&git, &current.short_name, marker);
+                    let owner_pid = resolve_agent_owner_pid();
+                    let _ = set_agent_marker_with_pid(&git, &current.short_name, marker, owner_pid);
                 }
             }
         }
@@ -147,9 +213,11 @@ pub(crate) mod tests {
 
         let git = GitRunner::new(&repo_dir, false);
         assert_eq!(get_agent_marker(&git, "my-repo").as_deref(), Some("🤖"));
+        assert!(git_core::worktree::get_agent_pid(&git, "my-repo").is_some());
 
         execute_in_dir(&repo_dir, &AgentStateCommand::Clear).unwrap();
         assert_eq!(get_agent_marker(&git, "my-repo"), None);
+        assert_eq!(git_core::worktree::get_agent_pid(&git, "my-repo"), None);
     }
 
     #[test]

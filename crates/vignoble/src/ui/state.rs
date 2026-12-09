@@ -93,6 +93,8 @@ pub(crate) struct WorktreeView {
     pub locked: Option<String>,
     #[serde(default)]
     pub marker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_pid: Option<u32>,
     #[serde(default)]
     pub dirty: bool,
     #[serde(default)]
@@ -371,6 +373,7 @@ pub(crate) fn collect_app_state_with_current_root(
         None => list_worktrees(&ctx.git).unwrap_or_default(),
     };
     let markers = list_agent_markers(&ctx.git);
+    let marker_pids = git_core::worktree::list_agent_pids(&ctx.git);
     let session_attachments = tmux::list_session_attachments_with_program(tmux_bin);
     let now = now_unix_secs();
 
@@ -488,6 +491,9 @@ pub(crate) fn collect_app_state_with_current_root(
                 .map(|info| cep::commands::list::sync_status_to_label(info.status).to_string());
             let is_detached = matches!(wt.head, WorktreeHead::Detached);
             let marker = markers.get(&wt.short_name).cloned();
+            let marker_pid = marker
+                .as_ref()
+                .and_then(|_| marker_pids.get(&wt.short_name).copied());
             let wt_session = tmux::session_name(&ctx.repo_name, &wt.short_name);
             let attached = active
                 .iter()
@@ -507,6 +513,7 @@ pub(crate) fn collect_app_state_with_current_root(
                 is_current: wt.is_current,
                 locked: wt.locked,
                 marker,
+                marker_pid,
                 dirty,
                 attached,
             }

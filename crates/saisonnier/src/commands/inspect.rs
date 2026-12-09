@@ -200,12 +200,27 @@ pub fn execute(ctx: &ExecutionContext, args: &InspectArgs) -> Result<()> {
                 return Ok(());
             }
 
+            let pool_unavailability = if !task.hold
+                && task
+                    .last_error
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                && blocked_reason.is_none()
+            {
+                git_core::worktree::describe_pool_unavailability(&ctx.git, &worktrees)
+            } else {
+                None
+            };
+
             println!(
                 "{}",
-                format_queued_task_inspect_with_blocked(
+                format_queued_task_inspect_with_details(
                     &task,
                     &ctx.config,
-                    blocked_reason.as_deref()
+                    blocked_reason.as_deref(),
+                    pool_unavailability.as_deref(),
                 )
             );
             return Ok(());
@@ -221,10 +236,20 @@ fn format_queued_task_inspect(task: &QueuedTask, config: &EffectiveConfig) -> St
     format_queued_task_inspect_with_blocked(task, config, None)
 }
 
+#[cfg(test)]
 fn format_queued_task_inspect_with_blocked(
     task: &QueuedTask,
     config: &EffectiveConfig,
     blocked_reason: Option<&str>,
+) -> String {
+    format_queued_task_inspect_with_details(task, config, blocked_reason, None)
+}
+
+fn format_queued_task_inspect_with_details(
+    task: &QueuedTask,
+    config: &EffectiveConfig,
+    blocked_reason: Option<&str>,
+    pool_unavailability: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
     let last_error = task
@@ -264,6 +289,13 @@ fn format_queued_task_inspect_with_blocked(
     } else if !task.hold {
         if let Some(reason) = blocked_reason.map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(format!("  Blocked:     {}", color_str(reason, "orange")));
+        } else if let Some(pool_reason) =
+            pool_unavailability.map(str::trim).filter(|s| !s.is_empty())
+        {
+            lines.push(format!(
+                "  Pool:        {}",
+                color_str(&format!("waiting ({})", pool_reason), "grey")
+            ));
         }
     }
     lines.push(format!("  Created:     {}", task.created_at));

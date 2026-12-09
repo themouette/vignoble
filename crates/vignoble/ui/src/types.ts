@@ -125,6 +125,7 @@ export interface WorktreeView {
   is_current: boolean;
   locked: string | null;
   marker: string | null;
+  marker_pid?: number | null;
   dirty: boolean;
   attached: boolean;
 }

@@ -1529,6 +1529,7 @@ mod tests {
                 is_current: false,
                 locked: None,
                 marker: None,
+                marker_pid: None,
                 dirty: false,
                 attached: false,
             }],
