@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-09
+
 ### Fixed
 
 - `vignoble` / `cep` / `saisonnier`: Track the owning agent PID in `cep.state.<name>.pid` when `vignoble agent-state set` records an activity marker, automatically clear orphaned markers when the owning agent process is no longer alive, display the live agent PID on unlocked worktrees in `cep list` and `vignoble ui`, and surface why no free `cep` (including pooled `main`) is available across `saisonnier run`, `saisonnier enqueue`, `saisonnier resume`, `saisonnier list`, `saisonnier inspect`, `cep claim`, and `vignoble ui`.
@@ -248,7 +250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/themouette/vignoble/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/themouette/vignoble/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/themouette/vignoble/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/themouette/vignoble/compare/v0.6.1...v0.6.2
