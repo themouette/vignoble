@@ -147,7 +147,13 @@ fn colored_after_help() -> String {
         "{}\n\n\
          More usage examples:\n\n\
          \x20 # Show queued tasks, active saisonniers, and recent runs\n\
-         \x20 {bin_name}\n\n\
+         \x20 {bin_name}\n\
+         \x20 {bin_name} --short\n\
+         \x20 {bin_name} --watch --short\n\
+         \x20 {bin_name} --watch --watch-interval 5\n\
+         \x20 {bin_name} --attention\n\
+         \x20 {bin_name} --unread\n\
+         \x20 {bin_name} --status blocked,waiting,needs-fix\n\n\
          \x20 # Start an interactive session (or detached in background with -d)\n\
          \x20 {bin_name} run [-c <cep|branch|run-id>] \"Add unit tests for auth token refresh\"\n\
          \x20 {bin_name} run -d -b feat/token-tests --profile claude -m opus -f task.md\n\n\
@@ -828,6 +834,14 @@ mod tests {
         }
         assert!(grouped_names.contains(&"help"));
         assert!(rendered.contains("Print this message or the help of the given subcommand(s)"));
+
+        let after_help = colored_after_help();
+        for flag in ["--watch", "--short", "--attention", "--unread", "--status"] {
+            assert!(
+                after_help.contains(flag),
+                "colored_after_help missing {flag}"
+            );
+        }
     }
 
     #[test]
@@ -1333,6 +1347,23 @@ mod tests {
             Some(CompleteLabelsArgs {
                 raw_input: "fea".to_string(),
                 parcelle: Some("devbox/api".to_string()),
+            })
+        );
+
+        assert_eq!(
+            try_parse_internal_complete_labels(&to_os_args(&[
+                "vignoble",
+                "complete-labels",
+                "--",
+                "feature:a",
+                "vignoble",
+                "list",
+                "-f",
+                "feature:a"
+            ])),
+            Some(CompleteLabelsArgs {
+                raw_input: "feature:a".to_string(),
+                parcelle: None,
             })
         );
 

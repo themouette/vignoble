@@ -304,6 +304,11 @@ fn colored_after_help() -> String {
          More usage examples:\n\n\
          \x20 # List all ceps and worker status across local and remote parcelles\n\
          \x20 {bin_name}\n\
+         \x20 {bin_name} --short\n\
+         \x20 {bin_name} --watch --short\n\
+         \x20 {bin_name} --attention\n\
+         \x20 {bin_name} --unread\n\
+         \x20 {bin_name} --status blocked,waiting,needs-fix -f feature:auth\n\
          \x20 {bin_name} list --by host\n\
          \x20 {bin_name} list --by repo\n\
          \x20 {bin_name} list --json\n\n\
@@ -458,6 +463,10 @@ fn main() {
     let args: Vec<OsString> = env::args_os().collect();
     if let Some(raw_input) = cli_core::parcelle::try_parse_internal_complete_parcelles(&args) {
         cli_core::parcelle::execute_complete_parcelles(&raw_input);
+        std::process::exit(0);
+    }
+    if let Some(complete_args) = saisonnier::try_parse_internal_complete_labels(&args) {
+        let _ = saisonnier::execute_complete_labels(&complete_args);
         std::process::exit(0);
     }
     if let Some(first) = args.first() {
@@ -1233,6 +1242,14 @@ mod tests {
         }
         assert!(grouped_names.contains(&"help"));
         assert!(rendered.contains("Print this message or the help of the given subcommand(s)"));
+
+        let after_help = colored_after_help();
+        for flag in ["--watch", "--short", "--attention", "--unread", "--status"] {
+            assert!(
+                after_help.contains(flag),
+                "colored_after_help missing {flag}"
+            );
+        }
     }
 
     #[test]

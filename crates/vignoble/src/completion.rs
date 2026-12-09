@@ -248,7 +248,9 @@ _saisonnier_try_complete_labels() {{
                     let rewritten = line
                         .replace(":FILTER:_default", ":FILTER:_saisonnier_complete_labels")
                         .replace(":SPEC:_default", ":SPEC:_saisonnier_complete_labels")
-                        .replace(":TURN:_default", ":TURN:");
+                        .replace(":TURN:_default", ":TURN:")
+                        .replace(":SECS:_default", ":SECS:")
+                        .replace(":LIMIT:_default", ":LIMIT:");
                     out.push_str(&rewritten);
                     out.push('\n');
                 }
@@ -293,9 +295,11 @@ end
                 out.push_str(line);
                 if matched {
                     out.push_str(" -f -a \"(__fish_saisonnier_complete_labels)\"");
-                } else if line.contains("-n \"__fish_saisonnier_using_subcommand logs\" ")
-                    && line.contains(" -s t -l turn ")
-                    && line.ends_with(" -r")
+                } else if line.ends_with(" -r")
+                    && ((line.contains("-n \"__fish_saisonnier_using_subcommand logs\" ")
+                        && line.contains(" -s t -l turn "))
+                        || line.contains(" -l watch-interval ")
+                        || line.contains(" -s n -l limit "))
                 {
                     out.push_str(" -f");
                 }
@@ -390,9 +394,30 @@ _vignoble_try_complete_parcelles() {
     esac
 
     case "$cmd" in
+        vignoble|vignoble__subcmd__list)
+            case "$raw_prev" in
+                -f|--filter)
+                    _saisonnier_complete_labels "$bin" "$raw_cur" ""
+                    return 0
+                    ;;
+            esac
+            case "$raw_cur" in
+                --filter=*)
+                    _saisonnier_complete_labels "$bin" "$raw_cur" "--filter="
+                    return 0
+                    ;;
+                -f=*)
+                    _saisonnier_complete_labels "$bin" "$raw_cur" "-f="
+                    return 0
+                    ;;
+            esac
+            ;;
+    esac
+
+    case "$cmd" in
         vignoble__subcmd__list|vignoble__subcmd__uproot|vignoble__subcmd__visit)
             case "$raw_prev" in
-                --by|--host|--repo)
+                --by|--host|--repo|--status|--watch-interval|-n|--limit|-f|--filter)
                     return 1
                     ;;
             esac
@@ -463,7 +488,9 @@ _vignoble_try_complete_parcelles() {
                 } else {
                     let rewritten = line
                         .replace(":PARCELLE:_default", ":PARCELLE:_vignoble_complete_parcelles")
-                        .replace(":FILTER:_default", ":FILTER:_saisonnier_complete_labels");
+                        .replace(":FILTER:_default", ":FILTER:_saisonnier_complete_labels")
+                        .replace(":SECS:_default", ":SECS:")
+                        .replace(":LIMIT:_default", ":LIMIT:");
                     out.push_str(&rewritten);
                     out.push('\n');
                 }
@@ -498,6 +525,14 @@ end
                 out.push_str(line);
                 if line.ends_with(" -r") && line.contains(" -s P -l parcelle ") {
                     out.push_str(" -f -a \"(__fish_vignoble_complete_parcelles)\"");
+                } else if line.starts_with("complete -c vignoble ") && line.ends_with(" -r") {
+                    if line.contains(" -s f -l filter ") {
+                        out.push_str(" -f -a \"(__fish_saisonnier_complete_labels)\"");
+                    } else if line.contains(" -l watch-interval ")
+                        || line.contains(" -s n -l limit ")
+                    {
+                        out.push_str(" -f");
+                    }
                 }
                 out.push('\n');
             }
@@ -593,6 +628,29 @@ mod tests {
         assert!(bash_out.contains("_saisonnier_try_complete_labels()"));
         assert!(bash_out.contains("saisonnier|cancel|clean|edit|hold|label|list|unhold|wait)"));
         assert!(bash_out.contains("edit|enqueue|label|run|wait)"));
+        assert!(bash_out.contains("vignoble|vignoble__subcmd__list)"));
+        assert!(bash_out
+            .contains("--by|--host|--repo|--status|--watch-interval|-n|--limit|-f|--filter)"));
+        assert!(bash_out.contains(
+            "running working blocked waiting paused completed no_changes dirty failed crashed cancelled queued ready held needs_fix"
+        ));
+        for flag in [
+            "--watch",
+            "--watch-interval",
+            "--status",
+            "--attention",
+            "--needs-attention",
+            "--unread",
+            "--short",
+            "--filter",
+            "--limit",
+            "--all",
+        ] {
+            assert!(
+                bash_out.contains(flag),
+                "missing Bash completion flag {flag}"
+            );
+        }
         assert!(
             bash_out.contains("if _saisonnier_try_complete_labels \"$1\" \"$cmd\" \"$cur\"; then")
         );
@@ -620,10 +678,31 @@ mod tests {
         assert!(zsh_out.contains(":SPEC:_saisonnier_complete_labels"));
         assert!(zsh_out.contains(":PARCELLE:_vignoble_complete_parcelles"));
         assert!(zsh_out.contains(":TURN:"));
+        assert!(zsh_out.contains(":SECS:"));
+        assert!(zsh_out.contains(":LIMIT:"));
+        assert!(zsh_out.contains(
+            ":STATUS:(running working blocked waiting paused completed no_changes dirty failed crashed cancelled queued ready held needs_fix)"
+        ));
         assert!(!zsh_out.contains(":FILTER:_default"));
         assert!(!zsh_out.contains(":SPEC:_default"));
         assert!(!zsh_out.contains(":PARCELLE:_default"));
         assert!(!zsh_out.contains(":TURN:_default"));
+        assert!(!zsh_out.contains(":SECS:_default"));
+        assert!(!zsh_out.contains(":LIMIT:_default"));
+        for flag in [
+            "--watch",
+            "--watch-interval=",
+            "--status=",
+            "--attention",
+            "--needs-attention",
+            "--unread",
+            "--short",
+            "--filter=",
+            "--limit=",
+            "--all",
+        ] {
+            assert!(zsh_out.contains(flag), "missing Zsh completion flag {flag}");
+        }
         assert!(zsh_out.contains("'*:specs -- "));
         assert!(!zsh_out.contains("'*::specs -- "));
         // wait -l and --label aliases are wired in Zsh.
@@ -648,6 +727,47 @@ mod tests {
             ) && fish_out.contains("-r -f -a \"(__fish_saisonnier_complete_labels)\""),
             "missing top-level Fish filter completion"
         );
+        for cond in [
+            "__fish_vignoble_needs_command",
+            "__fish_vignoble_using_subcommand list",
+            "__fish_vignoble_using_subcommand ls",
+        ] {
+            assert!(
+                fish_out.contains(&format!(
+                    "complete -c vignoble -n \"{cond}\" -s f -l filter -d 'Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)' -r -f -a \"(__fish_saisonnier_complete_labels)\""
+                )),
+                "missing Fish vignoble filter completion for {cond}"
+            );
+            assert!(
+                fish_out.contains(&format!(
+                    "complete -c vignoble -n \"{cond}\" -l watch-interval -d 'Refresh interval in seconds for --watch (default: 10, implies --watch)' -r -f"
+                )),
+                "missing Fish vignoble watch-interval -f for {cond}"
+            );
+            assert!(
+                fish_out.contains(&format!(
+                    "complete -c vignoble -n \"{cond}\" -s n -l limit -d 'Maximum number of recent runs to display per parcelle' -r -f"
+                )),
+                "missing Fish vignoble limit -f for {cond}"
+            );
+        }
+        assert!(fish_out.contains(
+            "complete -c saisonnier -n \"__fish_saisonnier_needs_command\" -l watch-interval -d 'Refresh interval in seconds for --watch (default: 10, implies --watch)' -r -f"
+        ));
+        for sub in ["list", "status", "ls"] {
+            assert!(
+                fish_out.contains(&format!(
+                    "complete -c saisonnier -n \"__fish_saisonnier_using_subcommand {sub}\" -l watch-interval -d 'Refresh interval in seconds for --watch (default: 10, implies --watch)' -r -f"
+                )),
+                "missing Fish saisonnier watch-interval -f for {sub}"
+            );
+            assert!(
+                fish_out.contains(&format!(
+                    "complete -c saisonnier -n \"__fish_saisonnier_using_subcommand {sub}\" -s n -l limit -d 'Maximum number of recent runs to display' -r -f"
+                )),
+                "missing Fish saisonnier limit -f for {sub}"
+            );
+        }
         for sub in [
             "list", "status", "ls", "edit", "hold", "unhold", "label", "cancel", "stop", "clean",
             "rm", "prune", "wait",
@@ -790,7 +910,7 @@ run_case() {
         vignoble*) fn="_vignoble" ;;
         cep*) fn="_cep" ;;
     esac
-    "$fn" "${COMP_WORDS[0]}" "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}"
+    "$fn" "${COMP_WORDS[0]}" "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}" || true
     printf "%s =>" "$line"
     for item in "${COMPREPLY[@]}"; do
         printf " [%s]" "$item"
@@ -807,6 +927,17 @@ run_case "saisonnier -P web" saisonnier -P web
 run_case "saisonnier list --parcelle=web" saisonnier list --parcelle = web
 run_case "cep -P web" cep -P web
 run_case "vignoble list --by h" vignoble list --by h
+run_case "vignoble -f fea" vignoble -f fea
+run_case "vignoble --filter=feature:a" vignoble --filter = feature : a
+run_case "vignoble list -f fea" vignoble list -f fea
+run_case "vignoble list -f feature:a" vignoble list -f feature : a
+run_case "vignoble list --filter=feature:a" vignoble list --filter = feature : a
+run_case "vignoble list --status " vignoble list --status ""
+run_case "vignoble list --status r" vignoble list --status r
+run_case "vignoble list --status web" vignoble list --status web
+run_case "vignoble list --limit web" vignoble list --limit web
+run_case "vignoble list -n web" vignoble list -n web
+run_case "vignoble list --watch-interval web" vignoble list --watch-interval web
 run_case "vignoble visit web" vignoble visit web
 run_case "vignoble visit web-ui:s" vignoble visit web-ui : s
 run_case "saisonnier list -f fea" saisonnier list -f fea
@@ -856,6 +987,17 @@ saisonnier -P web => [web-ui]
 saisonnier list --parcelle=web => [web-ui]
 cep -P web => [web-ui]
 vignoble list --by h => [host]
+vignoble -f fea => [feature:]
+vignoble --filter=feature:a => [auth]
+vignoble list -f fea => [feature:]
+vignoble list -f feature:a => [auth]
+vignoble list --filter=feature:a => [auth]
+vignoble list --status  => [running] [working] [blocked] [waiting] [paused] [completed] [no_changes] [dirty] [failed] [crashed] [cancelled] [queued] [ready] [held] [needs_fix]
+vignoble list --status r => [running] [ready]
+vignoble list --status web =>
+vignoble list --limit web =>
+vignoble list -n web =>
+vignoble list --watch-interval web =>
 vignoble visit web => [web-ui]
 vignoble visit web-ui:s => [syrah]
 saisonnier list -f fea => [feature:]
