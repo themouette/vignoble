@@ -13,11 +13,23 @@ use cli_core::{
     config::PathExpandContext,
     parcelle::{load_registered_parcelles, RepoKey},
     repo_url::normalize_repo_url,
-    ui::{color_str, AGENT_WORKING_SYMBOL},
+    ui::{color_str, middle_ellipsis_preview, sanitize_single_line_preview, AGENT_WORKING_SYMBOL},
     version::API_VERSION,
 };
 use git_core::GitRunner;
-use saisonnier::commands::ExecutionContext as SaisonnierContext;
+pub use saisonnier::commands::list::StatusFilter;
+use saisonnier::{
+    commands::{
+        list::{
+            format_followup_line, format_profile_label, format_queued_line, format_recent_line,
+            format_short_subrow, queued_needs_attention, render_short_rows, resolve_active_marker,
+            truncate_pinned, ShortRow, ShortSummaryCounts, TopLevelListFlags,
+            SHORT_PREVIEW_MAX_WIDTH,
+        },
+        ExecutionContext as SaisonnierContext,
+    },
+    store::{format_duration, parse_label_filters, LabelFilter, Labels, RunStatus},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -33,7 +45,7 @@ pub enum ListGroupBy {
     Repo,
 }
 
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone)]
 pub struct ListArgs {
     /// Optional parcelle filter (name, short name, local path, or '[user@]host:path')
     pub parcelle: Option<String>,
@@ -51,8 +63,80 @@ pub struct ListArgs {
     pub repo: Option<String>,
 
     /// Output machine-readable JSON
-    #[arg(long = "json")]
+    #[arg(long = "json", conflicts_with_all = ["watch", "watch_interval", "short"])]
     pub json: bool,
+
+    #[command(flatten)]
+    pub flags: TopLevelListFlags,
+
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(short = 'f', long, value_name = "FILTER", allow_hyphen_values = true)]
+    pub filter: Vec<String>,
+
+    /// Maximum number of recent runs to display per parcelle
+    #[arg(short = 'n', long = "limit", default_value_t = 20)]
+    pub limit: usize,
+
+    /// Show all recent runs per parcelle (ignores --limit)
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+}
+
+impl Default for ListArgs {
+    fn default() -> Self {
+        Self {
+            parcelle: None,
+            by: None,
+            host: None,
+            repo: None,
+            json: false,
+            flags: TopLevelListFlags::default(),
+            filter: Vec::new(),
+            limit: 20,
+            all: false,
+        }
+    }
+}
+
+impl std::ops::Deref for ListArgs {
+    type Target = TopLevelListFlags;
+    fn deref(&self) -> &Self::Target {
+        &self.flags
+    }
+}
+
+impl std::ops::DerefMut for ListArgs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.flags
+    }
+}
+
+impl ListArgs {
+    pub fn has_item_filters(&self) -> bool {
+        self.has_status_or_attention_filters() || !self.filter.is_empty()
+    }
+
+    pub fn merge_top_level(
+        &mut self,
+        top: TopLevelListFlags,
+        mut filter: Vec<String>,
+        limit: Option<usize>,
+        all: bool,
+    ) {
+        self.flags.merge_from(top);
+        if !filter.is_empty() {
+            filter.append(&mut self.filter);
+            self.filter = filter;
+        }
+        if let Some(n) = limit {
+            self.limit = n;
+        }
+        self.all |= all;
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.flags.validate_with_json(self.json)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +169,8 @@ pub struct ParcelleInventory {
     pub worktrees: Vec<CepView>,
     pub active: Vec<ActiveRunSummary>,
     pub queued: Vec<QueuedTaskSummary>,
+    #[serde(default)]
+    pub recent: Vec<RecentRunSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,13 +194,42 @@ pub struct CepView {
     pub active_run: Option<ActiveRunSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_recent_run_status() -> RunStatus {
+    RunStatus::Completed
+}
+
+fn normalize_duration_label(label: Option<String>) -> Option<String> {
+    label
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty() && d != "-")
+}
+
+fn deserialize_duration_label<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d).map(normalize_duration_label)
+}
+
+fn deserialize_active_pending_task<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<QueuedTaskSummary>, D::Error> {
+    Option::<QueuedTaskSummary>::deserialize(d).map(|mut opt| {
+        if let Some(ref mut task) = opt {
+            task.blocked_reason = None;
+        }
+        opt
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActiveRunSummary {
     pub run_id: String,
     #[serde(default)]
     pub task_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub prompt_preview: Option<String>,
     pub cep: String,
     #[serde(default)]
     pub branch: String,
@@ -128,13 +243,17 @@ pub struct ActiveRunSummary {
     pub marker: Option<String>,
     #[serde(default)]
     pub elapsed_secs: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_duration_label")]
     pub duration_label: Option<String>,
     #[serde(default)]
     pub attached: bool,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default, deserialize_with = "deserialize_active_pending_task")]
+    pub pending_task: Option<QueuedTaskSummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueuedTaskSummary {
     pub task_id: String,
     #[serde(default)]
@@ -149,6 +268,48 @@ pub struct QueuedTaskSummary {
     pub effective_profile: Option<String>,
     #[serde(default)]
     pub effective_model: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub labels: Labels,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentRunSummary {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt_preview: Option<String>,
+    #[serde(default)]
+    pub cep: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_recent_run_status")]
+    pub status: RunStatus,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default)]
+    pub start_sha: String,
+    #[serde(default)]
+    pub end_sha: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_duration_label")]
+    pub duration_label: Option<String>,
+    #[serde(default)]
+    pub turn_count: usize,
+    #[serde(default)]
+    pub labels: Labels,
+    #[serde(default)]
+    pub pending_task: Option<QueuedTaskSummary>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -173,54 +334,15 @@ pub(crate) struct StateInventoryPayload {
     pub active: Vec<ActiveRunSummary>,
     #[serde(default)]
     pub queued: Vec<QueuedTaskSummary>,
+    #[serde(default)]
+    pub recent: Vec<RecentRunSummary>,
 }
 
 impl From<AppStateResponse> for StateInventoryPayload {
     fn from(state: AppStateResponse) -> Self {
-        let active = state
-            .active
-            .into_iter()
-            .map(|r| ActiveRunSummary {
-                run_id: r.receipt.run_id,
-                task_id: r.receipt.task_id,
-                title: r.receipt.title,
-                cep: r.receipt.cep,
-                branch: r.receipt.branch,
-                profile: r.receipt.profile,
-                model: r.receipt.model,
-                tmux_session: r.receipt.tmux_session,
-                marker: r.marker,
-                elapsed_secs: r.elapsed_secs,
-                duration_label: Some(r.duration_label).filter(|d| !d.is_empty() && d != "-"),
-                attached: r.attached,
-            })
-            .collect();
-
-        let queued = state
-            .queued
-            .into_iter()
-            .map(|q| QueuedTaskSummary {
-                task_id: q.task.task_id,
-                title: q.task.title,
-                prompt: q.task.prompt,
-                branch: q.task.branch,
-                hold: q.task.hold,
-                effective_profile: q.effective_profile,
-                effective_model: q.effective_model,
-            })
-            .collect();
-
-        Self {
-            main_repo_root: state.main_repo_root,
-            version: Some(state.version),
-            api_version: Some(state.api_version),
-            config: StateConfigPayload {
-                use_main_worktree: state.config.use_main_worktree,
-            },
-            worktrees: state.worktrees,
-            active,
-            queued,
-        }
+        serde_json::to_value(state)
+            .and_then(serde_json::from_value)
+            .unwrap_or_default()
     }
 }
 
@@ -340,6 +462,7 @@ fn error_inventory(
         worktrees: Vec::new(),
         active: Vec::new(),
         queued: Vec::new(),
+        recent: Vec::new(),
     }
 }
 
@@ -351,6 +474,7 @@ fn project_state_to_inventory(
 ) -> ParcelleInventory {
     let active = state.active;
     let queued = state.queued;
+    let recent = state.recent;
     let is_main_pooled = state.config.use_main_worktree;
     let worktrees: Vec<CepView> = state
         .worktrees
@@ -409,6 +533,7 @@ fn project_state_to_inventory(
         worktrees,
         active,
         queued,
+        recent,
     }
 }
 
@@ -515,32 +640,46 @@ fn collect_remote_parcelle(
     project_state_to_inventory(target, parsed, rpc.version_drift, false)
 }
 
-fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
-    let effective_marker = cep
-        .marker
-        .as_deref()
-        .or_else(|| cep.active_run.as_ref().and_then(|r| r.marker.as_deref()))
-        .or_else(|| cep.active_run.as_ref().map(|_| AGENT_WORKING_SYMBOL));
+fn clean_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(sanitize_single_line_preview)
+        .filter(|s| !s.is_empty())
+}
 
+fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
+    let clean_marker = clean_opt(cep.marker.as_deref())
+        .or_else(|| clean_opt(cep.active_run.as_ref().and_then(|r| r.marker.as_deref())))
+        .or_else(|| {
+            cep.active_run
+                .as_ref()
+                .map(|_| AGENT_WORKING_SYMBOL.to_string())
+        });
     let profile_label = cep
         .active_run
         .as_ref()
-        .map(|run| match run.model.as_deref() {
-            Some(model) if !model.is_empty() => format!("{}:{}", run.profile, model),
-            _ => run.profile.clone(),
-        });
+        .map(|r| format_profile_label(&r.profile, r.model.as_deref()));
+    let clean_duration = clean_opt(
+        cep.active_run
+            .as_ref()
+            .and_then(|r| r.duration_label.as_deref()),
+    )
+    .filter(|s| s != "-");
+    let clean_target = sanitize_single_line_preview(&cep.target);
+    let clean_head_sha = sanitize_single_line_preview(&cep.head_sha);
+    let clean_branch = clean_opt(cep.branch.as_deref());
+    let clean_locked = clean_opt(cep.locked.as_deref());
+    let clean_path = sanitize_single_line_preview(&cep.path);
 
     format_worktree_row(&WorktreeRowInput {
         is_current: cep.is_current,
-        name: &cep.target,
-        head_sha: &cep.head_sha,
-        branch: cep.branch.as_deref(),
+        name: &clean_target,
+        head_sha: &clean_head_sha,
+        branch: clean_branch.as_deref(),
         sync_status: sync_status_from_label(cep.sync_status.as_deref()),
         is_detached: cep.is_detached,
         is_main: cep.is_main,
         is_main_pooled: cep.is_main_pooled,
-        locked: cep.locked.as_deref(),
-        marker: effective_marker,
+        locked: clean_locked.as_deref(),
+        marker: clean_marker.as_deref(),
         attached: cep.attached || cep.active_run.as_ref().is_some_and(|r| r.attached),
         has_active_run: cep.active_run.is_some(),
         run_profile_label: profile_label.as_deref(),
@@ -548,11 +687,8 @@ fn format_cep_row(cep: &CepView) -> FormattedWorktreeRow {
             .active_run
             .as_ref()
             .is_some_and(|r| !r.tmux_session.is_empty()),
-        run_duration_label: cep
-            .active_run
-            .as_ref()
-            .and_then(|r| r.duration_label.as_deref()),
-        path: &cep.path,
+        run_duration_label: clean_duration.as_deref(),
+        path: &clean_path,
     })
 }
 
@@ -566,19 +702,25 @@ fn format_parcelle_header_with_options(
     } else {
         color_str("•", "cyan")
     };
-    let name = color_str(&parcelle.name, "bold");
+    let clean_name = sanitize_single_line_preview(&parcelle.name);
+    let clean_path = sanitize_single_line_preview(&parcelle.path);
+    let name = color_str(&clean_name, "bold");
     let location = match &parcelle.host {
-        Some(host) => color_str(&format!("{}:{}", host, parcelle.path), "grey"),
-        None => color_str(&parcelle.path, "grey"),
+        Some(host) => {
+            let clean_host = sanitize_single_line_preview(host);
+            color_str(&format!("{}:{}", clean_host, clean_path), "grey")
+        }
+        None => color_str(&clean_path, "grey"),
     };
 
     let mut header = format!("{} {}  {}", prefix, name, location);
 
     if show_fallback_hint && parcelle.repo_key_is_dirname_fallback {
+        let clean_repo_key = sanitize_single_line_preview(&parcelle.repo_key);
         header.push_str(&format!(
             "  {}",
             color_str(
-                &format!("{} (derived from directory name)", parcelle.repo_key),
+                &format!("{} (derived from directory name)", clean_repo_key),
                 "grey"
             )
         ));
@@ -607,10 +749,10 @@ fn format_parcelle_header_with_options(
     }
 
     if show_version_drift {
-        if let Some(badge) = &parcelle.version_drift {
+        if let Some(clean_badge) = clean_opt(parcelle.version_drift.as_deref()) {
             header.push_str(&format!(
                 "  {}",
-                color_str(&format!("({})", badge), "orange")
+                color_str(&format!("({clean_badge})"), "orange")
             ));
         }
     }
@@ -619,16 +761,11 @@ fn format_parcelle_header_with_options(
 }
 
 fn format_host_group_header(host_key: &str, group_parcelles: &[&ParcelleInventory]) -> String {
-    let mut header = color_str(host_key, "bold");
+    let mut header = color_str(&sanitize_single_line_preview(host_key), "bold");
 
-    let mut literal_hosts: Vec<&str> = Vec::new();
+    let mut literal_hosts: Vec<String> = Vec::new();
     for parcelle in group_parcelles {
-        if let Some(host) = parcelle
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-        {
+        if let Some(host) = clean_opt(parcelle.host.as_deref()) {
             if !literal_hosts.contains(&host) {
                 literal_hosts.push(host);
             }
@@ -641,20 +778,14 @@ fn format_host_group_header(host_key: &str, group_parcelles: &[&ParcelleInventor
         ));
     }
 
-    let host_version = group_parcelles.iter().find_map(|p| {
-        p.version
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    });
-    let host_drift = group_parcelles.iter().find_map(|p| {
-        p.version_drift
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-    });
+    let host_version = group_parcelles
+        .iter()
+        .find_map(|p| clean_opt(p.version.as_deref()));
+    let host_drift = group_parcelles
+        .iter()
+        .find_map(|p| clean_opt(p.version_drift.as_deref()));
 
-    match (host_version, host_drift) {
+    match (host_version.as_deref(), host_drift.as_deref()) {
         (Some(ver), Some(drift)) => {
             let clean_ver = ver.trim_start_matches('v');
             if !drift.contains(clean_ver) {
@@ -682,7 +813,8 @@ fn format_host_group_header(host_key: &str, group_parcelles: &[&ParcelleInventor
 }
 
 fn format_repo_group_header(repo_key: &str, is_dirname_fallback: bool) -> String {
-    let mut header = color_str(repo_key, "bold");
+    let clean_repo_key = sanitize_single_line_preview(repo_key);
+    let mut header = color_str(&clean_repo_key, "bold");
     if is_dirname_fallback {
         header.push_str(&format!(
             "  {}",
@@ -692,6 +824,93 @@ fn format_repo_group_header(repo_key: &str, is_dirname_fallback: bool) -> String
     header
 }
 
+fn task_summary_matches(
+    t: &QueuedTaskSummary,
+    args: &ListArgs,
+    lf: &[LabelFilter],
+    allow_blocked: bool,
+) -> bool {
+    let blocked = allow_blocked
+        .then_some(t.blocked_reason.as_deref())
+        .flatten();
+    args.matches_task(t.hold, t.last_error.as_deref(), blocked, &t.labels, lf)
+}
+
+pub fn filter_and_limit_parcelles_with_labels(
+    parcelles: &mut [ParcelleInventory],
+    args: &ListArgs,
+    label_filters: &[LabelFilter],
+) {
+    let has_filters = args.has_status_or_attention_filters() || !label_filters.is_empty();
+
+    for parcelle in parcelles.iter_mut() {
+        if has_filters {
+            parcelle.active.retain(|item| {
+                args.matches_active(item.marker.as_deref(), &item.labels, label_filters)
+                    || item
+                        .pending_task
+                        .as_ref()
+                        .is_some_and(|t| task_summary_matches(t, args, label_filters, false))
+            });
+            parcelle.recent.retain(|item| {
+                args.matches_stopped(item.status, item.seen, &item.labels, label_filters)
+                    || item
+                        .pending_task
+                        .as_ref()
+                        .is_some_and(|t| task_summary_matches(t, args, label_filters, true))
+            });
+            parcelle
+                .queued
+                .retain(|t| task_summary_matches(t, args, label_filters, true));
+        }
+
+        if !args.all {
+            truncate_pinned(&mut parcelle.recent, args.limit, |r| {
+                r.pending_task.is_some()
+            });
+        }
+
+        parcelle.active_count = parcelle.active.len();
+        parcelle.queued_count = parcelle.queued.len();
+
+        for wt in &mut parcelle.worktrees {
+            wt.active_run = parcelle
+                .active
+                .iter()
+                .find(|r| r.cep == wt.short_name)
+                .cloned();
+        }
+        if has_filters {
+            parcelle.worktrees.retain(|wt| wt.active_run.is_some());
+        }
+    }
+}
+
+fn format_queued_profile_label(task: &QueuedTaskSummary) -> String {
+    format_profile_label(
+        task.effective_profile.as_deref().unwrap_or("(unset)"),
+        task.effective_model.as_deref(),
+    )
+}
+
+fn resolve_run_summary_preview(
+    title: Option<&str>,
+    prompt_preview: Option<&str>,
+) -> Option<String> {
+    title
+        .into_iter()
+        .chain(prompt_preview.into_iter().flat_map(str::lines))
+        .map(sanitize_single_line_preview)
+        .find(|s| !s.is_empty())
+        .map(|s| middle_ellipsis_preview(&s, SHORT_PREVIEW_MAX_WIDTH))
+}
+
+fn render_parcelle_error_line(out: &mut String, err: &str, auth_required: bool) {
+    let clean_err = sanitize_single_line_preview(err);
+    let color = if auth_required { "orange" } else { "red" };
+    out.push_str(&format!("  {}\n", color_str(&clean_err, color)));
+}
+
 fn render_parcelle_block(
     out: &mut String,
     parcelle: &ParcelleInventory,
@@ -699,6 +918,7 @@ fn render_parcelle_block(
     widths: &WorktreeColumnWidths,
     show_version_drift: bool,
     show_fallback_hint: bool,
+    has_item_filters: bool,
 ) {
     out.push_str(&format_parcelle_header_with_options(
         parcelle,
@@ -708,130 +928,352 @@ fn render_parcelle_block(
     out.push('\n');
 
     if let Some(err) = &parcelle.error {
-        let colored_err = if parcelle.auth_required {
-            color_str(err, "orange")
-        } else {
-            color_str(err, "red")
-        };
-        out.push_str(&format!("  {}\n", colored_err));
+        render_parcelle_error_line(out, err, parcelle.auth_required);
         return;
     }
 
-    for row in rows {
+    let show_saisonnier_items = has_item_filters
+        || (parcelle.worktrees.is_empty()
+            && (!parcelle.active.is_empty()
+                || !parcelle.queued.is_empty()
+                || !parcelle.recent.is_empty()));
+
+    for (cep, row) in parcelle.worktrees.iter().zip(rows.iter()) {
         out.push_str(&format!(
             "{}\n",
             format_worktree_row_line(row, widths, "  ")
         ));
+        if show_saisonnier_items {
+            if let Some(t) = cep
+                .active_run
+                .as_ref()
+                .and_then(|r| r.pending_task.as_ref())
+            {
+                let line = format_followup_line(
+                    &t.task_id,
+                    t.title.as_deref(),
+                    &t.prompt,
+                    t.hold,
+                    t.last_error.as_deref(),
+                    None,
+                );
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+
+    if show_saisonnier_items {
+        for t in &parcelle.queued {
+            let line = format_queued_line(
+                (&t.task_id, t.branch.as_deref(), t.hold),
+                &format_queued_profile_label(t),
+                &t.labels,
+                (t.title.as_deref(), &t.prompt),
+                (t.last_error.as_deref(), t.blocked_reason.as_deref()),
+            );
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let clean_p = sanitize_single_line_preview(&parcelle.name);
+        for r in &parcelle.recent {
+            let target = match clean_opt(Some(&r.cep)) {
+                Some(c) => format!("{clean_p}:{c}"),
+                None => clean_p.clone(),
+            };
+            let dur = r.duration_label.as_deref().unwrap_or("-");
+            let line = format_recent_line(
+                (r.seen, r.status),
+                (&r.run_id, &target, &r.branch),
+                (&r.start_sha, r.end_sha.as_deref()),
+                (r.turn_count, dur),
+                &r.labels,
+            );
+            out.push_str(&line);
+            out.push('\n');
+            if let Some(ref t) = r.pending_task {
+                let line = format_followup_line(
+                    &t.task_id,
+                    t.title.as_deref(),
+                    &t.prompt,
+                    t.hold,
+                    t.last_error.as_deref(),
+                    t.blocked_reason.as_deref(),
+                );
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
     }
 }
 
-/// Render the collected parcelle inventory as human-readable terminal text.
-pub fn render_inventory_human(parcelles: &[ParcelleInventory]) -> String {
-    render_inventory_human_grouped(parcelles, None)
+fn group_indices_by<'a>(
+    visible: &[&'a ParcelleInventory],
+    key_fn: impl Fn(&'a ParcelleInventory) -> &'a str,
+) -> Vec<(&'a str, Vec<usize>)> {
+    let mut groups: Vec<(&'a str, Vec<usize>)> = Vec::new();
+    for (idx, p) in visible.iter().enumerate() {
+        let key = key_fn(p);
+        if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            indices.push(idx);
+        } else {
+            groups.push((key, vec![idx]));
+        }
+    }
+    groups
 }
 
-/// Render the collected parcelle inventory with optional host or repository grouping.
-pub fn render_inventory_human_grouped(
-    parcelles: &[ParcelleInventory],
-    by: Option<ListGroupBy>,
-) -> String {
+fn render_short_parcelle_block(
+    out: &mut String,
+    parcelle: &ParcelleInventory,
+    show_version_drift: bool,
+) {
+    let prefix = if parcelle.is_current {
+        color_str("@", "green")
+    } else {
+        color_str("•", "cyan")
+    };
+    let name = color_str(&sanitize_single_line_preview(&parcelle.name), "bold");
+
+    let mut counts = ShortSummaryCounts::default();
+    let mut rows =
+        Vec::with_capacity(parcelle.active.len() + parcelle.queued.len() + parcelle.recent.len());
+
+    if parcelle.error.is_none() {
+        let mut active_refs: Vec<&ActiveRunSummary> = parcelle.active.iter().collect();
+        active_refs.sort_by_key(|a| {
+            (
+                resolve_active_marker(a.marker.as_deref()).attention_priority(),
+                std::cmp::Reverse(&a.run_id),
+            )
+        });
+        let mut queued_refs: Vec<&QueuedTaskSummary> = parcelle.queued.iter().collect();
+        queued_refs.sort_by_key(|t| {
+            if queued_needs_attention(t.hold, t.last_error.as_deref(), t.blocked_reason.as_deref())
+            {
+                0u8
+            } else {
+                1 + u8::from(t.hold)
+            }
+        });
+
+        let make_sub = |c: &mut ShortSummaryCounts,
+                        task: Option<&QueuedTaskSummary>,
+                        allow_blk: bool|
+         -> Vec<String> {
+            task.into_iter()
+                .map(|t| {
+                    let blk = allow_blk.then_some(t.blocked_reason.as_deref()).flatten();
+                    c.record_followup(t.hold, t.last_error.as_deref(), blk);
+                    format_short_subrow(
+                        t.title.as_deref(),
+                        &t.prompt,
+                        t.hold,
+                        t.last_error.as_deref(),
+                        blk,
+                    )
+                })
+                .collect()
+        };
+
+        for item in active_refs {
+            counts.record_active(item.marker.as_deref());
+            let sub_rows = make_sub(&mut counts, item.pending_task.as_ref(), false);
+            let prev =
+                resolve_run_summary_preview(item.title.as_deref(), item.prompt_preview.as_deref());
+            let el = clean_opt(item.duration_label.as_deref())
+                .filter(|s| s != "-")
+                .or_else(|| item.elapsed_secs.map(format_duration))
+                .unwrap_or_else(|| "-".to_string());
+            rows.push(ShortRow::for_active(
+                item.marker.as_deref(),
+                (&item.cep, &item.branch),
+                (&item.profile, item.model.as_deref()),
+                (prev.as_deref(), &el, item.attached),
+                sub_rows,
+            ));
+        }
+        for t in queued_refs {
+            counts.record_queued(t.hold, t.last_error.as_deref(), t.blocked_reason.as_deref());
+            rows.push(ShortRow::for_queued(
+                (&t.task_id, t.branch.as_deref(), t.hold),
+                &format_queued_profile_label(t),
+                (t.title.as_deref(), &t.prompt),
+                (t.last_error.as_deref(), t.blocked_reason.as_deref()),
+            ));
+        }
+        for item in &parcelle.recent {
+            counts.record_recent(item.status, item.seen);
+            let sub_rows = make_sub(&mut counts, item.pending_task.as_ref(), true);
+            let prev =
+                resolve_run_summary_preview(item.title.as_deref(), item.prompt_preview.as_deref());
+            let dur = item.duration_label.as_deref().unwrap_or("-");
+            rows.push(ShortRow::for_recent(
+                (item.status, item.seen),
+                (&item.cep, &item.branch),
+                (&item.start_sha, item.end_sha.as_deref()),
+                (prev.as_deref(), dur),
+                sub_rows,
+            ));
+        }
+    }
+
+    let summary_label = if parcelle.error.is_some() {
+        let (lbl, col) = if parcelle.auth_required {
+            ("auth required", "orange")
+        } else {
+            ("error", "red")
+        };
+        color_str(lbl, col)
+    } else {
+        counts.format_summary()
+    };
+
+    let mut header = format!("{prefix} {name} ({summary_label})");
+    if let Some(badge) = clean_opt(parcelle.version_drift.as_deref()).filter(|_| show_version_drift)
+    {
+        header.push_str(&format!("  {}", color_str(&format!("({badge})"), "orange")));
+    }
+    out.push_str(&header);
+    out.push('\n');
+
+    if let Some(ref err) = parcelle.error {
+        render_parcelle_error_line(out, err, parcelle.auth_required);
+    } else {
+        out.push_str(&render_short_rows(&rows, "  "));
+    }
+}
+
+/// Render filtered parcelle inventory according to `args` (`--short`, `--by`, and zero-match suppression).
+pub fn render_inventory_with_args(parcelles: &[ParcelleInventory], args: &ListArgs) -> String {
     if parcelles.is_empty() {
         return "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n".to_string();
     }
-
-    let all_rows: Vec<Vec<FormattedWorktreeRow>> = parcelles
+    let has_filters = args.has_item_filters();
+    let visible: Vec<&ParcelleInventory> = parcelles
         .iter()
-        .map(|p| p.worktrees.iter().map(format_cep_row).collect())
+        .filter(|p| {
+            !has_filters
+                || p.error.is_some()
+                || !p.active.is_empty()
+                || !p.queued.is_empty()
+                || !p.recent.is_empty()
+        })
         .collect();
+    if visible.is_empty() {
+        return "No matching saisonniers across registered parcelles.\n".to_string();
+    }
+
+    let all_rows: Vec<Vec<FormattedWorktreeRow>> = if args.short {
+        Vec::new()
+    } else {
+        visible
+            .iter()
+            .map(|p| p.worktrees.iter().map(format_cep_row).collect())
+            .collect()
+    };
 
     let widths = WorktreeColumnWidths::from_rows(all_rows.iter().flatten());
+    let render_one = |out: &mut String, idx: usize, show_drift: bool, show_fallback: bool| {
+        if args.short {
+            render_short_parcelle_block(out, visible[idx], show_drift);
+        } else {
+            render_parcelle_block(
+                out,
+                visible[idx],
+                &all_rows[idx],
+                &widths,
+                show_drift,
+                show_fallback,
+                has_filters,
+            );
+        }
+    };
 
     let mut out = String::new();
-    match by {
+    let mut seen_drift_hosts: HashSet<&str> = HashSet::new();
+    match args.by {
         None => {
-            let mut seen_drift_hosts: HashSet<&str> = HashSet::new();
-            for (idx, (parcelle, rows)) in parcelles.iter().zip(all_rows.iter()).enumerate() {
+            for (idx, parcelle) in visible.iter().enumerate() {
                 if idx > 0 {
                     out.push('\n');
                 }
                 let show_drift = parcelle.version_drift.is_some()
                     && seen_drift_hosts.insert(parcelle.host_key.as_str());
-                render_parcelle_block(&mut out, parcelle, rows, &widths, show_drift, true);
+                render_one(&mut out, idx, show_drift, true);
             }
         }
-        Some(ListGroupBy::Host) => {
-            let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-            for (idx, parcelle) in parcelles.iter().enumerate() {
-                let key = parcelle.host_key.as_str();
-                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
-                    indices.push(idx);
-                } else {
-                    groups.push((key, vec![idx]));
-                }
-            }
-
-            for (group_idx, (host_key, indices)) in groups.into_iter().enumerate() {
+        Some(group_by) => {
+            let groups = match group_by {
+                ListGroupBy::Host => group_indices_by(&visible, |p| p.host_key.as_str()),
+                ListGroupBy::Repo => group_indices_by(&visible, |p| p.repo_key.as_str()),
+            };
+            for (group_idx, (key, indices)) in groups.into_iter().enumerate() {
                 if group_idx > 0 {
                     out.push('\n');
                 }
-                let group_parcelles: Vec<&ParcelleInventory> =
-                    indices.iter().map(|&i| &parcelles[i]).collect();
-                out.push_str(&format_host_group_header(host_key, &group_parcelles));
+                match group_by {
+                    ListGroupBy::Host => {
+                        let gp: Vec<&ParcelleInventory> =
+                            indices.iter().map(|&i| visible[i]).collect();
+                        out.push_str(&format_host_group_header(key, &gp));
+                    }
+                    ListGroupBy::Repo => {
+                        let fb = indices
+                            .iter()
+                            .any(|&i| visible[i].repo_key_is_dirname_fallback);
+                        out.push_str(&format_repo_group_header(key, fb));
+                    }
+                }
                 out.push('\n');
                 for idx in indices {
-                    render_parcelle_block(
-                        &mut out,
-                        &parcelles[idx],
-                        &all_rows[idx],
-                        &widths,
-                        false,
-                        true,
-                    );
-                }
-            }
-        }
-        Some(ListGroupBy::Repo) => {
-            let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-            for (idx, parcelle) in parcelles.iter().enumerate() {
-                let key = parcelle.repo_key.as_str();
-                if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
-                    indices.push(idx);
-                } else {
-                    groups.push((key, vec![idx]));
-                }
-            }
-
-            let mut seen_drift_hosts: HashSet<&str> = HashSet::new();
-            for (group_idx, (repo_key, indices)) in groups.into_iter().enumerate() {
-                if group_idx > 0 {
-                    out.push('\n');
-                }
-                let is_fallback = indices
-                    .iter()
-                    .any(|&i| parcelles[i].repo_key_is_dirname_fallback);
-                out.push_str(&format_repo_group_header(repo_key, is_fallback));
-                out.push('\n');
-                for idx in indices {
-                    let parcelle = &parcelles[idx];
-                    let show_drift = parcelle.version_drift.is_some()
-                        && seen_drift_hosts.insert(parcelle.host_key.as_str());
-                    render_parcelle_block(
-                        &mut out,
-                        parcelle,
-                        &all_rows[idx],
-                        &widths,
-                        show_drift,
-                        false,
-                    );
+                    let p = visible[idx];
+                    let show_drift = group_by == ListGroupBy::Repo
+                        && p.version_drift.is_some()
+                        && seen_drift_hosts.insert(p.host_key.as_str());
+                    render_one(&mut out, idx, show_drift, group_by == ListGroupBy::Host);
                 }
             }
         }
     }
-
     out
 }
 
-pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
+fn format_watch_command_label(args: &ListArgs) -> String {
+    let mut label = String::from("vignoble list");
+    if let Some(ref p) = args.parcelle {
+        label.push_str(&format!(" {p}"));
+    }
+    for (cond, flag) in [
+        (args.short, " --short"),
+        (args.attention, " --attention"),
+        (args.unread, " --unread"),
+        (args.all, " --all"),
+    ] {
+        if cond {
+            label.push_str(flag);
+        }
+    }
+    if !args.status.is_empty() {
+        let joined = args
+            .status
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        label.push_str(&format!(" --status {joined}"));
+    }
+    for f in &args.filter {
+        label.push_str(&format!(" --filter {f}"));
+    }
+    label
+}
+
+fn collect_filtered_parcelles(
+    args: &ListArgs,
+    label_filters: &[LabelFilter],
+    debug: bool,
+) -> Result<Vec<ParcelleInventory>> {
     let cwd = env::current_dir()?;
     let expand_ctx = PathExpandContext::from_env()?;
     let registered = load_registered_parcelles(&expand_ctx)?;
@@ -843,9 +1285,17 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
         debug,
     )?;
     let targets = filter_target_parcelles(targets, args.host.as_deref(), args.repo.as_deref());
-    let parcelles = collect_parcelles_inventory(&targets, &cwd, debug);
+    let mut parcelles = collect_parcelles_inventory(&targets, &cwd, debug);
+    filter_and_limit_parcelles_with_labels(&mut parcelles, args, label_filters);
+    Ok(parcelles)
+}
+
+pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
+    args.validate()?;
+    let label_filters = parse_label_filters(&args.filter)?;
 
     if args.json {
+        let parcelles = collect_filtered_parcelles(args, &label_filters, debug)?;
         let envelope = ParcelleListResponse {
             version: crate::VERSION.to_string(),
             api_version: API_VERSION,
@@ -855,7 +1305,22 @@ pub fn execute(args: &ListArgs, debug: bool) -> Result<()> {
         return Ok(());
     }
 
-    print!("{}", render_inventory_human_grouped(&parcelles, args.by));
+    if args.is_watching() {
+        let interval_secs = args.effective_watch_interval_secs();
+        let command_label = format_watch_command_label(args);
+        cli_core::ui::run_watch_loop(interval_secs, &command_label, || {
+            collect_filtered_parcelles(args, &label_filters, debug)
+                .map(|p| render_inventory_with_args(&p, args))
+        })?;
+        return Ok(());
+    }
+
+    let parcelles = collect_filtered_parcelles(args, &label_filters, debug)?;
+    let frame = render_inventory_with_args(&parcelles, args);
+    print!("{frame}");
+    if !frame.is_empty() && !frame.ends_with('\n') {
+        println!();
+    }
     Ok(())
 }
 
@@ -997,7 +1462,7 @@ mod tests {
             .contains("is not inside a Git repository"));
 
         assert_eq!(
-            render_inventory_human(&[]),
+            render_inventory_with_args(&[], &ListArgs::default()),
             "No parcelles registered. Run 'vignoble plant .' inside a Git repository to register one.\n"
         );
     }
@@ -1069,6 +1534,7 @@ mod tests {
             }],
             active: Vec::new(),
             queued: Vec::new(),
+            recent: Vec::new(),
         };
 
         let drift = Some("v0.3.0 → v0.6.2 available".to_string());
@@ -1141,7 +1607,7 @@ mod tests {
         // Version drift appears once per host key.
         // Fallback repository keys show `(derived from directory name)`.
         // The `--by host` header lists all merged SSH host strings.
-        let default_out = render_inventory_human(&envelope.parcelles);
+        let default_out = render_inventory_with_args(&envelope.parcelles, &ListArgs::default());
         assert_eq!(
             default_out.matches("v0.3.0 → v0.6.2 available").count(),
             1,
@@ -1153,8 +1619,13 @@ mod tests {
             1
         );
 
-        let by_host_out =
-            render_inventory_human_grouped(&envelope.parcelles, Some(ListGroupBy::Host));
+        let by_host_out = render_inventory_with_args(
+            &envelope.parcelles,
+            &ListArgs {
+                by: Some(ListGroupBy::Host),
+                ..ListArgs::default()
+            },
+        );
         assert_eq!(
             by_host_out.matches("v0.3.0 → v0.6.2 available").count(),
             1,
@@ -1176,8 +1647,13 @@ mod tests {
         assert!(host_first_line.contains("user@devbox.corp"));
         assert!(host_first_line.contains("v0.3.0 → v0.6.2 available"));
 
-        let by_repo_out =
-            render_inventory_human_grouped(&envelope.parcelles, Some(ListGroupBy::Repo));
+        let by_repo_out = render_inventory_with_args(
+            &envelope.parcelles,
+            &ListArgs {
+                by: Some(ListGroupBy::Repo),
+                ..ListArgs::default()
+            },
+        );
         assert_eq!(
             by_repo_out.matches("v0.3.0 → v0.6.2 available").count(),
             1,
@@ -1289,5 +1765,227 @@ mod tests {
         assert_eq!(local_inv[0].repo_key, "web-ui");
         assert!(local_inv[0].repo_key_is_dirname_fallback);
         assert!(fs::read_to_string(&ssh_log).unwrap().is_empty());
+    }
+
+    fn filter_and_limit_parcelles(
+        parcelles: &mut [ParcelleInventory],
+        args: &ListArgs,
+    ) -> Result<()> {
+        let label_filters = parse_label_filters(&args.filter)?;
+        filter_and_limit_parcelles_with_labels(parcelles, args, &label_filters);
+        Ok(())
+    }
+
+    fn args_with(f: impl FnOnce(&mut ListArgs)) -> ListArgs {
+        let mut a = ListArgs::default();
+        f(&mut a);
+        a
+    }
+
+    fn r_ids(p: &ParcelleInventory) -> Vec<&str> {
+        p.recent.iter().map(|r| r.run_id.as_str()).collect()
+    }
+
+    fn filtered_p0(p0: &ParcelleInventory, f: impl FnOnce(&mut ListArgs)) -> ParcelleInventory {
+        let mut v = vec![p0.clone()];
+        filter_and_limit_parcelles(&mut v, &args_with(f)).unwrap();
+        v.remove(0)
+    }
+
+    fn render_plain(ps: &[ParcelleInventory], f: impl FnOnce(&mut ListArgs)) -> String {
+        console::strip_ansi_codes(&render_inventory_with_args(ps, &args_with(f))).into_owned()
+    }
+
+    #[test]
+    fn test_state_inventory_projection_and_legacy_deserialization() {
+        let tmp = tempdir().unwrap();
+        let repo = tmp.path().join("web-ui");
+        init_git_repo(&repo);
+        let ctx = SaisonnierContext::load(&repo, Some("web-ui"), false).unwrap();
+        ctx.store.ensure_dirs().unwrap();
+
+        let (sha1, sha2) = ("1".repeat(40), "2".repeat(40));
+        let (sid, ts) = (
+            "00000000-0000-4000-8000-000000000001",
+            "2026-01-01T00:00:00Z",
+        );
+        for r_json in [
+            serde_json::json!({"schema_version": 1, "run_id": "20261208-0100-act", "task_id": "20261208-0100-act", "title": "Active worker task", "cep": "syrah", "branch": "feat/active-branch", "start_sha": sha1, "profile": "pi", "prompt_file": "/tmp/p.md", "log_path": "/tmp/r.log", "session_path": "/tmp/s.jsonl", "session_id": sid, "tmux_session": "", "started_at": ts, "status": "running", "labels": {"feature": ["auth"]}}),
+            serde_json::json!({"schema_version": 1, "run_id": "20261208-0050-rec", "task_id": "20261208-0050-rec", "title": "Failed migration run", "cep": "merlot", "branch": "feat/recent-branch", "start_sha": sha1, "end_sha": sha2, "profile": "pi", "prompt_file": "/tmp/p.md", "log_path": "/tmp/r.log", "session_path": "/tmp/s.jsonl", "session_id": sid, "tmux_session": "", "started_at": ts, "status": "failed", "seen": false, "labels": {"env": ["staging"]}}),
+        ] {
+            let r = serde_json::from_value(r_json).unwrap();
+            ctx.store.write_receipt(&r).unwrap();
+        }
+        for q_json in [
+            serde_json::json!({"schema_version": 1, "task_id": "20261208-0101-act-followup", "created_at": ts, "prompt": "Follow-up on active branch", "branch": "feat/active-branch", "continue_from": "20261208-0100-act"}),
+            serde_json::json!({"schema_version": 1, "task_id": "20261208-0051-rec-followup", "created_at": ts, "prompt": "Retry failed migration", "branch": "feat/recent-branch", "continue_from": "20261208-0050-rec", "hold": true, "last_error": "Base ref missing"}),
+            serde_json::json!({"schema_version": 1, "task_id": "20261208-0200-standalone", "created_at": ts, "prompt": "Standalone queued work", "branch": "main", "labels": {"priority": ["high"]}}),
+        ] {
+            let q = serde_json::from_value(q_json).unwrap();
+            ctx.store.write_task(&q).unwrap();
+        }
+
+        let mut app_state =
+            collect_app_state_with_current_root(&ctx, OsStr::new("nonexistent-tmux"), None)
+                .unwrap();
+        let mut active_view = app_state.recent.remove(0);
+        active_view.receipt.status = RunStatus::Running;
+        active_view.duration_label = "-".to_string();
+        if let Some(ref mut pending) = active_view.pending_task {
+            pending.blocked_reason = Some("branch is checked out in running parent".to_string());
+        }
+        app_state.active.push(active_view);
+        if let Some(first_recent) = app_state.recent.first_mut() {
+            first_recent.duration_label = "-".to_string();
+        }
+
+        let remote_json = serde_json::to_value(&app_state).unwrap();
+        let projected_local = StateInventoryPayload::from(app_state);
+        let projected_remote: StateInventoryPayload = serde_json::from_value(remote_json).unwrap();
+
+        for payload in [&projected_local, &projected_remote] {
+            let (act, rec, q) = (&payload.active[0], &payload.recent[0], &payload.queued[0]);
+            assert!(act.duration_label.is_none() && rec.duration_label.is_none());
+            assert!(act.pending_task.as_ref().unwrap().blocked_reason.is_none());
+            assert_eq!(rec.labels.get("env"), Some(&vec!["staging".to_string()]));
+            let rec_err = rec.pending_task.as_ref().unwrap().last_error.as_deref();
+            assert_eq!(rec_err, Some("Base ref missing"));
+            assert!(q.blocked_reason.as_deref().unwrap().contains("main"));
+            assert_eq!(q.labels.get("priority"), Some(&vec!["high".to_string()]));
+        }
+
+        let legacy_val = serde_json::json!({"main_repo_root": "/srv/legacy", "version": "0.3.0", "api_version": 1, "worktrees": [{"short_name": "syrah", "path": "/srv/legacy-syrah", "head_sha": "abc1234", "branch": "feat/legacy"}], "active": [{"run_id": "20261101-0001-act", "cep": "syrah", "duration_label": "-"}], "queued": [{"task_id": "20261101-0002-q", "prompt": "Legacy prompt"}]});
+        let legacy: StateInventoryPayload = serde_json::from_value(legacy_val).unwrap();
+        assert!(legacy.recent.is_empty() && legacy.active[0].duration_label.is_none());
+        assert!(legacy.active[0].labels.is_empty() && legacy.active[0].pending_task.is_none());
+        assert!(legacy.queued[0].labels.is_empty() && legacy.queued[0].last_error.is_none());
+        assert!(legacy.queued[0].blocked_reason.is_none());
+
+        let min_val = serde_json::json!({"run_id": "r1", "duration_label": ""});
+        let min_rec: RecentRunSummary = serde_json::from_value(min_val).unwrap();
+        assert!(min_rec.status == RunStatus::Completed && min_rec.duration_label.is_none());
+    }
+
+    #[test]
+    fn test_cross_parcelle_filtering_limit_zero_match_suppression_and_short_rendering() {
+        use StatusFilter::{Failed as SFailed, NeedsFix, Ready};
+        let targets = build_four_parcelle_targets(Path::new("/Users/dev/web-ui"));
+        let mut p0_recent: Vec<serde_json::Value> = (3..=7)
+            .rev()
+            .map(|i| serde_json::json!({"run_id": format!("r{i}-comp"), "cep": "syrah", "branch": format!("feat/comp-{i}"), "profile": "pi", "status": "completed", "seen": true, "start_sha": "1111111", "end_sha": "2222222", "duration_label": "1m00s"}))
+            .collect();
+        p0_recent.extend([
+            serde_json::json!({"run_id": "r2-fail", "cep": "merlot", "branch": "feat/fail-2", "profile": "pi", "status": "failed", "seen": false, "title": "Fix OAuth2 token refresh race", "start_sha": "1111111", "end_sha": "1111111", "duration_label": "2m10s", "labels": {"feature": ["auth"]}}),
+            serde_json::json!({"run_id": "r1-fail", "cep": "pinot", "branch": "feat/fail-1", "profile": "pi", "status": "failed", "seen": true, "title": "Earlier failed attempt", "start_sha": "1111111", "end_sha": "1111111", "duration_label": "45s", "labels": {"feature": ["auth"]}}),
+            serde_json::json!({"run_id": "r0-pinned", "cep": "gamay", "branch": "feat/pinned-parent", "profile": "pi", "status": "completed", "seen": true, "title": "Completed parent with broken follow-up", "start_sha": "1111111", "end_sha": "3333333", "duration_label": "3m00s", "pending_task": {"task_id": "f-err", "prompt": "Follow-up needing fix", "hold": true, "effective_profile": "pi", "last_error": "Base ref 'origin/missing' does not resolve"}}),
+        ]);
+
+        let p0_state: StateInventoryPayload = serde_json::from_value(serde_json::json!({"main_repo_root": "/srv/web-ui", "version": "0.7.0", "api_version": API_VERSION, "worktrees": [{"short_name": "syrah", "path": "/srv/web-ui-syrah", "head_sha": "1111111", "branch": "feat/active-block", "sync_status": "up_to_date", "locked": "saisonnier:20261208-0100-act", "marker": "❓", "attached": true}, {"short_name": "idle-cep", "path": "/srv/web-ui-idle", "head_sha": "1111111", "is_detached": true}], "active": [{"run_id": "20261208-0100-act", "cep": "syrah", "branch": "feat/active-block", "profile": "pi", "model": "opus", "tmux_session": "saisonnier-syrah", "marker": "❓", "duration_label": "4m12s", "attached": true, "title": "Implement OAuth2 PKCE authentication flow for日本語 enterprise callback handler...", "labels": {"feature": ["auth"]}}, {"run_id": "act-work", "cep": "merlot", "branch": "feat/working", "profile": "claude", "marker": "🤖", "duration_label": "1m05s", "title": "Routine task", "pending_task": {"task_id": "f-col", "prompt": "Normal follow-up", "blocked_reason": "false positive collision"}}], "queued": [{"task_id": "20261208-0200-q-ready", "prompt": "Ready auto-branch task", "effective_profile": "pi", "effective_model": "sonnet"}, {"task_id": "q-err", "title": "\x1b[31mBroken\r\nqueued task...\x1b[0m", "prompt": "Fallback", "branch": "feat/broken-q", "hold": true, "effective_profile": "pi", "last_error": "\x1b[31mHook error\r\nline 2\x07\x1b[0m", "labels": {"feature": ["auth"]}}], "recent": p0_recent})).unwrap();
+        let p0 = project_state_to_inventory(&targets[0], p0_state, None, false);
+
+        let p1_state: StateInventoryPayload = serde_json::from_value(serde_json::json!({"main_repo_root": "/srv/api", "version": "0.7.0", "api_version": API_VERSION, "worktrees": [{"short_name": "api", "path": "/srv/api", "head_sha": "1111111", "branch": "main", "is_main": true}]})).unwrap();
+        let p1_idle = project_state_to_inventory(&targets[1], p1_state, None, false);
+        let err_msg = "\x1b[33mSSH authentication required\r\nfor box\x07\x1b[0m".to_string();
+        let p2_err = error_inventory(&targets[2], true, err_msg);
+
+        // 1. Filter-before-limit (`--status failed -n 2`), `--all`, and pinning during `--limit`.
+        let pf = filtered_p0(&p0, |a| (a.status, a.limit) = (vec![SFailed], 2));
+        assert_eq!(r_ids(&pf), vec!["r2-fail", "r1-fail"]);
+        assert!(pf.active_count == 0 && pf.queued_count == 0 && pf.worktrees.is_empty());
+        let pa = filtered_p0(&p0, |a| (a.limit, a.all) = (2, true));
+        assert_eq!(pa.recent.len(), 8);
+        let pl = filtered_p0(&p0, |a| a.limit = 2);
+        assert_eq!(r_ids(&pl), vec!["r7-comp", "r0-pinned"]);
+
+        // 2. `--attention` filtering, parent retention, zero-match suppression, and error retention.
+        let mut p_attn = vec![p0.clone(), p1_idle.clone(), p2_err.clone()];
+        filter_and_limit_parcelles(&mut p_attn, &args_with(|a| a.attention = true)).unwrap();
+        let a0 = &p_attn[0];
+        assert!(a0.active.len() == 1 && a0.worktrees.len() == 1 && a0.queued.len() == 1);
+        assert!(a0.active[0].cep == "syrah" && a0.queued[0].task_id == "q-err");
+        assert_eq!(r_ids(a0), vec!["r2-fail", "r1-fail", "r0-pinned"]);
+
+        let mut p_fp = p0.clone();
+        p_fp.active[1].pending_task.as_mut().unwrap().last_error = Some("Launch err".to_string());
+        let blk_parent = serde_json::json!({"run_id": "r-blk-parent", "cep": "chenin", "branch": "feat/blocked-followup", "profile": "pi", "status": "completed", "seen": true, "labels": {"feature": ["auth"]}, "pending_task": {"task_id": "f-blocked", "prompt": "Blocked follow-up", "blocked_reason": "branch checked out in dirty worktree", "labels": {"feature": ["billing"]}}});
+        p_fp.recent
+            .push(serde_json::from_value(blk_parent).unwrap());
+        let fp0 = filtered_p0(&p_fp, |a| a.attention = true);
+        assert!(fp0.active.len() == 2 && r_ids(&fp0).contains(&"r-blk-parent"));
+
+        // 3. Category intersection and cross-entity false-positive guard.
+        let pi = filtered_p0(&p_fp, |a| {
+            (a.status, a.attention, a.unread) = (vec![SFailed, NeedsFix], true, true);
+            a.filter = vec!["feature:auth".to_string()];
+        });
+        assert!(pi.active.is_empty() && pi.queued.is_empty() && r_ids(&pi) == ["r2-fail"]);
+        let pc = filtered_p0(&p_fp, |a| {
+            (a.status, a.filter) = (vec![Ready], vec!["feature:auth".into()])
+        });
+        assert!(pc.recent.is_empty());
+
+        let std_attn_plain = render_plain(&p_attn, |a| a.attention = true);
+        for s in "devbox/web-ui|q-err|↳ Hook error line 2|r2-fail|r0-pinned|↳ Base ref 'origin/missing'|box/svc|SSH authentication required".split('|') {
+            assert!(std_attn_plain.contains(s), "missing {s:?}");
+        }
+        assert!(!std_attn_plain.contains("devbox/api") && !std_attn_plain.contains("idle-cep"));
+        assert!(!std_attn_plain.chars().any(|c| c != '\n' && c.is_control()));
+
+        // 4. `--short` rendering and column alignment.
+        let all_three = [p0, p1_idle.clone(), p2_err];
+        let short_plain = render_plain(&all_three, |a| a.short = true);
+        for s in "• devbox/web-ui (❓ 1  🤖 1  ⚠️ 2  • 1  ✨ 1  ✖ 2)\n|• devbox/api (idle)\n|• box/svc (auth required)\n|(auto #eady)|…|callback handler".split('|') {
+            assert!(short_plain.contains(s), "missing {s:?}");
+        }
+        assert!(!short_plain.contains("....") && !short_plain.contains("20261208-0100-act"));
+        assert!(!short_plain.contains("20261208-0200-q-ready"));
+        assert!(!short_plain.chars().any(|c| c != '\n' && c.is_control()));
+
+        let p0_short_block = short_plain.split("\n\n").next().unwrap();
+        let p0_main_rows: Vec<&str> = p0_short_block
+            .lines()
+            .skip(1)
+            .filter(|l| !l.starts_with("    ↳") && !l.starts_with("      ↳"))
+            .collect();
+        let expected_p0_cols = "syrah|feat/active-block|running;merlot|feat/working|running;-|feat/broken-q|needs fix;-|(auto #eady)|queued;syrah|feat/comp-7|completed;syrah|feat/comp-6|completed;syrah|feat/comp-5|completed;syrah|feat/comp-4|completed;syrah|feat/comp-3|completed;merlot|feat/fail-2|failed;pinot|feat/fail-1|failed;gamay|feat/pinned-parent|completed";
+        assert_eq!(p0_main_rows.len(), 12);
+        let mut expected_col_widths: Option<(usize, usize, usize)> = None;
+        for (row, spec) in p0_main_rows.iter().zip(expected_p0_cols.split(';')) {
+            let v: Vec<&str> = spec.split('|').collect();
+            let (cep, branch, status) = (v[0], v[1], v[2]);
+            let cep_b = row.find(cep).unwrap();
+            let br_b = cep_b + cep.len() + row[cep_b + cep.len()..].find(branch).unwrap();
+            let st_b = br_b + branch.len() + row[br_b + branch.len()..].find(status).unwrap();
+            let w = (
+                console::measure_text_width(&row[..cep_b]),
+                console::measure_text_width(&row[..br_b]),
+                console::measure_text_width(&row[..st_b]),
+            );
+            assert_eq!(w, *expected_col_widths.get_or_insert(w), "row: {row:?}");
+        }
+
+        let sr = render_plain(&p_attn, |a| {
+            (a.short, a.attention, a.by) = (true, true, Some(ListGroupBy::Repo))
+        });
+        assert!(
+            sr.contains("github.com/DataDog/web-ui\n") && sr.contains("github.com/DataDog/svc\n")
+        );
+        assert!(!sr.contains("github.com/DataDog/api"));
+
+        let sh = render_plain(&all_three, |a| {
+            (a.short, a.by) = (true, Some(ListGroupBy::Host))
+        });
+        assert!(sh.contains("devbox  [user@devbox.corp, devbox]  v0.7.0\n"));
+        assert!(sh.contains("box  [user@prod-box.internal]\n"));
+
+        // 5. All parcelles suppressed as 0-match.
+        let mut only_idle = vec![p1_idle];
+        let unread_args = args_with(|a| a.unread = true);
+        filter_and_limit_parcelles(&mut only_idle, &unread_args).unwrap();
+        let empty_out = render_inventory_with_args(&only_idle, &unread_args);
+        assert_eq!(
+            empty_out,
+            "No matching saisonniers across registered parcelles.\n"
+        );
     }
 }

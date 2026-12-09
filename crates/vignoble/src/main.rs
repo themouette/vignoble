@@ -360,6 +360,26 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
 
+    #[command(flatten)]
+    pub list_flags: saisonnier::commands::list::TopLevelListFlags,
+
+    /// Filter tasks and runs by label (e.g. key:value, key:v1,v2, key, -key, -key:v1,v2)
+    #[arg(
+        short = 'f',
+        long = "filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
+    pub filter: Vec<String>,
+
+    /// Maximum number of recent runs to display per parcelle
+    #[arg(short = 'n', long = "limit", value_name = "LIMIT")]
+    pub limit: Option<usize>,
+
+    /// Show all recent runs per parcelle (ignores --limit)
+    #[arg(short = 'a', long = "all")]
+    pub all: bool,
+
     /// Turn on debug output
     #[arg(long = "debug", env = "VIGNOBLE_DEBUG", global = true)]
     pub debug: bool,
@@ -465,12 +485,76 @@ fn main() {
     exit_on_cli_result(run(cli), debug);
 }
 
+impl Commands {
+    fn subcommand_display_name(&self) -> String {
+        match self {
+            Commands::List(_) => "list".to_string(),
+            Commands::Plant(_) => "plant".to_string(),
+            Commands::Uproot(_) => "uproot".to_string(),
+            Commands::Visit(_) => "visit".to_string(),
+            Commands::Update(_) => "update".to_string(),
+            Commands::Postinstall(_) => "postinstall".to_string(),
+            Commands::ShellInit { .. } => "shell-init".to_string(),
+            Commands::Plugin { .. } => "plugin".to_string(),
+            Commands::Ui(_) => "ui".to_string(),
+            Commands::AgentState { .. } => "agent-state".to_string(),
+            Commands::Api(_) => "api".to_string(),
+            Commands::External(args) => args
+                .first()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "external".to_string()),
+        }
+    }
+
+    fn apply_top_level_list_flags(
+        &mut self,
+        top: saisonnier::commands::list::TopLevelListFlags,
+        filter: Vec<String>,
+        limit: Option<usize>,
+        all: bool,
+    ) -> Result<()> {
+        let first_used = top.first_used_flag().or_else(|| {
+            [
+                (!filter.is_empty(), "--filter"),
+                (limit.is_some(), "--limit"),
+                (all, "--all"),
+            ]
+            .into_iter()
+            .find_map(|(used, name)| used.then_some(name))
+        });
+        let Some(flag_name) = first_used else {
+            if let Commands::List(args) = self {
+                args.validate()?;
+            }
+            return Ok(());
+        };
+        match self {
+            Commands::List(args) => {
+                args.merge_top_level(top, filter, limit, all);
+                args.validate()
+            }
+            other => anyhow::bail!(
+                "'{}' cannot be used with 'vignoble {}'",
+                flag_name,
+                other.subcommand_display_name()
+            ),
+        }
+    }
+}
+
+impl Cli {
+    pub fn into_resolved_command(self) -> Result<(bool, Commands)> {
+        let mut command = self
+            .command
+            .unwrap_or_else(|| Commands::List(ListArgs::default()));
+        command.apply_top_level_list_flags(self.list_flags, self.filter, self.limit, self.all)?;
+        Ok((self.debug, command))
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
-    let debug = cli.debug;
-    match cli
-        .command
-        .unwrap_or_else(|| Commands::List(ListArgs::default()))
-    {
+    let (debug, command) = cli.into_resolved_command()?;
+    match command {
         Commands::List(ref args) => list::execute(args, debug),
         Commands::Plant(ref args) => plant::execute(args, debug),
         Commands::Uproot(ref args) => uproot::execute(args),
@@ -999,6 +1083,94 @@ mod tests {
             Cli::try_parse_from(["vignoble", "api", "--debug", "GET", "/api/state"]).unwrap();
         assert!(api_debug.debug);
         assert!(matches!(api_debug.command, Some(Commands::Api(_))));
+
+        let error_cases: &[&[&str]] = &[
+            &["vignoble", "list", "--watch", "--json"],
+            &["vignoble", "list", "-w", "--json"],
+            &["vignoble", "list", "--watch-interval", "5", "--json"],
+            &["vignoble", "list", "--short", "--json"],
+            &["vignoble", "list", "-s", "--json"],
+            &["vignoble", "list", "--watch-interval", "0"],
+            &["vignoble", "--watch-interval", "0"],
+            &["vignoble", "-w", "list", "--json"],
+            &["vignoble", "--watch-interval", "5", "list", "--json"],
+            &["vignoble", "-s", "list", "--json"],
+            &["vignoble", "-s", "cep"],
+            &["vignoble", "-w", "saisonnier"],
+            &["vignoble", "--attention", "sarment"],
+            &["vignoble", "-w", "ui"],
+            &["vignoble", "ui", "-w"],
+            &["vignoble", "-n", "5", "ui"],
+            &["vignoble", "-a", "plant"],
+            &["vignoble", "-f", "feature:auth", "visit", "web-ui"],
+            &["vignoble", "--status", "running", "update"],
+            &["vignoble", "--unread", "uproot", "web-ui"],
+            &["vignoble", "--watch-interval", "5", "shell-init"],
+        ];
+        for argv in error_cases {
+            let res = Cli::try_parse_from(*argv)
+                .map_err(anyhow::Error::from)
+                .and_then(|cli| cli.into_resolved_command());
+            assert!(res.is_err(), "expected error for {argv:?}, got {res:?}");
+        }
+
+        let (_, bare_default_cmd) = Cli::try_parse_from(["vignoble", "-s"])
+            .unwrap()
+            .into_resolved_command()
+            .unwrap();
+        let Commands::List(d_args) = bare_default_cmd else {
+            panic!("expected Commands::List");
+        };
+        assert!(d_args.short && d_args.limit == 20 && !d_args.all);
+
+        let (_, bare_forwarded) = Cli::try_parse_from([
+            "vignoble",
+            "-s",
+            "-w",
+            "--watch-interval",
+            "4",
+            "--status",
+            "blocked,needs-fix",
+            "--needs-attention",
+            "-u",
+            "-f",
+            "feature:auth",
+            "-n",
+            "5",
+            "-a",
+        ])
+        .unwrap()
+        .into_resolved_command()
+        .unwrap();
+        let Commands::List(args) = bare_forwarded else {
+            panic!("expected Commands::List");
+        };
+        assert!(args.short && args.watch && args.attention && args.unread && args.all);
+        assert_eq!(args.watch_interval, Some(4));
+        assert_eq!(
+            args.status,
+            vec![list::StatusFilter::Blocked, list::StatusFilter::NeedsFix]
+        );
+        assert_eq!(args.filter, vec!["feature:auth"]);
+        assert_eq!(args.limit, 5);
+
+        let (_, ls_forwarded) = Cli::try_parse_from([
+            "vignoble",
+            "ls",
+            "--attention",
+            "--status",
+            "no-changes",
+            "-n",
+            "10",
+        ])
+        .unwrap()
+        .into_resolved_command()
+        .unwrap();
+        let Commands::List(ls_args) = ls_forwarded else {
+            panic!("expected Commands::List via ls alias");
+        };
+        assert!(ls_args.attention && ls_args.limit == 10);
+        assert_eq!(ls_args.status, vec![list::StatusFilter::NoChanges]);
     }
 
     #[test]
