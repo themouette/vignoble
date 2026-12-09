@@ -151,27 +151,6 @@ Configure all tools in `~/.config/vignoble/config.toml` (global) or `./.vignoble
 location = "~/worktrees"
 template = "{repo}/{name}" # placeholders: {repo}, {name}, {parent}
 
-[sarment]
-remote = "origin"
-squash = false
-stages = ["main", "master", "prod", "preprod", "staging"]
-
-[sarment.stage.staging]
-branch_script = '''
-git show origin/preprod:.gitlab-ci.yml | awk -F': ' '/CURRENT_STAGING/ {print $2; exit}'
-'''
-
 [saisonnier]
-default_profile = "pi" # pi, claude, codex, opencode, vibe, or a custom profile (prompted on first run if unset)
-default_model = "sonnet"
-branch_template = "saisonnier/{run_id}"
-base = "origin/main"
-
-[saisonnier.hooks]
-on_completed = 'saisonnier unhold --no-tick -f "depends-on:$SAISONNIER_RUN_ID" || true'
-post_run = "echo Finished {run_id} on {branch} (base {base}, status {status})"
-
-[saisonnier.profiles.pi.env]
-# Merges with built-in defaults (such as PI_CLIPBOARD_OSC52 = "1")
-PI_AUTOMODE_SETTINGS_JSON = '{"enabled":true,"worktree":"{path}","branch":"{branch}","base":"{base}"}'
+default_profile = "pi"
 ```
