@@ -8,7 +8,7 @@ use cli_core::ui::{
 use console::{measure_text_width, pad_str, Alignment};
 use git_core::{
     refs::collect_branches_status_for,
-    worktree::{is_main_worktree_pooled, list_agent_markers, list_worktrees},
+    worktree::{is_main_worktree_pooled, list_agent_markers, list_agent_pids, list_worktrees},
     SyncStatus, WorktreeHead,
 };
 
@@ -204,6 +204,7 @@ pub fn execute(ctx: &ExecutionContext) -> Result<()> {
     let branches_info =
         collect_branches_status_for(&ctx.git, "origin", &checked_out_branches).unwrap_or_default();
     let agent_markers = list_agent_markers(&ctx.git);
+    let agent_pids = list_agent_pids(&ctx.git);
     let main_pooled = is_main_worktree_pooled(&ctx.git);
 
     let mut rows = Vec::with_capacity(worktrees.len());
@@ -215,6 +216,14 @@ pub fn execute(ctx: &ExecutionContext) -> Result<()> {
         };
         let sync_status = branch.and_then(|b| branches_info.get(b).map(|info| info.status));
         let path_str = wt.path.display().to_string();
+        let marker_display = agent_markers.get(&wt.short_name).map(|m| {
+            if wt.locked.is_none() {
+                if let Some(pid) = agent_pids.get(&wt.short_name) {
+                    return format!("{} (pid {})", m, pid);
+                }
+            }
+            m.clone()
+        });
         let row = format_worktree_row(&WorktreeRowInput {
             is_current: wt.is_current,
             name: &wt.short_name,
@@ -225,7 +234,7 @@ pub fn execute(ctx: &ExecutionContext) -> Result<()> {
             is_main: wt.is_main,
             is_main_pooled: wt.is_main && main_pooled,
             locked: wt.locked.as_deref(),
-            marker: agent_markers.get(&wt.short_name).map(String::as_str),
+            marker: marker_display.as_deref(),
             attached: false,
             has_active_run: false,
             run_profile_label: None,

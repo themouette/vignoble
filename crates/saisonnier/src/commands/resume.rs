@@ -611,19 +611,24 @@ pub fn select_or_claim_cep_for_resume(
         _ => {
             let mut free_ceps = crate::commands::tick::find_free_ceps(ctx)?;
             if free_ceps.is_empty() {
+                let detail = git_core::worktree::describe_pool_unavailability(&ctx.git, worktrees)
+                    .map(|r| format!(" ({})", r))
+                    .unwrap_or_default();
                 if let Some(wt) = orig_candidate {
                     let lock_reason = wt.locked.as_deref().unwrap_or("locked");
                     bail!(
-                        "Cannot resume '{}': worktree '{}' is currently claimed ({}) and no other free cep worktrees are available.",
+                        "Cannot resume '{}': worktree '{}' is currently claimed ({}) and no other free cep worktrees are available.{}",
                         receipt.run_id,
                         receipt.cep,
-                        lock_reason
+                        lock_reason,
+                        detail
                     );
                 }
                 bail!(
-                    "Cannot resume '{}': worktree '{}' no longer exists and no free cep worktrees are available.",
+                    "Cannot resume '{}': worktree '{}' no longer exists and no free cep worktrees are available.{}",
                     receipt.run_id,
-                    receipt.cep
+                    receipt.cep,
+                    detail
                 );
             }
             free_ceps.remove(0)

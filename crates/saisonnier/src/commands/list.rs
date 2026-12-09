@@ -502,6 +502,7 @@ pub fn execute(ctx: &ExecutionContext, args: &ListArgs) -> Result<()> {
 struct ListSnapshot {
     filtered: FilteredListViews,
     blocked_reasons: std::collections::HashMap<String, String>,
+    pool_unavailability: Option<String>,
     now: u64,
 }
 
@@ -591,6 +592,12 @@ fn collect_list_snapshot(
         })
         .collect();
 
+    let pool_unavailability = if queued.iter().any(|t| !t.hold) {
+        git_core::worktree::describe_pool_unavailability(&ctx.git, &worktrees)
+    } else {
+        None
+    };
+
     let filtered = filter_and_limit_list_views_with_labels(
         queued,
         active,
@@ -602,6 +609,7 @@ fn collect_list_snapshot(
     Ok(ListSnapshot {
         filtered,
         blocked_reasons,
+        pool_unavailability,
         now,
     })
 }
@@ -630,6 +638,7 @@ fn render_list_frame(
             &snapshot.filtered.recent,
             &ctx.config,
             &snapshot.blocked_reasons,
+            snapshot.pool_unavailability.as_deref(),
             snapshot.now,
         ))
     }
@@ -641,6 +650,7 @@ fn render_standard_output(
     recent: &[RecentRunView],
     config: &EffectiveConfig,
     blocked_reasons: &std::collections::HashMap<String, String>,
+    pool_unavailability: Option<&str>,
     now: u64,
 ) -> String {
     if standalone_queued.is_empty() && active.is_empty() && recent.is_empty() {
@@ -661,6 +671,29 @@ fn render_standard_output(
             let blocked = blocked_reasons.get(&task.task_id).map(String::as_str);
             s.push_str(&format_queued_task_line_with_blocked(task, config, blocked));
             s.push('\n');
+        }
+        if let Some(reason) = pool_unavailability.map(str::trim).filter(|r| {
+            !r.is_empty()
+                && standalone_queued.iter().any(|t| {
+                    !t.hold
+                        && t.last_error
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .is_empty()
+                        && !blocked_reasons.contains_key(&t.task_id)
+                })
+        }) {
+            s.push_str(&format!(
+                "  {}\n",
+                color_str(
+                    &format!(
+                        "↳ pool unavailable: {}",
+                        sanitize_single_line_preview(reason)
+                    ),
+                    "grey"
+                )
+            ));
         }
         sections.push(s);
     }

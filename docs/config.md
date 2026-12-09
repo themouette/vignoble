@@ -59,7 +59,8 @@ base_ref = "origin/main"
 
 | Git Config Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `cep.use-main-worktree` | `bool` | `false` (unset) | Allow `cep claim` (when no `<cep>` target is given) and `saisonnier tick` to claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, provided the main checkout is unlocked, has no uncommitted changes, and has no active agent marker. Managed via `cep main [--enable \| --disable] [-P <parcelle>]`, `vignoble plant [--use-main \| --no-use-main]`, or the `vignoble ui` Worktree Pool drawer toggle. |
+| `cep.use-main-worktree` | `bool` | `false` (unset) | Allow `cep claim` (when no `<cep>` target is given) and `saisonnier tick` / `saisonnier run` to claim the main repository checkout (via `<git-common-dir>/vignoble/main.locked`) after all free linked `cep` worktrees are in use, provided the main checkout is unlocked, has no uncommitted changes, and has no active agent marker (`cep.state.<name>.marker`, whose owner PID is tracked in `cep.state.<name>.pid` and auto-cleared when the process exits). Managed via `cep main [--enable \| --disable] [-P <parcelle>]`, `vignoble plant [--use-main \| --no-use-main]`, or the `vignoble ui` Worktree Pool drawer toggle. |
+| `cep.state.<name>.marker` / `cep.state.<name>.pid` | `string` / `int` | Unset | Runtime agent activity badge (`🤖`, `💬`, `❓`, or sticky `⚠️`) and owning agent process ID recorded by `vignoble agent-state set`. When `cep.state.<name>.pid` is set and the process is no longer alive, `get_agent_marker` and `list_agent_markers` automatically clear both keys. |
 
 ### Template Placeholders
 

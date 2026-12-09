@@ -1133,7 +1133,101 @@ fn find_task_skip_reason(
             return Some((matched_view.task.task_id.clone(), trimmed.to_string()));
         }
     }
+    if !matched_view.task.hold {
+        if let Some(pool_reason) = describe_app_state_pool_unavailability(app_state) {
+            return Some((
+                matched_view.task.task_id.clone(),
+                format!("no free cep ({})", pool_reason),
+            ));
+        }
+    }
     None
+}
+
+fn describe_app_state_pool_unavailability(
+    app_state: &super::state::AppStateResponse,
+) -> Option<String> {
+    let mut linked_claimed: Vec<(&str, &str)> = Vec::new();
+    let mut linked_dirty: Vec<&str> = Vec::new();
+    let mut main_wt = None;
+
+    for wt in &app_state.worktrees {
+        if wt.is_main {
+            main_wt = Some(wt);
+            continue;
+        }
+        if let Some(ref reason) = wt.locked {
+            linked_claimed.push((wt.short_name.as_str(), reason.trim()));
+        } else if wt.dirty {
+            linked_dirty.push(wt.short_name.as_str());
+        } else {
+            return None;
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if linked_claimed.len() == 1 {
+        let (name, reason) = linked_claimed[0];
+        if reason.is_empty() || reason == "claimed" {
+            parts.push(format!("'{}' is claimed", name));
+        } else {
+            parts.push(format!("'{}' is claimed ({})", name, reason));
+        }
+    } else if linked_claimed.len() > 1 {
+        let names: Vec<&str> = linked_claimed.iter().map(|(n, _)| *n).collect();
+        parts.push(format!(
+            "{} linked worktrees claimed ({})",
+            linked_claimed.len(),
+            names.join(", ")
+        ));
+    }
+
+    if linked_dirty.len() == 1 {
+        parts.push(format!("'{}' has uncommitted changes", linked_dirty[0]));
+    } else if linked_dirty.len() > 1 {
+        parts.push(format!(
+            "{} linked worktrees have uncommitted changes ({})",
+            linked_dirty.len(),
+            linked_dirty.join(", ")
+        ));
+    }
+
+    if let Some(wt) = main_wt {
+        if !app_state.config.use_main_worktree {
+            parts.push(format!(
+                "main '{}' is not pooled (enable with 'cep main --enable')",
+                wt.short_name
+            ));
+        } else if let Some(ref reason) = wt.locked {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() || trimmed == "claimed" {
+                parts.push(format!("main '{}' is claimed", wt.short_name));
+            } else {
+                parts.push(format!("main '{}' is claimed ({})", wt.short_name, trimmed));
+            }
+        } else if wt.dirty {
+            parts.push(format!("main '{}' has uncommitted changes", wt.short_name));
+        } else {
+            let marker = wt.marker.as_ref()?;
+            if let Some(pid) = wt.marker_pid {
+                parts.push(format!(
+                    "main '{}' has active agent {} (pid {})",
+                    wt.short_name, marker, pid
+                ));
+            } else {
+                parts.push(format!(
+                    "main '{}' has active agent {}",
+                    wt.short_name, marker
+                ));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
 }
 
 fn format_tick_message(
@@ -1164,6 +1258,22 @@ fn format_tick_message(
         }
     }
     if skipped_notes.is_empty() {
+        let has_ready_queued = app_state
+            .queued
+            .iter()
+            .chain(
+                app_state
+                    .active
+                    .iter()
+                    .chain(app_state.recent.iter())
+                    .filter_map(|r| r.pending_task.as_ref()),
+            )
+            .any(|v| !v.task.hold);
+        if outcome.started_runs.is_empty() && has_ready_queued {
+            if let Some(pool_reason) = describe_app_state_pool_unavailability(app_state) {
+                return format!("Triggered saisonnier tick (no free cep: {})", pool_reason);
+            }
+        }
         "Triggered saisonnier tick".to_string()
     } else if outcome.started_runs.is_empty() {
         skipped_notes.join("; ")

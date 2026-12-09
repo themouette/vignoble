@@ -17,8 +17,8 @@ use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        list_worktrees, release_worktree_to_pool, resolve_paused_stash_commit,
-        snapshot_and_clean_worktree,
+        describe_pool_unavailability, list_worktrees, release_worktree_to_pool,
+        resolve_paused_stash_commit, snapshot_and_clean_worktree,
     },
     WorktreeInfo,
 };
@@ -425,19 +425,32 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
                 claimed.receipt.seen = true;
                 ctx.store.write_receipt(&claimed.receipt)?;
             }
-            Some((claimed, cep))
+            (Some((claimed, cep)), None)
         } else if args.detach {
+            let wait_reason = if !args.no_tick && !args.hold {
+                let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+                describe_pool_unavailability(&ctx.git, &worktrees)
+            } else {
+                None
+            };
             ctx.store.write_task(&task)?;
             if let Some(ref parent) = latest_parent {
                 remove_held_continuation_tasks_for_parent(ctx, &parent.run_id, &task.task_id);
             }
-            None
+            (None, wait_reason)
         } else {
+            let worktrees = list_worktrees(&ctx.git).unwrap_or_default();
+            let detail = describe_pool_unavailability(&ctx.git, &worktrees)
+                .map(|r| format!(" ({})", r))
+                .unwrap_or_default();
             bail!(
-                "No free cep available in the worktree pool. Pass '-d' ('--detach') to queue this session, or release a worktree with 'cep release'."
+                "No free cep available in the worktree pool{}. Pass '-d' ('--detach') to queue this session, or release a worktree with 'cep release'.",
+                detail
             );
         }
     };
+
+    let (claimed, pool_wait_reason) = claimed;
 
     if let Some((claimed, cep)) = claimed {
         let receipt = claimed.receipt.clone();
@@ -518,6 +531,12 @@ pub fn execute(ctx: &mut ExecutionContext, args: &RunArgs) -> Result<()> {
         color_str(GREEN_TICK_SYMBOL, "green"),
         color_str(&task.task_id, "cyan")
     );
+    if let Some(reason) = pool_wait_reason {
+        println!(
+            "  {}",
+            color_str(&format!("↳ waiting: no free cep ({})", reason), "grey")
+        );
+    }
     Ok(())
 }
 

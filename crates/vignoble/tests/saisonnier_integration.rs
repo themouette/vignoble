@@ -6821,16 +6821,55 @@ rm -f dirty-main.txt
     // 2. Enable `cep.use-main-worktree = true` in `<git-common-dir>/config`.
     git_core::worktree::set_use_main_worktree_config(&env.git(), true).unwrap();
 
-    // 3. When `my-repo` has an active agent marker or is dirty, `find_free_ceps` skips it.
-    set_agent_marker(&env.git(), "my-repo", "🤖").unwrap();
+    // 3. When `my-repo` has an active agent marker or is dirty, `find_free_ceps` skips it,
+    //    `saisonnier run`, `saisonnier list`, and `saisonnier inspect` explain why,
+    //    and a dead agent PID in `cep.state.my-repo.pid` is cleared automatically.
+    let live_pid = std::process::id();
+    git_core::worktree::set_agent_marker_with_pid(&env.git(), "my-repo", "🤖", Some(live_pid))
+        .unwrap();
+    env.cmd()
+        .args(["run", "Blocked by agent in main"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "main 'my-repo' has active agent 🤖 (pid {})",
+            live_pid
+        )));
     env.cmd().args(["tick", "--inline"]).assert().success();
-    assert_eq!(env.store().list_tasks().unwrap().len(), 1);
+    let queued_tasks = env.store().list_tasks().unwrap();
+    assert_eq!(queued_tasks.len(), 1);
+    env.cmd()
+        .args(["list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "↳ pool unavailable: 'syrah' is claimed (busy-syrah), main 'my-repo' has active agent 🤖 (pid {})",
+            live_pid
+        )));
+    env.cmd()
+        .args(["inspect", &queued_tasks[0].task_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "Pool:        waiting ('syrah' is claimed (busy-syrah), main 'my-repo' has active agent 🤖 (pid {}))",
+            live_pid
+        )));
     git_core::worktree::clear_agent_marker(&env.git(), "my-repo").unwrap();
 
     fs::write(env.repo_dir.join("untracked.txt"), "dirty\n").unwrap();
     env.cmd().args(["tick", "--inline"]).assert().success();
     assert_eq!(env.store().list_tasks().unwrap().len(), 1);
     fs::remove_file(env.repo_dir.join("untracked.txt")).unwrap();
+
+    // Dead PID on `my-repo` is cleared automatically when `find_free_ceps` inspects `my-repo`.
+    git_core::worktree::set_agent_marker_with_pid(
+        &env.git(),
+        "my-repo",
+        "🤖",
+        Some(i32::MAX as u32),
+    )
+    .unwrap();
+    assert_eq!(get_agent_marker(&env.git(), "my-repo"), None);
 
     // 4. When `syrah` is unlocked, a free linked cep is preferred before `my-repo`.
     git_core::worktree::unlock_worktree(&env.git(), &env.cep_path("syrah")).unwrap();

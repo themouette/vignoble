@@ -6,9 +6,9 @@ use clap::Args;
 use cli_core::ui::{color_str, GREEN_TICK_SYMBOL};
 use git_core::{
     worktree::{
-        checkout_branch_in_worktree, checkout_detached_in_worktree, get_agent_marker,
-        is_main_worktree_pooled, is_worktree_dirty, list_worktrees, lock_worktree,
-        resolve_worktree_target, set_history_path, unlock_worktree,
+        checkout_branch_in_worktree, checkout_detached_in_worktree, describe_pool_unavailability,
+        get_agent_marker, is_main_worktree_pooled, is_worktree_dirty, list_worktrees,
+        lock_worktree, resolve_worktree_target, set_history_path, unlock_worktree,
     },
     WorktreeHead,
 };
@@ -162,16 +162,36 @@ pub fn claim_worktree_in_context(
             } else if spec.create {
                 let (new_name, new_path) = create_worktree_in_context(ctx, None, None, spec.base)?;
                 (new_name, new_path, true)
-            } else if let Some(parcelle_name) = spec.parcelle_label {
-                bail!(
-                    "No unclaimed worktree available in parcelle '{}'. Pass '--create' or run 'cep main -P {} --enable'.",
-                    parcelle_name,
-                    parcelle_name
-                );
             } else {
-                bail!(
-                    "No unclaimed worktree available in the pool. Run 'cep create', pass '--create', or run 'cep main --enable'."
-                );
+                let main_pooled = is_main_worktree_pooled(&ctx.git);
+                let detail = describe_pool_unavailability(&ctx.git, &worktrees)
+                    .map(|r| format!(" ({})", r))
+                    .unwrap_or_default();
+                if let Some(parcelle_name) = spec.parcelle_label {
+                    if main_pooled {
+                        bail!(
+                            "No unclaimed worktree available in parcelle '{}'{}. Pass '--create' or release a worktree with 'cep release'.",
+                            parcelle_name,
+                            detail
+                        );
+                    }
+                    bail!(
+                        "No unclaimed worktree available in parcelle '{}'{}. Pass '--create' or run 'cep main -P {} --enable'.",
+                        parcelle_name,
+                        detail,
+                        parcelle_name
+                    );
+                } else if main_pooled {
+                    bail!(
+                        "No unclaimed worktree available in the pool{}. Run 'cep create', pass '--create', or release a worktree with 'cep release'.",
+                        detail
+                    );
+                } else {
+                    bail!(
+                        "No unclaimed worktree available in the pool{}. Run 'cep create', pass '--create', or run 'cep main --enable'.",
+                        detail
+                    );
+                }
             }
         }
     };

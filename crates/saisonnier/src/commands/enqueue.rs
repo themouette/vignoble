@@ -355,7 +355,7 @@ pub fn execute_with_options(
     }
 
     if !args.no_tick && !args.hold {
-        tick::execute(
+        let outcome = tick::execute_with_outcome(
             ctx,
             &TickArgs {
                 parcelle: None,
@@ -363,6 +363,31 @@ pub fn execute_with_options(
                 model: None,
             },
         )?;
+        if !quiet
+            && !outcome.started_runs.iter().any(|id| id == &task_id)
+            && !outcome.skipped_tasks.iter().any(|(id, _)| id == &task_id)
+        {
+            if let Ok(Some(queued)) = ctx.store.find_task(&task_id) {
+                if queued
+                    .last_error
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                {
+                    let worktrees =
+                        git_core::worktree::list_worktrees(&ctx.git).unwrap_or_default();
+                    if let Some(reason) =
+                        git_core::worktree::describe_pool_unavailability(&ctx.git, &worktrees)
+                    {
+                        println!(
+                            "  {}",
+                            color_str(&format!("↳ waiting: no free cep ({})", reason), "grey")
+                        );
+                    }
+                }
+            }
+        }
     }
 
     Ok(Some(task_id))

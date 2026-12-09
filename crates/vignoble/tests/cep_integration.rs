@@ -1047,19 +1047,46 @@ fn test_claim_and_release_main_worktree_via_main_locked() {
         .success()
         .stdout(predicate::str::contains("(main, pooled)"));
 
-    // Zero-arg `cep claim` skips `main` when `main` has uncommitted changes or an active agent marker.
+    // Zero-arg `cep claim` skips `main` when `main` has uncommitted changes or an active agent marker,
+    // and explains why without suggesting `cep main --enable` when already enabled.
     fs::write(env.local_dir.join("dirty-pool.txt"), "uncommitted\n").unwrap();
-    env.cmd().arg("claim").assert().failure();
+    env.cmd()
+        .arg("claim")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "main 'my-repo' has uncommitted changes",
+        ))
+        .stderr(predicate::str::contains("cep main --enable").not());
     fs::remove_file(env.local_dir.join("dirty-pool.txt")).unwrap();
 
+    let live_pid = std::process::id();
     run_git(
         &env.local_dir,
         &["config", "cep.state.my-repo.marker", "🤖"],
     );
-    env.cmd().arg("claim").assert().failure();
     run_git(
         &env.local_dir,
-        &["config", "--unset", "cep.state.my-repo.marker"],
+        &["config", "cep.state.my-repo.pid", &live_pid.to_string()],
+    );
+    env.cmd()
+        .arg("claim")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "main 'my-repo' has active agent 🤖 (pid {})",
+            live_pid
+        )))
+        .stderr(predicate::str::contains("cep main --enable").not());
+
+    // Dead PID in `cep.state.my-repo.pid` is auto-cleared so `cep claim` claims `my-repo`.
+    run_git(
+        &env.local_dir,
+        &[
+            "config",
+            "cep.state.my-repo.pid",
+            &(i32::MAX as u32).to_string(),
+        ],
     );
 
     env.cmd()

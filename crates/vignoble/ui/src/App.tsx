@@ -2330,9 +2330,19 @@ export function App(): React.ReactElement {
                     }`}
                   >
                     <div className="wt-card-top">
-                      <span className="wt-name">
+                      <span
+                        className="wt-name"
+                        title={
+                          wt.marker && wt.marker_pid
+                            ? `Agent ${wt.marker} (pid ${wt.marker_pid})`
+                            : undefined
+                        }
+                      >
                         {wt.marker ? `${wt.marker} ` : ""}
                         {wt.short_name}
+                        {wt.marker && !wt.locked && wt.marker_pid ? (
+                          <span className="muted-text">{` (pid ${wt.marker_pid})`}</span>
+                        ) : null}
                       </span>
                       <div className="wt-badges">
                         {wt.is_main && (
