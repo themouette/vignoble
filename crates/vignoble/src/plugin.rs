@@ -194,7 +194,7 @@ pub fn render_skill_md(version: &str) -> String {
     format!(
         r#"---
 name: vignoble
-description: "Use when managing git worktrees with cep, inspecting and cleaning branch workflow stages with sarment, running autonomous tasks with saisonnier, or managing registered parcelles with vignoble."
+description: "Load before running any git worktree command or whenever you need a separate or isolated checkout of a branch or PR. Do not run git worktree add, remove, or prune directly. Use cep instead. Also use to inspect branch stages or clean merged branches (sarment), run or queue autonomous agent tasks (saisonnier), or manage local and remote parcelles (vignoble)."
 version: {version}
 ---
 
@@ -202,18 +202,18 @@ version: {version}
 
 ## Worktree Pool Management (`cep`)
 
-`cep` manages a pool of long-living, reusable git worktrees named after French grape varieties (`merlot`, `syrah`, `pinot`, `gamay`, `chenin`, `chardonnay`, etc.).
+`cep` manages a pool of long-living, reusable git worktrees named after French grape varieties (`merlot`, `syrah`, `pinot`, `gamay`, `chenin`, `chardonnay`, etc.). Do **not** run `git worktree add`, `git worktree remove`, or `git worktree prune` directly. For an isolated branch or PR checkout, borrow a pooled worktree with `cep claim -b <branch> [--base <ref>] -m "<reason>" --create --print-path` and return it to the pool with `cep release <target>` when finished (use `cep create` only to grow the pool and `cep rm` only to permanently remove a pooled worktree).
 
 - **List worktrees:** `cep` or `cep list [-P <parcelle>]` (shows `@` current worktree, checked-out branch or `(detached)`, lock state, and `{working}` / `{blocked}` / `{waiting}` agent status).
 - **Create a pooled worktree:** `cep create [name] [-P <parcelle>]` (defaults to detached `HEAD` and a random grape variety name).
-- **Claim an available worktree for exclusive work:** `cep claim [target] [-P <parcelle>] -b <branch> -m "<reason>" [--create]` (`target` also accepts `<parcelle>[:<cep>]` or explicit `main` / `<main_short_name>` when unlocked and clean).
+- **Claim an available worktree for exclusive work:** `cep claim [target] [-P <parcelle>] -b <branch> [--base <ref>] -m "<reason>" [--create] [--print-path]` (`target` also accepts `<parcelle>[:<cep>]` or explicit `main` / `<main_short_name>` when unlocked and clean; `--print-path` prints only the claimed worktree path to stdout for scripting and non-interactive agent calls).
 - **Navigate to a worktree or parcelle:** `cep cd [target] [-P <parcelle>]` (`target` accepts a short name, branch, path, `-`, `main`, or `<parcelle>[:<cep>]`).
 - **Detach HEAD while keeping claim lock:** `cep detach [target] [-P <parcelle>]` (`target` also accepts `<parcelle>:<cep>`).
 - **Release worktree back to the pool:** `cep release [target] [-P <parcelle>] [--no-tick]` (detaches `HEAD`, unlocks the worktree—including `.git/vignoble/main.locked` when the main worktree is claimed—and triggers `saisonnier tick` unless `--no-tick` or `--keep-branch` is passed; `target` also accepts `<parcelle>:<cep>`).
 - **View or toggle main worktree pool fallback:** `cep main [--enable | --disable] [-P <parcelle>]` (reads or sets `cep.use-main-worktree` in `<git-common-dir>/config`; when enabled, `cep claim` and `saisonnier` fall back to the `main` checkout after free linked `cep` worktrees when `main` is unlocked, clean, and has no live agent marker—dead agent markers tracked via `cep.state.<name>.pid` are cleared automatically—and `cep list` / `vignoble list` display `(main, pooled)`).
 - **Remove one or more worktrees:** `cep rm [-P <parcelle>] <target>...` (pass `-f` to force-remove claimed or dirty worktrees; `target` also accepts `<parcelle>:<cep>`).
 - **Target resolution precedence:** `1. <parcelle>[:<cep>]` > `2. short name` > `3. checked-out branch` > `4. filesystem path` (`<parcelle>` resolves across exact name, unique repository suffix, host key `<host>` / `host_alias` for the current repository, unique name prefix, `[user@]host:path`, and local path).
-- **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, `cep release`, or `cep main --enable|--disable`. `saisonnier` manages the worktree lifecycle automatically and blocks those commands.
+- **Managed `saisonnier` sessions (`VIGNOBLE_SAISONNIER=1`):** When `VIGNOBLE_SAISONNIER=1` is set in the environment, do **not** run `cep claim`, `cep detach`, `cep release`, or `cep main --enable|--disable`—and do **not** bypass this restriction with raw `git worktree add/remove/prune`, `cep create`, or `cep rm`. `saisonnier` manages the worktree lifecycle automatically; stay in the assigned worktree (use read-only `git show` / `git diff` to inspect other refs, or `saisonnier enqueue` for separate branch work).
 
 ## Branch Stage Status and Pruning (`sarment`)
 
@@ -1088,6 +1088,16 @@ mod tests {
                 Some("0.1.0")
             );
             let skill_md = fs::read_to_string(&skill_path).unwrap();
+            assert!(skill_md.contains(
+                r#"description: "Load before running any git worktree command or whenever you need a separate or isolated checkout of a branch or PR. Do not run git worktree add, remove, or prune directly. Use cep instead. Also use to inspect branch stages or clean merged branches (sarment), run or queue autonomous agent tasks (saisonnier), or manage local and remote parcelles (vignoble).""#
+            ));
+            assert!(skill_md.contains(
+                "cep claim -b <branch> [--base <ref>] -m \"<reason>\" --create --print-path"
+            ));
+            assert!(skill_md.contains(
+                "cep claim [target] [-P <parcelle>] -b <branch> [--base <ref>] -m \"<reason>\" [--create] [--print-path]"
+            ));
+            assert!(skill_md.contains("raw `git worktree add/remove/prune`"));
             assert!(skill_md.contains("saisonnier run"));
             assert!(skill_md.contains("/detach"));
             assert!(skill_md.contains("saisonnier detach"));
