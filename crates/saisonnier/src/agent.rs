@@ -1709,6 +1709,7 @@ fn collect_session_event_chunks(
         return;
     }
 
+    let chunks_before = out.len();
     match msg.get("content") {
         Some(Value::String(text)) => {
             push_assistant_text_chunk(out, text);
@@ -1745,6 +1746,19 @@ fn collect_session_event_chunks(
                     tool_call_id: extract_tool_call_id(tc).or_else(|| extract_tool_call_id(target)),
                 });
             }
+        }
+    }
+
+    let has_assistant_text = out[chunks_before..]
+        .iter()
+        .any(|c| matches!(c, SessionChunk::AssistantText(_)));
+    if !has_assistant_text {
+        if let Some(error_msg) = msg
+            .get("errorMessage")
+            .or_else(|| val.get("errorMessage"))
+            .and_then(Value::as_str)
+        {
+            push_assistant_text_chunk(out, error_msg);
         }
     }
 }

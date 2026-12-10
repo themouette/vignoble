@@ -284,8 +284,14 @@ fn stream_run_logs_with_sigint<W: Write>(
             && turn.status == RunStatus::Running
             && receipt.status == RunStatus::Running;
         if !args.follow || !is_active_running_turn {
-            let initial_content =
-                read_turn_log_content_with_context(config, receipt, turn_index, turn, expand_ctx)?;
+            let initial_content = read_turn_log_content_inner(
+                config,
+                receipt,
+                turn_index,
+                turn,
+                expand_ctx,
+                is_active_running_turn,
+            )?;
             let to_print = match args.lines {
                 Some(n) => tail_lines_with_newline(&initial_content, n),
                 None => initial_content,
@@ -317,19 +323,13 @@ fn stream_run_logs_with_sigint<W: Write>(
     let mut session_id_synced = false;
     let mut effective_session_id = receipt.session_id.clone();
     let mut companion_state = CompanionStreamState::default();
-    let allow_session = if args.turn.is_some()
-        && receipt.effective_turns().len() > 1
-        && !log_content.trim().is_empty()
-        && !profile_redirects_stdout_to_session(config, &receipt.profile)
-    {
-        false
-    } else {
-        receipt.interactive
-            || log_content.trim().is_empty()
-            || receipt.status == RunStatus::Running
-            || profile_redirects_stdout_to_session(config, &receipt.profile)
-            || read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_some()
-    };
+    // Only an active running turn reaches this point when `--turn` is set, so startup stderr
+    // in the turn log must not disable the structured session transcript.
+    let allow_session = receipt.interactive
+        || log_content.trim().is_empty()
+        || receipt.status == RunStatus::Running
+        || profile_redirects_stdout_to_session(config, &receipt.profile)
+        || read_formatted_session_jsonl_with_context(config, receipt, expand_ctx).is_some();
     let mut resolved_session_path = if allow_session {
         resolve_session_jsonl_path_with_context(config, receipt, expand_ctx)
     } else {
@@ -644,27 +644,43 @@ pub fn read_effective_log_content_with_context(
     Ok(log_content)
 }
 
+// Byte offsets where each turn starts in `.session.jsonl`.
+// The first boundary line (or any formatted output before it) starts turn 1.
+// Each later boundary line starts a new turn, even when the prior turn has no formatted output.
+fn session_turn_start_offsets(content: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    let mut seen_turn_start = false;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        if is_session_turn_boundary_line(line) {
+            if seen_turn_start {
+                starts.push(offset);
+            } else {
+                seen_turn_start = true;
+            }
+        } else if !seen_turn_start && !format_session_jsonl_line(line).trim().is_empty() {
+            seen_turn_start = true;
+        }
+        offset += line.len();
+    }
+    starts
+}
+
 fn session_turn_start_offset(content: &str, target_turn_index: usize) -> u64 {
     if target_turn_index == 0 {
         return 0;
     }
-    let mut turn_idx = 0usize;
-    let mut has_output = false;
-    let mut offset = 0usize;
-    for line in content.split_inclusive('\n') {
-        if is_session_turn_boundary_line(line) && has_output {
-            turn_idx += 1;
-            has_output = false;
-            if turn_idx == target_turn_index {
-                return offset as u64;
-            }
-        }
-        if !format_session_jsonl_line(line).trim().is_empty() {
-            has_output = true;
-        }
-        offset += line.len();
-    }
-    content.len() as u64
+    session_turn_start_offsets(content)
+        .get(target_turn_index)
+        .copied()
+        .unwrap_or(content.len()) as u64
+}
+
+fn session_turn_slice(content: &str, turn_index: usize) -> Option<&str> {
+    let starts = session_turn_start_offsets(content);
+    let start = *starts.get(turn_index)?;
+    let end = starts.get(turn_index + 1).copied().unwrap_or(content.len());
+    Some(&content[start..end])
 }
 
 fn is_session_turn_boundary_line(line: &str) -> bool {
@@ -700,21 +716,6 @@ fn is_session_turn_boundary_line(line: &str) -> bool {
     true
 }
 
-fn split_formatted_session_jsonl_by_turn(content: &str) -> Vec<String> {
-    let mut segments: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for line in content.lines() {
-        if is_session_turn_boundary_line(line) && !current.trim().is_empty() {
-            segments.push(std::mem::take(&mut current));
-        }
-        current.push_str(&format_session_jsonl_line(line));
-    }
-    if !current.trim().is_empty() || segments.is_empty() {
-        segments.push(current);
-    }
-    segments
-}
-
 pub fn read_turn_log_content(
     config: &EffectiveConfig,
     receipt: &RunReceipt,
@@ -733,6 +734,17 @@ pub fn read_turn_log_content_with_context(
     turn: &RunTurn,
     expand_ctx: &PathExpandContext,
 ) -> Result<String> {
+    read_turn_log_content_inner(config, receipt, turn_index, turn, expand_ctx, false)
+}
+
+fn read_turn_log_content_inner(
+    config: &EffectiveConfig,
+    receipt: &RunReceipt,
+    turn_index: usize,
+    turn: &RunTurn,
+    expand_ctx: &PathExpandContext,
+    prefer_session: bool,
+) -> Result<String> {
     let turns = receipt.effective_turns();
     let log_content = if turn.log_path.is_file() {
         fs::read_to_string(&turn.log_path)
@@ -748,6 +760,7 @@ pub fn read_turn_log_content_with_context(
 
     if !log_content.trim().is_empty()
         && !log_is_shared
+        && !prefer_session
         && !profile_redirects_stdout_to_session(config, &receipt.profile)
     {
         if turns.len() > 1 {
@@ -767,9 +780,17 @@ pub fn read_turn_log_content_with_context(
                     return Ok(formatted);
                 }
             } else {
-                let segments = split_formatted_session_jsonl_by_turn(&session_raw);
-                if let Some(seg) = segments.get(turn_index).filter(|s| !s.trim().is_empty()) {
-                    return Ok(seg.clone());
+                if let Some(slice) = session_turn_slice(&session_raw, turn_index) {
+                    let session_id = if !receipt.session_id.trim().is_empty() {
+                        receipt.session_id.clone()
+                    } else {
+                        extract_session_id_from_jsonl(&session_raw).unwrap_or_default()
+                    };
+                    let formatted =
+                        format_session_jsonl_with_companion(slice, &session_path, &session_id);
+                    if !formatted.trim().is_empty() {
+                        return Ok(formatted);
+                    }
                 }
             }
         }
@@ -1041,6 +1062,16 @@ not valid json line
                 "All tests pass.\n",
             )
         );
+    }
+
+    #[test]
+    fn test_format_session_jsonl_line_formats_assistant_error_message() {
+        let empty = r#"{"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"API key auth failed"}}"#;
+        assert_eq!(format_session_jsonl_line(empty), "API key auth failed\n");
+        let top_level = r#"{"role":"assistant","content":[],"errorMessage":"boom"}"#;
+        assert_eq!(format_session_jsonl_line(top_level), "boom\n");
+        let with_text = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"partial"}],"errorMessage":"boom"}}"#;
+        assert_eq!(format_session_jsonl_line(with_text), "partial\n");
     }
 
     #[test]
@@ -1958,5 +1989,90 @@ not valid json line
             }),
             vec!["logs", run_id, "--turn", "2", "--follow", "--lines", "25", "--raw"]
         );
+    }
+
+    #[test]
+    fn test_logs_turn_after_failed_turn_without_formatted_output_uses_session_jsonl() {
+        let tmp = TestDir::new();
+        let store = VignobleStore::from_git_common_dir(tmp.path());
+        store.ensure_dirs().unwrap();
+        let config = EffectiveConfig::default();
+
+        let run_id = "20261205-010000-retry1";
+        let turn2_id = "20261205-020000-retry2";
+        let mut receipt = sample_receipt(&store, run_id, RunStatus::Running);
+        receipt.ensure_initial_turn_recorded();
+        receipt.turns[0].status = RunStatus::Failed;
+        receipt.turns.push(RunTurn {
+            turn_id: turn2_id.to_string(),
+            task_id: "20261205-020000-task2".to_string(),
+            kind: crate::store::TurnKind::Send,
+            cep: "syrah".to_string(),
+            parcelle: None,
+            host_key: None,
+            repo_key: None,
+            model: None,
+            prompt_file: store.prompt_path(turn2_id),
+            log_path: store.log_path(turn2_id),
+            start_sha: receipt.start_sha.clone(),
+            end_sha: None,
+            started_at: "2026-12-05T02:00:00Z".to_string(),
+            finished_at: None,
+            exit_code: None,
+            status: RunStatus::Running,
+            summary: None,
+        });
+        receipt.log_path = store.log_path(turn2_id);
+        receipt.pid = Some(999_999_999);
+        fs::write(store.log_path(run_id), "").unwrap();
+        fs::write(
+            store.log_path(turn2_id),
+            "MCP: Failed to connect to server\n",
+        )
+        .unwrap();
+        fs::write(
+            &receipt.session_path,
+            concat!(
+                r#"{"type":"session","id":"s1"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":"first"}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"API key auth failed"}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":"retry"}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Retry done"}]}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        store.write_receipt(&receipt).unwrap();
+
+        let run = |turn: &str, follow: bool| {
+            let mut out = Vec::new();
+            stream_run_logs(
+                &store,
+                &config,
+                &receipt,
+                &LogsArgs {
+                    run_id: run_id.to_string(),
+                    turn: Some(turn.to_string()),
+                    follow,
+                    lines: None,
+                    raw: true,
+                    parcelle: None,
+                },
+                &mut out,
+                Duration::from_millis(10),
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(run("1", false), "API key auth failed\n");
+        assert_eq!(run("2", false), "[bash] ls\nRetry done\n");
+        assert_eq!(run("2", true), "[bash] ls\nRetry done\n");
     }
 }

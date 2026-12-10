@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `saisonnier`: `logs --turn <N>` (snapshot and `--follow`) now counts turns correctly in `.session.jsonl` when an earlier turn produced no formatted output, shows the active running turn's session output even when its turn log holds only startup stderr, includes subagent transcripts, and formats assistant `errorMessage` events.
+
 ## [0.7.2] - 2026-12-09
 
 ### Fixed
