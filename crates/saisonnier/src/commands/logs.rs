@@ -1065,6 +1065,16 @@ not valid json line
     }
 
     #[test]
+    fn test_format_session_jsonl_line_formats_assistant_error_message() {
+        let empty = r#"{"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"API key auth failed"}}"#;
+        assert_eq!(format_session_jsonl_line(empty), "API key auth failed\n");
+        let top_level = r#"{"role":"assistant","content":[],"errorMessage":"boom"}"#;
+        assert_eq!(format_session_jsonl_line(top_level), "boom\n");
+        let with_text = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"partial"}],"errorMessage":"boom"}}"#;
+        assert_eq!(format_session_jsonl_line(with_text), "partial\n");
+    }
+
+    #[test]
     fn test_format_session_jsonl_line_handles_diverse_tool_argument_shapes() {
         // Multiline bash command is collapsed onto a single line.
         let multiline_cmd = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"echo one\n  echo two\n"}}]}}"#;
