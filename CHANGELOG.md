@@ -7,16 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ### Fixed
 
 - `saisonnier`: `logs --turn <N>` (snapshot and `--follow`) now counts turns correctly in `.session.jsonl` when an earlier turn produced no formatted output, shows the active running turn's session output even when its turn log holds only startup stderr, includes subagent transcripts, and formats assistant `errorMessage` events.
-||||||| parent of 587fea2 (Improve vignoble skill worktree triggers and cep claim guidance)
-=======
+
 ### Changed
 
 - `vignoble`: Update the embedded `SKILL.md` frontmatter `description` and `cep` worktree pool guidance (`render_skill_md`) with situational worktree/checkout triggers, an explicit prohibition on raw `git worktree add`, `remove`, and `prune` commands (including inside `VIGNOBLE_SAISONNIER=1` sessions), and `cep claim` `--base <ref>` / `--print-path` usage for non-interactive agent sessions.
->>>>>>> 587fea2 (Improve vignoble skill worktree triggers and cep claim guidance)
 
 ## [0.7.2] - 2026-12-09
 
