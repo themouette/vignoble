@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-14
+
 ### Fixed
 
 - `saisonnier`: `logs --turn <N>` (snapshot and `--follow`) now counts turns correctly in `.session.jsonl` when an earlier turn produced no formatted output, shows the active running turn's session output even when its turn log holds only startup stderr, includes subagent transcripts, and formats assistant `errorMessage` events.
@@ -258,7 +260,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sarment`: Branch stage status and cleanup CLI (`all`, `list`, `clean`) with cascading `.vignoble` configuration.
 - `cep`: Long-living, reusable git worktree pool manager (`list`, `create`, `cd`, `detach`, `claim`, `release`, `remove`).
 
-[Unreleased]: https://github.com/themouette/vignoble/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/themouette/vignoble/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/themouette/vignoble/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/themouette/vignoble/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/themouette/vignoble/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/themouette/vignoble/compare/v0.6.2...v0.7.0
